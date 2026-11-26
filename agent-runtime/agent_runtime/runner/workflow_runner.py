@@ -289,6 +289,7 @@ class WorkflowRunner:
         self,
         req: ExecutionRequest,
         execution_id: str | None = None,
+        env_scope: dict | None = None,
     ) -> AsyncGenerator[dict, None]:
         """执行 IR 工作流并流式返回 OutputSchema
 
@@ -508,14 +509,15 @@ class WorkflowRunner:
                         otel_token = otel_context.attach(otel_trace.set_span_in_context(_otel_span))
                     session = create_workflow_session_with_trace(
                         session_id=session_id, trace_id=saved_trace_id,
-                        execution_id=saved_exec_id or exec_id,
+                        execution_id=saved_exec_id or exec_id, **(env_scope or {}),
                     )
                 else:
                     session = create_workflow_session_with_trace(
-                        session_id=session_id, execution_id=saved_exec_id or exec_id)
+                        session_id=session_id, execution_id=saved_exec_id or exec_id,
+                        **(env_scope or {}))
             else:
                 session = create_workflow_session_with_trace(
-                    session_id=session_id, execution_id=exec_id)
+                    session_id=session_id, execution_id=exec_id, **(env_scope or {}))
             performance_logger.info(
                 f"session_creation|{round((time.perf_counter() - t_session) * 1000)}"
             )
@@ -809,10 +811,11 @@ class WorkflowRunner:
             if otel_token is not None:
                 otel_context.detach(otel_token)
 
-    async def run_blocking(self, req: ExecutionRequest, execution_id: str | None = None) -> str:
+    async def run_blocking(self, req: ExecutionRequest, execution_id: str | None = None,
+                           env_scope: dict | None = None) -> str:
         """执行 IR 工作流并返回完整结果"""
         result_parts = []
-        async for chunk in self.run_streaming(req, execution_id):
+        async for chunk in self.run_streaming(req, execution_id, env_scope=env_scope):
             event = chunk.get("event", "")
             data = chunk.get("data", {})
             if event in ("message", "done"):
