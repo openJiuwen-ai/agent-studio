@@ -597,13 +597,15 @@ ERROR = "error"
 SIMPLE_TYPE_DICT = {STRING: str, INTEGER: int, NUMBER: float, BOOLEAN: bool}
 
 # 节点类型默认值：YAML 逐键覆盖，未声明的键保留内置默认，部分配置不会丢失其余默认值
+# array/object 允许 list/dict 容器值（旧架构语义：array 缺省 []、object 缺省 {}
+# 按子 schema 物化），空值（null）回落内置 None
 _TYPE_DEFAULT_VALUE_TYPES = {
     STRING: str,
     INTEGER: int,
     NUMBER: float,
     BOOLEAN: bool,
-    ARRAY: type(None),
-    OBJECT: type(None),
+    ARRAY: (list, type(None)),
+    OBJECT: (dict, type(None)),
     ERROR: type(None),
 }
 TYPE_DEFAULT_VALUE_DICT = {

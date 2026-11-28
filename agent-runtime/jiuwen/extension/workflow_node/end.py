@@ -56,12 +56,50 @@ _SIMPLE_TYPE_CONVERT = {
     BOOLEAN_TYPE: bool,
 }
 
-_TYPE_DEFAULT_VALUE = {
-    STRING_TYPE: "",
-    INTEGER_TYPE: None,
-    NUMBER_TYPE: None,
-    BOOLEAN_TYPE: None,
-}
+
+# 类型默认值与 workflow_constant 配置共享：定制部署 integer/number/boolean
+# 为 0/0.0/False 时，End 侧输出兜底与全局语义一致
+def _load_type_defaults() -> dict:
+    from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+
+    return {
+        STRING_TYPE: TYPE_DEFAULT_VALUE_DICT.get("string", ""),
+        INTEGER_TYPE: TYPE_DEFAULT_VALUE_DICT.get("integer"),
+        NUMBER_TYPE: TYPE_DEFAULT_VALUE_DICT.get("number"),
+        BOOLEAN_TYPE: TYPE_DEFAULT_VALUE_DICT.get("boolean"),
+    }
+
+
+_TYPE_DEFAULT_VALUE = _load_type_defaults()
+
+
+def _stringify_template_vars(variables: dict) -> dict:
+    """模板变量非字符串值按旧架构 Python str 语义预字符串化。
+
+    agent-core 流式 TemplateProcessor._render_stream 对变量段直接
+    ``yield {"data": value}``（end_comp.py:437），不做 str 转换：布尔帧
+    false/true 由前端拼接成小写文本，dict/list 帧以 JSON 对象进 SSE
+    （前端强转 "[object Object]"，空 list 拼成空串）。旧架构渲染语义是
+    Python str：False→"False"、0.0→"0.0"、容器→repr（'[]'/'{...}'）。
+    在进入父类渲染前统一归一，保证各路径（invoke/stream/transform/
+    collect）帧内容一致；None 与异步生成器保持不动（变量段按缺失跳过 /
+    生成器需被父类逐帧消费）。
+    """
+    import inspect as _inspect
+
+    def _keep_raw(value: Any) -> bool:
+        return (
+            value is None
+            or isinstance(value, str)
+            or isinstance(value, AsyncGenerator)
+            or _inspect.isasyncgen(value)
+            or hasattr(value, "__aiter__")
+        )
+
+    return {
+        k: v if _keep_raw(v) else str(v)
+        for k, v in variables.items()
+    }
 
 # 当前执行容器键（执行期属性 _template/_batch_template 的解析上下文）。
 # 能力方法入口 set，不 reset：值随节点执行任务（pregel task.py:29 每节点
@@ -513,7 +551,12 @@ class End(BaseEnd):
 
     @staticmethod
     def _convert_simple(actual_value, expected_type: str):
-        """对单个值做简单类型强转，逻辑与旧框架 _convert_simple 一致。"""
+        """对单个值做简单类型强转，逻辑与旧框架 _convert_simple 一致。
+
+        空串（记忆变量 default_value="" 经 Start 透传）与 None 同样按类型
+        默认值归一：int("")/float("") 会抛 ValueError 静默返回 None，导致
+        模板变量渲染为空。空串仅在目标类型为 string 时保留原值。
+        """
         import inspect as _inspect
 
         # 流式数据不做强转
@@ -525,10 +568,20 @@ class End(BaseEnd):
             return actual_value
         if actual_value is None:
             return _TYPE_DEFAULT_VALUE.get(expected_type)
+        if (
+            actual_value == ""
+            and expected_type != STRING_TYPE
+            and expected_type in _TYPE_DEFAULT_VALUE
+        ):
+            # 仅标量类型在 _TYPE_DEFAULT_VALUE 中；array/object 的空串
+            # 不在此归一，交给后续分支按原值处理
+            return _TYPE_DEFAULT_VALUE.get(expected_type)
         if expected_type == ARRAY_TYPE and isinstance(actual_value, list):
-            return "" if not actual_value else str(actual_value)
+            # 旧架构 Python str 语义：空数组渲染 "[]"（不可归一为空串，
+            # 否则流式路径空 list 帧被前端拼成空文本，与现网 "[]" 不符）
+            return str(actual_value)
         if expected_type == OBJECT_TYPE and isinstance(actual_value, dict):
-            return "" if not actual_value else str(actual_value)
+            return str(actual_value)
         convert_action = _SIMPLE_TYPE_CONVERT.get(expected_type, str)
         # bool 是特殊的 int，需额外判断
         if not isinstance(actual_value, convert_action) or (
@@ -734,7 +787,9 @@ class End(BaseEnd):
         """渲染结构化输出模板，返回 JSON 字符串"""
         if not struct_template:
             return ""
-        vars_copy = dict(variables)
+        # falsy 标量预字符串化：模板变量在 JSON 引号内，统一按旧架构
+        # Python str 语义取值，避免容器/布尔/空数组渲染出 JSON 形态
+        vars_copy = _stringify_template_vars(variables)
         vars_copy["_NODE_OUTPUT"] = (
             origin_output.get("answer", "")
             if isinstance(origin_output, dict)
@@ -804,7 +859,11 @@ class End(BaseEnd):
             return None
 
         # 调用父类的invoke方法获取结果
-        response = await super().invoke(inputs, session, context)
+        # 指定回复模板渲染在 agent-core：传预字符串化副本对齐旧架构
+        # Python str 语义（False→"False"、dict→repr、[]→"[]"）；
+        # 本地 inputs 保留原值供 user_fields 输出
+        _render_inputs = _stringify_template_vars(inputs) if isinstance(inputs, dict) else inputs
+        response = await super().invoke(_render_inputs, session, context)
 
         # 提取原始文本输出
         final_output = (
@@ -958,7 +1017,10 @@ class End(BaseEnd):
         user_fields.setdefault("query", query)
         last_end_node_stream = None
         first_end_node_stream = True
-        async for output in super().stream(inputs, session, context):
+        # 指定回复模板流式渲染在 agent-core：传预字符串化副本对齐旧架构
+        # Python str 语义；本地 inputs 原值保留供 user_fields 输出
+        _render_inputs = _stringify_template_vars(inputs) if isinstance(inputs, dict) else inputs
+        async for output in super().stream(_render_inputs, session, context):
             # 保存响应内容
             last_end_node_stream = output
             # 处理 OutputSchema 类型输出（有 type 和 index 属性）
@@ -1174,7 +1236,31 @@ class End(BaseEnd):
             return None
 
         # 调用父类的collect方法获取结果（与 invoke 一致）
-        response = await super().collect(final_inputs, session, context)
+        # agent-core 的无模板 collect 用 extract_leaf_nodes 拆叶子,其入口
+        # `if not data: return []` 会把合法 falsy 标量(0/0.0/False/"")当
+        # 空数据丢弃。为不改 agent-core:先把 falsy 标量叶子移出,super 返回
+        # 后按 agent-core 的 path 格式手动合并回 output,保证 0/False 不被吞。
+        # 有模板分支走 agent-core _render,传归一化副本防模板吞 falsy 值。
+        _falsy_leaves: dict[str, Any] = {}
+        _final_inputs_for_super = final_inputs
+        if isinstance(final_inputs, dict) and not self._template:
+            _final_inputs_for_super = {}
+            for k, v in final_inputs.items():
+                if v is not None and not isinstance(v, (dict, list)) and not v:
+                    # falsy 标量(0/0.0/False/""):自己保管,不进 agent-core 拆分
+                    _falsy_leaves[k] = v
+                else:
+                    _final_inputs_for_super[k] = v
+        elif isinstance(final_inputs, dict) and self._template:
+            _final_inputs_for_super = _stringify_template_vars(final_inputs)
+        response = await super().collect(_final_inputs_for_super, session, context)
+        if _falsy_leaves and isinstance(response, dict):
+            chunks = response.get("output")
+            if not isinstance(chunks, list):
+                chunks = []
+            for k, v in _falsy_leaves.items():
+                chunks.append({k: v})
+            response["output"] = chunks
 
         # 提取原始文本输出
         final_output = (
@@ -1419,9 +1505,36 @@ class End(BaseEnd):
                     continue
                 if not (_ref.startswith("${") and _ref.endswith("}")):
                     continue
-                # get_state_info 按 io_state 点分路径读取上游节点输出；
+                # get_state_info 按点分路径读取上游节点输出；
                 # 它内部处理了 Session/NodeSession 差异（Session 类本身没有 state()）。
-                _val = get_state_info(session, f"io_state.{_ref[2:-1]}")
+                # 两种引用形态：
+                # - ${MEMORY_VARIABLE.x}：记忆变量，Start 已写入 global_state
+                #   （MEMORY_VARIABLE.x 键），走 global_state 路径；
+                # - ${node.field}：io_state 的存储结构是双层 node id
+                #   （update_by_id 写 {node: {node: data}}），引用 ${node_start.memory.a}
+                #   对应的存储路径是 io_state.node_start.node_start.memory.a
+                #   —— 需为引用首段补一层节点 id，否则恒取 None 落入兜底空串。
+                _origin = _ref[2:-1]
+                _val = None
+                if _origin.startswith("MEMORY_VARIABLE."):
+                    _val = get_state_info(session, f"global_state.{_origin}")
+                    if _val is None:
+                        # object/array 记忆变量：global_state 存 Start 归一的默认值
+                        # （object 缺省为 None），物化后的子字段结构在 io_state 的
+                        # node_start.userFields.memory 下 —— 回退查嵌套路径
+                        _var = _origin[len("MEMORY_VARIABLE."):]
+                        _val = get_state_info(
+                            session,
+                            f"io_state.node_start.node_start.userFields.memory.{_var}",
+                        )
+                else:
+                    _ref_path = _origin.split(".", 1)
+                    _io_state_path = (
+                        f"io_state.{_ref_path[0]}.{_origin}"
+                        if len(_ref_path) == 2
+                        else f"io_state.{_origin}.{_origin}"
+                    )
+                    _val = get_state_info(session, _io_state_path)
                 if _val is not None:
                     inputs[_fid] = _val
             # 兜底：state 读取失败/未赋值时把缺失的 batch 字段设为空串，
@@ -1476,7 +1589,11 @@ class End(BaseEnd):
         last_stream_output = None
 
         # 逐帧消费父类输出，即时 yield（真流式），每帧后检查中断状态
-        async for output in super().transform(inputs, session, context):
+        # 指定回复模板流式渲染在 agent-core：原值直接入帧会按 JSON 形态
+        # 呈现（False→"false"、dict→[object Object]、[]→空串）；传预字符串化
+        # 副本对齐旧架构 Python str 语义；本地 inputs 原值保留供 user_fields 输出
+        _transform_render_inputs = _stringify_template_vars(inputs) if isinstance(inputs, dict) else inputs
+        async for output in super().transform(_transform_render_inputs, session, context):
             # 每帧检查中断状态，若中断立即停止
             if self._is_workflow_interrupted(session):
                 interrupted = True

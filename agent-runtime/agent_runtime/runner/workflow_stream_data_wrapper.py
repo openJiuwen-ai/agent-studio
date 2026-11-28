@@ -175,7 +175,12 @@ def _fill_unexecuted_end_branch_inputs(
 
 
 def _fill_missing_ref_outputs(result: dict, ctx: dict) -> dict:
-    """Fill missing array/object ref outputs with schema defaults before validation."""
+    """Fill missing ref outputs with schema/type defaults before validation.
+
+    End/子工作流的 ref 输出值为空时按类型声明补默认值：array/object 维持既有
+    schema 兜底；string/integer/number/boolean 按 TYPE_DEFAULT_VALUE_DICT 补
+    （与记忆变量引用未填的补值语义一致，避免 None 被输出过滤丢弃）。
+    """
     if not isinstance(result, dict) or not isinstance(ctx, dict):
         return result
     node_type = ctx.get("node_type")
@@ -186,18 +191,26 @@ def _fill_missing_ref_outputs(result: dict, ctx: dict) -> dict:
     if not isinstance(user_fields, dict):
         return result
 
+    from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+
     for definition in ctx.get("uf_outputs_defs", []):
         if not isinstance(definition, dict) or definition.get("sourceType") != "ref":
             continue
         field_type = str(definition.get("type", "")).lower()
-        if field_type not in {"array", "object"}:
-            continue
         field_id = definition.get("id")
         if not field_id:
             continue
         output_key = f"{END_OUTPUT_PREFIX}{field_id}" if node_type in END_COMPONENT_TYPES else field_id
-        if user_fields.get(output_key) in (None, ""):
-            user_fields[output_key] = _schema_value_by_definition(definition)
+        current = user_fields.get(output_key)
+        if current in (None, ""):
+            if field_type in {"array", "object"}:
+                user_fields[output_key] = _schema_value_by_definition(definition)
+                continue
+            # string/integer/number/boolean：按类型默认值补齐（定制配置生效）
+            type_key = field_type if field_type in TYPE_DEFAULT_VALUE_DICT else "string"
+            default_value = TYPE_DEFAULT_VALUE_DICT.get(type_key)
+            if default_value is not None:
+                user_fields[output_key] = default_value
     return result
 
 
@@ -1093,6 +1106,12 @@ _current_output_convert_ctx: contextvars.ContextVar = contextvars.ContextVar(
     '_current_output_convert_ctx', default=None
 )
 
+# 记忆变量引用未填时按类型补默认值：存当前节点 userFields.inputs 定义
+# （resolve_global_vars_transform priority=10 写入，供引用解析同 Task 读取）
+_current_node_input_defs: contextvars.ContextVar = contextvars.ContextVar(
+    '_current_node_input_defs', default=None
+)
+
 _node_start_time_ctx: contextvars.ContextVar = contextvars.ContextVar(
     '_node_start_time_ctx', default=None
 )
@@ -1136,15 +1155,62 @@ def _register_jiuwen_callbacks() -> None:
                 if isinstance(schema_value, str) and is_ref_path(schema_value):
                     origin_key = extract_origin_key(schema_value)
                     if origin_key.startswith(GLOBAL_REF_PREFIX):
-                        var_name = origin_key[len(GLOBAL_REF_PREFIX):]
                         var_value = session_state.get_global(origin_key)
-                        if var_value is None:
-                            global_updates[var_name] = None
+                        # None 或空串都视为"未填"：Start 会把空 default_value("")
+                        # 原样写入 MEMORY_VARIABLE，空串不触发补值会让
+                        # integer/number/boolean 字段拿到 "" 而非类型默认值
+                        if var_value is None or var_value == "":
+                            var_value = _memory_var_type_default(inputs, key)
+                        # 写回用完整引用 key（与 Start 写入 MEMORY_VARIABLE.xxx
+                        # 同构），使后续节点解析同一变量时命中已补的默认值
+                        global_updates[origin_key] = var_value
                         inputs[key] = var_value
                 elif isinstance(schema_value, dict):
                     if key not in inputs or not isinstance(inputs[key], dict):
                         inputs[key] = {}
                     _resolve_global_refs(schema_value, inputs[key], session_state, global_updates)
+
+        def _memory_var_type_default(inputs: dict, field_key: str):
+            """记忆变量引用未填时按节点 userFields.inputs 类型声明补默认值。
+
+            与代码节点 _coerce_inputs 语义一致：从节点定义里找该输入字段的
+            type 声明，经 force_convert 按 schema 物化默认值（string→""，
+            integer/number/boolean→0/0.0/False 或定制配置；object 传 {} 使
+            子 schema 物化，与代码节点 _coerce_empty_object_input 对齐）；
+            字段无类型声明时返回 None（保持既有行为）。
+            """
+            field_defs = _current_node_input_defs.get()
+            if not field_defs:
+                return None
+            for field_def in field_defs:
+                if isinstance(field_def, dict) and field_def.get("id") == field_key:
+                    if not field_def.get("type"):
+                        return None
+                    from jiuwen.orchestration.flow.utils import force_convert
+                    try:
+                        # 按类型分支传种子值：object 传 {} 使子 schema 物化
+                        # （与代码节点空结构体修复同语义，子字段有默认值）；
+                        # 其余类型传 None 走类型默认值（string→""，
+                        # integer/number/boolean→0/0.0/False 或定制配置）
+                        field_type = str(field_def.get("type", "")).lower()
+                        seed = {} if field_type == "object" else None
+                        converted, errors = force_convert(
+                            {field_key: seed}, [field_def]
+                        )
+                    except Exception as convert_err:  # noqa: BLE001
+                        _logger.warning(
+                            "memory var default conversion failed for %r: %s",
+                            field_key, convert_err,
+                        )
+                        return None
+                    if errors:
+                        return None
+                    _logger.info(
+                        "memory var default applied: field=%r, default=%r",
+                        field_key, converted.get(field_key),
+                    )
+                    return converted.get(field_key)
+            return None
 
         @_fw.on(WorkflowEvents.COMPONENT_BATCH_INPUT, callback_type="transform", priority=10)
         async def resolve_global_vars_transform(*args, **kwargs):
@@ -1171,6 +1237,22 @@ def _register_jiuwen_callbacks() -> None:
             input_schema = node_config.io_configs.inputs_schema
             if not isinstance(input_schema, dict):
                 return (args, kwargs)
+
+            # 记忆变量引用未填时按类型补默认值：取当前节点 userFields.inputs
+            # 定义存入 ContextVar（优先组件实例 _node_def，回退 session 读取）
+            node_def = getattr(args[0], "_node_def", None) if args else None
+            if not isinstance(node_def, dict):
+                node_def = get_state_info(
+                    session,
+                    f"global_state.{NODE_DEFS_KEY}.{session.workflow_id()}.{session.node_id()}",
+                ) or {}
+            if isinstance(node_def, dict):
+                uf_inputs_defs = (node_def.get("configs", {}) or {}).get(
+                    "userFields", {}
+                ).get("inputs", [])
+                _current_node_input_defs.set(uf_inputs_defs or None)
+            else:
+                _current_node_input_defs.set(None)
 
             global_updates = {}
             _resolve_global_refs(input_schema, inputs, session.state(), global_updates)
