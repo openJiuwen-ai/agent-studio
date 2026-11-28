@@ -262,6 +262,143 @@ def _filter_empty_end_ref_inputs(
     return uf_inputs_defs, sf_inputs_defs
 
 
+def _stringify_debug_number_value(value: Any, definition: Any) -> Any:
+    """按 inputs 定义把标量类型值转成字符串（调试回显副本）。
+
+    前端 JSON 阅读器统一以 String(value) 渲染数字，float 0.0 会显示成
+    "0"，无法体现声明类型。调试面板的输入回显把 number/integer/boolean
+    声明下的标量值转成字符串（"0.0"/"0"/"False"），与旧架构的字符串
+    形态一致；仅作用于 trace 展示数据，组件实际消费的入参不受影响。
+    object/array 按 schema 递归转换声明子字段，结构本身保持可展开。
+    未发生变化时返回原对象，避免多余拷贝。
+    """
+    if not isinstance(definition, dict):
+        return value
+    expected_type = str(definition.get("type", "")).lower()
+    if expected_type == "number":
+        # 前端未填的 number 输入框会以 int 0 上报（JSON 不区分 0 与 0.0），
+        # 按声明类型补足小数位，回显 "0.0"；其余浮点直接字符串化
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return str(float(value))
+        return str(value) if isinstance(value, float) else value
+    if expected_type == "integer":
+        if isinstance(value, bool) or not isinstance(value, int):
+            return value
+        return str(value)
+    if expected_type == "boolean":
+        return str(value) if isinstance(value, bool) else value
+    if expected_type == "object":
+        schema = definition.get("schema")
+        if not isinstance(value, dict) or not isinstance(schema, list):
+            return value
+        field_defs = {
+            item.get("id"): item for item in schema if isinstance(item, dict)
+        }
+        converted: dict = {}
+        changed = False
+        for key, item_value in value.items():
+            new_value = _stringify_debug_number_value(item_value, field_defs.get(key))
+            converted[key] = new_value
+            changed = changed or new_value is not item_value
+        return converted if changed else value
+    if expected_type == "array":
+        schema = definition.get("schema")
+        if not isinstance(value, list) or not isinstance(schema, dict):
+            return value
+        converted_items = [
+            _stringify_debug_number_value(item_value, schema) for item_value in value
+        ]
+        changed = any(
+            new_value is not old_value
+            for new_value, old_value in zip(converted_items, value)
+        )
+        return converted_items if changed else value
+    return value
+
+
+def _memory_field_definitions(configs: dict) -> Any:
+    """取节点记忆变量（id == "memory"）的声明 schema。
+
+    Start 节点的 global_variables 内容由 preDefinedFields 中 id 为
+    "memory" 的对象声明，节点定义的 userFields 不包含这些变量。
+    """
+    pdf_inputs = (configs.get("preDefinedFields") or {}).get("inputs")
+    if not isinstance(pdf_inputs, list):
+        return None
+    for item in pdf_inputs:
+        if isinstance(item, dict) and item.get("id") == "memory":
+            schema = item.get("schema")
+            return schema if isinstance(schema, list) else None
+    return None
+
+
+def _stringify_debug_display_inputs(inputs: Any, node_def: Any) -> Any:
+    """为调试面板生成 inputs 展示副本：number 输入回显为字符串。
+
+    node_def 为 IR 提取的节点定义（configs 仅保留 userFields/systemFields
+    的 inputs/outputs，Start 节点额外保留裁剪后的 preDefinedFields）。
+    输入按 userFields/systemFields 分组时逐组按定义转换；扁平结构（旧 trace
+    形态）按 userFields 定义直接匹配顶层 key。
+    """
+    if not isinstance(inputs, dict) or not isinstance(node_def, dict):
+        return inputs
+    configs = node_def.get("configs")
+    if not isinstance(configs, dict):
+        return inputs
+
+    def _convert_group(group_values: dict, group_defs: Any) -> tuple[dict, bool]:
+        if not isinstance(group_defs, list):
+            return group_values, False
+        field_defs = {
+            item.get("id"): item for item in group_defs if isinstance(item, dict)
+        }
+        converted: dict = {}
+        changed = False
+        for key, value in group_values.items():
+            new_value = _stringify_debug_number_value(value, field_defs.get(key))
+            converted[key] = new_value
+            changed = changed or new_value is not value
+        return converted, changed
+
+    display = dict(inputs)
+    changed = False
+    grouped = False
+    for group in ("userFields", "systemFields"):
+        group_values = inputs.get(group)
+        if not isinstance(group_values, dict):
+            continue
+        grouped = True
+        group_defs = (configs.get(group) or {}).get("inputs")
+        converted, group_changed = _convert_group(group_values, group_defs)
+        if group_changed:
+            display[group] = converted
+            changed = True
+    if not grouped:
+        converted, flat_changed = _convert_group(
+            inputs, (configs.get("userFields") or {}).get("inputs")
+        )
+        if flat_changed:
+            display = dict(converted)
+            changed = True
+    # Start 节点的记忆变量挂在 global_variables 下（扁平 trace 形态），
+    # 按 preDefinedFields 中 memory 的声明转换，保证调试面板回显与
+    # 其它节点一致；无声明时回退到 userFields 定义
+    global_vars = inputs.get("global_variables")
+    if isinstance(global_vars, dict):
+        memory_defs = _memory_field_definitions(configs)
+        if memory_defs is None:
+            memory_defs = (configs.get("userFields") or {}).get("inputs")
+        converted_gv, gv_changed = _convert_group(global_vars, memory_defs)
+        if gv_changed:
+            if not changed:
+                display = dict(inputs)
+            display["global_variables"] = converted_gv
+            changed = True
+    return display if changed else inputs
+
+
 class WorkflowStreamDataWrapper:
     """封装 workflow.stream 产生的单个 chunk，转换为统一的 StreamData 格式
 
@@ -924,6 +1061,7 @@ class WorkflowStreamDataWrapper:
 
         # 名字转换
         name = payload.get("componentName", "")
+        node_def: dict = {}
         if payload.get("componentId", "") and self._node_id_to_name:
             node_def = self._node_id_to_name.get(payload.get("workflowId"), {}).get(payload.get("componentId", ""), {})
             if not node_def:
@@ -1029,7 +1167,10 @@ class WorkflowStreamDataWrapper:
                 payload.get("componentType", ""),
             ),
             "agentParentInvokeId": "",
-            "inputs": mask_debug_data(payload.get("inputs"), _node_sf),
+            "inputs": mask_debug_data(
+                _stringify_debug_display_inputs(payload.get("inputs"), node_def),
+                _node_sf,
+            ),
             "outputs": mask_debug_data(effective_outputs, _node_sf),
             "error": payload.get("error"),
             "metaData": None,
