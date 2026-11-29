@@ -119,18 +119,17 @@ class TestExtractAssignmentValues:
         assert result["v_arr_num"] == [3.14, 1.414]
         assert result["v_arrobj"] == [{"cityname": "南京"}]
         assert result["v_obj"] == {"cityname": "北京", "level": 1}
-        assert result["v_obj_children"] == {"c1": "cv1", "c2": 2}
-        # 空默认归一为 None(key 保留在 values_define 注册表,
-        # 门控 Redis 存取与 SetVariable 持久化;渲染层 None ≡ key 缺失)
-        assert result["v_arr_empty"] is None
+        assert result["v_obj_children"] == {"c1": "cv1", "c2": 2, "c_empty": ""}
+        # 空默认物化为容器默认值(旧架构语义:key 保留且渲染 '[]'/'{}')
+        assert result["v_arr_empty"] == []
         # 子字段不泄漏到顶层
         assert "cityname" not in result
         assert "c1" not in result
         assert "c_empty" not in result
 
     @staticmethod
-    def test_object_assembled_from_children_skips_empty():
-        """object 顶层默认为空时从子字段组装;空默认子字段跳过。"""
+    def test_object_assembled_from_children_type_defaults():
+        """object 顶层默认为空时从子字段组装;空默认子字段按类型物化。"""
         fields = [
             _var(
                 "v_obj",
@@ -151,12 +150,15 @@ class TestExtractAssignmentValues:
 
         result = Start._extract_assignment_values(_memory_inputs(*fields), "session")
 
-        assert result["v_obj"] == {"a": "va", "nested": {"deep": "dv"}}
-        assert "b_empty" not in result["v_obj"]
+        assert result["v_obj"] == {
+            "a": "va",
+            "b_empty": "",
+            "nested": {"deep": "dv"},
+        }
 
     @staticmethod
-    def test_object_all_children_empty_defaults_none():
-        """object 子字段全空:整体值为 None,key 保留(不写入空 dict)。"""
+    def test_object_all_children_empty_defaults_materialized():
+        """object 子字段全空:按类型物化子字段默认值(旧架构语义)。"""
         fields = [
             _var(
                 "v_obj",
@@ -168,11 +170,11 @@ class TestExtractAssignmentValues:
 
         result = Start._extract_assignment_values(_memory_inputs(*fields), "session")
 
-        assert result["v_obj"] is None
+        assert result["v_obj"] == {"a": ""}
 
     @staticmethod
-    def test_empty_container_defaults_normalized_to_none():
-        """空容器默认('[]'/'{}' 及各空写法)归一为 None,key 保留(检视意见4)。"""
+    def test_empty_container_defaults_materialized():
+        """空容器默认('[]'/'{}' 及各空写法)物化为空容器,key 保留。"""
         fields = [
             _var("a1", "array", "[]", schema={"id": "", "type": "string"}),
             _var("a2", "array", [], schema={"id": "", "type": "string"}),
@@ -185,14 +187,14 @@ class TestExtractAssignmentValues:
 
         result = Start._extract_assignment_values(_memory_inputs(*fields), "session")
 
-        assert result["a1"] is None
-        assert result["a2"] is None
-        assert result["a3"] is None
-        assert result["a4"] is None
+        assert result["a1"] == []
+        assert result["a2"] == []
+        assert result["a3"] == []
+        assert result["a4"] == []
         # '{}' 视为无整体默认,回落子字段组装
         assert result["o1"] == {"x": "xv"}
-        assert result["o2"] is None
-        assert result["o3"] is None
+        assert result["o2"] == {}
+        assert result["o3"] == {}
 
     @staticmethod
     def test_falsy_defaults_still_extracted():
@@ -221,8 +223,9 @@ class TestExtractAssignmentValues:
 
         result = Start._extract_assignment_values(_memory_inputs(*fields), "session")
 
-        assert result["v1"] is None
-        assert result["v2"] is None
+        # 无整体默认且无子字段:物化为空容器(旧架构语义)
+        assert result["v1"] == {}
+        assert result["v2"] == {}
 
     @staticmethod
     def test_permanent_aging_level_treated_as_session():
@@ -280,16 +283,18 @@ class TestTransformType:
         assert Start._transform_type(data_type, value) == expected
 
     @pytest.mark.parametrize(
-        "data_type,value",
+        "data_type,value,expected",
         [
-            ("integer", ""),
-            ("number", None),
-            ("boolean", ""),
-            ("array", ""),
+            # 空默认值按 TYPE_DEFAULT_VALUE_DICT 归一（2026-11-28 行为变更）：
+            # 与记忆变量默认值定制配置对齐，object/array 空输入物化为容器
+            ("integer", "", 0),
+            ("number", None, 0.0),
+            ("boolean", "", False),
+            ("array", "", []),
         ],
     )
-    def test_empty_non_string_returns_none(self, data_type, value):
-        assert Start._transform_type(data_type, value) is None
+    def test_empty_non_string_returns_type_default(self, data_type, value, expected):
+        assert Start._transform_type(data_type, value) == expected
 
     @staticmethod
     def test_invalid_json_falls_back_to_original():
@@ -317,10 +322,12 @@ class TestAssembleObjectDefault:
 
         assembled = Start._assemble_object_default(subfields)
 
+        # string 空默认物化为 ''(旧架构语义:子字段按默认值物化)
         assert assembled == {
             "s": "sv",
             "arr": ["x"],
             "obj": {"inner": False},
+            "empty": "",
         }
 
     @staticmethod
@@ -351,17 +358,17 @@ class TestAssembleObjectDefault:
         assert assembled["obj_empty_default"] == {"w": "wv"}
 
     @staticmethod
-    def test_nested_object_empty_default_no_children_skipped():
-        """嵌套 object 空默认且无子字段:组装结果跳过该子字段(不为 None)。"""
+    def test_nested_object_empty_default_no_children_empty_dict():
+        """嵌套 object 空默认且无子字段:物化为空 dict(旧架构语义)。"""
         subfields = [_var("obj", "object", "")]
 
         assembled = Start._assemble_object_default(subfields)
 
-        assert assembled == {}
+        assert assembled == {"obj": {}}
 
     @staticmethod
-    def test_nested_empty_container_skipped_and_falsy_preserved():
-        """嵌套子字段空容器默认('[]')跳过;0/False 正常提取。"""
+    def test_nested_empty_container_materialized_and_falsy_preserved():
+        """嵌套子字段空容器默认('[]')物化;0/False 正常提取。"""
         subfields = [
             _var("arr_empty", "array", "[]", schema={"id": "", "type": "string"}),
             _var("n_zero", "integer", "0"),
@@ -370,14 +377,14 @@ class TestAssembleObjectDefault:
 
         assembled = Start._assemble_object_default(subfields)
 
-        assert assembled == {"n_zero": 0, "b_false": False}
+        assert assembled == {"arr_empty": [], "n_zero": 0, "b_false": False}
 
     @staticmethod
-    def test_nested_string_none_default_skipped():
-        """嵌套 string 子字段 default_value 为 None/缺省时不组装出 'None' 字面量。
+    def test_nested_string_none_default_materialized():
+        """嵌套 string 子字段 default_value 为 None/缺省/''时物化为空串。
 
         _transform_type 对 string 类型不做空值短路(str(None)='None'),
-        None/'' 必须在转换前拦截。
+        None 由 _assemble_object_default 的 string 分支兜为 ''。
         """
         subfields = [
             _var("s_none", "string", None),
@@ -393,7 +400,7 @@ class TestAssembleObjectDefault:
 
         assembled = Start._assemble_object_default(subfields)
 
-        assert assembled == {"s_ok": "sv"}
+        assert assembled == {"s_none": "", "s_missing": "", "s_empty": "", "s_ok": "sv"}
 
     @staticmethod
     def test_schema_none_or_non_list_returns_empty():
@@ -401,3 +408,80 @@ class TestAssembleObjectDefault:
         assert Start._assemble_object_default(None) == {}
         assert Start._assemble_object_default({"id": "x", "type": "string"}) == {}
         assert Start._assemble_object_default(5) == {}
+
+
+class TestUserInputMemoryVarConversion:
+    """_user_input_memory_var — 上报值按记忆变量声明类型强转。
+
+    背景(2026-11-28):前端试运行/对话把未填的数字输入框按 JS 默认值
+    提交（number 类型传 0 而非 0.0），原样并入 memory 会覆盖类型默认
+    值，End 渲染出 "0" 而非现网的 "0.0"。
+    """
+
+    _MEMORY = {
+        "id": "memory",
+        "type": "object",
+        "schema": [
+            _var("a", "string", ""),
+            _var("b", "integer", ""),
+            _var("c", "number", ""),
+            _var("d", "boolean", ""),
+            _var("e", "object", "", schema=[_var("a", "string", "")]),
+            _var("f", "array", "", schema={"id": "", "type": "string"}),
+        ],
+    }
+
+    @staticmethod
+    def _start():
+        return Start({"preDefinedFields": {"inputs": [TestUserInputMemoryVarConversion._MEMORY]}})
+
+    @staticmethod
+    def test_js_default_number_coerced_to_float():
+        """前端提交 0(int) 的 number 变量强转为 0.0(float)。"""
+        start = TestUserInputMemoryVarConversion._start()
+
+        result = start._user_input_memory_var(
+            {"global_variables": {"b": 0, "c": 0, "d": False}}
+        )
+
+        assert result["b"] == 0
+        assert isinstance(result["b"], int)
+        assert result["c"] == 0.0
+        assert isinstance(result["c"], float)
+        assert result["d"] is False
+
+    @staticmethod
+    def test_string_number_coerced_and_containers_pass_through():
+        start = TestUserInputMemoryVarConversion._start()
+        payload = {
+            "global_variables": {
+                "c": "3",
+                "e": {"a": "x"},
+                "f": ["a"],
+                "query": "ignored",
+            }
+        }
+
+        result = start._user_input_memory_var(payload)
+
+        assert result["c"] == 3.0
+        assert result["e"] == {"a": "x"}
+        assert result["f"] == ["a"]
+        assert "query" not in result
+
+    @staticmethod
+    def test_empty_value_falls_back_to_type_default():
+        start = TestUserInputMemoryVarConversion._start()
+
+        result = start._user_input_memory_var({"global_variables": {"c": ""}})
+
+        assert result["c"] == 0.0
+
+    @staticmethod
+    def test_unknown_var_passes_through_unchanged():
+        """未在 memory schema 中声明的键不做转换，避免误伤自定义变量。"""
+        start = TestUserInputMemoryVarConversion._start()
+
+        result = start._user_input_memory_var({"global_variables": {"extra": "v"}})
+
+        assert result == {"extra": "v"}

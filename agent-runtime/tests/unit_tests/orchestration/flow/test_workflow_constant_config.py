@@ -168,16 +168,19 @@ class TestTypeDefaultValueOverrides:
             "  string: 123\n"
             "  integer: abc\n"
             "  boolean: 1\n"
-            "  array: []\n",
+            "  array: {}\n"
+            "  object: []\n",
             encoding="utf-8",
         )
         try:
             module = _reload_constant(monkeypatch, env="workflow_constant_bad_type.yaml")
-            # 全部非法类型：保留内置默认
+            # 全部非法类型：保留内置默认（array/object 允许容器值，
+            # 但类型不匹配时仍回落内置默认）
             assert module.TYPE_DEFAULT_VALUE_DICT["string"] == ""
             assert module.TYPE_DEFAULT_VALUE_DICT["integer"] is None
             assert module.TYPE_DEFAULT_VALUE_DICT["boolean"] is None
             assert module.TYPE_DEFAULT_VALUE_DICT["array"] is None
+            assert module.TYPE_DEFAULT_VALUE_DICT["object"] is None
         finally:
             target.unlink(missing_ok=True)
 

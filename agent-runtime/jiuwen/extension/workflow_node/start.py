@@ -78,12 +78,16 @@ def _to_boolean(value):
 
 
 def _to_number(value):
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return value
-    try:
-        return int(str(value))
-    except ValueError:
-        return float(str(value))
+    """number 类型统一转 float。
+
+    前端 JSON 数字(未填的输入框会提交 int 0)与默认值文本都要归一为
+    float,否则 End 渲染出 "0"/"3" 而非现网的 "0.0"/"3.0"(Python str
+    语义对齐旧架构 Double)。bool 不是合法 number 输入,抛异常由调用方
+    保原值。
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"expect number, got boolean: {value!r}")
+    return float(str(value).strip()) if isinstance(value, str) else float(value)
 
 
 def _to_array(value):
@@ -241,6 +245,12 @@ class Start(WorkflowComponent):
         # 8. 组装输出
         start_result = self._assemble_output(inputs_with_defaults, session)
         start_result["memory"] = memory
+        # 引擎 _post_invoke 会用组件返回值覆盖 io_state：手动 set_outputs 写入的
+        # userFields.memory（嵌套结构）会被顶层结构覆盖，下游 node_start.userFields.memory
+        # 引用落空取到空串。返回值 userFields 同步并入 memory，保证两种引用路径
+        # （顶层 node_start.memory.x 与嵌套 node_start.userFields.memory.x）都有值。
+        if isinstance(start_result.get(USER_FIELDS), dict):
+            start_result[USER_FIELDS]["memory"] = memory
 
         # 9. 将 userFields 写入 global_state，供下游交互组件（如 Questioner）中断时读取
         # 匹配旧框架 final_output 累积行为：旧框架中 Start 写入 final_output 后，
@@ -296,6 +306,21 @@ class Start(WorkflowComponent):
                         keys.add(field["id"])
         return keys
 
+    def _get_predefined_var_types(self) -> dict[str, str]:
+        """从 preDefinedFields.inputs 提取顶层记忆变量的声明类型。
+
+        Returns:
+            dict[str, str]: {var_id: type}，仅顶层字段（不递归展开 object）。
+        """
+        types = {}
+        assignment_inputs = self._get_assignment_inputs()
+        for item in assignment_inputs:
+            if isinstance(item, dict) and item.get("id") == MEMORY:
+                for field in item.get("schema") or []:
+                    if isinstance(field, dict) and "id" in field:
+                        types[field["id"]] = field.get("type", DataType.STRING.value)
+        return types
+
     @staticmethod
     def _extract_assignment_values(data, time_type: str) -> dict:
         """
@@ -334,28 +359,25 @@ class Start(WorkflowComponent):
                     if data_type == DataType.ARRAY.value:
                         # 数组的 schema 是元素类型定义(标量或 object 皆同),
                         # default_value 在本层。空默认(None/''/'[]' 及各空写法)
-                        # 统一归一为 None:渲染为空且不出现 '[]' 字面量,但 key
-                        # 保留在 values_define —— Redis 会话变量存取与
-                        # SetVariable 持久化都以 values_define 成员为门控,
-                        # key 缺失会导致跨轮丢值;引用解析层 None 与
-                        # key 缺失等价(未命中同返 None)
+                        # 物化为 [](旧架构语义:key 保留且值为空容器,渲染层
+                        # '[]' 字面量),key 保留在 values_define —— Redis 会话
+                        # 变量存取与 SetVariable 持久化都以 values_define 成员
+                        # 为门控,key 缺失会导致跨轮丢值
                         converted = Start._transform_type(
                             data_type, default_val, var_id
                         )
-                        result[var_id] = None if converted == [] else converted
+                        result[var_id] = converted
                     elif data_type == DataType.OBJECT.value:
                         # 对象:整体 default_value 优先;空默认(None/''/'{}')
-                        # 时从子字段默认值组装,组装仍空则 None(注册语义同上),
-                        # 不再把子字段平铺到顶层(旧 else 递归分支的泄漏问题)
+                        # 时从子字段按声明类型组装子字段类型默认值(旧架构
+                        # 语义),不再把子字段平铺到顶层(旧 else 递归分支的
+                        # 泄漏问题)
                         converted = Start._transform_type(
                             data_type, default_val, var_id
                         )
                         if not converted:
-                            converted = (
-                                Start._assemble_object_default(
-                                    data.get("schema", [])
-                                )
-                                or None
+                            converted = Start._assemble_object_default(
+                                data.get("schema", [])
                             )
                         result[var_id] = converted
                     elif "default_value" in data and "type" in data:
@@ -373,11 +395,12 @@ class Start(WorkflowComponent):
 
     @staticmethod
     def _assemble_object_default(subfields: list) -> dict:
-        """从子字段默认值组装 object 记忆变量的默认值。
+        """从子字段按声明类型组装 object 记忆变量的默认值。
 
         嵌套 object 优先取自身 default_value(与顶层语义一致),为空时才
-        从子字段组装;空默认(None/''/[])的子字段跳过(引用渲染为空);
-        组装结果为空则该子字段整体跳过。schema 非法(None/非 list)
+        从子字段组装;子字段空默认按 TYPE_DEFAULT_VALUE_DICT 物化为类型
+        默认值(integer→0,number→0.0,boolean→False,array→[]),与旧架构
+        输出一致;string 空默认为 ''。schema 非法(None/非 list)
         容错为无子字段,与旧递归实现的容忍度一致。
         """
         if not isinstance(subfields, list):
@@ -395,27 +418,32 @@ class Start(WorkflowComponent):
                     nested = Start._assemble_object_default(
                         sub.get("schema", [])
                     )
-                if nested:
-                    assembled[sub["id"]] = nested
+                assembled[sub["id"]] = nested
+            elif sub_type == DataType.ARRAY.value:
+                # array 子字段空默认物化为 [](旧架构语义),非空按 JSON 解析
+                converted = Start._transform_type(
+                    sub_type, sub_default, sub["id"]
+                )
+                assembled[sub["id"]] = converted
             else:
-                # 标量/array 子字段:空默认跳过。None/'' 必须转换前拦截——
-                # _transform_type 对 string 不做空值短路,str(None) 会产出
-                # 字面量 'None';'[]'/'{}' 字面量由转换后判空兜住。
-                # 0/False 是合法默认值,显式比较,不能用 falsy 判断
-                if sub_default not in (None, ""):
-                    converted = Start._transform_type(
-                        sub_type, sub_default, sub["id"]
-                    )
-                    if converted is not None and converted != [] and converted != "":
-                        assembled[sub["id"]] = converted
+                # 标量子字段:空默认按类型物化(integer→0,number→0.0,
+                # boolean→False,string→'')。None/'' 经 _transform_type
+                # 的空默认归一得到类型默认值;非空按类型转换,转换失败
+                # 保原值。0/False 是合法默认值,不做 falsy 丢弃。
+                assembled[sub["id"]] = Start._transform_type(
+                    sub_type, sub_default, sub["id"]
+                )
         return assembled
 
     @staticmethod
     def _transform_type(data_type: str, data_value: Any, data_id: str = "") -> Any:
-        """
-        数据类型转换方法
+        """数据类型转换方法（含空默认类型归一）。
 
-        根据指定类型将输入值转换为对应类型。
+        空默认(None/'')按 TYPE_DEFAULT_VALUE_DICT 归一为类型默认值
+        (string→'',integer→0,number→0.0,boolean→False,array→[],
+        object→{} 或定制配置):记忆变量未填时 End/LLM 等节点经
+        node_start.userFields.memory 引用拿到的是类型化默认值而非
+        None,与旧架构行为一致。
 
         Args:
             data_type: 目标数据类型字符串
@@ -425,9 +453,14 @@ class Start(WorkflowComponent):
         Returns:
             转换后的数据值，转换失败时返回原值
         """
+        from jiuwen.orchestration.flow.constant import get_type_default_value
+
         res = data_value
-        if data_type != "string" and (data_value == "" or data_value is None):
-            return None
+        if data_value is None or data_value == "":
+            if data_type == "string":
+                return ""
+            # 统一入口已对容器默认值深拷贝（防跨请求污染全局单例）
+            return get_type_default_value(data_type)
         try:
             conversion_func = DATA_TYPE_CONVERSION.get(data_type)
             if conversion_func:
@@ -562,9 +595,31 @@ class Start(WorkflowComponent):
         # 排除不需要存储为内存变量的字段
         not_vars = ["query", "sys", "conversationId", "userId", "conversationHistory"]
         global_vars = inputs.get("global_variables") or {}
+        # 按记忆变量声明类型强转上报值：前端未填的数字/布尔输入框会以
+        # JS 默认值提交（number 类型传 0 而非 0.0），原样并入会覆盖
+        # 类型默认值，导致渲染 "0" 而非 "0.0"。
+        var_types = self._get_predefined_var_types()
         memory_variables = {}
         for key, value in global_vars.items():
-            if key not in not_vars:
+            if key in not_vars:
+                continue
+            if key in var_types:
+                # 结构值（dict/list）不做强转：string 声明收到对象/数组时
+                # str() 会产出 Python repr（"{'a': 1}"，单引号非 JSON），
+                # 静默污染 memory 并随渲染向下游传播（json.loads 失败）；
+                # 声明与实际类型漂移时原样透传并告警，保留数据原貌。
+                if isinstance(value, (dict, list)):
+                    workflow_logger.warning(
+                        "global variable %r declared as %r but got %s value; "
+                        "pass through without coercion",
+                        key, var_types[key], type(value).__name__,
+                    )
+                    memory_variables[key] = value
+                else:
+                    memory_variables[key] = Start._transform_type(
+                        var_types[key], value, key
+                    )
+            else:
                 memory_variables[key] = value
         return memory_variables
 
