@@ -142,13 +142,13 @@ class TestConvertObjectEmptyString:
 
     @staticmethod
     def test_optional_object_empty_string_returns_default_no_error():
-        """Optional object + '' → None default, no error residue (original crash fix)"""
+        """Optional object + '' → 容器默认值 {}，无错误残留（原始崩溃修复）"""
         definition = [
             {"id": "cfg", "type": "object", "required": False,
              "schema": [{"id": "k", "type": "string"}]}
         ]
         converted, errors = force_convert({"cfg": ""}, definition)
-        assert converted["cfg"] is None
+        assert converted["cfg"] == {}
         assert errors == []
 
     @staticmethod
@@ -180,13 +180,13 @@ class TestConvertArrayEmptyString:
 
     @staticmethod
     def test_optional_array_empty_string_returns_default_no_error():
-        """Optional array + '' → None default, no error residue"""
+        """Optional array + '' → 容器默认值 []，无错误残留"""
         definition = [
             {"id": "items", "type": "array", "required": False,
              "schema": {"id": "", "type": "string"}}
         ]
         converted, errors = force_convert({"items": ""}, definition)
-        assert converted["items"] is None
+        assert converted["items"] == []
         assert errors == []
 
     @staticmethod

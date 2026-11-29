@@ -12,6 +12,6 @@ type_default_value_dict:
   integer: 0
   number: 0.0
   boolean: false
-  array: null
-  object: null
+  array: []
+  object: {}
   error: null
