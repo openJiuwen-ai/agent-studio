@@ -30,6 +30,7 @@ import pytest
 from openjiuwen.core.session import execution_session_ctx as ctx
 from jiuwen.extension.workflow_node.intent_detection import (
     ExecutionStatus,
+    INPUT,
     IntentDetection,
 )
 
@@ -126,6 +127,36 @@ class TestIntentDetectionStateless:
         assert not hasattr(comp, "_session")
         assert not hasattr(comp, "conversation_id")
         assert not hasattr(comp, "few_shot_example")
+
+    @staticmethod
+    def test_prepare_detection_inputs_keeps_input_across_shapes():
+        """钉死迁移回归：input 取值须兼容引擎/嵌套/扁平三种输入形状。
+
+        92339452c 误将 input 取值改为仅从 userFields 嵌套读取，而引擎形状
+        （IR 顶层旁路键，见 fixture workflow_intent.json）下 userFields 恒空
+        → input 恒 None → PromptAssembler 过滤 None 后 {{input}} 占位符原样
+        发给模型，意图识别恒回默认分类。本断言直钉 _prepare_detection_inputs
+        产出值，不复用 get_llm_result mock（该接缝此前零覆盖）。
+        """
+        comp = IntentDetection(_conf())
+
+        # 引擎形状（workflow 路径）：input 在顶层，userFields 恒空
+        result = comp._prepare_detection_inputs(
+            {"input": "上海天气", "userFields": {}}, [], None, conversation_id="t"
+        )
+        assert result[INPUT] == "上海天气"
+
+        # 嵌套形状（userFields 包装）：input 在 userFields 下
+        result = comp._prepare_detection_inputs(
+            {"userFields": {"input": "嵌套输入"}}, [], None, conversation_id="t"
+        )
+        assert result[INPUT] == "嵌套输入"
+
+        # 扁平形状（历史单测惯例）：仅有顶层 input
+        result = comp._prepare_detection_inputs(
+            {"input": "你好"}, [], None, conversation_id="t"
+        )
+        assert result[INPUT] == "你好"
 
     @pytest.mark.asyncio
     async def test_invoke_sets_component_exec_without_reset(self):
