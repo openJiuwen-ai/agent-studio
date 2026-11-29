@@ -47,7 +47,10 @@ from jiuwen.extension.workflow.execution_session_ctx import (
     set_component_state,
     set_stream_final_output,
 )
-from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT as _ORCH_TYPE_DEFAULTS
+from jiuwen.orchestration.flow.constant import (
+    TYPE_DEFAULT_VALUE_DICT as _ORCH_TYPE_DEFAULTS,
+    get_type_default_value,
+)
 
 # =============================================================================
 # 常量定义
@@ -298,7 +301,7 @@ class FlowInputUtils:
 
             input_value = values.get(input_field)
             if not required and not input_value:
-                input_value = TYPE_DEFAULT_VALUE_DICT.get(flow_type, None)
+                input_value = get_type_default_value(flow_type)
             inputs[input_field] = input_value
         return inputs
 

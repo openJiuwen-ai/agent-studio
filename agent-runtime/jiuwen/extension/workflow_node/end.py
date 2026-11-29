@@ -60,17 +60,68 @@ _SIMPLE_TYPE_CONVERT = {
 # 类型默认值与 workflow_constant 配置共享：定制部署 integer/number/boolean
 # 为 0/0.0/False 时，End 侧输出兜底与全局语义一致
 def _load_type_defaults() -> dict:
-    from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+    from jiuwen.orchestration.flow.constant import get_type_default_value
 
     return {
-        STRING_TYPE: TYPE_DEFAULT_VALUE_DICT.get("string", ""),
-        INTEGER_TYPE: TYPE_DEFAULT_VALUE_DICT.get("integer"),
-        NUMBER_TYPE: TYPE_DEFAULT_VALUE_DICT.get("number"),
-        BOOLEAN_TYPE: TYPE_DEFAULT_VALUE_DICT.get("boolean"),
+        STRING_TYPE: get_type_default_value("string"),
+        INTEGER_TYPE: get_type_default_value("integer"),
+        NUMBER_TYPE: get_type_default_value("number"),
+        BOOLEAN_TYPE: get_type_default_value("boolean"),
     }
 
 
 _TYPE_DEFAULT_VALUE = _load_type_defaults()
+
+
+def _collect_leaf_nodes_falsy_safe(data: Any) -> list[tuple[str, Any]]:
+    """无模板 End 的叶子展开（agent-core extract_leaf_nodes 的 falsy 安全版）。
+
+    agent-core ``extract_leaf_nodes``（dict_utils.py:64 ``if not data: return []``）
+    在每一层递归入口都丢弃 falsy 值：合法 falsy 标量（0/0.0/False/""）、
+    空容器（[]/{}）以及含 falsy 叶子的子树全被吞掉。本函数对齐其
+    (path, value) 叶子语义与 ``format_path`` 路径格式，但 falsy 叶子
+    原样保留；``None`` 叶子保持丢弃（与 agent-core 一致——旧架构对
+    None 同样不产出该字段，非 falsy 丢弃问题的一部分）。
+
+    异步生成器叶子保持引用返回（父类 collect/transform 对其逐帧展开）。
+    """
+
+    def _walk(node: Any, path: tuple) -> list[tuple[str, Any]]:
+        if node is None:
+            return []
+        if isinstance(node, dict):
+            leaves: list[tuple[str, Any]] = []
+            for key, value in node.items():
+                leaves.extend(_walk(value, path + (str(key),)))
+            return leaves
+        if isinstance(node, list):
+            leaves = []
+            for index, item in enumerate(node):
+                leaves.extend(_walk(item, path + (f"[{index}]",)))
+            return leaves
+        # 叶子：falsy 标量 / 空容器不会进这里（dict/list 分支已接住，
+        # 空容器在 agent-core 递归入口即被吞，此处由 _walk 的容器分支
+        # 产出 0 叶子——空 dict/list 不产叶子，与 agent-core 展开结果
+        # 一致但不会因此丢兄弟节点）
+        return [(_format_leaf_path(path), node)]
+
+    if not isinstance(data, dict):
+        # 非 dict 顶层输入：与 agent-core 同样按单个叶子处理（None 除外）
+        if data is None:
+            return []
+        return [("", data)]
+    return _walk(data, ())
+
+
+def _format_leaf_path(path: tuple) -> str:
+    """按 agent-core ``format_path`` 语义拼接叶子路径（点分隔 + 索引直连）。"""
+    path_str = ""
+    for key in path:
+        if path_str == "" or key.startswith("["):
+            path_str += key
+        else:
+            path_str += f".{key}"
+    return path_str
 
 
 def _stringify_template_vars(variables: dict) -> dict:
@@ -1236,31 +1287,30 @@ class End(BaseEnd):
             return None
 
         # 调用父类的collect方法获取结果（与 invoke 一致）
-        # agent-core 的无模板 collect 用 extract_leaf_nodes 拆叶子,其入口
-        # `if not data: return []` 会把合法 falsy 标量(0/0.0/False/"")当
-        # 空数据丢弃。为不改 agent-core:先把 falsy 标量叶子移出,super 返回
-        # 后按 agent-core 的 path 格式手动合并回 output,保证 0/False 不被吞。
         # 有模板分支走 agent-core _render,传归一化副本防模板吞 falsy 值。
-        _falsy_leaves: dict[str, Any] = {}
-        _final_inputs_for_super = final_inputs
+        # 无模板分支不进 agent-core 的 extract_leaf_nodes（其入口
+        # `if not data: return []` 在每层递归都丢 falsy 标量/空容器/
+        # 含 falsy 叶子的子树）：studio 侧自展开叶子（falsy 安全版，
+        # 路径格式对齐 agent-core format_path），产出与父类相同的
+        # {"output": chunks} 结构，嵌套 falsy 与空容器兄弟节点不再被吞。
         if isinstance(final_inputs, dict) and not self._template:
-            _final_inputs_for_super = {}
-            for k, v in final_inputs.items():
-                if v is not None and not isinstance(v, (dict, list)) and not v:
-                    # falsy 标量(0/0.0/False/""):自己保管,不进 agent-core 拆分
-                    _falsy_leaves[k] = v
+            chunks = []
+            for leaf_path, value in _collect_leaf_nodes_falsy_safe(final_inputs):
+                if isinstance(value, AsyncGenerator):
+                    async for frame in value:
+                        chunks.append({leaf_path: frame})
                 else:
-                    _final_inputs_for_super[k] = v
-        elif isinstance(final_inputs, dict) and self._template:
-            _final_inputs_for_super = _stringify_template_vars(final_inputs)
-        response = await super().collect(_final_inputs_for_super, session, context)
-        if _falsy_leaves and isinstance(response, dict):
-            chunks = response.get("output")
-            if not isinstance(chunks, list):
-                chunks = []
-            for k, v in _falsy_leaves.items():
-                chunks.append({k: v})
-            response["output"] = chunks
+                    chunks.append({leaf_path: value})
+            response = {"output": chunks}
+        else:
+            _final_inputs_for_super = (
+                _stringify_template_vars(final_inputs)
+                if isinstance(final_inputs, dict) and self._template
+                else final_inputs
+            )
+            response = await super().collect(
+                _final_inputs_for_super, session, context
+            )
 
         # 提取原始文本输出
         final_output = (
@@ -1510,10 +1560,12 @@ class End(BaseEnd):
                 # 两种引用形态：
                 # - ${MEMORY_VARIABLE.x}：记忆变量，Start 已写入 global_state
                 #   （MEMORY_VARIABLE.x 键），走 global_state 路径；
-                # - ${node.field}：io_state 的存储结构是双层 node id
-                #   （update_by_id 写 {node: {node: data}}），引用 ${node_start.memory.a}
-                #   对应的存储路径是 io_state.node_start.node_start.memory.a
-                #   —— 需为引用首段补一层节点 id，否则恒取 None 落入兜底空串。
+                # - ${node.field}：io_state 的存储结构是单层 node id
+                #   （set_outputs 经 update_by_id({node: data}) → update_dict
+                #   合并后为 {node: data}，与 start.py/loop_set_variable.py 的
+                #   读取前缀一致），引用 ${node_start.systemFields.query}
+                #   对应的存储路径就是 io_state.node_start.systemFields.query
+                #   —— 直接按 _origin 拼路径即可。
                 _origin = _ref[2:-1]
                 _val = None
                 if _origin.startswith("MEMORY_VARIABLE."):
@@ -1522,19 +1574,14 @@ class End(BaseEnd):
                         # object/array 记忆变量：global_state 存 Start 归一的默认值
                         # （object 缺省为 None），物化后的子字段结构在 io_state 的
                         # node_start.userFields.memory 下 —— 回退查嵌套路径
+                        # （单层 node id，同上）
                         _var = _origin[len("MEMORY_VARIABLE."):]
                         _val = get_state_info(
                             session,
-                            f"io_state.node_start.node_start.userFields.memory.{_var}",
+                            f"io_state.node_start.userFields.memory.{_var}",
                         )
                 else:
-                    _ref_path = _origin.split(".", 1)
-                    _io_state_path = (
-                        f"io_state.{_ref_path[0]}.{_origin}"
-                        if len(_ref_path) == 2
-                        else f"io_state.{_origin}.{_origin}"
-                    )
-                    _val = get_state_info(session, _io_state_path)
+                    _val = get_state_info(session, f"io_state.{_origin}")
                 if _val is not None:
                     inputs[_fid] = _val
             # 兜底：state 读取失败/未赋值时把缺失的 batch 字段设为空串，

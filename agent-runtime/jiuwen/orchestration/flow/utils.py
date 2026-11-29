@@ -38,6 +38,7 @@ from jiuwen.orchestration.flow.constant import (
     SCHEMA,
     SIMPLE_TYPE_DICT,
     TYPE_DEFAULT_VALUE_DICT,
+    get_type_default_value,
     ERROR,
     CONSTANT_ARRAY_LOOP_VAR,
     CONSTANT_NUM_LOOP_VAR,
@@ -322,7 +323,7 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
 
         # 尝试转换object
         if inputs is None:
-            return TYPE_DEFAULT_VALUE_DICT.get(OBJECT)
+            return get_type_default_value(OBJECT)
         if isinstance(inputs, str):
             # 空字符串视为空值（如 MCP 可选 object 参数未填写），返回默认值而非报错；
             # 必填参数保留校验错误，避免未填写被静默吞掉
@@ -331,20 +332,20 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
                     errors.append(
                         SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT)
                     )
-                    return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
-                return TYPE_DEFAULT_VALUE_DICT.get(OBJECT)
+                    return get_type_default_value(ERROR)
+                return get_type_default_value(OBJECT)
             try:
                 converted_value = json.loads(inputs)
             except (ValueError, TypeError):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
             if not isinstance(converted_value, dict):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
         elif isinstance(inputs, dict):
             converted_value = inputs
         elif isinstance(inputs, (Generator, AsyncGenerator)):
@@ -352,7 +353,7 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
             return converted_value
         else:
             errors.append(SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT))
-            return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+            return get_type_default_value(ERROR)
 
         # 遍历转换object中的每一个属性及其definition，递归调用_convert()，并将结果存在res中
         converted_object = {}
@@ -380,7 +381,7 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
 
         # 尝试转换array
         if inputs is None:
-            return TYPE_DEFAULT_VALUE_DICT.get(ARRAY)
+            return get_type_default_value(ARRAY)
         if isinstance(inputs, str):
             # 空字符串视为空值（如 MCP 可选 array 参数未填写），返回默认值而非报错；
             # 必填参数保留校验错误，避免未填写被静默吞掉
@@ -389,25 +390,25 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
                     errors.append(
                         SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY)
                     )
-                    return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
-                return TYPE_DEFAULT_VALUE_DICT.get(ARRAY)
+                    return get_type_default_value(ERROR)
+                return get_type_default_value(ARRAY)
             try:
                 converted_value = json.loads(inputs)
             except (ValueError, TypeError):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
             if not isinstance(converted_value, list):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
         elif isinstance(inputs, list):
             converted_value = inputs
         else:
             errors.append(SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY))
-            return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+            return get_type_default_value(ERROR)
 
         # 使用同一个definition循环转换array中的每个元素
         converted_array = [None] * len(converted_value)
@@ -427,7 +428,7 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
         if condition:
             return actual_value
         if actual_value is None:
-            return TYPE_DEFAULT_VALUE_DICT.get(expected_type)
+            return get_type_default_value(expected_type)
         convert_action = SIMPLE_TYPE_DICT.get(expected_type, str)
         res = None
         # bool类型是一种特殊的int，需要额外做判断，确保其被强转

@@ -1,6 +1,10 @@
 #!/usr/bin/env python
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# 白盒断言：调试 trace 事件的生成入口是 WorkflowStreamDataWrapper 的
+# 受保护方法 _convert_trace_schema_to_stream_data，无公开入口可触发，
+# 断言必须直接调用该方法，故按测试需要豁免受保护成员访问检查。
+# pylint: disable=protected-access
 """调试面板 inputs 数值回显的单元测试。
 
 前端 JSON 阅读器以 String(value) 渲染数字（float 0.0 → "0"），因此
@@ -17,6 +21,7 @@
 """
 
 from copy import deepcopy
+from math import isclose
 from types import SimpleNamespace
 
 from agent_runtime.runner.workflow_stream_data_wrapper import (
@@ -108,9 +113,9 @@ def test_scalar_fields_stringified_in_grouped_inputs():
     assert result["systemFields"] == {}
 
     # 仅生成展示副本，原始数据不被修改
-    assert GROUPED_INPUTS["userFields"]["c"] == 0.0
+    assert isclose(GROUPED_INPUTS["userFields"]["c"], 0.0)
     assert GROUPED_INPUTS["userFields"]["b"] == 0
-    assert GROUPED_INPUTS["userFields"]["e"]["c"] == 0.0
+    assert isclose(GROUPED_INPUTS["userFields"]["e"]["c"], 0.0)
     assert GROUPED_INPUTS["userFields"]["e"]["d"] is False
 
 
@@ -177,7 +182,7 @@ def test_flat_inputs_shape_supported():
     assert result["b"] == "0"
     assert result["d"] == "False"
     # 无字段定义的 key 原样保留
-    assert result["other"] == 7.0
+    assert isclose(result["other"], 7.0)
 
 
 def test_start_global_variables_stringified():
@@ -196,7 +201,7 @@ def test_start_global_variables_stringified():
     assert global_vars["userId"] == "u-1"
     assert result["query"] == "hello"
     # 原始数据保持类型化数值
-    assert inputs["global_variables"]["c"] == 0.0
+    assert isclose(inputs["global_variables"]["c"], 0.0)
     assert inputs["global_variables"]["b"] == 0
 
 

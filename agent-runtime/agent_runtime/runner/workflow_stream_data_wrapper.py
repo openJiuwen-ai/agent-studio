@@ -191,7 +191,7 @@ def _fill_missing_ref_outputs(result: dict, ctx: dict) -> dict:
     if not isinstance(user_fields, dict):
         return result
 
-    from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+    from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT, get_type_default_value
 
     for definition in ctx.get("uf_outputs_defs", []):
         if not isinstance(definition, dict) or definition.get("sourceType") != "ref":
@@ -208,7 +208,7 @@ def _fill_missing_ref_outputs(result: dict, ctx: dict) -> dict:
                 continue
             # string/integer/number/boolean：按类型默认值补齐（定制配置生效）
             type_key = field_type if field_type in TYPE_DEFAULT_VALUE_DICT else "string"
-            default_value = TYPE_DEFAULT_VALUE_DICT.get(type_key)
+            default_value = get_type_default_value(type_key)
             if default_value is not None:
                 user_fields[output_key] = default_value
     return result
@@ -1258,6 +1258,81 @@ _node_start_time_ctx: contextvars.ContextVar = contextvars.ContextVar(
 )
 
 
+def memory_var_type_default(inputs: dict, field_key: str):
+    """记忆变量引用未填时按节点 userFields.inputs 类型声明补默认值。
+
+    与代码节点 _coerce_inputs 语义一致：从节点定义里找该输入字段的
+    type 声明，经 force_convert 按 schema 物化默认值（string→""，
+    integer/number/boolean→0/0.0/False 或定制配置；object 传 {} 使
+    子 schema 物化，与代码节点 _coerce_empty_object_input 对齐）；
+    字段无类型声明时返回 None（保持既有行为）。
+
+    模块级公开：测试直接 import 此函数注入 fake session state 驱动，
+    而非复现一份本地副本（避免测试与实现同源复制导致回归漏检）。
+    """
+    field_defs = _current_node_input_defs.get()
+    if not field_defs:
+        return None
+    for field_def in field_defs:
+        if isinstance(field_def, dict) and field_def.get("id") == field_key:
+            if not field_def.get("type"):
+                return None
+            from jiuwen.orchestration.flow.utils import force_convert
+            try:
+                # 按类型分支传种子值：object 传 {} 使子 schema 物化
+                # （与代码节点空结构体修复同语义，子字段有默认值）；
+                # 其余类型传 None 走类型默认值（string→""，
+                # integer/number/boolean→0/0.0/False 或定制配置）
+                field_type = str(field_def.get("type", "")).lower()
+                seed = {} if field_type == "object" else None
+                converted, errors = force_convert(
+                    {field_key: seed}, [field_def]
+                )
+            except Exception as convert_err:  # noqa: BLE001
+                _logger.warning(
+                    "memory var default conversion failed for %r: %s",
+                    field_key, convert_err,
+                )
+                return None
+            if errors:
+                return None
+            _logger.info(
+                "memory var default applied: field=%r, default=%r",
+                field_key, converted.get(field_key),
+            )
+            return converted.get(field_key)
+    return None
+
+
+def resolve_global_refs(schema, inputs, session_state, global_updates):
+    """Recursively resolve ${global.xxx} references in nested input_schema.
+
+    模块级公开：测试直接 import 此函数注入 fake session state 驱动，
+    而非复现一份本地副本（避免测试与实现同源复制导致回归漏检）。
+    """
+    if not isinstance(schema, dict) or not isinstance(inputs, dict):
+        return
+    from openjiuwen.core.session.utils import is_ref_path, extract_origin_key
+    for key, schema_value in schema.items():
+        if isinstance(schema_value, str) and is_ref_path(schema_value):
+            origin_key = extract_origin_key(schema_value)
+            if origin_key.startswith(GLOBAL_REF_PREFIX):
+                var_value = session_state.get_global(origin_key)
+                # None 或空串都视为"未填"：Start 会把空 default_value("")
+                # 原样写入 MEMORY_VARIABLE，空串不触发补值会让
+                # integer/number/boolean 字段拿到 "" 而非类型默认值
+                if var_value is None or var_value == "":
+                    var_value = memory_var_type_default(inputs, key)
+                # 写回用完整引用 key（与 Start 写入 MEMORY_VARIABLE.xxx
+                # 同构），使后续节点解析同一变量时命中已补的默认值
+                global_updates[origin_key] = var_value
+                inputs[key] = var_value
+        elif isinstance(schema_value, dict):
+            if key not in inputs or not isinstance(inputs[key], dict):
+                inputs[key] = {}
+            resolve_global_refs(schema_value, inputs[key], session_state, global_updates)
+
+
 def _register_jiuwen_callbacks() -> None:
     """模块级一次性注册 jiuwen 回调到 openjiuwen CallbackFramework。
 
@@ -1286,72 +1361,6 @@ def _register_jiuwen_callbacks() -> None:
         _fw = get_callback_framework()
         if _fw is None:
             return
-
-
-        def _resolve_global_refs(schema, inputs, session_state, global_updates):
-            """Recursively resolve ${global.xxx} references in nested input_schema."""
-            if not isinstance(schema, dict) or not isinstance(inputs, dict):
-                return
-            for key, schema_value in schema.items():
-                if isinstance(schema_value, str) and is_ref_path(schema_value):
-                    origin_key = extract_origin_key(schema_value)
-                    if origin_key.startswith(GLOBAL_REF_PREFIX):
-                        var_value = session_state.get_global(origin_key)
-                        # None 或空串都视为"未填"：Start 会把空 default_value("")
-                        # 原样写入 MEMORY_VARIABLE，空串不触发补值会让
-                        # integer/number/boolean 字段拿到 "" 而非类型默认值
-                        if var_value is None or var_value == "":
-                            var_value = _memory_var_type_default(inputs, key)
-                        # 写回用完整引用 key（与 Start 写入 MEMORY_VARIABLE.xxx
-                        # 同构），使后续节点解析同一变量时命中已补的默认值
-                        global_updates[origin_key] = var_value
-                        inputs[key] = var_value
-                elif isinstance(schema_value, dict):
-                    if key not in inputs or not isinstance(inputs[key], dict):
-                        inputs[key] = {}
-                    _resolve_global_refs(schema_value, inputs[key], session_state, global_updates)
-
-        def _memory_var_type_default(inputs: dict, field_key: str):
-            """记忆变量引用未填时按节点 userFields.inputs 类型声明补默认值。
-
-            与代码节点 _coerce_inputs 语义一致：从节点定义里找该输入字段的
-            type 声明，经 force_convert 按 schema 物化默认值（string→""，
-            integer/number/boolean→0/0.0/False 或定制配置；object 传 {} 使
-            子 schema 物化，与代码节点 _coerce_empty_object_input 对齐）；
-            字段无类型声明时返回 None（保持既有行为）。
-            """
-            field_defs = _current_node_input_defs.get()
-            if not field_defs:
-                return None
-            for field_def in field_defs:
-                if isinstance(field_def, dict) and field_def.get("id") == field_key:
-                    if not field_def.get("type"):
-                        return None
-                    from jiuwen.orchestration.flow.utils import force_convert
-                    try:
-                        # 按类型分支传种子值：object 传 {} 使子 schema 物化
-                        # （与代码节点空结构体修复同语义，子字段有默认值）；
-                        # 其余类型传 None 走类型默认值（string→""，
-                        # integer/number/boolean→0/0.0/False 或定制配置）
-                        field_type = str(field_def.get("type", "")).lower()
-                        seed = {} if field_type == "object" else None
-                        converted, errors = force_convert(
-                            {field_key: seed}, [field_def]
-                        )
-                    except Exception as convert_err:  # noqa: BLE001
-                        _logger.warning(
-                            "memory var default conversion failed for %r: %s",
-                            field_key, convert_err,
-                        )
-                        return None
-                    if errors:
-                        return None
-                    _logger.info(
-                        "memory var default applied: field=%r, default=%r",
-                        field_key, converted.get(field_key),
-                    )
-                    return converted.get(field_key)
-            return None
 
         @_fw.on(WorkflowEvents.COMPONENT_BATCH_INPUT, callback_type="transform", priority=10)
         async def resolve_global_vars_transform(*args, **kwargs):
@@ -1396,7 +1405,7 @@ def _register_jiuwen_callbacks() -> None:
                 _current_node_input_defs.set(None)
 
             global_updates = {}
-            _resolve_global_refs(input_schema, inputs, session.state(), global_updates)
+            resolve_global_refs(input_schema, inputs, session.state(), global_updates)
 
             if global_updates:
                 session.state().update_global(global_updates)

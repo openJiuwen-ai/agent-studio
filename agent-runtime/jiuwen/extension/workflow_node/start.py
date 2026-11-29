@@ -453,13 +453,14 @@ class Start(WorkflowComponent):
         Returns:
             转换后的数据值，转换失败时返回原值
         """
-        from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+        from jiuwen.orchestration.flow.constant import get_type_default_value
 
         res = data_value
         if data_value is None or data_value == "":
             if data_type == "string":
                 return ""
-            return TYPE_DEFAULT_VALUE_DICT.get(data_type)
+            # 统一入口已对容器默认值深拷贝（防跨请求污染全局单例）
+            return get_type_default_value(data_type)
         try:
             conversion_func = DATA_TYPE_CONVERSION.get(data_type)
             if conversion_func:
@@ -603,9 +604,21 @@ class Start(WorkflowComponent):
             if key in not_vars:
                 continue
             if key in var_types:
-                memory_variables[key] = Start._transform_type(
-                    var_types[key], value, key
-                )
+                # 结构值（dict/list）不做强转：string 声明收到对象/数组时
+                # str() 会产出 Python repr（"{'a': 1}"，单引号非 JSON），
+                # 静默污染 memory 并随渲染向下游传播（json.loads 失败）；
+                # 声明与实际类型漂移时原样透传并告警，保留数据原貌。
+                if isinstance(value, (dict, list)):
+                    workflow_logger.warning(
+                        "global variable %r declared as %r but got %s value; "
+                        "pass through without coercion",
+                        key, var_types[key], type(value).__name__,
+                    )
+                    memory_variables[key] = value
+                else:
+                    memory_variables[key] = Start._transform_type(
+                        var_types[key], value, key
+                    )
             else:
                 memory_variables[key] = value
         return memory_variables
