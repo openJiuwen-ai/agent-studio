@@ -9,9 +9,9 @@ default_execution_node_timeout: 7200
 # 节点默认值配置
 type_default_value_dict:
   string: ""
-  integer: null
-  number: null
-  boolean: null
-  array: null
-  object: null
+  integer: 0
+  number: 0.0
+  boolean: false
+  array: []
+  object: {}
   error: null

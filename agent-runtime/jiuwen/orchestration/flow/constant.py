@@ -3,6 +3,7 @@
 """
 workflow 框架中常量定义
 """
+from copy import deepcopy
 import os
 from pathlib import Path
 
@@ -605,8 +606,8 @@ _TYPE_DEFAULT_VALUE_TYPES = {
     INTEGER: (int, type(None)),
     NUMBER: (int, float, type(None)),
     BOOLEAN: (bool, type(None)),
-    ARRAY: (type(None),),
-    OBJECT: (type(None),),
+    ARRAY: (list, type(None)),
+    OBJECT: (dict, type(None)),
     ERROR: (type(None),),
 }
 TYPE_DEFAULT_VALUE_DICT = {
@@ -644,3 +645,20 @@ if isinstance(_type_overrides, dict):
 BUILT_IN_COMPONENT_PREFIX = "jiuwen."
 # maximum length of a regular match string, to prevent ReDos attacks.
 MAXIMUM_LENGTH_OF_A_REGULAR_STRING = 1000
+
+
+def get_type_default_value(type_key: str):
+    """取节点类型默认值（唯一合法入口——容器值每次返回深拷贝）。
+
+    TYPE_DEFAULT_VALUE_DICT 是模块级单例，array []/object {} 等可变
+    容器默认值直接 .get() 返回的是单例内对象的引用：任一消费方
+    （force_convert / FlowInput / Start / stream wrapper / End）就地
+    append/update 都会污染全局默认值，同进程内跨工作流、跨请求传播
+    且不自愈（实测：一次 append 后所有后续取值都带脏数据）。
+    标量（str/int/float/bool/None）不可变，直接返回；容器一律
+    deepcopy。所有消费点必须经本函数取值，禁止直读 dict。
+    """
+    value = TYPE_DEFAULT_VALUE_DICT.get(type_key)
+    if isinstance(value, (list, dict)):
+        return deepcopy(value)
+    return value

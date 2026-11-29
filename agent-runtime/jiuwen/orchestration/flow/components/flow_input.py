@@ -16,6 +16,7 @@ from jiuwen.orchestration.flow.constant import (
     USER_FIELDS,
     WORKFLOW_CHAT_MANAGER,
     TYPE_DEFAULT_VALUE_DICT,
+    get_type_default_value,
     WORKFLOW_CHAT_HISTORY,
 )
 from jiuwen.orchestration.flow.enum import ExecutionStatus
@@ -173,7 +174,7 @@ class FlowInput(Invokable, InteractiveComponent):
                 # 如果是非必填，且输入为空
                 input_value = values.get(field)
                 if not required and not input_value:
-                    input_value = TYPE_DEFAULT_VALUE_DICT.get(flow_type, None)
+                    input_value = get_type_default_value(flow_type)
                 inputs_copy[field] = input_value
 
             self.node_state.status = ExecutionStatus.END

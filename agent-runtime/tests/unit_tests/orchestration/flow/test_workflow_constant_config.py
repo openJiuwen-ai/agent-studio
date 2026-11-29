@@ -184,7 +184,7 @@ class TestTypeDefaultValueOverrides:
             "  string: 123\n"
             "  integer: abc\n"
             "  boolean: 1\n"
-            "  array: []\n",
+            "  array: invalid\n",
             encoding="utf-8",
         )
         try:
@@ -211,16 +211,16 @@ class TestTypeDefaultValueOverrides:
             target.unlink(missing_ok=True)
 
     @staticmethod
-    def test_default_yaml_nulls_produce_no_warnings(monkeypatch):
+    def test_default_yaml_loads_without_warnings(monkeypatch):
         warnings = []
         from jiuwen.common.log.base import logger as jiuwen_logger
 
         monkeypatch.setattr(jiuwen_logger, "warning", warnings.append)
         module = _reload_constant(monkeypatch)
         assert warnings == []
-        assert module.TYPE_DEFAULT_VALUE_DICT["integer"] is None
-        assert module.TYPE_DEFAULT_VALUE_DICT["number"] is None
-        assert module.TYPE_DEFAULT_VALUE_DICT["boolean"] is None
+        assert module.TYPE_DEFAULT_VALUE_DICT["integer"] == 0
+        assert module.TYPE_DEFAULT_VALUE_DICT["number"] == 0.0
+        assert module.TYPE_DEFAULT_VALUE_DICT["boolean"] is False
 
     @staticmethod
     def test_number_accepts_int_and_normalizes_to_float(monkeypatch):
@@ -256,7 +256,7 @@ class TestExtensionFlowInputDefaults:
     @staticmethod
     def test_extension_preserves_legacy_defaults_when_orch_is_none(monkeypatch):
         # 默认配置为 null 时，flow_input 保留既有默认值（number=0 / boolean=False）
-        _reload_constant(monkeypatch)
+        _reload_constant(monkeypatch, env="missing_flow_input_config.yaml")
         import jiuwen.extension.workflow_node.flow_input as flow_input_module
         importlib.reload(flow_input_module)
         assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["string"] == ""

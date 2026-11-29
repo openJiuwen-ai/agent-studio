@@ -4,6 +4,8 @@
 
 import pytest
 
+from jiuwen.orchestration.flow.constant import (ARRAY, INTEGER, OBJECT, TYPE_DEFAULT_VALUE_DICT)
+
 from agent_runtime.extension.workflow_node.flow_code import (
     _coerce_value,
     _coerce_outputs,
@@ -381,7 +383,7 @@ class TestCoerceInputs:
 
     @staticmethod
     def test_none_object_nested_defaults_match_legacy_engine():
-        """嵌套 array/object 按旧架构保持 None，而非额外物化为 []/{}。"""
+        """嵌套 array/object 空输入物化为容器默认值（旧架构语义）。"""
         user_fields = {"config": None}
         schema = [
             {
@@ -402,12 +404,14 @@ class TestCoerceInputs:
 
         result = _coerce_inputs(user_fields, schema)
 
+        # 标量默认值随 workflow_constant 配置走；容器类型空输入按配置
+        # 物化为 [] / {}，嵌套 object 同样物化为 {}
         assert result == {
             "config": {
                 "text": "",
-                "count": None,
-                "items": None,
-                "nested": None,
+                "count": TYPE_DEFAULT_VALUE_DICT.get(INTEGER),
+                "items": TYPE_DEFAULT_VALUE_DICT.get(ARRAY),
+                "nested": TYPE_DEFAULT_VALUE_DICT.get(OBJECT),
             }
         }
 
