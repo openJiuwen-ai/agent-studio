@@ -58,26 +58,22 @@ public class AgentPluginAdapter {
     /**
      * 解析资产广场上架锚定版本ID：仅当插件已上架（platform_published=1 且 published=1，
      * 口径与 PluginAdapterImpl.resolvePlazaAnchorVersionId 一致）且锚定版本非空时返回
-     * plaza_version_id；否则返回 null。查询异常返回 null，不阻断原最新版回退逻辑。
+     * plaza_version_id；否则返回 null。查询异常向上抛出（与 PluginAdapterImpl 的 fail-closed
+     * 策略一致），避免数据库瞬时故障时保存/导入静默回退到最新发布版，再次造成版本漂移。
      */
     private String resolvePlazaAnchorVersionId(String pluginId) {
         if (StringUtils.isEmpty(pluginId)) {
             return null;
         }
-        try {
-            PluginEntity pluginEntity = pluginMapper.selectByPrimaryKey(pluginId, null);
-            if (pluginEntity == null) {
-                return null;
-            }
-            boolean plazaPublished = pluginEntity.getPlatformPublished() != null
-                && pluginEntity.getPlatformPublished() == 1
-                && pluginEntity.getPublished() != null
-                && pluginEntity.getPublished() == 1;
-            return plazaPublished ? pluginEntity.getPlazaVersionId() : null;
-        } catch (Exception e) {
-            log.warn("Failed to resolve plaza anchor version, fallback to last version. pluginId: {}", pluginId, e);
+        PluginEntity pluginEntity = pluginMapper.selectByPrimaryKey(pluginId, null);
+        if (pluginEntity == null) {
             return null;
         }
+        boolean plazaPublished = pluginEntity.getPlatformPublished() != null
+            && pluginEntity.getPlatformPublished() == 1
+            && pluginEntity.getPublished() != null
+            && pluginEntity.getPublished() == 1;
+        return plazaPublished ? pluginEntity.getPlazaVersionId() : null;
     }
 
     public String getToolVersionFromAgent(ExportResourceUnit exportResourceUnit) {

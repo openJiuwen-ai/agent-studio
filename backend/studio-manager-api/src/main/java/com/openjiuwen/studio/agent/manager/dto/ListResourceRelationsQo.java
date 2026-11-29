@@ -155,6 +155,7 @@ public class ListResourceRelationsQo implements Serializable {
         sb.append("    version: ").append(toIndentedString(version)).append("\n");
         sb.append("    appType: ").append(toIndentedString(appType)).append("\n");
         sb.append("    referenceType: ").append(toIndentedString(referenceType)).append("\n");
+        sb.append("    crossSpaceOnly: ").append(toIndentedString(crossSpaceOnly)).append("\n");
         sb.append("}");
         return sb.toString();
     }

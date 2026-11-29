@@ -246,7 +246,10 @@ public class RelationManagementService implements IRelationManagementService {
         try {
             if (ResourceTypeEnum.TOOL.name().equalsIgnoreCase(resourceType)) {
                 String pluginId = StringUtils.substringBefore(resourceId, "#");
-                PluginEntity pluginEntity = pluginMapper.selectByPrimaryKey(pluginId, projectId);
+                // 按 pluginId 全局查询（projectId 传 null，与 PluginAdapterImpl/unpublishPlugin
+                // 口径一致）：广场资产真实属主可能不在当前 project，按 projectId 限定会查成 null，
+                // 导致跨空间判定走"无法解析不过滤"而把同空间/共享覆盖引用多计进下架确认。
+                PluginEntity pluginEntity = pluginMapper.selectByPrimaryKey(pluginId, null);
                 return pluginEntity == null ? null : pluginEntity.getWorkspaceId();
             }
             if (ResourceTypeEnum.SKILL.name().equalsIgnoreCase(resourceType)) {
@@ -2377,7 +2380,8 @@ public class RelationManagementService implements IRelationManagementService {
 
     /**
      * 从映射关系中提取已上架资产广场的插件（tool 类型）集合，key 为 pluginId。
-     * 仅返回 platform_published=1 且 plaza_version_id 非空的插件。
+     * 仅返回 platform_published=1 且 published=1（与运行时锚定口径一致，避免异常状态
+     * 覆盖升级提示）且 plaza_version_id 非空的插件。
      *
      * @param mappingEntities 映射关系列表（resourceId 已去除 #toolId 后缀）
      * @return pluginId -> 广场已上架插件
@@ -2393,6 +2397,7 @@ public class RelationManagementService implements IRelationManagementService {
         }
         return pluginMapper.selectByIds(toolResourceIds).stream()
             .filter(plugin -> Integer.valueOf(1).equals(plugin.getPlatformPublished())
+                && Integer.valueOf(1).equals(plugin.getPublished())
                 && StringUtils.isNotEmpty(plugin.getPlazaVersionId()))
             .collect(Collectors.toMap(PluginEntity::getPluginId, plugin -> plugin,
                 (existing, replacement) -> existing));
@@ -2469,13 +2474,17 @@ public class RelationManagementService implements IRelationManagementService {
             // 团队共享"被引用"统计口径（#1733 测试反馈）：仅保留当前共享范围覆盖的跨空间消费方引用。
             // 广场消费方不在共享范围内，其引用（共享+上架并存时落库同样为 'share'）不计入共享统计；
             // 属主空间自身引用与共享无关，不计入。
+            // 属主空间无法解析时（非 tool/skill 类型或资源查询失败）回退到 mapping 行内
+            // resource_workspace_id（保存方空间）比较，避免 helper 返回 null 时把属主空间
+            // 自身引用误计入共享统计。
             if ("share".equals(listResourceRelationsQo.getReferenceType())) {
                 String realResourceWorkspaceId = resolveRealResourceWorkspaceId(resourceId,
                         listResourceRelationsQo.getResourceType(), projectId);
                 Set<String> shareScopeWorkspaces = resolveShareScopeWorkspaces(resourceId);
                 mappingEntities = mappingEntities.stream()
                         .filter(entity -> entity.getAppWorkspaceId() != null
-                                && !entity.getAppWorkspaceId().equals(realResourceWorkspaceId)
+                                && !entity.getAppWorkspaceId().equals(realResourceWorkspaceId != null
+                                        ? realResourceWorkspaceId : entity.getResourceWorkspaceId())
                                 && isCoveredByShareScope(shareScopeWorkspaces, entity.getAppWorkspaceId()))
                         .collect(Collectors.toList());
                 log.info("Filtered to {} in-share-scope references (reference_type=share, "

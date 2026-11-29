@@ -1110,10 +1110,12 @@ public class PluginService implements IPluginService {
                 throw new AgentStudioException(StudioError.TOOL_NOT_EXIST, "can not find any plugins");
             }
             PluginDTO pluginDTO = pluginBase.transformEntityToDTO(pluginEntity);
-            // 资产广场已上架插件（platform_published=1）跨空间可见，不走 user 可见性剔除（FRS-091）
+            // 资产广场已上架插件（platform_published=1 且 published=1 双判，与运行时锚定口径一致）
+            // 跨空间可见，不走 user 可见性剔除（FRS-091）；上架标记残留但版本已下架时不豁免。
             if (CommonConstant.USER.equals(pluginDTO.getVisibility()) && !pluginDTO.getCreatorId()
                 .equals(RequestContextUtils.getRequestUserId())
-                && !Integer.valueOf(1).equals(pluginDTO.getPlatformPublished())) {
+                && !(Integer.valueOf(1).equals(pluginDTO.getPlatformPublished())
+                    && Integer.valueOf(1).equals(pluginDTO.getPublished()))) {
                 return;
             }
             // 内置免费额度插件

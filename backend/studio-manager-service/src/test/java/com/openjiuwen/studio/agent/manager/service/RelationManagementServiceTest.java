@@ -399,7 +399,7 @@ class RelationManagementServiceTest {
 
         PluginEntity plugin = new PluginEntity();
         plugin.setWorkspaceId(ownerWs);
-        when(pluginMapper.selectByPrimaryKey("plugin-1", "p1")).thenReturn(plugin);
+        when(pluginMapper.selectByPrimaryKey("plugin-1", null)).thenReturn(plugin);
 
         ShareScopeEntity scope = new ShareScopeEntity();
         scope.setWorkspaceId(inScopeWs);
@@ -432,7 +432,7 @@ class RelationManagementServiceTest {
 
         PluginEntity plugin = new PluginEntity();
         plugin.setWorkspaceId(ownerWs);
-        when(pluginMapper.selectByPrimaryKey("plugin-1", "p1")).thenReturn(plugin);
+        when(pluginMapper.selectByPrimaryKey("plugin-1", null)).thenReturn(plugin);
 
         ShareScopeEntity scope = new ShareScopeEntity();
         scope.setWorkspaceId(inScopeWs);
@@ -451,6 +451,36 @@ class RelationManagementServiceTest {
     }
 
     @Test
+    void testListResourceRelations_ShareQuery_FallbackToMappingRowWhenOwnerUnresolved() {
+        // 属主解析失败（插件查询返回 null）时回退 mapping 行内 resource_workspace_id 比较：
+        // 属主空间自身引用不计入共享统计，共享范围内的跨空间消费方引用计入。
+        String ownerWs = "w1-owner";
+        String inScopeWs = "w3-shared";
+        ListResourceRelationsQo qo = new ListResourceRelationsQo();
+        qo.setResourceType("tool");
+        qo.setWorkspaceId(ownerWs);
+        qo.setReferenceType("share");
+
+        when(pluginMapper.selectByPrimaryKey("plugin-1", null)).thenReturn(null);
+
+        ShareScopeEntity scope = new ShareScopeEntity();
+        scope.setWorkspaceId(inScopeWs);
+        when(shareScopeMapper.selectShareScopesByResourceId("plugin-1")).thenReturn(List.of(scope));
+
+        MappingEntity ownerRef = buildToolMapping("app-owner", ownerWs, "direct");
+        ownerRef.setResourceWorkspaceId(ownerWs);
+        MappingEntity sharedRef = buildToolMapping("app-shared", inScopeWs, "share");
+        sharedRef.setResourceWorkspaceId(ownerWs);
+        when(mappingMapper.selectByResourceIdAndVersionId(eq("plugin-1"), any(), any(), any(), any()))
+            .thenReturn(List.of(ownerRef, sharedRef));
+
+        var result = relationManagementService.listResourceRelations("p1", "plugin-1", qo);
+
+        assertEquals(1, result.getCount());
+        assertEquals("app-shared", result.getRelations().get(0).getAppId());
+    }
+
+    @Test
     void testListResourceRelations_CrossSpaceOnly_ShareToAll_NoPlazaDependentRefs() {
         // 全员共享（scope='all'）时所有跨空间引用都被共享覆盖，下架不影响任何引用。
         String ownerWs = "w1-owner";
@@ -461,7 +491,7 @@ class RelationManagementServiceTest {
 
         PluginEntity plugin = new PluginEntity();
         plugin.setWorkspaceId(ownerWs);
-        when(pluginMapper.selectByPrimaryKey("plugin-1", "p1")).thenReturn(plugin);
+        when(pluginMapper.selectByPrimaryKey("plugin-1", null)).thenReturn(plugin);
 
         ShareScopeEntity scopeAll = new ShareScopeEntity();
         scopeAll.setWorkspaceId("all");
@@ -549,6 +579,8 @@ class RelationManagementServiceTest {
             PluginEntity plazaPlugin = new PluginEntity();
             plazaPlugin.setPluginId("plugin-1");
             plazaPlugin.setPlatformPublished(1);
+            // 上架双判口径（platform_published=1 且 published=1），桩须补齐发布状态
+            plazaPlugin.setPublished(1);
             plazaPlugin.setPlazaVersionId("anchor-id");
             plazaPlugin.setWorkspaceId("w1-owner");
             when(pluginMapper.selectByIds(anyList())).thenReturn(List.of(plazaPlugin));
@@ -610,6 +642,8 @@ class RelationManagementServiceTest {
             PluginEntity plazaPlugin = new PluginEntity();
             plazaPlugin.setPluginId("plugin-1");
             plazaPlugin.setPlatformPublished(1);
+            // 上架双判口径（platform_published=1 且 published=1），桩须补齐发布状态
+            plazaPlugin.setPublished(1);
             plazaPlugin.setPlazaVersionId("anchor-id");
             plazaPlugin.setWorkspaceId("w1-owner");
             when(pluginMapper.selectByIds(anyList())).thenReturn(List.of(plazaPlugin));
