@@ -2385,6 +2385,14 @@ class IRConverter:
             loop_body_ids = set(loop_body_by_id.keys())
             loop_branch_connections: list[tuple[str, str, str]] = []
             loop_regular_connections: list[tuple[str, str]] = []
+            # 循环体内分支连线的 target 指向 loop 出口哨兵时，哨兵不在 loop_group
+            # 图中——注册一个真实出口节点（_LoopPassThroughComponent），所有指向
+            # 哨兵的分支统一 dispatch 到该出口；出口本身接到 loop 边界（由次数/
+            # 退出条件决定是否继续）。同时兼容「循环体只有分支属主节点」的场景
+            # （如 loop_intend：循环体仅一个意图识别节点，三个分支全指哨兵），
+            # 此时无其他节点可作出口，必须注册该 pass-through 出口。
+            loop_exit_node_id = f"_loop_exit_{node_id}"
+            _need_loop_exit_node = False
             for conn in loop_body_connections:
                 src = ((conn.get("source") or {}).get("componentId") or "").strip()
                 tgt = ((conn.get("target") or {}).get("componentId") or "").strip()
@@ -2424,13 +2432,33 @@ class IRConverter:
                 if tgt == f"{node_id}_output" and bid:
                     tgt = _loop_exit_target_for_branch(src, node_id, ir_connections)
                     if not tgt:
-                        continue
-                if tgt not in loop_body_ids:
+                        # 循环体内无其他节点可作出口（如循环体仅一个分支属主
+                        # 节点、所有分支都直连出口）——注册 pass-through 出口
+                        # 节点承接该分支（结束本轮，由循环边界判断是否继续）。
+                        tgt = loop_exit_node_id
+                        _need_loop_exit_node = True
+                if tgt not in loop_body_ids and tgt != loop_exit_node_id:
                     continue
                 if bid:
                     loop_branch_connections.append((src, tgt, bid))
                     continue
                 loop_regular_connections.append((src, tgt))
+
+            # 注册 pass-through 出口节点（_LoopPassThroughComponent）：分支
+            # dispatch 到该节点 → 结束本轮 → 循环边界判断。加入 end_nodes 让
+            # loop 正常出口路径也经过它。
+            if _need_loop_exit_node:
+                loop_group.add_workflow_comp(
+                    loop_exit_node_id, _LoopPassThroughComponent()
+                )
+                # 出口节点本身连到 loop 出口哨兵（结束本轮）——把出口节点加入
+                # end_nodes，使循环边界正常收尾
+                loop_component_by_id[loop_exit_node_id] = _LoopPassThroughComponent()
+                # end_nodes 的初始化在下方；先暂存待加入标记，由下方 end_nodes
+                # 计算完成后再并入（避免未定义引用）。
+                _exit_node_pending = True
+            else:
+                _exit_node_pending = False
 
             IRConverter._add_branch_connections_with_default_last(
                 loop_component_by_id,
@@ -2462,12 +2490,22 @@ class IRConverter:
                 if tgt == f"{node_id}_output" and src in loop_body_by_id:
                     if src not in end_nodes:
                         end_nodes.append(src)
+                # 注册 pass-through 出口节点：若循环体分支 target 全部指向哨兵
+                # 且无其他节点可作出口，把该出口节点纳入 end_nodes 并挂到哨兵。
+                if src == loop_exit_node_id and tgt == f"{node_id}_output":
+                    if loop_exit_node_id not in end_nodes:
+                        end_nodes.append(loop_exit_node_id)
 
             # Fallback: first body node is start, last is end
             if not start_nodes and loop_body:
                 start_nodes = [loop_body[0].get("id")]
             if not end_nodes and loop_body:
                 end_nodes = [loop_body[-1].get("id")]
+            # 注册 pass-through 出口节点（_LoopPassThroughComponent）到 end_nodes：
+            # 循环体内分支 target 全部指向哨兵且无其他节点可作出口时，把该出口
+            # 节点纳入 end_nodes 并挂到哨兵，使循环边界正常收尾。
+            if _exit_node_pending and loop_exit_node_id not in end_nodes:
+                end_nodes.append(loop_exit_node_id)
             # Handle break condition: use BranchComponent + LoopBreakComponent (official pattern).
             #
             # Reference: test_workflow_with_loop_component_always_true test case.
