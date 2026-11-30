@@ -267,26 +267,23 @@ public class RelationManagementService implements IRelationManagementService {
     /**
      * 解析资源当前的共享范围（t_share_scope），返回被共享到的空间 id 集合，
      * 包含 'all' 时表示全员共享。资源 id 可能带 #toolId 后缀，共享范围按资源主 id 查询。
-     * 查询失败时返回空集合（等价于无共享），不阻断统计主流程。
+     * 查询失败直接上抛（由外层统一转为错误响应）：两个统计口径的失败方向必须一致——
+     * 吞掉异常会让 cross_space_only 按无共享多报、reference_type=share 漏报为 0，
+     * 均为误导性统计，宁可接口报错也不返回错误口径的数字。
      *
      * @param resourceId 资源 id
      * @return 共享范围覆盖的空间 id 集合
      */
     private Set<String> resolveShareScopeWorkspaces(String resourceId) {
-        try {
-            String scopeResourceId = StringUtils.substringBefore(resourceId, "#");
-            List<ShareScopeEntity> shareScopes = shareScopeMapper.selectShareScopesByResourceId(scopeResourceId);
-            if (shareScopes == null) {
-                return Collections.emptySet();
-            }
-            return shareScopes.stream()
-                    .map(ShareScopeEntity::getWorkspaceId)
-                    .filter(Objects::nonNull)
-                    .collect(Collectors.toSet());
-        } catch (Exception e) {
-            log.warn("Failed to resolve share scope workspaces. resourceId={}", resourceId, e);
+        String scopeResourceId = StringUtils.substringBefore(resourceId, "#");
+        List<ShareScopeEntity> shareScopes = shareScopeMapper.selectShareScopesByResourceId(scopeResourceId);
+        if (shareScopes == null) {
             return Collections.emptySet();
         }
+        return shareScopes.stream()
+                .map(ShareScopeEntity::getWorkspaceId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
     }
 
     /**
@@ -2456,6 +2453,8 @@ public class RelationManagementService implements IRelationManagementService {
             // 注意：mapping 落库时 resource_workspace_id 记的是保存方空间而非资源真实属主空间，
             // 因此跨空间判定必须以资源表中的真实 workspace 为准，不能用 mapping 行内的 resource_workspace_id。
             // 属主空间无法解析时（资源已删除/查询异常）不过滤，宁可多报不可漏报。
+            // app_workspace_id 为 null 的存量历史行无法判定消费方归属，同样按"宁可多报"保留，
+            // 避免下架确认漏掉潜在跨空间引用；该口径已写入 cross_space_only 字段说明。
             if (Boolean.TRUE.equals(listResourceRelationsQo.getCrossSpaceOnly())) {
                 String realResourceWorkspaceId = resolveRealResourceWorkspaceId(resourceId,
                         listResourceRelationsQo.getResourceType(), projectId);

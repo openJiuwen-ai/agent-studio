@@ -4,12 +4,15 @@
 package com.openjiuwen.studio.agent.manager.service.adapter;
 
 import com.alibaba.fastjson2.JSONObject;
+import com.openjiuwen.studio.agent.common.enums.StudioError;
+import com.openjiuwen.studio.agent.common.exception.AgentStudioException;
 import com.openjiuwen.studio.agent.manager.dto.AgentInfo;
 import com.openjiuwen.studio.agent.manager.dto.ToolReference;
 import com.openjiuwen.studio.agent.manager.entity.Agent;
 import com.openjiuwen.studio.agent.manager.entity.plugin.PluginEntity;
 import com.openjiuwen.studio.agent.manager.enums.ResourceTypeEnum;
 import com.openjiuwen.studio.agent.manager.mapper.AgentMapper;
+import com.openjiuwen.studio.agent.manager.mapper.ReleaseVersionMapper;
 import com.openjiuwen.studio.agent.manager.mapper.plugin.PluginMapper;
 import com.openjiuwen.studio.agent.manager.obs.MgObsService;
 import com.openjiuwen.studio.agent.manager.service.plugin.IPluginBase;
@@ -37,16 +40,24 @@ public class AgentPluginAdapter {
     @Autowired
     private PluginMapper pluginMapper;
 
+    @Autowired
+    private ReleaseVersionMapper releaseVersionMapper;
+
     public String getToolVersion(String pluginId, String toolVersion) {
-        if (StringUtils.isNotEmpty(toolVersion)) {
-            return toolVersion;
-        }
-        // 资产广场上架插件未显式指定版本时锚定上架版本（#1735 测试反馈）：
-        // 与运行时 PluginAdapterImpl.getToolEntity 的锚定口径一致，
-        // 避免保存/导入等缺省路径静默回退到最新发布版造成版本漂移。
+        // 资产广场上架插件以锚定版本为唯一契约（#1735 复审）：锚定优先于调用方传入版本，
+        // 并校验锚定版本仍然存在；锚定悬空时 fail-closed 上抛，
+        // 不允许保存/导入路径持久化陈旧 last_version_id 或悬空锚定引用。
         String plazaAnchorVersionId = resolvePlazaAnchorVersionId(pluginId);
         if (StringUtils.isNotEmpty(plazaAnchorVersionId)) {
+            if (releaseVersionMapper.selectByAppIdAndVersionId(pluginId, plazaAnchorVersionId) == null) {
+                log.error("Plaza anchor version not found. pluginId={}, plazaVersionId={}", pluginId,
+                    plazaAnchorVersionId);
+                throw new AgentStudioException(StudioError.TOOL_VERSION_NOT_EXIST, plazaAnchorVersionId, pluginId);
+            }
             return plazaAnchorVersionId;
+        }
+        if (StringUtils.isNotEmpty(toolVersion)) {
+            return toolVersion;
         }
         String lastVersion = pluginBaseImpl.getLastVersion(pluginId);
         if (StringUtils.isNotEmpty(lastVersion)) {
