@@ -2305,12 +2305,14 @@ public class RelationManagementService implements IRelationManagementService {
                         relation.setResourceLatestVersionName(shareLatestVersion.getVersionName());
                     }
                 }
-                // 直接引用（非共享）广场已上架插件：最新版本覆盖为广场锚定版本。
+                // 广场已上架插件：最新版本覆盖为广场锚定版本（含共享引用）。
                 // 锚定版本是消费方在广场上唯一可见可用的版本，属主空间同样按锚定提示，
                 // 避免提示升级到广场上不可见/未锚定的版本。
+                // 共享+上架并存时不豁免：保存/导入路径（AgentPluginAdapter.getToolVersion）
+                // 对共享引用同样强制落库为广场锚定版本，升级提示必须与保存口径一致，
+                // 否则弹窗展示共享快照版本、实际保存却被改写为锚定版本，口径不一致。
                 PluginEntity plazaPlugin = plazaPluginMap.get(relation.getResourceId());
-                if (plazaPlugin != null
-                    && !ReferenceTypeEnum.SHARE.getValue().equals(relation.getReferenceType())) {
+                if (plazaPlugin != null) {
                     ReleaseVersion anchorVersion = plazaAnchorVersionMap.get(relation.getResourceId());
                     if (anchorVersion != null) {
                         relation.setResourceLatestVersion(anchorVersion.getVersionId());

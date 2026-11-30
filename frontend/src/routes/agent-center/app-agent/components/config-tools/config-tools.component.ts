@@ -53,6 +53,7 @@ import { SkillListComponent } from "@shared/components/skill-list/skill-list.com
 import { AddWorkflowsComponent } from "../add-workflows/add-workflows.component";
 import { NzTooltipDirective } from "ng-zorro-antd/tooltip";
 import { type IKbParam, KbConfComponent } from "./kb-conf.component";
+import { resolveToolVersionForSave } from "./config-tools.utils";
 import { AssetIntelligentAddComponent } from "@shared/components/assets/asset-intelligent-add/asset-intelligent-add.component";
 import { ContextService } from "@services/context.service";
 import { KB_DEFAULT_ICON_BASE64_STR } from "@routes/agent-center/app-knowledge/create-knowledge/default-icon-base64";
@@ -1961,9 +1962,8 @@ export class ConfigToolsComponent implements OnInit, AfterViewInit, OnDestroy {
       tool_details: tools.map((item: any) => {
         return {
           tool_id: item.id || item.tool_id,
-          // 新添加的插件不带 resource_version 属性（undefined），取 last_version_id（添加弹窗已锚定广场 plaza_version_id，#1735）；
-          // 已有引用的 resource_version 为版本字符串或 null（null=跟随最新），原样保留，不被规范化为固定版本
-          tool_version: item.resource_version !== undefined ? item.resource_version : item.last_version_id,
+          // 语义见 config-tools.utils.resolveToolVersionForSave（#1735）
+          tool_version: resolveToolVersionForSave(item),
           tool_param: item.tool_parameter
         };
       })

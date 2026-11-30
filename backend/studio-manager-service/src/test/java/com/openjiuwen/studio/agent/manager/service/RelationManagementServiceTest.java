@@ -6,6 +6,7 @@ import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
 import com.openjiuwen.studio.agent.manager.entity.Agent;
 import com.openjiuwen.studio.agent.manager.entity.MappingEntity;
 import com.openjiuwen.studio.agent.manager.entity.ReleaseVersion;
+import com.openjiuwen.studio.agent.manager.entity.ShareResourceEntity;
 import com.openjiuwen.studio.agent.manager.entity.ShareScopeEntity;
 import com.openjiuwen.studio.agent.manager.entity.WorkflowEntity;
 import com.openjiuwen.studio.agent.manager.entity.WorkspaceEntity;
@@ -662,6 +663,89 @@ class RelationManagementServiceTest {
             var relation = result.getRelations().get(0);
             assertEquals("anchor-id", relation.getResourceLatestVersion());
             assertEquals("v-anchor", relation.getResourceLatestVersionName());
+        }
+    }
+
+    @Test
+    void testListAppRelations_PlazaAnchorOverridesShareSnapshotForSharedRef() {
+        // #1735 第三轮复审：共享+上架并存的引用，保存/导入路径（AgentPluginAdapter.getToolVersion）
+        // 强制落库为广场锚定版本；升级提示必须与保存口径一致——共享引用同样按锚定版本提示，
+        // 锚定覆盖共享快照版本，避免弹窗展示与实际保存行为不一致。
+        try (MockedStatic<RequestContextUtils> ctx = mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestWorkspaceId).thenReturn("w3-shared");
+            ctx.when(RequestContextUtils::getRequestUserDomainId).thenReturn("domain-1");
+
+            ListAppRelationsQo qo = new ListAppRelationsQo();
+            qo.setWorkspaceId("w3-shared");
+            qo.setVersion("latest");
+            qo.setShowlatest(true);
+
+            // 共享引用（reference_type='share'）：共享+上架并存时落库口径
+            MappingEntity mapping = buildToolMapping("app-shared", "w3-shared", "share");
+            mapping.setAppType("workflow");
+            mapping.setAppName("wf");
+            mapping.setResourceVersion("v1-id");
+            when(mappingMapper.selectByAppIdAndAppVersion("app-shared", "latest", null, null))
+                .thenReturn(new ArrayList<>(List.of(mapping)));
+            when(mappingMapper.selectByAppIdAndAppVersion("app-shared", null, null, null))
+                .thenReturn(Collections.emptyList());
+
+            WorkspaceEntity ws = new WorkspaceEntity();
+            ws.setId("w3-shared");
+            ws.setName("W3");
+            when(workspaceMapper.selectWorkspaceByWorkspaceIdList(anyList())).thenReturn(List.of(ws));
+
+            // 插件最新发布版本
+            ReleaseVersion latest = new ReleaseVersion();
+            latest.setAppId("plugin-1");
+            latest.setVersionId("latest-id");
+            latest.setVersionName("v-latest");
+            latest.setAppType("tool");
+            when(releaseVersionMapper.queryLastVersionByAppIds(anySet())).thenReturn(List.of(latest));
+
+            // 共享快照版本（v9-id，晚于当前引用版本 v1-id，共享分支会先覆盖为快照版本）
+            ShareResourceEntity shareResource = new ShareResourceEntity()
+                .setResourceId("plugin-1")
+                .setVersionList("[{\"versionId\":\"v9-id\",\"versionName\":\"v-share\"}]");
+            when(shareResourceManagerService.queryShareResourceEntityByResourceIdList(anyList()))
+                .thenReturn(List.of(shareResource));
+
+            // 版本存在性校验 + 当前版本名称回填共用 queryByWfVersions
+            ReleaseVersion current = new ReleaseVersion();
+            current.setAppId("plugin-1");
+            current.setVersionId("v1-id");
+            current.setVersionName("v1");
+            ReleaseVersion shareSnapshot = new ReleaseVersion();
+            shareSnapshot.setAppId("plugin-1");
+            shareSnapshot.setVersionId("v9-id");
+            shareSnapshot.setVersionName("v-share");
+            when(releaseVersionMapper.queryByWfVersions(anyList()))
+                .thenReturn(List.of(current, shareSnapshot));
+
+            // 广场锚定版本
+            PluginEntity plazaPlugin = new PluginEntity();
+            plazaPlugin.setPluginId("plugin-1");
+            plazaPlugin.setPlatformPublished(1);
+            plazaPlugin.setPublished(1);
+            plazaPlugin.setPlazaVersionId("anchor-id");
+            plazaPlugin.setWorkspaceId("w1-owner");
+            when(pluginMapper.selectByIds(anyList())).thenReturn(List.of(plazaPlugin));
+            ReleaseVersion anchor = new ReleaseVersion();
+            anchor.setAppId("plugin-1");
+            anchor.setVersionId("anchor-id");
+            anchor.setVersionName("v-anchor");
+            when(releaseVersionMapper.selectByAppIdAndVersionId("plugin-1", "anchor-id")).thenReturn(anchor);
+
+            when(skillMapper.searchBySkillIds(anyList(), any())).thenReturn(Collections.emptyList());
+
+            var result = relationManagementService.listAppRelations("p1", "app-shared", qo);
+
+            assertEquals(1, result.getCount());
+            var relation = result.getRelations().get(0);
+            // 共享快照版本（v9-id）被广场锚定版本覆盖，与保存/导入路径口径一致
+            assertEquals("anchor-id", relation.getResourceLatestVersion());
+            assertEquals("v-anchor", relation.getResourceLatestVersionName());
+            assertEquals("v1", relation.getResourceVersionName());
         }
     }
 }
