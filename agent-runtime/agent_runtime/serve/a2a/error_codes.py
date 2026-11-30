@@ -8,7 +8,8 @@ class A2aErrorCode:
     METHOD_NOT_FOUND = -32601    # not SendMessage/SendStreamingMessage
     INVALID_PARAMS = -32602      # missing required fields
     INTERNAL_ERROR = -32603      # unexpected error
-    UNAUTHORIZED = -32600        # auth failed
+    UNAUTHORIZED = -32004        # auth failed (server-defined, not -32600 which means "Invalid Request")
+    INVALID_REQUEST = -32600     # invalid request per JSON-RPC 2.0 spec
     TASK_FAILED = -32003         # task execution failed
 
 
@@ -18,7 +19,8 @@ ERROR_DEFS = {
     -32601: ("VALIDATION_METHOD", False),
     -32602: ("VALIDATION_FAILED", False),
     -32603: ("INTERNAL_ERROR", False),
-    -32600: ("UNAUTHORIZED", False),
+    -32600: ("INVALID_REQUEST", False),
+    -32004: ("UNAUTHORIZED", False),
     -32003: ("TASK_FAILED", False),
 }
 

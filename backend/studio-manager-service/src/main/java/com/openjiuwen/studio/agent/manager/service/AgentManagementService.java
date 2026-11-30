@@ -1068,11 +1068,17 @@ public class AgentManagementService implements IAgentManagementService {
         checkAgentShouldBeDeletedOrNot(projectId, workspaceId, agentId);
 
         // FEAT-131: 删除前触发 A3 注销（失败不阻断删除，标记可重试）
-        try {
-            a2aRegistrationService.deregisterOnOffline(agentId);
-        } catch (Exception e) {
-            log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
-        }
+        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                try {
+                    a2aRegistrationService.deregisterOnOffline(agentId);
+                } catch (Exception e) {
+                    log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
+                }
+            }
+        });
 
         // agent-builder空间取消发布
         if (publishAgentBuilderEnable) {
@@ -2891,12 +2897,20 @@ public class AgentManagementService implements IAgentManagementService {
         agentMapper.updateByPrimaryKeySelective(agent);
 
         // FEAT-131: V1 发布后自动产卡 + A1 注册到 RDC（失败不阻断发布）
-        try {
-            a2aRegistrationService.registerOnPublish(agentId, agent.getDescription(),
-                versionId, agent.getType());
-        } catch (Exception e) {
-            log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
-        }
+        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册
+        final String agentDescription = agent.getDescription();
+        final String appType = agent.getType();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                try {
+                    a2aRegistrationService.registerOnPublish(agentId, agentDescription,
+                        versionId, appType);
+                } catch (Exception e) {
+                    log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
+                }
+            }
+        });
         return null;
     }
 
@@ -3075,11 +3089,17 @@ public class AgentManagementService implements IAgentManagementService {
             agent.setStatus(AgentStatus.DRAFT.toString());
             agentMapper.updateByPrimaryKeySelective(agent);
             // FEAT-131: 所有版本删除后触发 A3 注销（失败不阻断，标记可重试）
-            try {
-                a2aRegistrationService.deregisterOnOffline(agentId);
-            } catch (Exception e) {
-                log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
-            }
+            // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        a2aRegistrationService.deregisterOnOffline(agentId);
+                    } catch (Exception e) {
+                        log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
+                    }
+                }
+            });
         } else {
             // 取现存最新的版本，作为最新发布版本保存
             ReleaseVersion latestReleaseVersion = versionList.stream()
@@ -3107,12 +3127,21 @@ public class AgentManagementService implements IAgentManagementService {
                 .build(), Constants.LATEST_PUBLISH_VERSION, mgObsService);
 
             // FEAT-131: 回退到其他版本时重新注册最新版本 Card
-            try {
-                a2aRegistrationService.registerOnPublish(agentId, agent.getDescription(),
-                    latestReleaseVersion.getVersionId(), agent.getType());
-            } catch (Exception e) {
-                log.warn("A2A re-registration hook error (non-blocking), agentId={}", agentId, e);
-            }
+            // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册
+            final String agentDescription = agent.getDescription();
+            final String agentType = agent.getType();
+            final String latestVersionId = latestReleaseVersion.getVersionId();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        a2aRegistrationService.registerOnPublish(agentId, agentDescription,
+                            latestVersionId, agentType);
+                    } catch (Exception e) {
+                        log.warn("A2A re-registration hook error (non-blocking), agentId={}", agentId, e);
+                    }
+                }
+            });
         }
 
         return new CommonDeleteRsp().setId(versionId);

@@ -20,7 +20,7 @@ class TestA2aEventMapper:
     def test_submitted_frame_is_notification_without_id(self):
         """SUBMITTED 帧必须为 notification 形态（无 id），避免与终态帧重复 id。"""
         mapper = A2aEventMapper(task_id="task-1")
-        frame = mapper.make_task_submitted_frame(request_id="req-1")
+        frame = mapper.make_task_submitted_frame()
 
         assert "id" not in frame, "SUBMITTED frame must NOT carry 'id' (notification form)"
         assert frame["jsonrpc"] == "2.0"
@@ -31,7 +31,7 @@ class TestA2aEventMapper:
     def test_completed_frame_carries_id(self):
         """终态 COMPLETED 帧必须带 id，作为 JSON-RPC 响应。"""
         mapper = A2aEventMapper(task_id="task-1")
-        mapper.make_task_submitted_frame(request_id="req-1")  # 先推进状态
+        mapper.make_task_submitted_frame()  # 先推进状态
         frame = mapper.make_completed_frame("done", request_id="req-1")
 
         assert frame["id"] == "req-1"
@@ -41,7 +41,7 @@ class TestA2aEventMapper:
     def test_failed_frame_carries_id(self):
         """终态 FAILED 帧必须带 id。"""
         mapper = A2aEventMapper(task_id="task-1")
-        mapper.make_task_submitted_frame(request_id="req-1")
+        mapper.make_task_submitted_frame()
         frame = mapper.make_failed_frame("boom", request_id="req-1")
 
         assert frame["id"] == "req-1"
@@ -67,7 +67,7 @@ class TestA2aEventMapper:
     def test_map_event_done_produces_response_with_id(self):
         """DONE 事件映射为 COMPLETED response（带 id）。"""
         mapper = A2aEventMapper(task_id="task-1")
-        mapper.make_task_submitted_frame(request_id="req-1")  # 推进到 WORKING
+        mapper.make_task_submitted_frame()  # 推进到 WORKING
         frame = mapper.map_event({"event": "DONE", "data": {"text": "result"}}, request_id="req-1")
 
         assert frame is not None

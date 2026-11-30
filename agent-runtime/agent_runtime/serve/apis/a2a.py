@@ -15,6 +15,7 @@ the IR execution chain or node semantics.
 
 import json
 import logging
+import os
 import uuid
 
 from fastapi import APIRouter, Query, Request
@@ -47,6 +48,18 @@ WELL_KNOWN_PATH = "/.well-known/agent-card.json"
 # 工作流形态的 appType（chat/task 为工作流子类型，IR 同样存放在 workflow/ir 下）
 _WORKFLOW_APP_TYPES = frozenset({"WORKFLOW", "workflow", "CHAT", "chat", "TASK", "task"})
 _AGENT_CARD_KEY_PREFIX = "a2a:agent-card:"
+_A2A_AUTH_TOKEN = os.getenv("A2A_AUTH_TOKEN", "")
+
+
+def _validate_a2a_auth(request: Request) -> bool:
+    """Validate A2A auth token. Returns True if auth passes or is not configured."""
+    if not _A2A_AUTH_TOKEN:
+        return True  # backward compatible — no auth configured for local dev
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header[7:]
+        return token == _A2A_AUTH_TOKEN
+    return False
 
 
 # ── JSON-RPC entry point ──────────────────────────────────────────────
@@ -77,6 +90,12 @@ async def handle_a2a(
 
     request_id = body.get("id")
     method = body.get("method", "")
+
+    # Auth check (skip if A2A_AUTH_TOKEN not configured — backward compatible)
+    if not _validate_a2a_auth(request):
+        return JSONResponse(
+            make_rpc_error(A2aErrorCode.UNAUTHORIZED, "Unauthorized: invalid or missing auth token", request_id)
+        )
 
     # 2. Validate method
     if method not in ("SendMessage", "SendStreamingMessage"):
@@ -117,14 +136,19 @@ async def handle_a2a(
         )
 
     # 5. Extract user message text from params.message.parts[].text
-    parts = message.get("parts", [])
+    parts = message.get("parts") or []
+    if not isinstance(parts, list):
+        return JSONResponse(
+            make_rpc_error(A2aErrorCode.INVALID_PARAMS, "'parts' must be a list", request_id)
+        )
     text_parts = []
     for part in parts:
         if not isinstance(part, dict):
             continue
         # A2A 规范字段为 kind，兼容历史调用方使用的 type
         if (part.get("kind") or part.get("type")) == "text" and part.get("text"):
-            text_parts.append(part["text"])
+            if isinstance(part["text"], str):
+                text_parts.append(part["text"])
     user_text = " ".join(text_parts)
 
     # 入口日志：输出到 stdout，便于在 runtime 控制台/日志中直接看到调用
@@ -137,24 +161,7 @@ async def handle_a2a(
         len(user_text),
     )
 
-    # 6. Extract contextId → resolve conversation_id
-    context_id = message.get("contextId", "")
-    try:
-        if context_id:
-            conv_id = await resolve_conversation_id(context_id, resolved_agent_id)
-        else:
-            conv_id = str(uuid.uuid4())
-    except Exception as e:
-        workflow_logger.error(f"A2A context resolution failed: {e}", exc_info=True)
-        return JSONResponse(
-            make_rpc_error(
-                A2aErrorCode.INTERNAL_ERROR,
-                "Failed to resolve conversation",
-                request_id,
-            )
-        )
-
-    # 7. Resolve metadata + IR path
+    # 6. Resolve metadata (single fetch — reused by context resolution + IR path)
     try:
         metadata = await PublishVersionCache.get_publish_metadata(resolved_agent_id)
     except Exception as e:
@@ -172,6 +179,23 @@ async def handle_a2a(
             make_rpc_error(
                 A2aErrorCode.TASK_NOT_FOUND,
                 f"Agent not found or not published: {resolved_agent_id}",
+                request_id,
+            )
+        )
+
+    # 7. Extract contextId → resolve conversation_id (reuse pre-fetched metadata)
+    context_id = message.get("contextId", "")
+    try:
+        if context_id:
+            conv_id = await resolve_conversation_id(context_id, resolved_agent_id, metadata)
+        else:
+            conv_id = str(uuid.uuid4())
+    except Exception as e:
+        workflow_logger.error(f"A2A context resolution failed: {e}", exc_info=True)
+        return JSONResponse(
+            make_rpc_error(
+                A2aErrorCode.INTERNAL_ERROR,
+                "Failed to resolve conversation",
                 request_id,
             )
         )
@@ -336,6 +360,7 @@ async def _handle_streaming_response(
     request_id,
 ):
     """Consume ExecutionEventStream and yield SSE frames."""
+    last_artifact_text = ""
     try:
         if isinstance(response, ExecutionEventStream):
             async for event_data in response.body_iterator:
@@ -344,6 +369,11 @@ async def _handle_streaming_response(
                 frame = mapper.map_event(event_data, request_id)
                 if frame:
                     yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
+                    payload = frame.get("result") or frame.get("params") or {}
+                    artifact = payload.get("artifact", {})
+                    for p in artifact.get("parts", []):
+                        if isinstance(p, dict) and p.get("text"):
+                            last_artifact_text = p["text"]
         elif isinstance(response, JSONResponse):
             # Error — yield as failed frame
             try:
@@ -371,6 +401,11 @@ async def _handle_streaming_response(
                         frame = mapper.map_event(event_data, request_id)
                         if frame:
                             yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
+                            payload = frame.get("result") or frame.get("params") or {}
+                            artifact = payload.get("artifact", {})
+                            for p in artifact.get("parts", []):
+                                if isinstance(p, dict) and p.get("text"):
+                                    last_artifact_text = p["text"]
                     except json.JSONDecodeError:
                         pass
 
@@ -379,6 +414,10 @@ async def _handle_streaming_response(
             frame = mapper.make_failed_frame(
                 "No valid response from workflow execution", request_id
             )
+            yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
+        elif last_artifact_text:
+            # Terminal reached via empty DONE — synthesize COMPLETED with last artifact text
+            frame = mapper.make_completed_frame(last_artifact_text, request_id)
             yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
     except Exception as e:
         workflow_logger.error(f"A2A streaming error: {e}", exc_info=True)
@@ -395,6 +434,11 @@ async def get_agent_card(
     agent_id: str = Query(default=None, description="智能体ID"),
 ):
     """Agent Card endpoint — reads card JSON from Redis."""
+    if not _validate_a2a_auth(request):
+        return JSONResponse(
+            status_code=401,
+            content={"error": "Unauthorized: invalid or missing auth token"},
+        )
     if not agent_id:
         return JSONResponse(
             status_code=400,
@@ -410,8 +454,13 @@ async def get_agent_card(
 
 
 @a2a_app.get("/a2a/agents/{agent_id}/card")
-async def get_agent_card_by_id(agent_id: str):
+async def get_agent_card_by_id(agent_id: str, request: Request):
     """Per-agent card endpoint — reads card JSON from Redis."""
+    if not _validate_a2a_auth(request):
+        return JSONResponse(
+            status_code=401,
+            content={"error": "Unauthorized: invalid or missing auth token"},
+        )
     card = await _read_agent_card(agent_id)
     if card is None:
         return JSONResponse(

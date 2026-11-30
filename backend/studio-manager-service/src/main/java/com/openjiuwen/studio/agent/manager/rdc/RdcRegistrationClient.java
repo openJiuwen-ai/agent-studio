@@ -30,6 +30,18 @@ import java.util.Map;
 @Component
 public class RdcRegistrationClient {
 
+    /**
+     * 心跳结果状态
+     */
+    public enum HeartbeatStatus {
+        /** 心跳成功 */
+        SUCCESS,
+        /** 实例不存在（404），需要重新注册 */
+        NOT_FOUND,
+        /** 瞬时错误（网络异常、5xx 等），可重试 */
+        ERROR
+    }
+
     private final RdcProperties rdcProperties;
     private final HttpClient httpClient;
 
@@ -107,14 +119,14 @@ public class RdcRegistrationClient {
      *
      * @param agentId 应用 ID
      * @param instanceId RDC 实例 ID
-     * @return true=成功，false=失败
+     * @return HeartbeatStatus（SUCCESS / NOT_FOUND / ERROR）
      */
-    public boolean heartbeat(String agentId, String instanceId) {
+    public HeartbeatStatus heartbeat(String agentId, String instanceId) {
         if (!rdcProperties.isConfigured()) {
-            return false;
+            return HeartbeatStatus.ERROR;
         }
         if (instanceId == null || instanceId.isBlank()) {
-            return false;
+            return HeartbeatStatus.ERROR;
         }
 
         String url = String.format("%s/v2/agents/%s/instances/%s/heartbeat",
@@ -133,16 +145,20 @@ public class RdcRegistrationClient {
 
             if (response.statusCode() == 200) {
                 log.debug("RDC A2 heartbeat success, agentId={}, instanceId={}", agentId, instanceId);
-                return true;
+                return HeartbeatStatus.SUCCESS;
+            } else if (response.statusCode() == 404) {
+                log.warn("RDC A2 heartbeat NOT_FOUND, agentId={}, instanceId={}, status=404",
+                    agentId, instanceId);
+                return HeartbeatStatus.NOT_FOUND;
             } else {
                 log.warn("RDC A2 heartbeat failed, agentId={}, instanceId={}, status={}",
                     agentId, instanceId, response.statusCode());
-                return false;
+                return HeartbeatStatus.ERROR;
             }
         } catch (Exception e) {
             log.warn("RDC A2 heartbeat error, agentId={}, instanceId={}: {}",
                 agentId, instanceId, e.getMessage());
-            return false;
+            return HeartbeatStatus.ERROR;
         }
     }
 

@@ -4,17 +4,25 @@
 
 package com.openjiuwen.studio.agent.manager.a2a;
 
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
 import com.openjiuwen.studio.agent.common.a2a.dto.AgentCardDto;
 import com.openjiuwen.studio.agent.common.a2a.enums.RegistrationStatus;
 import com.openjiuwen.studio.agent.common.config.RdcProperties;
 import com.openjiuwen.studio.agent.common.enums.StudioError;
 import com.openjiuwen.studio.agent.common.exception.AgentStudioException;
 import com.openjiuwen.studio.agent.common.redis.RedisClient;
+import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
+import com.openjiuwen.studio.agent.manager.entity.Agent;
 import com.openjiuwen.studio.agent.manager.entity.AgentRdcRegistrationEntity;
+import com.openjiuwen.studio.agent.manager.entity.WorkflowEntity;
 import com.openjiuwen.studio.agent.manager.mapper.AgentMapper;
 import com.openjiuwen.studio.agent.manager.mapper.AgentRdcRegistrationMapper;
+import com.openjiuwen.studio.agent.manager.mapper.WorkflowMapper;
 import com.openjiuwen.studio.agent.manager.rdc.RdcRegistrationClient;
+import com.openjiuwen.studio.agent.manager.rdc.RdcRegistrationClient.HeartbeatStatus;
 
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.scheduling.annotation.Scheduled;
@@ -24,8 +32,10 @@ import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
 
 /**
  * A2A 注册编排服务
@@ -40,6 +50,7 @@ public class A2aRegistrationService {
     private static final String AGENT_CARD_REDIS_PREFIX = "a2a:agent-card:";
     private static final int AGENT_CARD_TTL_DAYS = 10;
     private static final long HEARTBEAT_TIMEOUT_SECONDS = 5;
+    private static final int HEARTBEAT_MAX_FAILURES = 3;
 
     private final RdcProperties rdcProperties;
     private final RdcRegistrationClient rdcClient;
@@ -47,19 +58,29 @@ public class A2aRegistrationService {
     private final AgentRdcRegistrationMapper registrationMapper;
     private final RedisClient redisClient;
     private final AgentMapper agentMapper;
+    private final WorkflowMapper workflowMapper;
+
+    private final ExecutorService heartbeatExecutor = Executors.newFixedThreadPool(
+        Math.max(2, Runtime.getRuntime().availableProcessors() / 2),
+        r -> { Thread t = new Thread(r, "a2a-heartbeat"); t.setDaemon(true); return t; }
+    );
+
+    private final ConcurrentHashMap<String, Integer> heartbeatFailureCount = new ConcurrentHashMap<>();
 
     public A2aRegistrationService(RdcProperties rdcProperties,
                                   RdcRegistrationClient rdcClient,
                                   AgentCardGenerator cardGenerator,
                                   AgentRdcRegistrationMapper registrationMapper,
                                   RedisClient redisClient,
-                                  AgentMapper agentMapper) {
+                                  AgentMapper agentMapper,
+                                  WorkflowMapper workflowMapper) {
         this.rdcProperties = rdcProperties;
         this.rdcClient = rdcClient;
         this.cardGenerator = cardGenerator;
         this.registrationMapper = registrationMapper;
         this.redisClient = redisClient;
         this.agentMapper = agentMapper;
+        this.workflowMapper = workflowMapper;
     }
 
     /**
@@ -113,8 +134,8 @@ public class A2aRegistrationService {
      * A2 心跳保活：每 10 秒为所有已注册实例并发发送心跳
      *
      * <p>RDC PostgreSQL 后端不支持 STATIC 免心跳，必须定期续命 TTL。</p>
-     * <p>并发发送，单个实例超时（5s）不阻塞其他实例；心跳失败（404/TTL 过期）标记
-     * REGISTRATION_FAILED 以触发重试注册。</p>
+     * <p>使用专用线程池并发发送，单个实例超时（5s）不阻塞其他实例；
+     * 提交后立即返回，不阻塞调度器。</p>
      */
     @Scheduled(fixedDelay = 10000)
     public void heartbeatAll() {
@@ -125,32 +146,57 @@ public class A2aRegistrationService {
         if (registered == null || registered.isEmpty()) {
             return;
         }
-        List<CompletableFuture<Void>> futures = registered.stream()
+        registered.stream()
             .filter(entity -> entity.getInstanceId() != null && !entity.getInstanceId().isBlank())
-            .map(entity -> CompletableFuture.runAsync(() -> heartbeatSingle(entity))
+            .forEach(entity -> CompletableFuture.runAsync(() -> heartbeatSingle(entity), heartbeatExecutor)
                 .orTimeout(HEARTBEAT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .exceptionally(ex -> {
                     log.warn("Heartbeat timed out or errored for agentId={}, instanceId={}: {}",
                         entity.getAgentId(), entity.getInstanceId(), ex.getMessage());
                     return null;
-                }))
-            .collect(Collectors.toList());
-        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+                }));
     }
 
     /**
-     * 单实例心跳：失败时（404/TTL 过期）标记 REGISTRATION_FAILED 以触发重试注册
+     * 单实例心跳：区分 404（实例不存在）和瞬时错误，失败达到阈值才标记 REGISTRATION_FAILED
+     *
+     * <p>NOT_FOUND（404）：实例已被 RDC 清除，立即标记 REGISTRATION_FAILED 并触发自动重新注册。</p>
+     * <p>ERROR（瞬时错误）：累计失败次数，连续失败 3 次才标记 REGISTRATION_FAILED；成功时重置计数。</p>
      */
     private void heartbeatSingle(AgentRdcRegistrationEntity entity) {
         String agentId = entity.getAgentId();
         String instanceId = entity.getInstanceId();
-        boolean ok = rdcClient.heartbeat(agentId, instanceId);
-        if (!ok) {
-            log.warn("Heartbeat failed for agentId={}, instanceId={}, marking REGISTRATION_FAILED for re-registration",
-                agentId, instanceId);
-            entity.setStatus(RegistrationStatus.REGISTRATION_FAILED);
-            entity.setUpdatedOn(new java.util.Date());
-            registrationMapper.updateStatusByAgentId(entity);
+        HeartbeatStatus status = rdcClient.heartbeat(agentId, instanceId);
+
+        switch (status) {
+            case SUCCESS:
+                heartbeatFailureCount.remove(agentId);
+                break;
+            case NOT_FOUND:
+                heartbeatFailureCount.remove(agentId);
+                entity.setStatus(RegistrationStatus.REGISTRATION_FAILED);
+                entity.setUpdatedOn(new java.util.Date());
+                registrationMapper.updateStatusByAgentId(entity);
+                log.warn("Heartbeat NOT_FOUND for agentId={}, instanceId={}, triggering auto re-registration",
+                    agentId, instanceId);
+                reRegister(agentId, entity.getAgentCardJson());
+                break;
+            case ERROR:
+                int count = heartbeatFailureCount.merge(agentId, 1, Integer::sum);
+                if (count >= HEARTBEAT_MAX_FAILURES) {
+                    heartbeatFailureCount.remove(agentId);
+                    entity.setStatus(RegistrationStatus.REGISTRATION_FAILED);
+                    entity.setUpdatedOn(new java.util.Date());
+                    registrationMapper.updateStatusByAgentId(entity);
+                    log.warn("Heartbeat failed {} consecutive times for agentId={}, marking REGISTRATION_FAILED",
+                        HEARTBEAT_MAX_FAILURES, agentId);
+                } else {
+                    log.warn("Heartbeat transient error for agentId={}, instanceId={}, failure count={}",
+                        agentId, instanceId, count);
+                }
+                break;
+            default:
+                break;
         }
     }
 
@@ -172,6 +218,9 @@ public class A2aRegistrationService {
             log.info("No registration record for agent: {}, skip deregistration", agentId);
             return;
         }
+
+        // 清理心跳失败计数，避免 agent 重新发布后残留旧计数
+        heartbeatFailureCount.remove(agentId);
 
         // 不支持的类型直接清理记录
         if (existing.getStatus() == RegistrationStatus.NOT_SUPPORTED) {
@@ -217,16 +266,20 @@ public class A2aRegistrationService {
             return false;
         }
 
-        String cardJson = existing.getAgentCardJson();
-        if (cardJson == null || cardJson.isBlank()) {
+        String storedCardJson = existing.getAgentCardJson();
+        if (storedCardJson == null || storedCardJson.isBlank()) {
             log.warn("No agent card json for retry, agentId={}", agentId);
             return false;
         }
+
+        // 重新生成 Card，使用最新的 agent/workflow 元数据，避免使用过期 cardJson
+        String cardJson = regenerateCard(agentId, storedCardJson);
 
         String instanceId = rdcClient.register(agentId, cardJson);
         if (instanceId != null) {
             existing.setInstanceId(instanceId);
             existing.setStatus(RegistrationStatus.REGISTERED);
+            existing.setAgentCardJson(cardJson);
             existing.setUpdatedOn(new java.util.Date());
             registrationMapper.updateStatusByAgentId(existing);
             redisClient.set(AGENT_CARD_REDIS_PREFIX + agentId, cardJson, Duration.ofDays(AGENT_CARD_TTL_DAYS));
@@ -280,12 +333,23 @@ public class A2aRegistrationService {
     }
 
     /**
-     * 校验 agent 是否属于指定 project，防止跨项目查询/操作
+     * 校验 agent/workflow 是否属于指定 project，防止跨项目查询/操作
+     *
+     * <p>先查 t_agent 表，再查 t_workflow 表（工作流也走 A2A 注册流程）。</p>
+     * <p>workspaceId 从请求上下文获取，对工作流进行工作区级隔离校验。</p>
      */
     private void validateOwnership(String projectId, String agentId) {
-        if (agentMapper.selectByPrimaryKey(projectId, agentId) == null) {
-            throw new AgentStudioException(StudioError.AGENT_NOT_EXIST_OR_NO_PERMISSION);
+        // 先查 Agent 表
+        if (agentMapper.selectByPrimaryKey(projectId, agentId) != null) {
+            return;
         }
+        // 再查 Workflow 表
+        String workspaceId = RequestContextUtils.getRequestWorkspaceId();
+        WorkflowEntity wf = workflowMapper.selectByWorkflowId(projectId, workspaceId, agentId);
+        if (wf != null) {
+            return;
+        }
+        throw new AgentStudioException(StudioError.AGENT_NOT_EXIST_OR_NO_PERMISSION);
     }
 
     /**
@@ -316,6 +380,110 @@ public class A2aRegistrationService {
             existing.setRegistrationMode(mode);
             existing.setUpdatedOn(now);
             registrationMapper.updateStatusByAgentId(existing);
+        }
+    }
+
+    /**
+     * 自动重新注册（心跳 404 时触发）：获取最新 agent/workflow 元数据后调用 registerOnPublish
+     *
+     * @param agentId 应用 ID
+     * @param storedCardJson 存储的 Card JSON（用于提取 version 作为兜底）
+     */
+    private void reRegister(String agentId, String storedCardJson) {
+        try {
+            // 先查 Agent
+            Agent agent = agentMapper.selectById(agentId);
+            if (agent != null) {
+                String version = extractVersionFromCardJson(storedCardJson);
+                registerOnPublish(agentId, agent.getDescription(), version, agent.getType());
+                log.info("Auto re-registration triggered for agent: {}", agentId);
+                return;
+            }
+            // 再查 Workflow
+            WorkflowEntity wf = workflowMapper.getWorkflowById(agentId);
+            if (wf != null) {
+                registerOnPublish(agentId, wf.getDescription(), wf.getLastVersionId(), wf.getWorkflowType());
+                log.info("Auto re-registration triggered for workflow: {}", agentId);
+                return;
+            }
+            // 兜底：使用存储的 cardJson 直接注册
+            log.warn("Cannot fetch agent/workflow info for re-registration, using stored cardJson, agentId={}",
+                agentId);
+            String instanceId = rdcClient.register(agentId, storedCardJson);
+            if (instanceId != null) {
+                upsertRegistration(agentId, instanceId, RegistrationStatus.REGISTERED, storedCardJson, "A1");
+                redisClient.set(AGENT_CARD_REDIS_PREFIX + agentId, storedCardJson,
+                    Duration.ofDays(AGENT_CARD_TTL_DAYS));
+            }
+        } catch (Exception e) {
+            log.error("Auto re-registration failed for agentId={}: {}", agentId, e.getMessage());
+        }
+    }
+
+    /**
+     * 重新生成 Agent Card JSON，使用最新的 agent/workflow 元数据
+     *
+     * <p>优先使用 agent/workflow 实体的最新 description 和 type 生成 Card；
+     * 若无法获取实体信息，回退到存储的 cardJson。</p>
+     *
+     * @param agentId 应用 ID
+     * @param fallbackCardJson 兜底 Card JSON
+     * @return 新生成的 Card JSON，或兜底 JSON
+     */
+    private String regenerateCard(String agentId, String fallbackCardJson) {
+        try {
+            // 先查 Agent
+            Agent agent = agentMapper.selectById(agentId);
+            if (agent != null) {
+                String version = extractVersionFromCardJson(fallbackCardJson);
+                AgentCardDto card = cardGenerator.generate(agentId, agent.getDescription(), version, agent.getType());
+                if (card != null) {
+                    return cardGenerator.toJson(card);
+                }
+            }
+            // 再查 Workflow
+            WorkflowEntity wf = workflowMapper.getWorkflowById(agentId);
+            if (wf != null) {
+                AgentCardDto card = cardGenerator.generate(agentId, wf.getDescription(),
+                    wf.getLastVersionId(), wf.getWorkflowType());
+                if (card != null) {
+                    return cardGenerator.toJson(card);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Failed to regenerate card for agentId={}, using stored cardJson as fallback: {}",
+                agentId, e.getMessage());
+        }
+        log.warn("Using stored cardJson for registration, agentId={}", agentId);
+        return fallbackCardJson;
+    }
+
+    /**
+     * 从存储的 Card JSON 中提取 version 字段
+     */
+    private String extractVersionFromCardJson(String cardJson) {
+        if (cardJson == null || cardJson.isBlank()) {
+            return null;
+        }
+        try {
+            JSONObject card = JSON.parseObject(cardJson);
+            return card.getString("version");
+        } catch (Exception e) {
+            log.warn("Failed to extract version from cardJson: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        heartbeatExecutor.shutdown();
+        try {
+            if (!heartbeatExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                heartbeatExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            heartbeatExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
         }
     }
 }

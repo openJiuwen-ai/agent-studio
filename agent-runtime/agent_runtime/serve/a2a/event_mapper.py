@@ -14,7 +14,7 @@ class A2aEventMapper:
         """Whether the task has reached a terminal state (COMPLETED or FAILED)."""
         return self._status in ("COMPLETED", "FAILED")
 
-    def make_task_submitted_frame(self, request_id) -> dict:
+    def make_task_submitted_frame(self) -> dict:
         """First frame: task accepted (notification — only terminal frame carries id)."""
         self._status = "WORKING"
         return {
@@ -87,7 +87,7 @@ class A2aEventMapper:
         data = event_data.get("data", event_data)
 
         if event_type in ("START", "WORKFLOW_START", "plan_start", "start", "workflow_start"):
-            return self.make_task_submitted_frame(request_id)
+            return self.make_task_submitted_frame()
         elif event_type in (
             "MESSAGE", "WORKFLOW_NODE_MESSAGE", "INTERMEDIATE_MESSAGE",
             "plan_message", "node_message", "message", "workflow_node_message",
@@ -102,6 +102,9 @@ class A2aEventMapper:
                     or data.get("result") or data.get("message") or "")
             # 空的终态事件（如 "end"）不覆盖已有带文本的终态帧
             if not text:
+                # Empty terminal event: mark terminal without producing a frame.
+                # Callers synthesize COMPLETED from last artifact text.
+                self._status = "COMPLETED"
                 return None
             return self.make_completed_frame(str(text), request_id)
         elif event_type in ("ERROR", "EXCEPTION", "error", "plan_error", "exception"):

@@ -256,6 +256,8 @@ spec:
             # LB 模式下多 Worker 自动按偏移量分配独立端口：31016+1, 31016+2, ...
             - name: A2A_ADAPTER_PORT
               value: '31016'
+            - name: A2A_AUTH_TOKEN
+              value: ''
             - name: INSIGHT_EI_DEBUG_INFO_ENABLE
               value: 'true'
             - name: EXECUTION_STATE_STORAGE_MEDIUM
@@ -376,11 +378,12 @@ spec:
       port: 31014
       targetPort: 31014
       nodePort: 31014
-    - name: cce-service-1
-      protocol: TCP
-      port: 31016
-      targetPort: 31016
-      nodePort: 31016
+    # A2A adapter port — uncomment when RDC_ENABLED=true and A2A_ADAPTER_ENABLED=true
+    # - name: cce-service-1
+    #   protocol: TCP
+    #   port: 31016
+    #   targetPort: 31016
+    #   nodePort: 31016
   selector:
     app: studio-runtime
   type: NodePort

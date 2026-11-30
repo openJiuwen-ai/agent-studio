@@ -30,9 +30,11 @@
           <nz-tag
             nzColor="warning"
             class="!rounded-[4px] text-[12px] cursor-pointer"
-            (click)="retryRegistration($event)"
+            [class.cursor-not-allowed]="retryLoading"
+            [class.opacity-60]="retryLoading"
+            (click)="!retryLoading && retryRegistration($event)"
           >
-            {{ 'registration_failed' | i18nextEager }}
+            {{ (retryLoading ? 'retrying' : 'registration_failed') | i18nextEager }}
           </nz-tag>
         }
 

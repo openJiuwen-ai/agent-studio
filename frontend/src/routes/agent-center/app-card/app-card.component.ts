@@ -93,6 +93,7 @@ export class AppCardComponent implements OnInit, OnDestroy {
   public isOpAccount = false;
   TabIndex = TabIndex;
   public channelTypeNew = [];
+  public retryLoading = false;
 
   public get isApplication() {
     return (
@@ -177,9 +178,7 @@ export class AppCardComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.initCardActions();
-    if (this.isApplication) {
-      this.fetchRegistrationStatus();
-    }
+    this.fetchRegistrationStatus();
   }
 
   ngOnChanges() {
@@ -505,7 +504,9 @@ export class AppCardComponent implements OnInit, OnDestroy {
         this.data.registration_status = res.status;
         this.cdr.detectChanges();
       }
-    }).catch(() => {});
+    }).catch((err) => {
+      console.debug('[AppCard] fetchRegistrationStatus failed:', err);
+    });
   }
 
   /** FEAT-131: 重试 A2A 注册 */
@@ -513,13 +514,23 @@ export class AppCardComponent implements OnInit, OnDestroy {
     event.stopPropagation();
     const agentId = this.data.agent_id || this.data.workflow_id || this.data.id;
     if (!agentId) return;
+    this.retryLoading = true;
     this.service.retryRegistration(agentId).then(() => {
       this.service.getRegistrationStatus(agentId).then((res: any) => {
-        if (res?.status === 'REGISTERED') {
-          this.data.registration_status = 'REGISTERED';
+        if (res?.status) {
+          this.data.registration_status = res.status;
           this.cdr.detectChanges();
         }
+      }).catch((err) => {
+        console.debug('[AppCard] getRegistrationStatus after retry failed:', err);
       });
+    }).catch((err) => {
+      console.error('[AppCard] retryRegistration failed:', err);
+      this.data.registration_status = 'REGISTRATION_FAILED';
+      this.cdr.detectChanges();
+    }).finally(() => {
+      this.retryLoading = false;
+      this.cdr.detectChanges();
     });
   }
 

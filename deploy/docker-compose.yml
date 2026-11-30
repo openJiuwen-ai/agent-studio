@@ -272,7 +272,8 @@ services:
     mem_limit: 4g
     ports:
       - "${RUNTIME_PORT:-31014}:31014"
-      - "${A2A_ADAPTER_PORT:-31016}:31016"
+      # A2A adapter port — uncomment when RDC_ENABLED=true and A2A_ADAPTER_ENABLED=true
+      # - "${A2A_ADAPTER_PORT:-31016}:31016"
     volumes:
       # 日志聚合：暴露 Python/NGINX 日志供 Vector 采集（可选，见 ./deploy.sh logging）
       - runtime_logs:/opt/cloud/logs
@@ -365,6 +366,7 @@ services:
       A2A_ADAPTER_ENABLED: ${A2A_ADAPTER_ENABLED:-false}
       # 适配层监听端口（RDC 注册地址应指向此端口），默认 31016
       A2A_ADAPTER_PORT: ${A2A_ADAPTER_PORT:-31016}
+      A2A_AUTH_TOKEN: ${A2A_AUTH_TOKEN:-}
       STORAGE_TYPE: ${STORAGE_TYPE:-OBS}
       STORAGE_CUSTOM_MODULE: ${RUNTIME_STORAGE_CUSTOM_MODULE:-}
       STORAGE_CUSTOM_CLASS: ${RUNTIME_STORAGE_CUSTOM_CLASS:-}

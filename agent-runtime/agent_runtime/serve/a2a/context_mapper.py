@@ -16,13 +16,17 @@ CONTEXT_TTL_SECONDS = 86400  # 24h, aligned with conversation TTL
 _WORKFLOW_APP_TYPES = frozenset({"WORKFLOW", "workflow", "CHAT", "chat", "TASK", "task"})
 
 
-async def resolve_conversation_id(context_id: str, agent_id: str) -> str:
+async def resolve_conversation_id(context_id: str, agent_id: str, metadata=None) -> str:
     """Resolve contextId to conversation_id. Create new mapping if not exists.
 
     For WORKFLOW type: always return new UUID (stateless — no conversation reuse).
     For AGENT/MULTI_AGENTS: reuse mapped conversation_id across calls with same contextId.
+
+    If ``metadata`` is provided (pre-fetched PublishMeta), the internal
+    ``get_publish_metadata`` query is skipped to avoid a double lookup.
     """
-    metadata = await PublishVersionCache.get_publish_metadata(agent_id)
+    if metadata is None:
+        metadata = await PublishVersionCache.get_publish_metadata(agent_id)
     app_type = (metadata.app_type if metadata else "") or ""
 
     if app_type in _WORKFLOW_APP_TYPES:
@@ -32,7 +36,7 @@ async def resolve_conversation_id(context_id: str, agent_id: str) -> str:
         return str(uuid.uuid4())
 
     redis = accessor.get_redis()
-    key = f"{CONTEXT_KEY_PREFIX}{agent_id}:{context_id}"
+    key = f"{CONTEXT_KEY_PREFIX}{agent_id}|{context_id}"
     existing = await redis.get(key)
     if existing:
         return existing.decode() if isinstance(existing, bytes) else existing
