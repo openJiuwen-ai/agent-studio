@@ -46,6 +46,7 @@ import { FLOW_COLORS, NODE_NAMES, NODE_SIZE } from './flow.const';
 import { TargetMarker } from './utils/flow-utils';
 import { StreamTransformNodeComponent } from './components/stream-transform-node/stream-transform-node.component';
 import { HttpNodeComponent } from './components/http-node/http-node.component';
+import { RemoteAgentNodeComponent } from './components/remote-agent-node/remote-agent-node.component';
 
 interface IControlParams {
   pos: 'top' | 'right' | 'bottom' | 'left';
@@ -101,6 +102,7 @@ export class FlowNodeRegisterService {
     this.registerCommentNode(injector);
     this.registerStreamTransformNode(injector);
     this.registerHttpNode(injector);
+    this.registerRemoteAgentNode(injector);
   }
 
   public unregisterComponents() {
@@ -347,6 +349,12 @@ export class FlowNodeRegisterService {
   private registerHttpNode(injector: Injector) {
     register(
       this.commonRegisterNode('op-http-node', injector, HttpNodeComponent),
+    );
+  }
+
+  private registerRemoteAgentNode(injector: Injector) {
+    register(
+      this.commonRegisterNode('op-remoteagent-node', injector, RemoteAgentNodeComponent),
     );
   }
 

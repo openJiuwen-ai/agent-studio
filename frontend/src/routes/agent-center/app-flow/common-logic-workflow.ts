@@ -196,6 +196,7 @@ const commonLogic = {
       ParamExtraction: cdnAssetUrl('assets/agent-center/flow/param-extraction.svg'),
       Card:cdnAssetUrl('assets/agent-center/flow/Card.svg'),
       Controller: cdnAssetUrl('assets/agent-center/flow/Controller.svg'),
+      RemoteAgent: WORKFLOW_SVGS.RemoteAgent,
     };
 
     // 未知/漏映射类型用通用图标，避免误显示为 TemplateTransform

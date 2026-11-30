@@ -29,6 +29,7 @@ from jiuwen.orchestration.flow.components.flow_agent import FlowAgent
 from jiuwen.orchestration.flow.components.flow_aggregate import FlowAggregate
 from jiuwen.orchestration.flow.components.flow_input import FlowInput
 from jiuwen.orchestration.flow.components.flow_mcp import FlowMcp
+from jiuwen.extension.workflow_node.flow_remote_agent import FlowRemoteAgent
 from jiuwen.orchestration.flow.components.loop import Loop, SetVariable
 from jiuwen.orchestration.flow.components.sub_workflow import SubWorkflow
 from jiuwen.orchestration.flow.components.util import find_references
@@ -175,6 +176,7 @@ class Node:
             NodeType.AGENT.value: (Agent, True),
             NodeType.FLOW_AGENT.value: (FlowAgent, True),
             NodeType.MCP.value: (FlowMcp, True),
+            NodeType.REMOTE_AGENT.value: (FlowRemoteAgent, True),
             NodeType.EXTRACTOR.value: (Extractor, True),
         }
 

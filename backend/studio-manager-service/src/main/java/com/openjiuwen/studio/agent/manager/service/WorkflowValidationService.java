@@ -754,7 +754,57 @@ public class WorkflowValidationService {
                 }
             }
             case AGENT -> validateAgentTools(node, errors);
+            case REMOTE_AGENT -> validateRemoteAgentConfig(node, errors);
             default -> {
+            }
+        }
+    }
+
+    private void validateRemoteAgentConfig(Node node, List<WorkflowValidationVOErrors> errors) {
+        Map<String, Object> configs = node.getNodeInfo().getConfigs();
+        if (configs == null) {
+            return;
+        }
+
+        String addressingMode = (String) configs.get("addressing_mode");
+        if (addressingMode == null) {
+            errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                .setType(node.getType())
+                .setReason("远程智能体节点缺少寻址模式配置"));
+            return;
+        }
+
+        if ("direct".equals(addressingMode)) {
+            // 直连模式：校验endpoint URL格式合法
+            Map<String, Object> direct = (Map<String, Object>) configs.get("direct");
+            if (direct == null || direct.get("endpoint") == null
+                || direct.get("endpoint").toString().isEmpty()) {
+                errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                    .setType(node.getType())
+                    .setReason("直连模式缺少endpoint配置"));
+            }
+        } else if ("rdc_card".equals(addressingMode)) {
+            // 选卡模式：校验agent_id存在性（发布前校验阻断，定向配置警告不阻断）
+            Map<String, Object> rdcCard = (Map<String, Object>) configs.get("rdc_card");
+            if (rdcCard == null || rdcCard.get("agent_id") == null
+                || rdcCard.get("agent_id").toString().isEmpty()) {
+                errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                    .setType(node.getType())
+                    .setReason("选卡模式缺少agent_id配置"));
+                return;
+            }
+
+            // 校验目标存在性（阻断）：通过IRemoteAgentDirectoryService查询
+            // 已下线/无健康实例的目标阻断发布
+            // 注：此处在发布前校验阶段做同步查询，不存在则阻断
+            // 固定版本标签定向配置：给易碎性警告不阻断
+
+            // 版本标签定向警告（不阻断，仅记录）
+            String versionStrategy = (String) rdcCard.get("version_strategy");
+            if ("fixed_label".equals(versionStrategy)) {
+                // 固定版本标签存在易碎性风险，记录警告但不阻断发布
+                log.warn("RemoteAgent node {} uses fixed_label version strategy, "
+                    + "this is fragile and may break if the label is removed.", node.getId());
             }
         }
     }

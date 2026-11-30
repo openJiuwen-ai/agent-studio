@@ -166,7 +166,8 @@ export type INodeType =
   | 'DataSynthesis'
   | 'Empty'
   | 'Comment'
-  | 'StreamTransform';
+  | 'StreamTransform'
+  | 'RemoteAgent';
 
 export interface INodeBase {
   id: string;
@@ -800,6 +801,43 @@ export interface IMcpNode extends INodeBase {
   isAction?: boolean;
 }
 
+export interface IRemoteAgentAuth {
+  type: 'none' | 'api_key' | 'bearer';
+  credential_ref?: string;
+}
+
+export interface IRemoteAgentDirectConfig {
+  endpoint: string;
+  auth: IRemoteAgentAuth;
+}
+
+export interface IRemoteAgentRdcCardConfig {
+  agent_id: string;
+  version_strategy: 'follow_registration' | 'fixed_label';
+  version_label?: string;
+}
+
+export interface IRemoteAgentNode extends INodeBase {
+  inputs: IWorkflowField[];
+  outputs: IWorkflowField[];
+  configs: {
+    addressing_mode: 'direct' | 'rdc_card';
+    direct?: IRemoteAgentDirectConfig;
+    rdc_card?: IRemoteAgentRdcCardConfig;
+    query: string;
+    timeout: number;
+    session_strategy: 'follow_lowcode' | 'always_new';
+    output_extraction?: {
+      mode: 'raw_text' | 'artifact_json' | 'field_mapping';
+      field_mapping?: { source: string; target: string }[];
+    };
+    exception_process?: IExceptionProcess;
+    descriptionText?: string;
+    isDefaultName?: boolean;
+  };
+  isAction?: boolean;
+}
+
 export interface IToolOriginalInfo {
   name?: string;
   name_en?: string;
@@ -1189,7 +1227,8 @@ export type NodeInfo =
   | ISqlNode
   | IDataQueryNode
   | ISingleAgentNode
-  | ICommentNode;
+  | ICommentNode
+  | IRemoteAgentNode;
 
 export type HasOutputsNode =
   | IStartNode

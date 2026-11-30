@@ -63,6 +63,7 @@ _DEBUG_EVENT_RETURN_TO_SERVICE: dict[str, str] = {
     "EI.ComplexIntentDetection": "EI.ComplexIntentDetection",
     "jiuwen.paramExtraction": "jiuwen.paramExtraction",
     "FlowMcp": "jiuwen.mcp",
+    "FlowRemoteAgent": "jiuwen.remoteAgent",
     "FlowSql": "jiuwen.sql",
 }
 
