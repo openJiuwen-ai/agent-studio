@@ -361,6 +361,7 @@ async def _handle_streaming_response(
 ):
     """Consume ExecutionEventStream and yield SSE frames."""
     last_artifact_text = ""
+    terminal_frame_yielded = False
     try:
         if isinstance(response, ExecutionEventStream):
             async for event_data in response.body_iterator:
@@ -369,6 +370,8 @@ async def _handle_streaming_response(
                 frame = mapper.map_event(event_data, request_id)
                 if frame:
                     yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
+                    if "id" in frame:
+                        terminal_frame_yielded = True
                     payload = frame.get("result") or frame.get("params") or {}
                     artifact = payload.get("artifact", {})
                     for p in artifact.get("parts", []):
@@ -387,6 +390,7 @@ async def _handle_streaming_response(
             error_msg = content.get("detail", content.get("message", str(content)))
             frame = mapper.make_failed_frame(f"Execution error: {error_msg}", request_id)
             yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
+            terminal_frame_yielded = True
         elif isinstance(response, StreamingResponse):
             # Moderation block — consume bytes and map
             async for chunk in response.body_iterator:
@@ -401,6 +405,8 @@ async def _handle_streaming_response(
                         frame = mapper.map_event(event_data, request_id)
                         if frame:
                             yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
+                            if "id" in frame:
+                                terminal_frame_yielded = True
                             payload = frame.get("result") or frame.get("params") or {}
                             artifact = payload.get("artifact", {})
                             for p in artifact.get("parts", []):
@@ -415,8 +421,8 @@ async def _handle_streaming_response(
                 "No valid response from workflow execution", request_id
             )
             yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
-        elif last_artifact_text:
-            # Terminal reached via empty DONE — synthesize COMPLETED with last artifact text
+        elif not terminal_frame_yielded and last_artifact_text:
+            # Terminal reached via empty DONE (no terminal frame yielded) — synthesize COMPLETED
             frame = mapper.make_completed_frame(last_artifact_text, request_id)
             yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
     except Exception as e:
