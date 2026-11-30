@@ -134,10 +134,14 @@ except Exception as e:
 # FastAPI routers must be included BEFORE Flask app mount (Flask catches all routes)
 # 注：prompt_manage_app（agent_builder.app）已随 agent_builder 抽离到 studio-builder 镜像，runtime 不含。
 apps_map = [
-    execution_app, app_run_app, a2a_app, web_run_app, user_variable_router,
+    execution_app, app_run_app, web_run_app, user_variable_router,
     conversation_variable_router, memory_internal_router, inner_tools_router,
     release_api_router, openjiuwen_kb_router,
 ]
+# A2A 服务面仅在显式启用时挂载（默认不暴露执行入口到 31014）
+if os.getenv("A2A_ENABLED", "false").lower() == "true":
+    apps_map.append(a2a_app)
+    logger.info("A2A service face enabled on runtime port")
 
 
 def _load_customer_header_profile() -> None:

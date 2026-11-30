@@ -252,6 +252,8 @@ spec:
             # LB 模式下 Nginx 已通过 proxy_set_header Connection "" 处理协议兼容，通常无需启用
             - name: A2A_ADAPTER_ENABLED
               value: 'false'
+            - name: A2A_ENABLED
+              value: 'false'
             # 适配层监听端口（RDC 注册地址应指向此端口），默认 31016
             # LB 模式下多 Worker 自动按偏移量分配独立端口：31016+1, 31016+2, ...
             - name: A2A_ADAPTER_PORT
