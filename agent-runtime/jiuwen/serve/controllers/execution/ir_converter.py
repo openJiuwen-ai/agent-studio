@@ -4108,7 +4108,19 @@ def _add_workflow_comp_with_exception(
         if supports_name:
             kwargs["name"] = node_name
     if isinstance(workflow, LoopGroup):
+        # LoopGroup 不接收 timeout/exception_config 参数；但异常配置必须落到
+        # 其内部 workflow_spec.comp_configs[comp_id]，否则循环体内节点的异常
+        # 恢复（defaultOutputs/errorBranch）在循环内失效，任何节点异常都会直接
+        # 中断整个循环（实测复现）。访问 spec 用防御式 getattr，兼容测试桩。
         workflow.add_workflow_comp(comp_id, component, **kwargs)
+        spec = getattr(workflow, "_workflow_spec", None)
+        spec_cfg = getattr(spec, "comp_configs", None) if spec is not None else None
+        if spec_cfg is not None:
+            node_cfg = spec_cfg.get(comp_id)
+            if node_cfg is not None and exception_config is not None:
+                node_cfg.exception_config = exception_config
+                node_cfg.timeout = timeout
+                node_cfg.max_retries = max_retries
     else:
         workflow.add_workflow_comp(
             comp_id,
