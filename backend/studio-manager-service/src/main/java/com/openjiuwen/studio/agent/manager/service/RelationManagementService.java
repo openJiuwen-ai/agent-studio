@@ -236,32 +236,29 @@ public class RelationManagementService implements IRelationManagementService {
      * 解析资源的真实属主空间。mapping 落库时 resource_workspace_id 记的是保存方空间，
      * 跨空间判定必须回资源表查询。目前 tool（插件）与 skill 类型需要该口径（资产广场下架前统计），
      * 其余类型返回 null，调用方回退到 mapping 行内字段比较。
+     * 资源不存在返回 null（调用方按"宁多报"保守口径放行）；查询异常直接上抛，
+     * 与 resolveShareScopeWorkspaces 的失败方向保持一致——宁可接口报错，
+     * 也不按"属主未知"全量放行产生误导性的下架确认列表。
      *
      * @param resourceId   资源 id（插件场景可能带 #toolId 后缀）
      * @param resourceType 资源类型
      * @param projectId    项目 id
-     * @return 资源真实属主空间 id，无法解析时返回 null
+     * @return 资源真实属主空间 id，资源不存在或不支持的类型返回 null
      */
     private String resolveRealResourceWorkspaceId(String resourceId, String resourceType, String projectId) {
-        try {
-            if (ResourceTypeEnum.TOOL.name().equalsIgnoreCase(resourceType)) {
-                String pluginId = StringUtils.substringBefore(resourceId, "#");
-                // 按 pluginId 全局查询（projectId 传 null，与 PluginAdapterImpl/unpublishPlugin
-                // 口径一致）：广场资产真实属主可能不在当前 project，按 projectId 限定会查成 null，
-                // 导致跨空间判定走"无法解析不过滤"而把同空间/共享覆盖引用多计进下架确认。
-                PluginEntity pluginEntity = pluginMapper.selectByPrimaryKey(pluginId, null);
-                return pluginEntity == null ? null : pluginEntity.getWorkspaceId();
-            }
-            if (ResourceTypeEnum.SKILL.name().equalsIgnoreCase(resourceType)) {
-                SkillDetails skillDetails = skillMapper.searchBySkillId(resourceId);
-                return skillDetails == null ? null : skillDetails.getWorkspaceId();
-            }
-            return null;
-        } catch (Exception e) {
-            log.warn("Failed to resolve real resource workspace. resourceId={}, resourceType={}", resourceId,
-                    resourceType, e);
-            return null;
+        if (ResourceTypeEnum.TOOL.name().equalsIgnoreCase(resourceType)) {
+            String pluginId = StringUtils.substringBefore(resourceId, "#");
+            // 按 pluginId 全局查询（projectId 传 null，与 PluginAdapterImpl/unpublishPlugin
+            // 口径一致）：广场资产真实属主可能不在当前 project，按 projectId 限定会查成 null，
+            // 导致跨空间判定走"无法解析不过滤"而把同空间/共享覆盖引用多计进下架确认。
+            PluginEntity pluginEntity = pluginMapper.selectByPrimaryKey(pluginId, null);
+            return pluginEntity == null ? null : pluginEntity.getWorkspaceId();
         }
+        if (ResourceTypeEnum.SKILL.name().equalsIgnoreCase(resourceType)) {
+            SkillDetails skillDetails = skillMapper.searchBySkillId(resourceId);
+            return skillDetails == null ? null : skillDetails.getWorkspaceId();
+        }
+        return null;
     }
 
     /**
@@ -2452,7 +2449,8 @@ public class RelationManagementService implements IRelationManagementService {
             // 共享范围内的引用下架后仍可经共享链路解析，不受下架影响，不计入。
             // 注意：mapping 落库时 resource_workspace_id 记的是保存方空间而非资源真实属主空间，
             // 因此跨空间判定必须以资源表中的真实 workspace 为准，不能用 mapping 行内的 resource_workspace_id。
-            // 属主空间无法解析时（资源已删除/查询异常）不过滤，宁可多报不可漏报。
+            // 属主空间为 null 时（资源已删除或不支持的类型）不过滤，宁可多报不可漏报；
+            // 属主空间查询异常由 resolveRealResourceWorkspaceId 直接上抛，接口报错而非全量放行。
             // app_workspace_id 为 null 的存量历史行无法判定消费方归属，同样按"宁可多报"保留，
             // 避免下架确认漏掉潜在跨空间引用；该口径已写入 cross_space_only 字段说明。
             if (Boolean.TRUE.equals(listResourceRelationsQo.getCrossSpaceOnly())) {
@@ -2473,9 +2471,9 @@ public class RelationManagementService implements IRelationManagementService {
             // 团队共享"被引用"统计口径（#1733 测试反馈）：仅保留当前共享范围覆盖的跨空间消费方引用。
             // 广场消费方不在共享范围内，其引用（共享+上架并存时落库同样为 'share'）不计入共享统计；
             // 属主空间自身引用与共享无关，不计入。
-            // 属主空间无法解析时（非 tool/skill 类型或资源查询失败）回退到 mapping 行内
+            // 属主空间为 null 时（非 tool/skill 类型或资源已删除）回退到 mapping 行内
             // resource_workspace_id（保存方空间）比较，避免 helper 返回 null 时把属主空间
-            // 自身引用误计入共享统计。
+            // 自身引用误计入共享统计；属主空间查询异常直接上抛，接口报错而非按错误口径统计。
             if ("share".equals(listResourceRelationsQo.getReferenceType())) {
                 String realResourceWorkspaceId = resolveRealResourceWorkspaceId(resourceId,
                         listResourceRelationsQo.getResourceType(), projectId);
