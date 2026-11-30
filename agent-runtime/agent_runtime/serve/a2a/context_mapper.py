@@ -13,7 +13,7 @@ CONTEXT_KEY_PREFIX = "a2a:context:"
 CONTEXT_TTL_SECONDS = 86400  # 24h, aligned with conversation TTL
 
 # appType values that indicate a stateless workflow
-_WORKFLOW_APP_TYPES = frozenset({"WORKFLOW", "workflow"})
+_WORKFLOW_APP_TYPES = frozenset({"WORKFLOW", "workflow", "CHAT", "chat", "TASK", "task"})
 
 
 async def resolve_conversation_id(context_id: str, agent_id: str) -> str:
@@ -32,7 +32,7 @@ async def resolve_conversation_id(context_id: str, agent_id: str) -> str:
         return str(uuid.uuid4())
 
     redis = accessor.get_redis()
-    key = f"{CONTEXT_KEY_PREFIX}{context_id}"
+    key = f"{CONTEXT_KEY_PREFIX}{agent_id}:{context_id}"
     existing = await redis.get(key)
     if existing:
         return existing.decode() if isinstance(existing, bytes) else existing

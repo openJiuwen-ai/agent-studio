@@ -2142,6 +2142,12 @@ public class WorkflowManagementService implements IWorkflowManagementService {
             // 引用该版本的草稿绑定记录（如agent绑定的工作流版本）同步置空版本号，跟随最新版本，避免悬空引用导致DSL下载404；
             // 已发布版本快照为不可变历史记录，不改动（与deleteAgentVersion语义一致）
             mappingMapper.updateResourceVersionIfMatch(workflowId, versionId, null);
+            // FEAT-131: 所有版本删除后触发 A3 注销（失败不阻断，标记可重试）
+            try {
+                a2aRegistrationService.deregisterOnOffline(workflowId);
+            } catch (Exception e) {
+                log.warn("A2A deregistration hook error (non-blocking), workflowId={}", workflowId, e);
+            }
         } else {
             // 取现存最新的版本，作为最新发布版本保存
             ReleaseVersion latestReleaseVersion =
@@ -2169,6 +2175,16 @@ public class WorkflowManagementService implements IWorkflowManagementService {
                 .safetyBarrier(isSafetyBarrierEnabled)
                 .appType(workflowEntity.getWorkflowType())
                 .build(), Constants.LATEST_PUBLISH_VERSION, obsService);
+
+            // FEAT-131: 回退到其他版本时重新注册最新版本 Card
+            try {
+                a2aRegistrationService.registerOnPublish(workflowId,
+                    workflowEntity.getDescription(),
+                    latestReleaseVersion.getVersionId(),
+                    workflowEntity.getWorkflowType());
+            } catch (Exception e) {
+                log.warn("A2A re-registration hook error (non-blocking), workflowId={}", workflowId, e);
+            }
 
             // 若被删版本为最新版本，则将最新版本指针回退到现存最新版本（条件更新，删除中间版本时不生效）
             workflowMapper.updateLastVersionIdIfMatch(projectId, workflowId, versionId,

@@ -2889,6 +2889,14 @@ public class AgentManagementService implements IAgentManagementService {
         agent.setStatus(AgentStatus.PUBLISHED.toString());
         agent.setPublishedOn(new Date(System.currentTimeMillis()));
         agentMapper.updateByPrimaryKeySelective(agent);
+
+        // FEAT-131: V1 发布后自动产卡 + A1 注册到 RDC（失败不阻断发布）
+        try {
+            a2aRegistrationService.registerOnPublish(agentId, agent.getDescription(),
+                versionId, agent.getType());
+        } catch (Exception e) {
+            log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
+        }
         return null;
     }
 
@@ -3066,6 +3074,12 @@ public class AgentManagementService implements IAgentManagementService {
             // 将应用状态更新为草稿状态
             agent.setStatus(AgentStatus.DRAFT.toString());
             agentMapper.updateByPrimaryKeySelective(agent);
+            // FEAT-131: 所有版本删除后触发 A3 注销（失败不阻断，标记可重试）
+            try {
+                a2aRegistrationService.deregisterOnOffline(agentId);
+            } catch (Exception e) {
+                log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
+            }
         } else {
             // 取现存最新的版本，作为最新发布版本保存
             ReleaseVersion latestReleaseVersion = versionList.stream()
@@ -3091,6 +3105,14 @@ public class AgentManagementService implements IAgentManagementService {
                 .isContentReviewEnable(isReviewEnabled)
                 .safetyBarrier(isSafetyBarrierEnabled)
                 .build(), Constants.LATEST_PUBLISH_VERSION, mgObsService);
+
+            // FEAT-131: 回退到其他版本时重新注册最新版本 Card
+            try {
+                a2aRegistrationService.registerOnPublish(agentId, agent.getDescription(),
+                    latestReleaseVersion.getVersionId(), agent.getType());
+            } catch (Exception e) {
+                log.warn("A2A re-registration hook error (non-blocking), agentId={}", agentId, e);
+            }
         }
 
         return new CommonDeleteRsp().setId(versionId);

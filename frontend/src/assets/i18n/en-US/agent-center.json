@@ -2882,6 +2882,8 @@
   "channel_mgmt": "Channel management",
   "submitted": "Submitted",
   "not_submitted": "Not submitted",
+  "registration_failed": "Registration Failed",
+  "deregistration_failed": "Deregistration Failed",
   "auth_tip": {
     "tip_4": "The current model cannot be used because authentication is not configured. After authentication is configured, the model can be used.",
     "tip_5": "The current model cannot be used because it has not been commissioned. You can use it after commissioning."

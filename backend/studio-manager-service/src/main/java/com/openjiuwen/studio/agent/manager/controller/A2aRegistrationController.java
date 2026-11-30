@@ -47,7 +47,7 @@ public class A2aRegistrationController {
         @Parameter(in = ParameterIn.PATH, name = "project_id") @PathVariable("project_id") String projectId,
         @Parameter(in = ParameterIn.PATH, name = "agent_id") @PathVariable("agent_id") String agentId) {
 
-        AgentRdcRegistrationEntity entity = a2aRegistrationService.getRegistration(agentId);
+        AgentRdcRegistrationEntity entity = a2aRegistrationService.getRegistration(projectId, agentId);
         Map<String, Object> result = new HashMap<>();
         if (entity == null) {
             result.put("status", "NONE");
@@ -70,7 +70,7 @@ public class A2aRegistrationController {
         @Parameter(in = ParameterIn.PATH, name = "project_id") @PathVariable("project_id") String projectId,
         @Parameter(in = ParameterIn.PATH, name = "agent_id") @PathVariable("agent_id") String agentId) {
 
-        boolean success = a2aRegistrationService.retryRegistration(agentId);
+        boolean success = a2aRegistrationService.retryRegistration(projectId, agentId);
         Map<String, Object> result = new HashMap<>();
         result.put("success", success);
         if (success) {
@@ -90,7 +90,7 @@ public class A2aRegistrationController {
         @Parameter(in = ParameterIn.PATH, name = "project_id") @PathVariable("project_id") String projectId,
         @Parameter(in = ParameterIn.PATH, name = "agent_id") @PathVariable("agent_id") String agentId) {
 
-        boolean success = a2aRegistrationService.retryDeregistration(agentId);
+        boolean success = a2aRegistrationService.retryDeregistration(projectId, agentId);
         Map<String, Object> result = new HashMap<>();
         result.put("success", success);
         if (success) {

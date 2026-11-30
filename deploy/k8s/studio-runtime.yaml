@@ -376,6 +376,11 @@ spec:
       port: 31014
       targetPort: 31014
       nodePort: 31014
+    - name: cce-service-1
+      protocol: TCP
+      port: 31016
+      targetPort: 31016
+      nodePort: 31016
   selector:
     app: studio-runtime
   type: NodePort

@@ -15,12 +15,15 @@ class A2aEventMapper:
         return self._status in ("COMPLETED", "FAILED")
 
     def make_task_submitted_frame(self, request_id) -> dict:
-        """First frame: task accepted."""
+        """First frame: task accepted (notification — only terminal frame carries id)."""
         self._status = "WORKING"
         return {
             "jsonrpc": "2.0",
-            "id": request_id,
-            "result": {"id": self.task_id, "status": "SUBMITTED"},
+            "method": "notification",
+            "params": {
+                "id": self.task_id,
+                "status": "SUBMITTED",
+            },
         }
 
     def make_artifact_update_frame(self, text: str) -> dict:

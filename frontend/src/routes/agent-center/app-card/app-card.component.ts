@@ -177,6 +177,9 @@ export class AppCardComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.initCardActions();
+    if (this.isApplication) {
+      this.fetchRegistrationStatus();
+    }
   }
 
   ngOnChanges() {
@@ -491,6 +494,18 @@ export class AppCardComponent implements OnInit, OnDestroy {
 
   deploy() {
     this.router.navigate(["/home/agent-observatory/agentDeployment"]);
+  }
+
+  /** FEAT-131: 获取 A2A 注册状态 */
+  private fetchRegistrationStatus() {
+    const agentId = this.data.agent_id || this.data.workflow_id || this.data.id;
+    if (!agentId) return;
+    this.service.getRegistrationStatus(agentId).then((res: any) => {
+      if (res?.status) {
+        this.data.registration_status = res.status;
+        this.cdr.detectChanges();
+      }
+    }).catch(() => {});
   }
 
   /** FEAT-131: 重试 A2A 注册 */

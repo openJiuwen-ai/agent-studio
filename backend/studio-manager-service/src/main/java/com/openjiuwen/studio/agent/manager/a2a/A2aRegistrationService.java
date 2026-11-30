@@ -7,8 +7,11 @@ package com.openjiuwen.studio.agent.manager.a2a;
 import com.openjiuwen.studio.agent.common.a2a.dto.AgentCardDto;
 import com.openjiuwen.studio.agent.common.a2a.enums.RegistrationStatus;
 import com.openjiuwen.studio.agent.common.config.RdcProperties;
+import com.openjiuwen.studio.agent.common.enums.StudioError;
+import com.openjiuwen.studio.agent.common.exception.AgentStudioException;
 import com.openjiuwen.studio.agent.common.redis.RedisClient;
 import com.openjiuwen.studio.agent.manager.entity.AgentRdcRegistrationEntity;
+import com.openjiuwen.studio.agent.manager.mapper.AgentMapper;
 import com.openjiuwen.studio.agent.manager.mapper.AgentRdcRegistrationMapper;
 import com.openjiuwen.studio.agent.manager.rdc.RdcRegistrationClient;
 
@@ -20,6 +23,9 @@ import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 /**
  * A2A 注册编排服务
@@ -33,23 +39,27 @@ public class A2aRegistrationService {
 
     private static final String AGENT_CARD_REDIS_PREFIX = "a2a:agent-card:";
     private static final int AGENT_CARD_TTL_DAYS = 10;
+    private static final long HEARTBEAT_TIMEOUT_SECONDS = 5;
 
     private final RdcProperties rdcProperties;
     private final RdcRegistrationClient rdcClient;
     private final AgentCardGenerator cardGenerator;
     private final AgentRdcRegistrationMapper registrationMapper;
     private final RedisClient redisClient;
+    private final AgentMapper agentMapper;
 
     public A2aRegistrationService(RdcProperties rdcProperties,
                                   RdcRegistrationClient rdcClient,
                                   AgentCardGenerator cardGenerator,
                                   AgentRdcRegistrationMapper registrationMapper,
-                                  RedisClient redisClient) {
+                                  RedisClient redisClient,
+                                  AgentMapper agentMapper) {
         this.rdcProperties = rdcProperties;
         this.rdcClient = rdcClient;
         this.cardGenerator = cardGenerator;
         this.registrationMapper = registrationMapper;
         this.redisClient = redisClient;
+        this.agentMapper = agentMapper;
     }
 
     /**
@@ -100,9 +110,11 @@ public class A2aRegistrationService {
     }
 
     /**
-     * A2 心跳保活：每 10 秒为所有已注册实例发送心跳
+     * A2 心跳保活：每 10 秒为所有已注册实例并发发送心跳
      *
      * <p>RDC PostgreSQL 后端不支持 STATIC 免心跳，必须定期续命 TTL。</p>
+     * <p>并发发送，单个实例超时（5s）不阻塞其他实例；心跳失败（404/TTL 过期）标记
+     * REGISTRATION_FAILED 以触发重试注册。</p>
      */
     @Scheduled(fixedDelay = 10000)
     public void heartbeatAll() {
@@ -113,16 +125,32 @@ public class A2aRegistrationService {
         if (registered == null || registered.isEmpty()) {
             return;
         }
-        for (AgentRdcRegistrationEntity entity : registered) {
-            String agentId = entity.getAgentId();
-            String instanceId = entity.getInstanceId();
-            if (instanceId == null || instanceId.isBlank()) {
-                continue;
-            }
-            boolean ok = rdcClient.heartbeat(agentId, instanceId);
-            if (!ok) {
-                log.warn("Heartbeat failed for agentId={}, instanceId={}, will retry next cycle", agentId, instanceId);
-            }
+        List<CompletableFuture<Void>> futures = registered.stream()
+            .filter(entity -> entity.getInstanceId() != null && !entity.getInstanceId().isBlank())
+            .map(entity -> CompletableFuture.runAsync(() -> heartbeatSingle(entity))
+                .orTimeout(HEARTBEAT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .exceptionally(ex -> {
+                    log.warn("Heartbeat timed out or errored for agentId={}, instanceId={}: {}",
+                        entity.getAgentId(), entity.getInstanceId(), ex.getMessage());
+                    return null;
+                }))
+            .collect(Collectors.toList());
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+    }
+
+    /**
+     * 单实例心跳：失败时（404/TTL 过期）标记 REGISTRATION_FAILED 以触发重试注册
+     */
+    private void heartbeatSingle(AgentRdcRegistrationEntity entity) {
+        String agentId = entity.getAgentId();
+        String instanceId = entity.getInstanceId();
+        boolean ok = rdcClient.heartbeat(agentId, instanceId);
+        if (!ok) {
+            log.warn("Heartbeat failed for agentId={}, instanceId={}, marking REGISTRATION_FAILED for re-registration",
+                agentId, instanceId);
+            entity.setStatus(RegistrationStatus.REGISTRATION_FAILED);
+            entity.setUpdatedOn(new java.util.Date());
+            registrationMapper.updateStatusByAgentId(entity);
         }
     }
 
@@ -171,10 +199,12 @@ public class A2aRegistrationService {
     /**
      * 重试注册
      *
+     * @param projectId 项目 ID
      * @param agentId 应用 ID
      * @return true=重试成功
      */
-    public boolean retryRegistration(String agentId) {
+    public boolean retryRegistration(String projectId, String agentId) {
+        validateOwnership(projectId, agentId);
         AgentRdcRegistrationEntity existing = registrationMapper.selectByAgentId(agentId);
         if (existing == null) {
             log.warn("No registration record for retry, agentId={}", agentId);
@@ -211,10 +241,12 @@ public class A2aRegistrationService {
     /**
      * 重试注销
      *
+     * @param projectId 项目 ID
      * @param agentId 应用 ID
      * @return true=重试成功
      */
-    public boolean retryDeregistration(String agentId) {
+    public boolean retryDeregistration(String projectId, String agentId) {
+        validateOwnership(projectId, agentId);
         AgentRdcRegistrationEntity existing = registrationMapper.selectByAgentId(agentId);
         if (existing == null) {
             return true;
@@ -238,9 +270,22 @@ public class A2aRegistrationService {
 
     /**
      * 查询注册状态
+     *
+     * @param projectId 项目 ID
+     * @param agentId 应用 ID
      */
-    public AgentRdcRegistrationEntity getRegistration(String agentId) {
+    public AgentRdcRegistrationEntity getRegistration(String projectId, String agentId) {
+        validateOwnership(projectId, agentId);
         return registrationMapper.selectByAgentId(agentId);
+    }
+
+    /**
+     * 校验 agent 是否属于指定 project，防止跨项目查询/操作
+     */
+    private void validateOwnership(String projectId, String agentId) {
+        if (agentMapper.selectByPrimaryKey(projectId, agentId) == null) {
+            throw new AgentStudioException(StudioError.AGENT_NOT_EXIST_OR_NO_PERMISSION);
+        }
     }
 
     /**

@@ -129,12 +129,12 @@ async def handle_a2a(
 
     # 入口日志：输出到 stdout，便于在 runtime 控制台/日志中直接看到调用
     _logger.info(
-        "A2A incoming: rpc_id=%s, message_id=%s, agent_id=%s, method=%s, text=%r",
+        "A2A incoming: rpc_id=%s, message_id=%s, agent_id=%s, method=%s, text_len=%d",
         request_id,
         message.get("messageId"),
         resolved_agent_id,
         method,
-        user_text[:200],
+        len(user_text),
     )
 
     # 6. Extract contextId → resolve conversation_id
@@ -193,11 +193,8 @@ async def handle_a2a(
     )
 
     # 8. Set request.state for execution chain (same as app_run.py)
-    try:
-        req_ctx = _request_ctx.get()
-        user_id = req_ctx.user_id
-    except LookupError:
-        user_id = "anonymous"
+    req_ctx = _request_ctx.get()
+    user_id = req_ctx.user_id or "anonymous"
 
     request.state.instance_id = resolved_agent_id
     request.state.entry_type = entry_type
@@ -268,8 +265,8 @@ async def _handle_sync_response(
                 frame = mapper.map_event(event_data, request_id)
                 if frame:
                     final_frame = frame
-                    result = frame.get("result", {})
-                    artifact = result.get("artifact", {})
+                    payload = frame.get("result") or frame.get("params") or {}
+                    artifact = payload.get("artifact", {})
                     for p in artifact.get("parts", []):
                         if isinstance(p, dict) and p.get("text"):
                             last_artifact_text = p["text"]
@@ -305,8 +302,8 @@ async def _handle_sync_response(
                         frame = mapper.map_event(event_data, request_id)
                         if frame:
                             final_frame = frame
-                            result = frame.get("result", {})
-                            artifact = result.get("artifact", {})
+                            payload = frame.get("result") or frame.get("params") or {}
+                            artifact = payload.get("artifact", {})
                             for p in artifact.get("parts", []):
                                 if isinstance(p, dict) and p.get("text"):
                                     last_artifact_text = p["text"]

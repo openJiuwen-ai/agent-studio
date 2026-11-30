@@ -240,6 +240,14 @@ services:
       jackson_max_string_length: ${JACKSON_MAX_STRING_LENGTH:-50000000}
       # 引用未发布插件：默认关闭，置 true 时允许引用未发布的插件
       plugin_publish_choice: ${PLUGIN_PUBLISH_CHOICE:-false}
+      RDC_ENABLED: ${RDC_ENABLED:-false}
+      RDC_BASE_URL: ${RDC_BASE_URL:-http://rdc:8092}
+      RDC_TENANT_ID: ${RDC_TENANT_ID:-}
+      RDC_TOKEN: ${RDC_TOKEN:-}
+      RDC_RUNTIME_BASE_URL: ${RDC_RUNTIME_BASE_URL:-http://studio-runtime:31016}
+      RDC_RUNTIME_PORT: ${RDC_RUNTIME_PORT:-31016}
+      RDC_TIMEOUT_MS: ${RDC_TIMEOUT_MS:-10000}
+      RDC_ENDPOINT_PATH: ${RDC_ENDPOINT_PATH:-/a2a}
     depends_on:
       mysql:
         condition: service_healthy
@@ -264,6 +272,7 @@ services:
     mem_limit: 4g
     ports:
       - "${RUNTIME_PORT:-31014}:31014"
+      - "${A2A_ADAPTER_PORT:-31016}:31016"
     volumes:
       # 日志聚合：暴露 Python/NGINX 日志供 Vector 采集（可选，见 ./deploy.sh logging）
       - runtime_logs:/opt/cloud/logs

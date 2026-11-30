@@ -2916,6 +2916,8 @@
   "channel_mgmt": "渠道管理",
   "submitted": "已提交",
   "not_submitted": "未提交",
+  "registration_failed": "注册失败",
+  "deregistration_failed": "注销失败",
   "please_submit_version": "请先完成版本提交",
   "move_canvas": "移动画布",
   "space_bar": "空格键",

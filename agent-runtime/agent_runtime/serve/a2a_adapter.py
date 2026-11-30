@@ -109,6 +109,9 @@ async def _pipe_with_strip(reader: asyncio.StreamReader, writer: asyncio.StreamW
             buffer += data
             header_end = buffer.find(b"\r\n\r\n")
             if header_end == -1:
+                if len(buffer) > 65536:  # 64KB header limit
+                    _logger.warning("Header buffer exceeded 64KB, closing connection")
+                    break
                 # header 还没读完，继续缓冲
                 continue
 
