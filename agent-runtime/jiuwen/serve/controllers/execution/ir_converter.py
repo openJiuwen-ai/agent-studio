@@ -2424,17 +2424,17 @@ class IRConverter:
                 # default-last 排序生效。
                 if src not in loop_body_ids:
                     continue
-                # 分支出边指向 loop 出口哨兵时，target 重写为 loop 体出口节点：
-                # 哨兵本身不在 loop_group 图中（channel 不存在 → 100054），
-                # 而语义上「退出分支」就是走到循环体出口，由循环边界判断是否继续。
+                # 分支出边指向 loop 出口哨兵时，统一 dispatch 到 pass-through
+                # 出口节点：哨兵本身不在 loop_group 图中（channel 不存在 →
+                # 100054），且语义上「退出分支」= 结束本轮由循环边界判断是否继续。
+                # 关键：不能把 target 重写为「其他有到哨兵出边的节点」——混合
+                # 场景（IF 直连出口、ELSE 经后续节点）下 ELSE 的后续节点也有到
+                # 哨兵的出边，若 IF 分支被重写为该节点，IF 命中时会误执行 ELSE
+                # 的后续节点（实测复现）。所有指向哨兵的分支统一走 pass-through
+                # 出口，保证各分支独立。
                 if tgt == f"{node_id}_output" and bid:
-                    tgt = _loop_exit_target_for_branch(src, node_id, ir_connections)
-                    if not tgt:
-                        # 循环体内无其他节点可作出口（如循环体仅一个分支属主
-                        # 节点、所有分支都直连出口）——注册 pass-through 出口
-                        # 节点承接该分支（结束本轮，由循环边界判断是否继续）。
-                        tgt = loop_exit_node_id
-                        _need_loop_exit_node = True
+                    tgt = loop_exit_node_id
+                    _need_loop_exit_node = True
                 if tgt not in loop_body_ids and tgt != loop_exit_node_id:
                     continue
                 if bid:
