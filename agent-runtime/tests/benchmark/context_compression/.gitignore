@@ -1,0 +1,2 @@
+# 逐轮明细（每份约 170KB，可由 run_baseline.py --label baseline|post 随时复跑）不入库，仅保留汇总
+reports/*_detail.json

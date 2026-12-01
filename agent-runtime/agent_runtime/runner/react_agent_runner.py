@@ -187,9 +187,22 @@ class ReActAgentRunner:
             if enable_history is not False
             else []
         )
+        # 压缩处理器必须随种子上下文一起创建（Issue #1475）：
+        # ContextEngine 以 session_id+context_id 缓存上下文，池命中时忽略
+        # processors 参数；若种子调用不带 processors，随后 ReActAgent.
+        # _init_context 携带 processors 的 create_context 会命中缓存返回
+        # 无处理器的上下文，导致压缩处理器永远不挂载。
+        agent_config = getattr(agent, "_config", None)
+        if agent_config is None:
+            workflow_logger.warning(
+                "cannot read agent config while seeding history; "
+                "context processors may not be attached"
+            )
+        processors = getattr(agent_config, "context_processors", None)
         await agent.context_engine.create_context(
             session=session,
             history_messages=history_messages,
+            processors=processors,
         )
         # ReActAgent.stream 会再次从 session 恢复上下文。先保存可避免旧 checkpoint
         # 覆盖本次请求从 Redis 加载的历史；resumeInput 场景不会调用此方法。
@@ -282,8 +295,12 @@ class ReActAgentRunner:
         """解析最大迭代次数"""
         return ir_json.get("configs", {}).get("maxIteration", 5)
 
-    async def _create_llm(self, ir_json: dict) -> Model:
-        """根据 IR 配置创建 LLM 模型实例"""
+    async def _create_llm(self, ir_json: dict) -> tuple[Model, object]:
+        """根据 IR 配置创建 LLM 模型实例
+
+        返回 (Model, LLMCompConfig)：LLMCompConfig 一并返回，
+        供上下文压缩处理器复用主模型的 model/model_client 配置。
+        """
         from jiuwen.serve.controllers.execution.ir_converter import _get_model_config_provider
 
         adapted_conf = _adapt_react_agent_config(ir_json)
@@ -294,13 +311,14 @@ class ReActAgentRunner:
 
         # IR 策略的 X-Auth-Token 属请求级凭证：Model 跨执行复用，token 由
         # 代理在每次调用时按当次请求注入（非 IR 策略原样返回）。
-        return bind_request_scoped_auth(
+        model = bind_request_scoped_auth(
             Model(
                 model_client_config=llm_comp_config.model_client_config,
                 model_config=llm_comp_config.model_config,
             ),
             llm_comp_config.model_client_config,
         )
+        return model, llm_comp_config
 
     def _convert_arguments_to_schema(self, arguments: list) -> dict:
         """将 IR 的 arguments 转换为 JSON Schema 格式"""
@@ -685,6 +703,7 @@ class ReActAgentRunner:
         skill_work_dir: str = "",
         global_variables: dict = None,
         has_file_links: bool = False,
+        llm_comp_config: object = None,
     ) -> tuple[ReActAgent, str]:
         """根据 IR 配置创建 ReActAgent 实例
 
@@ -693,6 +712,7 @@ class ReActAgentRunner:
             skill_work_dir: skill 文件的实际工作目录
             global_variables: 全局变量（含用户入参变量）
             has_file_links: query 中是否包含文件链接
+            llm_comp_config: 主模型 LLMCompConfig，压缩开启时摘要模型复用它
         """
         prompt_template = self._parse_prompt_template(
             ir_json, skill_work_dir, global_variables, has_file_links
@@ -713,11 +733,53 @@ class ReActAgentRunner:
         # ContextEngine 会把当前尚未完成的 user 消息也视为一轮，因此窗口需要
         # 在用户配置的历史轮数基础上加 1。
         config.configure_context_engine(default_window_round_num=history_size + 1)
+        # 超长上下文压缩（Issue #1475）：IR configs.context.compression 开启时
+        # 注册分层压缩处理器（L1 工具结果预算裁剪 + L2 LLM 摘要压缩）。
+        self._configure_compression(config, ir_json, llm_comp_config)
 
         agent = ReActAgent(card)
         agent.configure(config)
 
         return agent, agent_id
+
+    @staticmethod
+    def _configure_compression(config: ReActAgentConfig, ir_json: dict, llm_comp_config) -> None:
+        """按 IR 压缩配置注册上下文压缩处理器（未开启时为 no-op）。"""
+        from agent_runtime.runner.context.compression import (
+            CompressionSettings,
+            build_context_engine_config_overrides,
+            build_react_processors,
+        )
+
+        settings = CompressionSettings.from_ir(ir_json)
+        if settings is None:
+            return
+
+        if llm_comp_config is None:
+            workflow_logger.warning(
+                "compression enabled in IR but llm_comp_config is missing; "
+                "context compression processors not registered"
+            )
+            return
+
+        for key, value in build_context_engine_config_overrides(settings).items():
+            setattr(config.context_engine_config, key, value)
+        processors = build_react_processors(
+            settings,
+            getattr(llm_comp_config, "model_config", None),
+            getattr(llm_comp_config, "model_client_config", None),
+        )
+        config.configure_context_processors(processors)
+        processor_names: list[str] = []
+        for processor_name, _ in processors:
+            processor_names.append(processor_name)
+        workflow_logger.info(
+            "context compression enabled: processors=%s tokens_threshold=%s "
+            "tool_result_budget=%s",
+            processor_names,
+            settings.tokens_threshold,
+            settings.tool_result_tokens_threshold,
+        )
 
     async def run_streaming(
             self, req: ExecutionRequest, execution_id: str | None = None
@@ -759,8 +821,9 @@ class ReActAgentRunner:
         # 注：react 路径不接 build_traced_model——多智能体同步桥线程下装饰
         # 会话的 ambient 上下文与执行 trace 树脱钩，产孤儿 llm span（缺参
         # 追问链复现）；react 覆盖待后续接线承接，本模块维持裸模型。
+        # 压缩开启时一并返回的 LLMCompConfig 供摘要处理器复用主模型配置。
         try:
-            llm = await self._create_llm(ir_json)
+            llm, llm_comp_config = await self._create_llm(ir_json)
         except Exception as e:
             workflow_logger.error(f"Failed to create LLM: {e}")
             yield adapter.adapt_error(f"Failed to create LLM: {e}")
@@ -846,7 +909,8 @@ class ReActAgentRunner:
                         mcp_input_parameters[str(plugin_key)] = plugin_templates
             set_request_mcp_input_parameters(mcp_input_parameters)
             agent, agent_id = self._create_agent(
-                ir_json, skill_work_dir, global_variables, has_file_links
+                ir_json, skill_work_dir, global_variables, has_file_links,
+                llm_comp_config=llm_comp_config,
             )
             agent.set_llm(llm)
         except Exception as e:

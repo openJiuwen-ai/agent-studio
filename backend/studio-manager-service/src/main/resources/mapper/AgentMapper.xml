@@ -34,6 +34,7 @@
         <result column="agent_variables" property="agentVariables" typeHandler="com.openjiuwen.studio.agent.manager.mapper.handler.AgentVariableArrayHandler"/>
         <result column="input_variables" property="inputVariables" typeHandler="com.openjiuwen.studio.agent.manager.mapper.handler.AgentInputVariableArrayHandler"/>
         <result column="memory_config" jdbcType="VARCHAR" property="memoryConfig"/>
+        <result column="context_compression" jdbcType="VARCHAR" property="contextCompression"/>
         <result column="content_review" jdbcType="VARCHAR" property="contentReview" />
         <result column="safety_barrier" jdbcType="BOOLEAN" property="safetyBarrier"/>
         <result column="ir_path" jdbcType="VARCHAR" property="irPath"/>
@@ -117,6 +118,7 @@
         agent_variables,
         input_variables,
         memory_config,
+        context_compression,
         sub_type,
         is_share
     </sql>
@@ -184,6 +186,9 @@
             </if>
             <if test="memoryConfig != null">
                 memory_config,
+            </if>
+            <if test="contextCompression != null">
+                context_compression,
             </if>
             <if test="subType != null">
                 sub_type,
@@ -268,6 +273,9 @@
             </if>
             <if test="memoryConfig != null">
                 #{memoryConfig,jdbcType=VARCHAR},
+            </if>
+            <if test="contextCompression != null">
+                #{contextCompression,jdbcType=VARCHAR},
             </if>
             <if test="subType != null">
                 #{subType,jdbcType=VARCHAR},
@@ -554,6 +562,9 @@
             <if test="memoryConfig != null">
                 memory_config = #{memoryConfig,jdbcType=VARCHAR},
             </if>
+            <if test="contextCompression != null">
+                context_compression = #{contextCompression,jdbcType=VARCHAR},
+            </if>
             <if test="status != null">
                 status = #{status,jdbcType=VARCHAR},
             </if>
@@ -803,6 +814,9 @@
             </if>
             <if test="agentInfo.memoryConfig != null">
                 memory_config = #{agentInfo.memoryConfig,typeHandler=com.openjiuwen.studio.agent.manager.mapper.handler.ModelConfigHandler},
+            </if>
+            <if test="agentInfo.contextCompression != null">
+                context_compression = #{agentInfo.contextCompression,typeHandler=com.openjiuwen.studio.agent.manager.mapper.handler.ContextCompressionHandler},
             </if>
             model = #{agentInfo.model,jdbcType=VARCHAR}
         </set>

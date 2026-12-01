@@ -3580,6 +3580,8 @@ public class IrAdapterService {
                 .build())
             .toList();
         context.setConversationVariables(variables);
+        // 超长上下文压缩配置（Issue #1475）：null 安全透传，未配置时运行时按关闭处理
+        context.setCompression(agent.getContextCompression());
         return context;
     }
 

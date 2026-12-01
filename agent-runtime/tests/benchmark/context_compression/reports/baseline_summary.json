@@ -1,0 +1,186 @@
+{
+  "label": "baseline",
+  "rounds": 50,
+  "history_size": 20,
+  "compression": null,
+  "python": "3.11.15",
+  "platform": "Windows-10-10.0.26200-SP0",
+  "cases": [
+    {
+      "scenario": "chat",
+      "pipeline": "react",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 6940,
+        "window_total_tokens_avg": 5567.46,
+        "window_total_tokens_last": 6939,
+        "window_messages_max": 43,
+        "context_total_messages_last": 100,
+        "tool_tokens_last": 0,
+        "user_tokens_last": 2563,
+        "assistant_tokens_last": 4275,
+        "sentinel_retention_last": 0.42,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.399,
+        "get_window_latency_ms_max": 1.543,
+        "get_window_latency_ms_last": 0.258,
+        "rss_mb_delta": 0.16
+      },
+      "elapsed_s": 5.26
+    },
+    {
+      "scenario": "chat",
+      "pipeline": "controller",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 6673,
+        "window_total_tokens_avg": 5400.88,
+        "window_total_tokens_last": 6671,
+        "window_messages_max": 40,
+        "context_total_messages_last": 100,
+        "tool_tokens_last": null,
+        "user_tokens_last": null,
+        "assistant_tokens_last": null,
+        "sentinel_retention_last": 0.4,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.028,
+        "get_window_latency_ms_max": 0.041,
+        "get_window_latency_ms_last": 0.032,
+        "rss_mb_delta": 0.16
+      },
+      "elapsed_s": 0.76
+    },
+    {
+      "scenario": "tool_light",
+      "pipeline": "react",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 17446,
+        "window_total_tokens_avg": 13971.48,
+        "window_total_tokens_last": 17444,
+        "window_messages_max": 85,
+        "context_total_messages_last": 200,
+        "tool_tokens_last": 10505,
+        "user_tokens_last": 2563,
+        "assistant_tokens_last": 4275,
+        "sentinel_retention_last": 0.42,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.546,
+        "get_window_latency_ms_max": 0.636,
+        "get_window_latency_ms_last": 0.636,
+        "rss_mb_delta": 0.17
+      },
+      "elapsed_s": 0.08
+    },
+    {
+      "scenario": "tool_light",
+      "pipeline": "controller",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 17240,
+        "window_total_tokens_avg": 13958.36,
+        "window_total_tokens_last": 17236,
+        "window_messages_max": 80,
+        "context_total_messages_last": 200,
+        "tool_tokens_last": null,
+        "user_tokens_last": null,
+        "assistant_tokens_last": null,
+        "sentinel_retention_last": 0.4,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.491,
+        "get_window_latency_ms_max": 0.394,
+        "get_window_latency_ms_last": 0.35,
+        "rss_mb_delta": 0.26
+      },
+      "elapsed_s": 0.06
+    },
+    {
+      "scenario": "tool_heavy",
+      "pipeline": "react",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 195955,
+        "window_total_tokens_avg": 156779.8,
+        "window_total_tokens_last": 195955,
+        "window_messages_max": 127,
+        "context_total_messages_last": 300,
+        "tool_tokens_last": 189016,
+        "user_tokens_last": 2563,
+        "assistant_tokens_last": 4275,
+        "sentinel_retention_last": 0.42,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.796,
+        "get_window_latency_ms_max": 1.246,
+        "get_window_latency_ms_last": 0.495,
+        "rss_mb_delta": 2.28
+      },
+      "elapsed_s": 0.52
+    },
+    {
+      "scenario": "tool_heavy",
+      "pipeline": "controller",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 188208,
+        "window_total_tokens_avg": 152443.98,
+        "window_total_tokens_last": 188207,
+        "window_messages_max": 120,
+        "context_total_messages_last": 300,
+        "tool_tokens_last": null,
+        "user_tokens_last": null,
+        "assistant_tokens_last": null,
+        "sentinel_retention_last": 0.4,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.226,
+        "get_window_latency_ms_max": 0.818,
+        "get_window_latency_ms_last": 0.433,
+        "rss_mb_delta": 2.6
+      },
+      "elapsed_s": 0.45
+    },
+    {
+      "scenario": "long_doc",
+      "pipeline": "react",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 26834,
+        "window_total_tokens_avg": 13925.88,
+        "window_total_tokens_last": 6939,
+        "window_messages_max": 43,
+        "context_total_messages_last": 100,
+        "tool_tokens_last": 0,
+        "user_tokens_last": 2563,
+        "assistant_tokens_last": 4275,
+        "sentinel_retention_last": 0.42,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.508,
+        "get_window_latency_ms_max": 0.74,
+        "get_window_latency_ms_last": 0.226,
+        "rss_mb_delta": 0.02
+      },
+      "elapsed_s": 0.05
+    },
+    {
+      "scenario": "long_doc",
+      "pipeline": "controller",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 26568,
+        "window_total_tokens_avg": 13361.28,
+        "window_total_tokens_last": 6671,
+        "window_messages_max": 40,
+        "context_total_messages_last": 100,
+        "tool_tokens_last": null,
+        "user_tokens_last": null,
+        "assistant_tokens_last": null,
+        "sentinel_retention_last": 0.4,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.166,
+        "get_window_latency_ms_max": 0.257,
+        "get_window_latency_ms_last": 0.055,
+        "rss_mb_delta": 0.0
+      },
+      "elapsed_s": 0.04
+    }
+  ]
+}

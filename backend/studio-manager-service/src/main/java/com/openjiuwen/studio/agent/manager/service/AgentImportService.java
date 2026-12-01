@@ -1835,6 +1835,8 @@ public class AgentImportService {
                         agentInfo.setTriggerList(versionedInfo.getTriggerList());
                         agentInfo.setMemoryVariables(versionedInfo.getMemoryVariables());
                         agentInfo.setMemoryConfig(versionedInfo.getMemoryConfig());
+                        // 超长上下文压缩配置（Issue #1475）同属用户配置类字段，按版本快照恢复
+                        agentInfo.setContextCompression(versionedInfo.getContextCompression());
                         agentInfo.setAgentVariables(versionedInfo.getAgentVariables());
                         agentInfo.setInputVariables(versionedInfo.getInputVariables());
                         agentInfo.setKnowledgeRetrievePolicy(versionedInfo.getKnowledgeRetrievePolicy());

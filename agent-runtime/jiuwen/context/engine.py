@@ -34,6 +34,49 @@ class ContextEngine:
         )
         if self.conf.enable_memory and self.conf.mem_variables:
             self.__init_memory_accessor()
+        # 超长上下文压缩（Issue #1475）：配置开启时启动后台历史压缩任务
+        self._compression_started = False
+        if getattr(self.conf, "compression", None) and self.conf.compression.enable:
+            self.start_compression()
+
+    def start_compression(self):
+        """启动后台历史压缩任务（幂等）。"""
+        if self._compression_started:
+            return
+        if self.model is None:
+            logger.error(
+                "compression enabled but no model bound to ContextEngine; "
+                "context compression disabled"
+            )
+            return
+        from jiuwen.context.processor.history_compressor import (
+            HistoryCompressorConfig,
+        )
+
+        self._executor.start_async_task(
+            HistoryCompressorConfig.from_compression_config(self.conf.compression)
+        )
+        self._compression_started = True
+        logger.info(
+            "context compression started: tokens_threshold=%s messages_threshold=%s",
+            self.conf.compression.tokens_threshold,
+            self.conf.compression.messages_threshold,
+        )
+
+    def end_compression(self):
+        """停止后台历史压缩任务。"""
+        if not self._compression_started:
+            return
+        self._executor.end_async_task()
+        self._compression_started = False
+
+    def pause_compression(self):
+        """轮次进行中暂停后台压缩（压缩只发生在轮次边界）。"""
+        self._executor.pause_async_task()
+
+    def resume_compression(self):
+        """轮次结束后恢复后台压缩（顺带兜底重试任务循环启动）。"""
+        self._executor.resume_async_task()
 
     def add_messages(self, messages: Union[List[Dict], List[ConversationMessage]]):
         """add list messages to history"""

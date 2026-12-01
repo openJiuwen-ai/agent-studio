@@ -1,0 +1,194 @@
+{
+  "label": "post",
+  "rounds": 50,
+  "history_size": 20,
+  "compression": {
+    "enable": true,
+    "tokensThreshold": 5000,
+    "messagesThreshold": 40,
+    "messagesToKeep": 12,
+    "keepLastRound": true,
+    "compressionTargetTokens": 1800,
+    "toolResultTokensThreshold": 8000
+  },
+  "python": "3.11.15",
+  "platform": "Windows-10-10.0.26200-SP0",
+  "cases": [
+    {
+      "scenario": "chat",
+      "pipeline": "react",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 6940,
+        "window_total_tokens_avg": 5567.46,
+        "window_total_tokens_last": 6939,
+        "window_messages_max": 43,
+        "context_total_messages_last": 100,
+        "tool_tokens_last": 0,
+        "user_tokens_last": 2563,
+        "assistant_tokens_last": 4275,
+        "sentinel_retention_last": 0.42,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 3.755,
+        "get_window_latency_ms_max": 0.491,
+        "get_window_latency_ms_last": 0.307,
+        "rss_mb_delta": 0.31
+      },
+      "elapsed_s": 4.98
+    },
+    {
+      "scenario": "chat",
+      "pipeline": "controller",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 7763,
+        "window_total_tokens_avg": 4852.2,
+        "window_total_tokens_last": 7763,
+        "window_messages_max": 32,
+        "context_total_messages_last": 15,
+        "tool_tokens_last": null,
+        "user_tokens_last": null,
+        "assistant_tokens_last": null,
+        "sentinel_retention_last": 1.0,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.228,
+        "get_window_latency_ms_max": 0.116,
+        "get_window_latency_ms_last": 0.074,
+        "rss_mb_delta": 0.12
+      },
+      "elapsed_s": 36.18
+    },
+    {
+      "scenario": "tool_light",
+      "pipeline": "react",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 9101,
+        "window_total_tokens_avg": 5941.72,
+        "window_total_tokens_last": 9101,
+        "window_messages_max": 17,
+        "context_total_messages_last": 14,
+        "tool_tokens_last": 1503,
+        "user_tokens_last": 6886,
+        "assistant_tokens_last": 611,
+        "sentinel_retention_last": 1.0,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 4.781,
+        "get_window_latency_ms_max": 0.639,
+        "get_window_latency_ms_last": 0.233,
+        "rss_mb_delta": 4.15
+      },
+      "elapsed_s": 0.18
+    },
+    {
+      "scenario": "tool_light",
+      "pipeline": "controller",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 9256,
+        "window_total_tokens_avg": 6226.48,
+        "window_total_tokens_last": 9256,
+        "window_messages_max": 25,
+        "context_total_messages_last": 17,
+        "tool_tokens_last": null,
+        "user_tokens_last": null,
+        "assistant_tokens_last": null,
+        "sentinel_retention_last": 1.0,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.398,
+        "get_window_latency_ms_max": 2.741,
+        "get_window_latency_ms_last": 0.15,
+        "rss_mb_delta": 0.28
+      },
+      "elapsed_s": 35.37
+    },
+    {
+      "scenario": "tool_heavy",
+      "pipeline": "react",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 25275,
+        "window_total_tokens_avg": 21988.44,
+        "window_total_tokens_last": 25275,
+        "window_messages_max": 15,
+        "context_total_messages_last": 14,
+        "tool_tokens_last": 18002,
+        "user_tokens_last": 6764,
+        "assistant_tokens_last": 408,
+        "sentinel_retention_last": 1.0,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 18.222,
+        "get_window_latency_ms_max": 9.108,
+        "get_window_latency_ms_last": 0.691,
+        "rss_mb_delta": 14.93
+      },
+      "elapsed_s": 0.79
+    },
+    {
+      "scenario": "tool_heavy",
+      "pipeline": "controller",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 34163,
+        "window_total_tokens_avg": 30521.54,
+        "window_total_tokens_last": 34163,
+        "window_messages_max": 19,
+        "context_total_messages_last": 19,
+        "tool_tokens_last": null,
+        "user_tokens_last": null,
+        "assistant_tokens_last": null,
+        "sentinel_retention_last": 1.0,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 0.354,
+        "get_window_latency_ms_max": 0.841,
+        "get_window_latency_ms_last": 0.168,
+        "rss_mb_delta": 3.29
+      },
+      "elapsed_s": 35.64
+    },
+    {
+      "scenario": "long_doc",
+      "pipeline": "react",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 26834,
+        "window_total_tokens_avg": 13925.88,
+        "window_total_tokens_last": 6939,
+        "window_messages_max": 43,
+        "context_total_messages_last": 100,
+        "tool_tokens_last": 0,
+        "user_tokens_last": 2563,
+        "assistant_tokens_last": 4275,
+        "sentinel_retention_last": 0.42,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 7.629,
+        "get_window_latency_ms_max": 8.523,
+        "get_window_latency_ms_last": 0.376,
+        "rss_mb_delta": 0.27
+      },
+      "elapsed_s": 0.33
+    },
+    {
+      "scenario": "long_doc",
+      "pipeline": "controller",
+      "summary": {
+        "rounds": 50,
+        "window_total_tokens_max": 27661,
+        "window_total_tokens_avg": 24488.86,
+        "window_total_tokens_last": 27661,
+        "window_messages_max": 15,
+        "context_total_messages_last": 15,
+        "tool_tokens_last": null,
+        "user_tokens_last": null,
+        "assistant_tokens_last": null,
+        "sentinel_retention_last": 1.0,
+        "dropped_rounds_last": 30,
+        "add_messages_latency_ms_max": 1.123,
+        "get_window_latency_ms_max": 0.576,
+        "get_window_latency_ms_last": 0.127,
+        "rss_mb_delta": 1.47
+      },
+      "elapsed_s": 35.56
+    }
+  ]
+}
