@@ -89,17 +89,11 @@ public class RemoteAgentNodeAdapter extends AbstractIRNodeAdapter {
             configs.put(RDC_CARD, rdcIr);
         }
 
-        // query映射（支持变量引用）
-        configs.put(QUERY, nodeConfigs.get(QUERY));
-
         // 超时配置
         configs.put(TIMEOUT, nodeConfigs.get(TIMEOUT));
 
         // 会话策略：跟随低码会话（默认）/每次新建
         configs.put(SESSION_STRATEGY, nodeConfigs.getOrDefault(SESSION_STRATEGY, "follow_lowcode"));
-
-        // 输出提取策略
-        configs.put(OUTPUT_EXTRACTION, nodeConfigs.get(OUTPUT_EXTRACTION));
 
         return configs;
     }

@@ -314,6 +314,7 @@ export class AppFlowService {
     ],
     ['Loop', i18next.t(`${I18nNamespace.AGENT_CENTER}:Loop`)],
     ['Http', i18next.t(`${I18nNamespace.AGENT_CENTER}:http`)],
+    ['RemoteAgent', i18next.t(`${I18nNamespace.AGENT_CENTER}:remote_agent`)],
     ['Card', i18next.t(`${I18nNamespace.AGENT_CENTER}:Card`)],
     ['Message', i18next.t(`${I18nNamespace.AGENT_CENTER}:message`)],
     ['Questioner', i18next.t(`${I18nNamespace.AGENT_CENTER}:questioner`)],
@@ -1171,19 +1172,18 @@ export class AppFlowService {
     const id = `node_${Date.now()}`;
     return {
       id,
-      name: this.i18n.transform('remote_agent'),
+      name: this.nodeDefaultNameMap.get('RemoteAgent'),
       type: 'RemoteAgent',
-      isAction: true,
       inputs: [getInitInputParamConfig()],
       outputs: [getInitOutputParamConfig()],
       configs: {
         addressing_mode: 'direct',
         direct: { endpoint: '', auth: { type: 'none' } },
-        query: '',
         timeout: 60,
         session_strategy: 'follow_lowcode',
         isDefaultName: true,
       },
+
     };
   }
 

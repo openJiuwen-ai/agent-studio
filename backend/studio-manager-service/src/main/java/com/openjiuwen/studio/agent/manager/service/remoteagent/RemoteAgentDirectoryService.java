@@ -4,6 +4,8 @@
 
 package com.openjiuwen.studio.agent.manager.service.remoteagent;
 
+import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson.TypeReference;
 import com.openjiuwen.studio.agent.common.enums.StudioError;
 import com.openjiuwen.studio.agent.common.exception.AgentStudioException;
 import com.openjiuwen.studio.agent.manager.dto.RemoteAgentDirectoryItemDto;
@@ -11,7 +13,6 @@ import com.openjiuwen.studio.agent.manager.dto.RemoteAgentDirectoryResp;
 import com.openjiuwen.studio.agent.manager.dto.RemoteAgentTestConnectionReq;
 import com.openjiuwen.studio.agent.manager.dto.RemoteAgentTestConnectionResp;
 import com.openjiuwen.studio.agent.manager.service.IRemoteAgentDirectoryService;
-import com.openjiuwen.studio.agent.manager.utils.JsonUtils;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -210,7 +211,7 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
 
             // 解析agent-card
             String body = response.body() != null ? response.body().string() : "{}";
-            Map<String, Object> card = JsonUtils.objectToClass(body);
+            Map<String, Object> card = JSON.parseObject(body, new TypeReference<Map<String, Object>>() {});
 
             resp.setSuccess(true);
             resp.setAgentName((String) card.getOrDefault("name", "Unknown"));
@@ -322,7 +323,7 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
                 return Collections.emptyList();
             }
             String body = response.body() != null ? response.body().string() : "{}";
-            Map<String, Object> result = JsonUtils.objectToClass(body);
+            Map<String, Object> result = JSON.parseObject(body, new TypeReference<Map<String, Object>>() {});
             return (List<Map<String, Object>>) result.getOrDefault("agents", Collections.emptyList());
         }
     }
@@ -338,7 +339,7 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
                 return null;
             }
             String body = response.body() != null ? response.body().string() : "{}";
-            return JsonUtils.objectToClass(body);
+            return JSON.parseObject(body, new TypeReference<Map<String, Object>>() {});
         }
     }
 
@@ -355,7 +356,7 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
                     return 0;
                 }
                 String body = response.body() != null ? response.body().string() : "{}";
-                Map<String, Object> result = JsonUtils.objectToClass(body);
+                Map<String, Object> result = JSON.parseObject(body, new TypeReference<Map<String, Object>>() {});
                 List<Map<String, Object>> instances =
                     (List<Map<String, Object>>) result.getOrDefault("instances", Collections.emptyList());
                 // 统计健康实例

@@ -55,8 +55,12 @@ _SESSION_STRATEGY_FOLLOW = "follow_lowcode"
 _SESSION_STRATEGY_NEW = "always_new"
 
 # JSON-RPC method constants
+# Standard A2A protocol methods (used in direct mode)
 _METHOD_SEND = "message/send"
 _METHOD_STREAM = "message/stream"
+# Gateway dialect methods (used in RDC card mode — gateway whitelist)
+_METHOD_SEND_GW = "SendMessage"
+_METHOD_STREAM_GW = "SendStreamingMessage"
 
 # Default timeout (seconds)
 _DEFAULT_TIMEOUT = 60
@@ -132,9 +136,10 @@ class FlowRemoteAgent(WorkflowComponent):
         """非流式调用远端 A2A Agent
 
         使用 JSON-RPC message/send 方法，等待完整响应后返回。
+        输入参数的所有字段值作为 message parts 发送给远端 Agent。
 
         Args:
-            inputs: 输入数据，格式: {"userFields": {"query": "..."}}
+            inputs: 输入数据，格式: {"userFields": {"query": "...", ...}}
             session: 工作流会话
             context: 模型上下文
 
@@ -150,13 +155,13 @@ class FlowRemoteAgent(WorkflowComponent):
 
         try:
             inputs_data = inputs.get(USER_FIELDS, {}) or {}
-            query = inputs_data.get("query", "")
+            parts = self._inputs_to_parts(inputs_data)
 
             target_url, headers = self._resolve_target(session)
             context_id = self._resolve_context_id(session)
             body = self._build_jsonrpc_body(
                 method=_METHOD_SEND,
-                query=query,
+                parts=parts,
                 context_id=context_id,
                 session=session,
             )
@@ -174,7 +179,7 @@ class FlowRemoteAgent(WorkflowComponent):
                 metadata={"duration_ms": duration},
             )
 
-            return {USER_FIELDS: {"result": result_text, "taskId": task_id}}
+            return {USER_FIELDS: self._build_output(result_text, task_id)}
 
         except JiuWenBaseException:
             raise
@@ -218,13 +223,13 @@ class FlowRemoteAgent(WorkflowComponent):
 
         try:
             inputs_data = inputs.get(USER_FIELDS, {}) or {}
-            query = inputs_data.get("query", "")
+            parts = self._inputs_to_parts(inputs_data)
 
             target_url, headers = self._resolve_target(session)
             context_id = self._resolve_context_id(session)
             body = self._build_jsonrpc_body(
                 method=_METHOD_STREAM,
-                query=query,
+                parts=parts,
                 context_id=context_id,
                 session=session,
             )
@@ -258,7 +263,7 @@ class FlowRemoteAgent(WorkflowComponent):
                         yield OutputSchema(
                             type="output",
                             index=index,
-                            payload={USER_FIELDS: {"result": delta_text, "taskId": ""}},
+                            payload={USER_FIELDS: self._build_output(delta_text, "")},
                         )
                         index += 1
 
@@ -272,7 +277,7 @@ class FlowRemoteAgent(WorkflowComponent):
                         full_text = completed_text
 
                     final_payload = {
-                        USER_FIELDS: {"result": full_text, "taskId": task_id}
+                        USER_FIELDS: self._build_output(full_text, task_id)
                     }
                     set_stream_final_output(final_payload)
                     yield OutputSchema(
@@ -291,7 +296,7 @@ class FlowRemoteAgent(WorkflowComponent):
                         metadata={"error_code": FlowRemoteAgentErrorCode.INPUT_REQUIRED.value[0]},
                     )
                     final_payload = {
-                        USER_FIELDS: {"result": prompt_text, "taskId": ""}
+                        USER_FIELDS: self._build_output(prompt_text, "")
                     }
                     set_stream_final_output(final_payload)
                     yield OutputSchema(
@@ -385,14 +390,22 @@ class FlowRemoteAgent(WorkflowComponent):
         self, session: Session, headers: dict
     ) -> tuple:
         """RDC 卡片模式：经网关路由"""
+        import os
+
         gateway_url = get_workflow_param(session, "remote_agent_gateway_url")
+        if not gateway_url:
+            # 兜底：从环境变量读取（用于本地测试，正式环境由 Java 后端注入 session）
+            gateway_url = os.environ.get("REMOTE_AGENT_GATEWAY_URL", "")
         if not gateway_url:
             raise _build_error(
                 FlowRemoteAgentErrorCode.CONFIG_ERROR,
-                detail="remote_agent_gateway_url is not configured in session",
+                detail="remote_agent_gateway_url is not configured in session "
+                       "and REMOTE_AGENT_GATEWAY_URL env var is not set",
             )
 
         tenant_id = get_workflow_param(session, "rdc_tenant_id")
+        if not tenant_id:
+            tenant_id = os.environ.get("REMOTE_AGENT_RDC_TENANT_ID", "")
         if tenant_id:
             headers["X-Tenant-ID"] = str(tenant_id)
 
@@ -462,13 +475,78 @@ class FlowRemoteAgent(WorkflowComponent):
         return context_id
 
     # ------------------------------------------------------------------
+    # Output building
+    # ------------------------------------------------------------------
+
+    def _build_output(self, result_text: str, task_id: str) -> dict:
+        """根据节点输出参数定义构建输出
+
+        按输出参数名填充：
+        - 名为 'result' 或第一个参数 → 填充响应文本
+        - 名为 'taskId' → 填充任务 ID
+        - 其余参数保持空值
+
+        Args:
+            result_text: 远端 Agent 响应文本
+            task_id: A2A 任务 ID
+
+        Returns:
+            dict: 输出参数键值对
+        """
+        output_fields = self._conf.get("userFields", {}).get("outputs") or []
+        if not output_fields:
+            return {"result": result_text, "taskId": task_id}
+
+        output = {}
+        filled_result = False
+        for field in output_fields:
+            name = field.get("id") or field.get("name", "")
+            if name == "taskId":
+                output[name] = task_id
+            elif not filled_result:
+                output[name] = result_text
+                filled_result = True
+            else:
+                output[name] = ""
+
+        # 如果没有匹配到 result 参数，兜底
+        if not filled_result:
+            output["result"] = result_text
+
+        return output
+
+    # ------------------------------------------------------------------
     # JSON-RPC request building
     # ------------------------------------------------------------------
+
+    def _inputs_to_parts(self, inputs_data: dict) -> list:
+        """将输入参数转换为 A2A message parts
+
+        每个输入参数的值作为一个 TextPart 发送给远端 Agent。
+        值为 None 或空字符串的参数会被跳过。
+
+        Args:
+            inputs_data: 用户输入参数字典
+
+        Returns:
+            list: A2A message parts 列表
+        """
+        parts = []
+        for key, value in inputs_data.items():
+            if value is None:
+                continue
+            text = str(value)
+            if not text:
+                continue
+            parts.append({"type": "text", "text": text})
+        if not parts:
+            parts.append({"type": "text", "text": ""})
+        return parts
 
     def _build_jsonrpc_body(
         self,
         method: str,
-        query: str,
+        parts: list,
         context_id: str,
         session: Session,
     ) -> dict:
@@ -476,7 +554,7 @@ class FlowRemoteAgent(WorkflowComponent):
 
         Args:
             method: JSON-RPC 方法名 (message/send 或 message/stream)
-            query: 用户查询文本
+            parts: A2A message parts 列表
             context_id: A2A 会话上下文 ID
             session: 工作流会话
 
@@ -486,15 +564,20 @@ class FlowRemoteAgent(WorkflowComponent):
         params: dict = {
             "message": {
                 "contextId": context_id,
-                "parts": [{"type": "text", "text": query}],
+                "parts": parts,
             },
         }
 
-        # rdc_card 模式下在 metadata 中携带 agentId
+        # rdc_card 模式：使用 gateway 方言方法名 + 在 metadata 中携带 agentId
         addressing_mode = self._conf.get("addressing_mode", _ADDRESSING_DIRECT)
         if addressing_mode == _ADDRESSING_RDC_CARD:
-            agent_id = self._conf.get("agent_id", "")
+            agent_id = self._conf.get("rdc_card", {}).get("agent_id", "")
             params["metadata"] = {"agentId": agent_id}
+            # gateway 白名单只接受 SendMessage / SendStreamingMessage
+            if method == _METHOD_SEND:
+                method = _METHOD_SEND_GW
+            elif method == _METHOD_STREAM:
+                method = _METHOD_STREAM_GW
 
         return {
             "jsonrpc": "2.0",

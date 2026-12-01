@@ -603,7 +603,7 @@ public class WorkflowValidationService {
                 if (NodeType.STREAM_TRANSFORM.getType().equals(node.getType())) {
                     validateStreamTransformNodeConfig(nodeMap, node, errors);
                 }
-                for (IRConfig irConfig : irConfigs.get(node.getType())) {
+                for (IRConfig irConfig : irConfigs.getOrDefault(node.getType(), List.of())) {
                     String id = irConfig.getId();
                     Map<String, Object> configs =
                         node.getNodeInfo().getConfigs() == null ? new HashMap<>() : node.getNodeInfo().getConfigs();

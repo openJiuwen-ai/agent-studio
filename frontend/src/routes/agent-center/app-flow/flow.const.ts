@@ -212,6 +212,7 @@ export const NODE_NAMES = [
   'loopend',
   'intentdetectioncontainer',
   'http',
+  'remoteagent',
 ];
 
 export const WORKFLOW_SVGS = {

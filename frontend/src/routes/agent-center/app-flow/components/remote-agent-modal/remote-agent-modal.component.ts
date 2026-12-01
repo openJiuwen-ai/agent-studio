@@ -13,7 +13,11 @@ import { MODULES } from '@shared/modules';
 import { CommonValidation } from '@shared/validation/commonValidation';
 import { I18NEXT_NAMESPACE, I18NextEagerPipe } from 'angular-i18next';
 import { AppFlowService } from '../../app-flow.service';
-import { WORKFLOW_SVGS } from '../../flow.const';
+import {
+  WORKFLOW_SVGS,
+  getInitOutputParamConfig,
+  getOutputParamTypes,
+} from '../../flow.const';
 import { NodeService } from '../../node.service';
 import type { IRemoteAgentNode, IParamRef, IWorkflowField } from '../../node.type';
 import { AccBlockComponent } from '../acc-block/acc-block.component';
@@ -51,6 +55,7 @@ import { ExceptionHandlingComponent } from '../exception-handling/exception-hand
   ],
 })
 export class RemoteAgentModalComponent extends ModalBaseComponent implements OnInit {
+  // RemoteAgent modal — editable output params
   @Input('names') names: string[];
 
   @Input('nodeInfo') nodeInfo: IRemoteAgentNode;
@@ -110,6 +115,15 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     { label: '', value: 'field_mapping' },
   ];
 
+  public outputDataTypes = getOutputParamTypes();
+
+  public inputSourceOptions = [
+    { label: this.i18n.transform('ref'), value: 'ref' },
+    { label: this.i18n.transform('literal'), value: 'literal' },
+  ];
+
+  public override paramNameMaxLen = 50;
+
   public agentDirectoryList: any[] = [];
 
   public rdcAvailable = true;
@@ -142,7 +156,10 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     super.ngOnInit();
 
     this.validationRules.push(CommonValidation.nameUniquenessVerify(this.names, this.i18n.transform('name_uniqueness'), this.nodeInfo.name));
-    this.outputParams = this.nodeInfo.outputs;
+    this.outputParams = this.nodeInfo.outputs || [];
+    if (this.outputParams.length === 0) {
+      this.outputParams = [{ ...getInitOutputParamConfig() } as any];
+    }
     this.inputParams = this.nodeInfo.inputs || [];
 
     this.registerNodeUpdateHander();
@@ -224,7 +241,17 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
   onAddressingModeChange(mode: 'direct' | 'rdc_card') {
     this.nodeInfo.configs.addressing_mode = mode;
     if (mode === 'rdc_card') {
+      if (!this.nodeInfo.configs.rdc_card) {
+        this.nodeInfo.configs.rdc_card = {
+          agent_id: '',
+          version_strategy: 'follow_registration',
+        };
+      }
       this.loadAgentDirectory();
+    } else if (mode === 'direct') {
+      if (!this.nodeInfo.configs.direct) {
+        this.nodeInfo.configs.direct = { endpoint: '', auth: { type: 'none' } };
+      }
     }
     this.onSave();
   }
@@ -355,6 +382,35 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     }
   }
 
+  addOutputParam() {
+    this.outputParams.push({
+      ...getInitOutputParamConfig(),
+    } as any);
+    this.outputParams = [...this.outputParams];
+    this.onSave();
+  }
+
+  deleteOutputParam(index: number) {
+    if (this.outputParams.length > 1) {
+      this.outputParams.splice(index, 1);
+      this.outputParams = [...this.outputParams];
+      this.onSave();
+    }
+  }
+
+  onOutputParamTypeChange(param: any) {
+    this.onSave();
+  }
+
+  onInputValueTypeChange(param: any) {
+    if (param.value?.type === 'ref') {
+      param.value.content = { ref_node_id: '', ref_var_name: '', source: '' };
+    } else {
+      param.value.content = '';
+    }
+    this.onSave();
+  }
+
   handelSave() {
     if (this.tagCompareNoChange()) {
       return;
@@ -363,7 +419,7 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     this.appFlowServ.setNodeSaveMonitor({
       nodeData: {
         ...this.nodeInfo,
-        inputs: this.inputParams,
+        inputs: NodeUtils.getDtoInputs(this.inputParams),
         outputs: this.outputParams,
         configs: {
           ...this.nodeInfo.configs,
