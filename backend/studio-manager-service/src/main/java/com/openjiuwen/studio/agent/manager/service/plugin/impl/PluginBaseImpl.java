@@ -43,6 +43,7 @@ import com.openjiuwen.studio.agent.manager.mapper.ToolMapper;
 import com.openjiuwen.studio.agent.manager.mapper.plugin.PluginMapper;
 import com.openjiuwen.studio.agent.manager.obs.MgObsService;
 import com.openjiuwen.studio.agent.manager.service.plugin.IPluginBase;
+import com.openjiuwen.studio.agent.manager.service.plugin.ImportPluginLookupCache;
 import com.openjiuwen.studio.agent.manager.utils.JsonUtils;
 import com.openjiuwen.studio.agent.manager.workflow.jiuwen.models.SchemaConfig;
 import com.openjiuwen.studio.common.service.service.EncryptionAdapter;
@@ -499,6 +500,11 @@ public class PluginBaseImpl implements IPluginBase {
 
     @Override
     public ToolEntity buildToolByPlugin(String projectId, String workspaceId, String pluginId, String toolId) {
+        return ImportPluginLookupCache.lookup(projectId, workspaceId, pluginId, toolId,
+            () -> loadToolByPlugin(projectId, workspaceId, pluginId, toolId));
+    }
+
+    private ToolEntity loadToolByPlugin(String projectId, String workspaceId, String pluginId, String toolId) {
         log.info(">>>buildToolByPlugin query plugin");
         PluginEntity pluginEntity = pluginMapper.selectByPrimaryKeyAndWorkspace(pluginId, null, null);
         ToolEntity newTool = toolMapper.selectWithoutStatus(pluginId, null, null);
