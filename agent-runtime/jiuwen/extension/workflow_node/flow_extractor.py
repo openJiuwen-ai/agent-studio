@@ -233,9 +233,21 @@ def _flatten_domain_objects_to_field_names(domain_objects) -> list:
             if not field_name:
                 continue
             full_name = f"{prefix}.{field_name}" if prefix else field_name
-            if str(sub_field.get("type", "")).lower() == "object":
+            field_type = str(sub_field.get("type", "")).lower()
+            if field_type == "object":
                 _flatten(sub_field.get("schema"), full_name)
                 continue
+            if field_type == "array":
+                nested_schema = sub_field.get("schema")
+                if not isinstance(nested_schema, list):
+                    items = sub_field.get("items")
+                    if isinstance(items, list):
+                        nested_schema = items
+                    elif isinstance(items, dict):
+                        nested_schema = items.get("schema")
+                if isinstance(nested_schema, list):
+                    _flatten(nested_schema, full_name)
+                    continue
             description = sub_field.get(ExtractorKeyword.DESCRIPTION, "")
             field_names.append(
                 {

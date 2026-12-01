@@ -221,3 +221,48 @@ async def test_extractor_init_builds_key_fields_from_ir_config():
     prompt_input = await extractor.create_prompt_template_input([], "张三今年30岁")
     assert "person.name:姓名" in prompt_input["required_params_list"]
     assert "person.age:年龄" in prompt_input["required_params_list"]
+
+def test_array_with_nested_schema_joined_with_dot():
+    """array 且带嵌套 schema 的字段继续下钻，展平为 person.tags.xxx，不用空描述当叶子。"""
+    tags_schema = [
+        _leaf("name", "string", "标签名"),
+        _leaf("score", "integer", "权重", cn_name="分数"),
+    ]
+    config = _domain_objects_config(
+        "domain_objects",
+        [
+            {
+                "id": "person",
+                "schema": [
+                    _leaf("name", "string", "姓名"),
+                    {
+                        "name": "tags",
+                        "type": "array",
+                        "description": "标签列表",
+                        "schema": tags_schema,
+                    },
+                    {
+                        "name": "scores",
+                        "type": "array",
+                        "description": "成绩",
+                        "items": {"type": "object", "schema": [_leaf("subject", "string", "科目")]},
+                    },
+                    _leaf("hobbies", "array", "爱好"),
+                ],
+            }
+        ],
+    )
+
+    formatted = flow_extractor.format_extractor_configs(config)
+
+    assert [item["name"] for item in formatted[KEY_FIELDS]] == [
+        "person.name",
+        "person.tags.name",
+        "person.tags.score",
+        "person.scores.subject",
+        "person.hobbies",
+    ]
+    assert formatted[KEY_FIELDS][1]["desc"] == "标签名"
+    assert formatted[KEY_FIELDS][4]["desc"] == "爱好"
+    assert formatted[CN_FIELDS_NAME]["person.tags.score"] == "分数"
+    assert formatted[CN_FIELDS_NAME]["person.hobbies"] == "爱好"

@@ -19,7 +19,6 @@ import com.openjiuwen.studio.agent.manager.utils.JsonUtils;
 
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.lang3.Strings;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -210,7 +209,7 @@ public class ParamExtractionAdapter extends AbstractIRNodeAdapter {
             return domainObjectSchemas;
         }
         for (WorkflowFieldVO nodeInput : nodeInputs) {
-            if (!Strings.CS.equals(DOMAIN_OBJECTS, nodeInput.getName())) {
+            if (!StringUtils.equals(DOMAIN_OBJECTS, nodeInput.getName())) {
                 continue;
             }
             List<Object> schemaList = JsonUtils.objectToClass(nodeInput.getSchema());
