@@ -117,7 +117,7 @@ export class SkillMarketComponent {
     // 下架前查引用：存量引用会因下架失效，引用确认让用户知情（方案 B，#1733）
     // 用 queryReferenceForUnpublish（无 catchError 兜底）：查询失败时 error 透传 → 阻断下架，不静默放行
     this._skillApi
-      .queryReferenceForUnpublish(card.skillId, 0, 100, true)
+      .queryReferenceForUnpublish(card.skillId, 0, 10, true)
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (res: any) => this.handleUnpublishAction(card, decideUnpublishAction(res, null), res?.relations || [], res?.count || 0),

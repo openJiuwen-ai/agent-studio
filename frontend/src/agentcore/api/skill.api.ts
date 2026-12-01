@@ -139,7 +139,7 @@ export class SkillApi extends JiuwenBaseApi {
   /**
    * 下架前引用查询专用（#1733 评审反馈）：与 queryReference 同 URL/参数，但
    * 1) 不加 catchError 兜底——查询失败时 error 透传，由调用方阻断下架（不静默放行）；
-   * 2) 显式传 workspace_id（资产属主空间=下架方当前 workspace，不依赖框架默认）；
+   * 2) workspace_id 走 JiuwenBaseApi.baseQuery 的 {workspaceId} 占位符，由框架替换为当前 workspace（下架方=属主），不在 params 重复传（避免被 baseQuery 覆盖且误导）；
    * 3) showFailMessage:false 作为 request.get 第 2 参数 msgConf（不被默认 true 覆盖），不弹 fail toast。
    * 删除前/引用半模态仍用 queryReference（保留 catchError 静默返空语义）。
    */
@@ -151,7 +151,6 @@ export class SkillApi extends JiuwenBaseApi {
           offset,
           limit,
           resource_type: 'skill',
-          workspace_id: this.request.getWorkspaceId(),
           ...(crossSpaceOnly && { cross_space_only: true }),
         },
       } as any, { showFailMessage: false });
