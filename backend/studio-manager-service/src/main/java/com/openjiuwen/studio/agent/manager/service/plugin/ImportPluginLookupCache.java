@@ -12,6 +12,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
@@ -29,9 +30,13 @@ public final class ImportPluginLookupCache implements AutoCloseable {
 
     private final Map<Key, JsonNode> tools = new HashMap<>();
 
-    private long hits;
+    private final LookupStats currentTool = new LookupStats();
 
-    private long loads;
+    private final LookupStats versionedTool = new LookupStats();
+
+    private final ReadStats versionQueries = new ReadStats();
+
+    private final ReadStats versionDownloads = new ReadStats();
 
     private ImportPluginLookupCache(ImportPluginLookupCache previous) {
         this.previous = previous;
@@ -52,21 +57,40 @@ public final class ImportPluginLookupCache implements AutoCloseable {
         if (scope == null) {
             return loader.get();
         }
-        return scope.get(new Key(projectId, workspaceId, pluginId, toolId), loader);
+        return scope.get(new Key(projectId, workspaceId, pluginId, toolId, null), scope.currentTool, loader);
     }
 
-    private ToolEntity get(Key key, Supplier<ToolEntity> loader) {
+    public static ToolEntity lookupVersion(String pluginId, String toolId, String versionId,
+        Supplier<ToolEntity> loader) {
+        ImportPluginLookupCache scope = CURRENT.get();
+        if (scope == null || versionId == null) {
+            return loader.get();
+        }
+        return scope.get(new Key(null, null, pluginId, toolId, versionId), scope.versionedTool, loader);
+    }
+
+    public static <T> T readVersionRecord(Supplier<T> reader) {
+        ImportPluginLookupCache scope = CURRENT.get();
+        return scope == null ? reader.get() : scope.versionQueries.measure(reader);
+    }
+
+    public static <T> T readVersionDsl(Supplier<T> reader) {
+        ImportPluginLookupCache scope = CURRENT.get();
+        return scope == null ? reader.get() : scope.versionDownloads.measure(reader);
+    }
+
+    private ToolEntity get(Key key, LookupStats stats, Supplier<ToolEntity> loader) {
         JsonNode snapshot = tools.get(key);
         if (snapshot != null) {
             try {
                 ToolEntity copy = SNAPSHOT_MAPPER.convertValue(snapshot, ToolEntity.class);
-                hits++;
+                stats.hits++;
                 return copy;
             } catch (IllegalArgumentException e) {
                 tools.remove(key);
             }
         }
-        loads++;
+        stats.loads++;
         ToolEntity tool = loader.get();
         if (tool != null && tools.size() < MAX_ENTRIES) {
             try {
@@ -97,9 +121,35 @@ public final class ImportPluginLookupCache implements AutoCloseable {
         } else {
             CURRENT.set(previous);
         }
-        log.info("Import plugin lookup cache: hits={}, loads={}", hits, loads);
+        log.info("Import plugin lookup cache: hits={}, loads={}, versionHits={}, versionLoads={}, "
+                + "versionQueries={}, versionQueryMs={}, versionDownloads={}, versionDownloadMs={}",
+            currentTool.hits, currentTool.loads, versionedTool.hits, versionedTool.loads,
+            versionQueries.count, TimeUnit.NANOSECONDS.toMillis(versionQueries.elapsedNanos),
+            versionDownloads.count, TimeUnit.NANOSECONDS.toMillis(versionDownloads.elapsedNanos));
     }
 
-    private record Key(String projectId, String workspaceId, String pluginId, String toolId) {
+    private record Key(String projectId, String workspaceId, String pluginId, String toolId, String versionId) {
+    }
+
+    private static final class LookupStats {
+        private long hits;
+
+        private long loads;
+    }
+
+    private static final class ReadStats {
+        private long count;
+
+        private long elapsedNanos;
+
+        private <T> T measure(Supplier<T> reader) {
+            count++;
+            long started = System.nanoTime();
+            try {
+                return reader.get();
+            } finally {
+                elapsedNanos += System.nanoTime() - started;
+            }
+        }
     }
 }

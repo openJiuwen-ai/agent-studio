@@ -6,11 +6,20 @@ package com.openjiuwen.studio.agent.manager.service.plugin;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.openjiuwen.studio.agent.manager.dto.RequestInfo;
+import com.openjiuwen.studio.agent.manager.entity.ReleaseVersion;
 import com.openjiuwen.studio.agent.manager.entity.ToolEntity;
+import com.openjiuwen.studio.agent.manager.mapper.ReleaseVersionMapper;
+import com.openjiuwen.studio.agent.manager.obs.MgObsService;
+import com.openjiuwen.studio.agent.manager.service.plugin.impl.PluginBaseImpl;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Date;
 import java.util.HashMap;
@@ -83,6 +92,49 @@ class ImportPluginLookupCacheTest {
             assertEquals("recovered", ImportPluginLookupCache.lookup(null, null, "plugin", "0",
                 () -> tool("recovered")).getToolId());
         }
+    }
+
+    @Test
+    void publishedToolLookupReusesDatabaseAndStorageReadsUntilInvalidated() {
+        ReleaseVersionMapper versions = mock(ReleaseVersionMapper.class);
+        MgObsService storage = mock(MgObsService.class);
+        PluginBaseImpl plugin = new PluginBaseImpl();
+        ReflectionTestUtils.setField(plugin, "releaseVersionMapper", versions);
+        ReflectionTestUtils.setField(plugin, "mgObsService", storage);
+        ReleaseVersion firstVersion = new ReleaseVersion();
+        firstVersion.setDslPath("plugin/v1");
+        ReleaseVersion secondVersion = new ReleaseVersion();
+        secondVersion.setDslPath("plugin/v2");
+        when(versions.selectByAppIdAndVersionId("plugin", "v1")).thenReturn(firstVersion);
+        when(versions.selectByAppIdAndVersionId("plugin", "v2")).thenReturn(secondVersion);
+        when(storage.downloadObsFile("plugin/v1")).thenReturn("""
+            {"tool_id":"plugin#0","input_schema":"{}","request_info":{"headers":{"X-Name":"original"}}}
+            """);
+        when(storage.downloadObsFile("plugin/v2")).thenReturn("""
+            {"tool_id":"plugin#0","input_schema":"{ }"}
+            """);
+
+        try (ImportPluginLookupCache cache = ImportPluginLookupCache.open(true)) {
+            ImportPluginLookupCache.lookup(null, null, "plugin", "0", () -> tool("current"));
+            ToolEntity first = plugin.getToolEntityByVersion("plugin", "v1");
+            first.getRequestInfo().getHeaders().clear();
+            ToolEntity cached = plugin.getToolEntityByVersion("plugin#0", "v1");
+            assertEquals("original", cached.getRequestInfo().getHeaders().get("X-Name"));
+            assertEquals("{ }", plugin.getToolEntityByVersion("plugin#0", "v2").getInputSchema());
+            assertEquals("{}", plugin.getToolEntityByVersion("plugin#0", "v1").getInputSchema());
+            verify(versions).selectByAppIdAndVersionId("plugin", "v1");
+            verify(storage).downloadObsFile("plugin/v1");
+
+            ImportPluginLookupCache.invalidate("plugin#0");
+            plugin.getToolEntityByVersion("plugin#0", "v1");
+            plugin.getToolEntityByVersion("plugin#0", "v2");
+            assertEquals("updated", ImportPluginLookupCache.lookup(null, null, "plugin", "0",
+                () -> tool("updated")).getToolId());
+        }
+        verify(versions, times(2)).selectByAppIdAndVersionId("plugin", "v1");
+        verify(versions, times(2)).selectByAppIdAndVersionId("plugin", "v2");
+        verify(storage, times(2)).downloadObsFile("plugin/v1");
+        verify(storage, times(2)).downloadObsFile("plugin/v2");
     }
 
     private ToolEntity unexpected() {

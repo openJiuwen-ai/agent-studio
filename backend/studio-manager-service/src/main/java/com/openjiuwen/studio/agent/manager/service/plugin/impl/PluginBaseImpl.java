@@ -128,14 +128,21 @@ public class PluginBaseImpl implements IPluginBase {
         String pluginId = ids[0]; // 获取 pluginId
         // 确保 toolId 存在
         String toolId = ids.length > 1 ? ids[1] : "0"; // 如果存在 toolId, 否则为 null
-        ReleaseVersion releaseVersion = releaseVersionMapper.selectByAppIdAndVersionId(pluginId, versionId);
+        return ImportPluginLookupCache.lookupVersion(pluginId, toolId, versionId,
+            () -> loadToolByVersion(id, pluginId, toolId, versionId));
+    }
+
+    private ToolEntity loadToolByVersion(String id, String pluginId, String toolId, String versionId) {
+        ReleaseVersion releaseVersion = ImportPluginLookupCache.readVersionRecord(
+            () -> releaseVersionMapper.selectByAppIdAndVersionId(pluginId, versionId));
         if (releaseVersion == null) {
             log.error("version not exist. id={}, version={}", pluginId, versionId);
             throw new AgentStudioException(StudioError.TOOL_VERSION_NOT_EXIST, pluginId, versionId);
         }
 
         // 从OBS获取工具
-        String toolJson = mgObsService.downloadObsFile(releaseVersion.getDslPath());
+        String toolJson = ImportPluginLookupCache.readVersionDsl(
+            () -> mgObsService.downloadObsFile(releaseVersion.getDslPath()));
         ToolEntity toolEntity = JsonUtils.json2ObjQuietly(toolJson, ToolEntity.class);
         if (toolEntity == null) {
             PluginEntity pluginEntity = JsonUtils.json2ObjQuietly(toolJson, PluginEntity.class);
