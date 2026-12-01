@@ -26,7 +26,14 @@ describe('bug1733 review2 - decideUnpublishAction 纯函数三分支', () => {
   it('查询成功 + count>0 → refs-modal（DeleteRefsModalComponent 引用列表弹窗）', () => {
     // count>0 必须走 refs-modal；回退到"动态文案 nzModal.confirm"的旧行为会返 'confirm'，本断言失败
     expect(decideUnpublishAction({ count: 1, relations: [{ app_type: 'agent' }] }, null)).toBe('refs-modal');
-    expect(decideUnpublishAction({ count: 150, relations: [] }, null)).toBe('refs-modal');
+    expect(decideUnpublishAction({ count: 150, relations: [{ app_type: 'agent' }, { app_type: 'workflow' }] }, null)).toBe('refs-modal');
+  });
+
+  it('查询成功 + count>0 但 relations 空 → confirm（避免空列表 DeleteRefsModalComponent 跳过 DELETE 校验）', () => {
+    // count>0 但 relations 空（截断/数据异常）→ 走通用确认，不弹空列表 DeleteRefsModalComponent
+    // （DeleteRefsModalComponent.onConfirm 在 data.length=0 时跳过 DELETE 校验直接 confirm.emit）
+    expect(decideUnpublishAction({ count: 150, relations: [] }, null)).toBe('confirm');
+    expect(decideUnpublishAction({ count: 1, relations: null }, null)).toBe('confirm');
   });
 
   it('查询成功 + count 缺失（兜底为 0）→ confirm', () => {

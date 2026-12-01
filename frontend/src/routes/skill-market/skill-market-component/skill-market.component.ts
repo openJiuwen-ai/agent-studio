@@ -174,9 +174,13 @@ export class SkillMarketComponent {
               };
               instance.totalNumber = (res1 && res1.count) || 0;
             },
-            // 翻页查询失败：弹"引用列表查询失败"提示，与 plugin-market 分页 .catch 对齐
-            // 不静默停留旧数据（否则用户误以为看到完整列表就 DELETE 下架）
-            error: () => MessageComponent.showError(this._i18n.transform('plaza_offshelf_references_query_failed', agentCenterNs)),
+            // 翻页查询失败：弹"引用列表查询失败"提示，清空当前页数据（不静默停留旧数据，
+            // 否则用户误以为看到完整列表就 DELETE 下架），与 plugin-market 分页 .catch 对齐
+            error: () => {
+              instance.srcData = { data: [], state: { searched: false, sorted: false, paginated: true } };
+              instance.totalNumber = 0;
+              MessageComponent.showError(this._i18n.transform('plaza_offshelf_references_query_failed', agentCenterNs));
+            },
           });
       });
   }

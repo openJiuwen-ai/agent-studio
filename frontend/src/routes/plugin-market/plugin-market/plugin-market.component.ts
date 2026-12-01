@@ -621,6 +621,9 @@ export class PluginMarketComponent implements OnInit {
             instance.totalNumber = (res1 && res1.count) || 0;
           })
           .catch(() => {
+            // 翻页查询失败：清空当前页数据（不静默停留旧数据），弹提示，与 skill-market 对齐
+            instance.srcData = { data: [], state: { searched: false, sorted: false, paginated: true } };
+            instance.totalNumber = 0;
             MessageComponent.showError(this.i18n.transform('plaza_offshelf_references_query_failed'));
           });
       });
