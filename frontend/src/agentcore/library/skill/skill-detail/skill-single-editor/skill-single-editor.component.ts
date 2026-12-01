@@ -8,7 +8,7 @@ import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { NzSpinModule } from 'ng-zorro-antd/spin';
 import { CustomTreeNode, SkillEditorTab } from '@agentcore/constants/skill.model';
 import { I18nService } from '@agentcore/core/i18n.service';
-import { findSkillMdNode } from '@agentcore/library/skill/utils/skill-md-locator.utils';
+import { findSkillMdNode, hasValidSkillMdFrontmatter } from '@agentcore/library/skill/utils/skill-md-locator.utils';
 import { CustomFileTreeComponent } from '@agentcore/shared/components/custom-editor/custom-file-tree/custom-file-tree.component';
 import { I18nPipe } from '@agentcore/shared/pipes/i18n.pipe';
 import { CustomEditorService } from '@agentcore/shared/services/custom-editor.service';
@@ -279,9 +279,12 @@ export class SkillSingleEditorComponent {
       // 文件树为空（如下载失败或 zip 解压异常），避免后续访问 .path 抛 TypeError
       return;
     }
-    // 递归查找 SKILL.md：优先树根（或当前包根）下的，否则取最浅的一份；
-    // 不再假定唯一子目录或 innerData[0] 就是 skill 目录（如 assets/ + my-skill/、a/b/SKILL.md）
-    const skillMd = findSkillMdNode(this.innerData);
+    // 与导入预校验 locateSkillMdEntry / 后端 validateDirectoryStructure 同一套定位规则：根级优先并按 frontmatter 消歧，
+    // 否则取路径最浅的唯一一份；macOS 打包元数据（如 sortTree 后排在前面的 __MACOSX/SKILL.md 诱饵）不参与，
+    // 存在歧义时不自动打开任何文件。不再假定唯一子目录或 innerData[0] 就是 skill 目录（如 assets/ + my-skill/、a/b/SKILL.md）。
+    // frontmatter 判据与导入弹窗一致（name/description 均非空）；节点 content 为下载解压后的字节，需先用 TextDecoder 解码。
+    const decoder = new TextDecoder('utf-8');
+    const skillMd = findSkillMdNode(this.innerData, loc => hasValidSkillMdFrontmatter(decoder.decode(loc.node.content)));
     if (!skillMd) {
       return;
     }

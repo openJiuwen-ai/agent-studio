@@ -9,7 +9,7 @@ import { SkillApi } from '@agentcore/api/skill.api';
 import { I18N_NAMESPACE } from '@agentcore/constants/common';
 import { IMPORT_TYPE } from '@agentcore/constants/skill';
 import { i18nProviderValue, I18nService } from '@agentcore/core/i18n.service';
-import { locateSkillMdEntry } from '@agentcore/library/skill/utils/skill-md-locator.utils';
+import { hasValidSkillMdFrontmatter, locateSkillMdEntry, parseSkillMdFrontmatter } from '@agentcore/library/skill/utils/skill-md-locator.utils';
 import { HelpDocKey } from '@constants/support-topic.const';
 import { MODULES } from '@shared/modules';
 import { HelpLinksService } from '@shared/services/help-links.service';
@@ -187,90 +187,6 @@ export class ImportSkillModalComponent {
 
   close(): void {}
 
-  private parseSkillMd(content: string): { name: string; description: string } {
-    const skill = { name: '', description: '' };
-    // 查找 frontmatter：起始 --- 在文件开头，结束 --- 必须在行首（前面是换行符）
-    // 避免匹配 block scalar 内容中的缩进 ---
-    if (!content.startsWith('---')) {
-      return skill;
-    }
-    let endFront = -1;
-    let searchFrom = 3;
-    while (true) {
-      const pos = content.indexOf('---', searchFrom);
-      if (pos === -1) break;
-      if (pos > 0 && content[pos - 1] === '\n') {
-        endFront = pos;
-        break;
-      }
-      searchFrom = pos + 3;
-    }
-    if (endFront === -1) return skill;
-    const lines = content.substring(3, endFront).trim().split('\n');
-
-    let i = 0;
-    while (i < lines.length) {
-      const line = lines[i];
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) {
-        i++;
-        continue;
-      }
-      // 跳过缩进行（非顶层 key）
-      if (line.charAt(0) === ' ' || line.charAt(0) === '\t') {
-        i++;
-        continue;
-      }
-
-      if (trimmed.startsWith('name:')) {
-        skill.name = trimmed.slice(5).trim();
-      } else if (trimmed.startsWith('description:')) {
-        let value = trimmed.slice(12).trim();
-        // YAML block scalar: | (literal) 或 > (folded)，支持 chomping indicator (- +)
-        const isBlockScalar = value === '|' || value === '>' || value === '|-' || value === '|+' || value === '>-' || value === '>+';
-        if (isBlockScalar) {
-          const isFolded = value.startsWith('>');
-          const blockLines: string[] = [];
-          i++;
-          let firstLine = true;
-          let lastWasBlankLine = false;
-          while (i < lines.length) {
-            const bl = lines[i];
-            // 去除行尾 \r 以兼容 Windows CRLF 换行
-            const blTrimmed = bl.replace(/\r$/, '');
-            // 空行属于 block 内容（段落分隔）
-            if (blTrimmed.length === 0) {
-              i++;
-              if (blockLines.length > 0) {
-                blockLines.push('\n');
-              }
-              lastWasBlankLine = true;
-              continue;
-            }
-            // 缩进行属于 block scalar
-            if (bl.charAt(0) === ' ' || bl.charAt(0) === '\t') {
-              if (!firstLine && !lastWasBlankLine) {
-                // folded 模式换行合并为空格，但空行后不再追加空格（YAML folded 语义）
-                blockLines.push(isFolded ? ' ' : '\n');
-              }
-              blockLines.push(bl.trim());
-              firstLine = false;
-              lastWasBlankLine = false;
-              i++;
-            } else {
-              break;
-            }
-          }
-          skill.description = blockLines.join('').trim();
-          continue;
-        }
-        skill.description = value;
-      }
-      i++;
-    }
-    return skill;
-  }
-
   private unZip(unzipped) {
     const fileMap: Record<string, string> = {};
     for (const [originalPath, buffer] of Object.entries(unzipped)) {
@@ -285,10 +201,8 @@ export class ImportSkillModalComponent {
     // （importZipErrorTip 仅在 @if (isShowResult) 区块内渲染，见模板）。
     this.isShowResult = false;
 
-    const hasFrontmatter = (path: string) => {
-      const parsed = this.parseSkillMd(fileMap[path]);
-      return !!parsed.name?.trim() && !!parsed.description?.trim();
-    };
+    // frontmatter 判据与详情页 openSkillMd() 共用 hasValidSkillMdFrontmatter（name/description 均 trim 后非空）
+    const hasFrontmatter = (path: string) => hasValidSkillMdFrontmatter(fileMap[path]);
     // 与后端 validateDirectoryStructure 递归定位规则对齐：根级 SKILL.md 优先，否则取带 frontmatter 的、
     // 路径最浅的唯一 SKILL.md；不再限制目录层级、根级额外目录数量或目录名与 name 是否一致，
     // macOS 打包元数据（__MACOSX/、.DS_Store、._*）不参与定位
@@ -301,7 +215,7 @@ export class ImportSkillModalComponent {
     }
 
     // 定位成功：展示解析结果（name/description 为空 → 报"解析结果为空"，交给用户修正）
-    const parsed = this.parseSkillMd(fileMap[skillMdPath]);
+    const parsed = parseSkillMdFrontmatter(fileMap[skillMdPath]);
     this.skillInfo = parsed;
     if (!parsed.name?.trim() || !parsed.description?.trim()) {
       this.importZipErrorTip = this.i18n.transform('skill.import.result.null');
