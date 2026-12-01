@@ -1473,6 +1473,7 @@
   "plaza_offshelf_referenced_names": "（{{names}} 等）。是否仍要下架？",
   "plaza_offshelf_referenced_name_separator": "、",
   "plaza_offshelf_referenced_no_names": "。是否仍要下架？",
+  "plaza_offshelf_reference_check_failed": "引用检查失败，无法确认是否安全下架，请稍后重试。",
   "plaza_published_tag": "已上架",
   "plaza_user_published": "用户上架",
   "plaza_category": "行业分类",

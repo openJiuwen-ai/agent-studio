@@ -566,6 +566,8 @@ export class PluginMarketComponent implements OnInit {
       limit: 10,
       resource_type: 'tool',
       cross_space_only: true,
+      // 显式传资产属主空间（下架方=属主，当前 workspace=ownerWorkspaceId），不依赖框架默认（#1733 评审反馈）
+      workspace_id: this.ctxServ.currentWorkspaceId,
     };
     this.cardService
       .selectQuoteList(plugin.plugin_id, param, true)
@@ -575,8 +577,8 @@ export class PluginMarketComponent implements OnInit {
         this.confirmUnpublishPlugin(plugin, relations, count);
       })
       .catch(() => {
-        // 引用查询失败不应阻塞下架（引用确认是增强提示，非权限拦截）：降级走无引用通用确认
-        this.confirmUnpublishPlugin(plugin, [], 0);
+        // 查询失败阻断：弹"引用检查失败"提示，不弹确认弹窗（不静默放行，#1733 评审反馈）
+        MessageComponent.showError(this.i18n.transform('plaza_offshelf_reference_check_failed'));
       });
   }
 

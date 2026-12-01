@@ -1453,6 +1453,7 @@
   "plaza_offshelf_referenced_names": " ({{names}}, etc.). Unpublish anyway?",
   "plaza_offshelf_referenced_name_separator": ", ",
   "plaza_offshelf_referenced_no_names": ". Unpublish anyway?",
+  "plaza_offshelf_reference_check_failed": "Reference check failed. Cannot confirm safe unpublish, please retry later.",
   "plaza_published_tag": "Published",
   "plaza_user_published": "User Published",
   "plaza_category": "Category",
