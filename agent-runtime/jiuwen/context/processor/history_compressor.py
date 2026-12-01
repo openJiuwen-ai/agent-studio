@@ -317,6 +317,25 @@ class HistoryCompressor(AsyncContextProcessor):
     # ------------------------------------------------------------------
     # 主流程
     # ------------------------------------------------------------------
+    @staticmethod
+    def _preserved_hidden(old_messages: List[ConversationMessage]) -> List[ConversationMessage]:
+        """enable_history=False 的消息不进入摘要，但原样保留其语义。"""
+        preserved_hidden: List[ConversationMessage] = []
+        for old_message in old_messages:
+            if old_message.enable_history is False:
+                preserved_hidden.append(old_message)
+        return preserved_hidden
+
+    @staticmethod
+    def _assemble(
+        anchor_messages: List[ConversationMessage],
+        summary_message: ConversationMessage,
+        preserved_hidden: List[ConversationMessage],
+        tail_messages: List[ConversationMessage],
+    ) -> List[ConversationMessage]:
+        """压缩后的历史：锚点 + 滚动摘要 + 不入摘要的隐藏消息 + 保护尾部。"""
+        return list(anchor_messages) + [summary_message] + list(preserved_hidden) + list(tail_messages)
+
     async def arun(self, context: ContextWindow) -> ContextWindow:
         messages: List[ConversationMessage] = context.chat_history
         if not messages:
@@ -328,14 +347,7 @@ class HistoryCompressor(AsyncContextProcessor):
         if split <= region_start:
             return context
 
-        anchor_messages = messages[:anchor_end]
         old_messages = messages[region_start:split]
-        # enable_history=False 的消息不进入摘要，但原样保留其语义
-        preserved_hidden = []
-        for old_message in old_messages:
-            if old_message.enable_history is False:
-                preserved_hidden.append(old_message)
-
         dialog = self._messages_to_dialog(old_messages)
         if not dialog:
             return context
@@ -348,7 +360,6 @@ class HistoryCompressor(AsyncContextProcessor):
                 "history compressor summary invoke failed, retry scheduled: %s", exc
             )
             return context
-
         # 摘要有效性校验：非空且未比其替换的内容（本轮 dialog + 上一版滚动摘要）
         # 更长——摘要代表的是全量被压缩内容，与"本轮增量"比较会导致滚动摘要
         # 稳定增长后永久失效（永久退避）。
@@ -368,11 +379,9 @@ class HistoryCompressor(AsyncContextProcessor):
             intent=intents or None,
             enable_history=True,
         )
-        new_messages = (
-            list(anchor_messages)
-            + [summary_message]
-            + preserved_hidden
-            + list(messages[split:])
+        new_messages = self._assemble(
+            messages[:anchor_end], summary_message, self._preserved_hidden(old_messages),
+            messages[split:],
         )
         logger.info(
             "history compressed: %s messages -> summary(%d chars) + %s messages",

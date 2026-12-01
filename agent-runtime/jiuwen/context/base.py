@@ -64,29 +64,36 @@ class CompressionConfig(BaseModel):
 
     @classmethod
     def from_config_dict(cls, compression_config: Dict[str, Any]) -> "CompressionConfig":
-        """解析 IR compression 配置段（非法结构/字段抛 CONTEXT_ENGINE_CONFIG_ERROR）。"""
+        """解析 IR compression 配置段（非法结构/字段抛 CONTEXT_ENGINE_CONFIG_ERROR）。
+
+        enable 缺失 / null / false 时直接返回关闭态缺省配置，不再校验其余字段——
+        与 ReAct 链路 CompressionSettings.from_ir 的口径一致，关闭压缩的存量
+        或边缘配置即使带有不合法阈值也不会中断执行。
+        """
         if compression_config is None:
             return cls()
         if not isinstance(compression_config, dict):
-            raise JiuWenBaseException(
-                error_code=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.code,
-                message=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.errmsg.format(
-                    error_msg="The value of compression should be a dict."
-                ),
-            )
-        # JSON null（如后端 DTO 默认值经非 NON_NULL 序列化落入 IR）按缺省处理，
-        # 与 ReAct 链路 CompressionSettings.from_ir 的容错口径一致
+            raise _config_error("The value of compression should be a dict.")
         enable = compression_config.get("enable", False)
         if enable is None:
             enable = False
         if not isinstance(enable, bool):
-            raise JiuWenBaseException(
-                error_code=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.code,
-                message=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.errmsg.format(
-                    error_msg="The value of compression.enable should be boolean."
-                ),
-            )
+            raise _config_error("The value of compression.enable should be boolean.")
         config = cls(enable=enable)
+        if not enable:
+            return config
+        cls._apply_thresholds(config, compression_config)
+        cls._apply_flags(config, compression_config)
+        if config.messages_threshold <= config.messages_to_keep:
+            raise _config_error(
+                "compression.messagesThreshold should be greater "
+                "than compression.messagesToKeep."
+            )
+        return config
+
+    @classmethod
+    def _apply_thresholds(cls, config: "CompressionConfig", raw: Dict[str, Any]) -> None:
+        """逐字段解析四个阈值：非法类型 / 非正数按配置错误拒绝。"""
         int_fields = {
             "tokensThreshold": "tokens_threshold",
             "messagesThreshold": "messages_threshold",
@@ -94,51 +101,45 @@ class CompressionConfig(BaseModel):
             "compressionTargetTokens": "compression_target_tokens",
         }
         for ir_key, field_name in int_fields.items():
-            raw_value = compression_config.get(ir_key)
+            raw_value = raw.get(ir_key)
             if raw_value is None:
                 continue
             try:
                 int_value = int(raw_value)
             except (TypeError, ValueError) as exc:
-                raise JiuWenBaseException(
-                    error_code=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.code,
-                    message=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.errmsg.format(
-                        error_msg=f"The value of compression.{ir_key} should be an integer."
-                    ),
+                raise _config_error(
+                    f"The value of compression.{ir_key} should be an integer."
                 ) from exc
             # pydantic 默认不在属性赋值时校验（gt=0 不生效），显式拦截非正数：
             # 0/负阈值会让压缩每轮必触发，必须按配置错误拒绝
             if int_value <= 0:
-                raise JiuWenBaseException(
-                    error_code=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.code,
-                    message=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.errmsg.format(
-                        error_msg=f"The value of compression.{ir_key} should be positive."
-                    ),
+                raise _config_error(
+                    f"The value of compression.{ir_key} should be positive."
                 )
             setattr(config, field_name, int_value)
-        keep_last_round = compression_config.get("keepLastRound")
+
+    @classmethod
+    def _apply_flags(cls, config: "CompressionConfig", raw: Dict[str, Any]) -> None:
+        """解析 keepLastRound 与 summaryPrompt；JSON null 按缺省处理。"""
+        keep_last_round = raw.get("keepLastRound")
         if isinstance(keep_last_round, bool):
             config.keep_last_round = keep_last_round
-        summary_prompt = compression_config.get("summaryPrompt", "")
+        summary_prompt = raw.get("summaryPrompt", "")
         if summary_prompt is None:
             summary_prompt = ""
         if not isinstance(summary_prompt, str):
-            raise JiuWenBaseException(
-                error_code=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.code,
-                message=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.errmsg.format(
-                    error_msg="The value of compression.summaryPrompt should be a string."
-                ),
+            raise _config_error(
+                "The value of compression.summaryPrompt should be a string."
             )
         config.summary_prompt = summary_prompt
-        if config.messages_threshold <= config.messages_to_keep:
-            raise JiuWenBaseException(
-                error_code=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.code,
-                message=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.errmsg.format(
-                    error_msg="compression.messagesThreshold should be greater "
-                    "than compression.messagesToKeep."
-                ),
-            )
-        return config
+
+
+def _config_error(error_msg: str) -> JiuWenBaseException:
+    """构造 CONTEXT_ENGINE_CONFIG_ERROR（集中复用，避免重复样板）。"""
+    return JiuWenBaseException(
+        error_code=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.code,
+        message=StatusCode.CONTEXT_ENGINE_CONFIG_ERROR.errmsg.format(error_msg=error_msg),
+    )
 
 
 class ContextWindow(BaseModel):

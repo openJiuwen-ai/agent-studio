@@ -71,7 +71,7 @@ class CompressionSettings(BaseModel):
     def from_ir(cls, ir_json: Dict[str, Any]) -> Optional["CompressionSettings"]:
         """从 IR 解析压缩配置。
 
-        - `configs.context.compression` 缺失或 `enable=false` 时返回 None（功能关闭，
+        - configs.context.compression 缺失或 enable=false 时返回 None（功能关闭，
           行为与历史版本完全一致）；
         - 字段非法时回退默认值并记录 warning（配置容错，不阻塞执行）；
         - 顶层结构非法（configs/context 不是 dict）时返回 None。
@@ -87,42 +87,8 @@ class CompressionSettings(BaseModel):
             return None
 
         settings_kwargs: Dict[str, Any] = {}
-        int_fields = (
-            "tokensThreshold",
-            "messagesThreshold",
-            "messagesToKeep",
-            "compressionTargetTokens",
-            "toolResultTokensThreshold",
-        )
-        for field_name in int_fields:
-            snake = _camel_to_snake(field_name)
-            raw_value = raw.get(field_name)
-            if raw_value is None:
-                continue
-            try:
-                settings_kwargs[snake] = int(raw_value)
-            except (TypeError, ValueError):
-                workflow_logger.warning(
-                    "invalid compression config field %s=%r, fallback to default",
-                    field_name,
-                    raw_value,
-                )
-
-        keep_last_round = raw.get("keepLastRound")
-        if isinstance(keep_last_round, bool):
-            settings_kwargs["keep_last_round"] = keep_last_round
-        enable_recall = raw.get("enableRecall")
-        if isinstance(enable_recall, bool):
-            settings_kwargs["enable_recall"] = enable_recall
-        summary_prompt = raw.get("summaryPrompt")
-        if isinstance(summary_prompt, str):
-            settings_kwargs["summary_prompt"] = summary_prompt
-        elif summary_prompt is not None:
-            workflow_logger.warning(
-                "invalid compression summaryPrompt %r, fallback to default",
-                summary_prompt,
-            )
-
+        cls._read_int_fields(raw, settings_kwargs)
+        cls._read_flags(raw, settings_kwargs)
         try:
             settings = cls(**settings_kwargs)
             settings.validate_cross_fields()
@@ -132,6 +98,46 @@ class CompressionSettings(BaseModel):
                 "invalid compression config %r, compression disabled: %s", raw, exc
             )
             return None
+
+    @staticmethod
+    def _read_int_fields(raw: Dict[str, Any], settings_kwargs: Dict[str, Any]) -> None:
+        """读取阈值字段（IR camelCase → 内部 snake_case）；非法值回退默认值。"""
+        int_fields = (
+            "tokensThreshold",
+            "messagesThreshold",
+            "messagesToKeep",
+            "compressionTargetTokens",
+            "toolResultTokensThreshold",
+        )
+        for field_name in int_fields:
+            raw_value = raw.get(field_name)
+            if raw_value is None:
+                continue
+            try:
+                settings_kwargs[_camel_to_snake(field_name)] = int(raw_value)
+            except (TypeError, ValueError):
+                workflow_logger.warning(
+                    "invalid compression config field %s=%r, fallback to default",
+                    field_name,
+                    raw_value,
+                )
+
+    @staticmethod
+    def _read_flags(raw: Dict[str, Any], settings_kwargs: Dict[str, Any]) -> None:
+        """读取布尔开关与自定义摘要提示词；非法值回退默认值。"""
+        for ir_key, field_name in (("keepLastRound", "keep_last_round"),
+                                   ("enableRecall", "enable_recall")):
+            raw_value = raw.get(ir_key)
+            if isinstance(raw_value, bool):
+                settings_kwargs[field_name] = raw_value
+        summary_prompt = raw.get("summaryPrompt")
+        if isinstance(summary_prompt, str):
+            settings_kwargs["summary_prompt"] = summary_prompt
+        elif summary_prompt is not None:
+            workflow_logger.warning(
+                "invalid compression summaryPrompt %r, fallback to default",
+                summary_prompt,
+            )
 
 
 def _camel_to_snake(name: str) -> str:

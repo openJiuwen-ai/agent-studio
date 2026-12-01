@@ -4,8 +4,10 @@
 package com.openjiuwen.studio.agent.manager.dto;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
@@ -75,9 +77,9 @@ class ContextCompressionConfigTest {
 
         assertEquals(
             List.of("compressionTargetTokens", "messagesThreshold", "messagesToKeep",
-                "tokensThreshold", "toolResultTokensThreshold"),
+                "thresholdOrderValid", "tokensThreshold", "toolResultTokensThreshold"),
             sortedViolationProperties(config),
-            "五个阈值字段的非正值都应在保存时被拒绝，而非落到运行时静默禁用");
+            "五个阈值字段的非正值都应在保存时被拒绝，且同值触发跨字段顺序校验，而非落到运行时静默禁用");
     }
 
     @Test
@@ -88,6 +90,28 @@ class ContextCompressionConfigTest {
         config.setSummaryPrompt(null);
 
         assertTrue(violationProperties(config).isEmpty());
+    }
+
+    @Test
+    void testMessagesThresholdNotGreaterThanKeep_ShouldBeRejected() {
+        // 与运行时约束一致：messagesThreshold 必须大于 messagesToKeep，非法组合在保存时即拒绝
+        ContextCompressionConfig config = new ContextCompressionConfig();
+        config.setMessagesThreshold(10);
+        config.setMessagesToKeep(10);
+
+        assertEquals(Set.of("thresholdOrderValid"), violationProperties(config));
+
+        config.setMessagesToKeep(9);
+        assertTrue(violationProperties(config).isEmpty(), "严格大于即合法");
+    }
+
+    @Test
+    void testThresholdOrderRuleNotSerialized() throws Exception {
+        // @JsonIgnore：校验用 getter 不得泄漏为 JSON 字段
+        ContextCompressionConfig config = new ContextCompressionConfig();
+        String json = new ObjectMapper().writeValueAsString(config);
+
+        assertFalse(json.contains("thresholdOrderValid"), json);
     }
 
     @Test

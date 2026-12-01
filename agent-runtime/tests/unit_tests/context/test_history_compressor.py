@@ -556,3 +556,28 @@ class TestCompressionConfigParsing:
         """null 容错不得放宽类型校验：非布尔 enable 仍是配置错误。"""
         with pytest.raises(Exception):
             ContextConfig.from_config_dict({"compression": {"enable": "yes"}})
+
+    @staticmethod
+    def test_disabled_skips_field_validation():
+        """关闭压缩时不校验其余字段（与 ReAct 链路 from_ir 口径一致），非法阈值不中断执行。"""
+        config = ContextConfig.from_config_dict(
+            {
+                "compression": {
+                    "enable": False,
+                    "tokensThreshold": 0,
+                    "messagesThreshold": 1,
+                    "messagesToKeep": 5,
+                    "summaryPrompt": 123,
+                }
+            }
+        )
+        assert config.compression.enable is False
+        assert config.compression.tokens_threshold == 10000, "关闭态保持缺省值，非法值不写入"
+
+    @staticmethod
+    def test_enabled_still_validates_threshold_order():
+        """开启压缩时跨字段约束仍生效。"""
+        with pytest.raises(Exception):
+            ContextConfig.from_config_dict(
+                {"compression": {"enable": True, "messagesThreshold": 5, "messagesToKeep": 5}}
+            )

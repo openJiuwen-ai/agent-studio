@@ -36,6 +36,8 @@ from openjiuwen.core.foundation.llm import (
 )
 
 SUMMARY_BLOCK_MARKER = "[CONVERSATION_HISTORY_BLOCK]"
+# 摘要正文的起始标签（与 _SUMMARY_BLOCK_PREAMBLE 末行一致）
+SUMMARY_LABEL = "Summary:"
 
 HISTORY_PROMPT_PLACEHOLDER = "{history}"
 TARGET_TOKENS_PLACEHOLDER = "{target_tokens}"
@@ -111,11 +113,19 @@ def is_summary_block(msg: BaseMessage) -> bool:
 
 
 def summary_of(msg: BaseMessage) -> str:
-    """从摘要块消息中剥离标记与前言，提取摘要正文。"""
+    """从摘要块消息中提取摘要正文。
+
+    摘要块 = 标记 + 前言元数据（processor / type / scope / authority 等行）+ "Summary:" + 正文；
+    只取 "Summary:" 之后的内容，避免前言元数据残留进上一版摘要、污染滚动摘要
+    输入并放宽有效性校验（replaced_tokens 估算）。无 "Summary:" 标签时退化为去标记。
+    """
     content = msg.content
     if not isinstance(content, str):
         return ""
-    return content.replace(SUMMARY_BLOCK_MARKER, "").replace("Summary:", "", 1).strip()
+    label_index = content.find(SUMMARY_LABEL)
+    if label_index >= 0:
+        return content[label_index + len(SUMMARY_LABEL):].strip()
+    return content.replace(SUMMARY_BLOCK_MARKER, "").strip()
 
 
 class FlatHistoryCompressorConfig(BaseModel):
@@ -335,42 +345,29 @@ class FlatHistoryCompressor(ContextProcessor):
             return True
         return False
 
-    async def on_add_messages(
-        self, context, messages_to_add: List[BaseMessage], **kwargs: Any
-    ):
-        context_messages = list(context.get_messages()) + list(messages_to_add)
-        if len(context_messages) <= 1:
-            return None, messages_to_add
+    def _locate_head(self, context_messages: List[BaseMessage]) -> Tuple[int, int, str]:
+        """识别头部结构，返回 (锚点下标, 可压缩区起点, 上一版滚动摘要)。
 
-        # 锚点层（首条用户消息=任务目标）与滚动摘要识别：头部固定为
-        # [锚点(可选), 摘要块(可选)]，锚点原样保留、永不进入摘要。
-        existing_summary = ""
-        anchor_idx = -1
-        region_start = 0
+        头部固定为 [锚点(可选), 摘要块(可选)]：锚点（首条用户消息=任务目标）原样
+        保留、永不进入摘要；无锚点时为 -1。
+        """
         if self._is_summary_block(context_messages[0]):
-            existing_summary = self._summary_of(context_messages[0])
-            region_start = 1
-        elif isinstance(context_messages[0], UserMessage):
-            anchor_idx = 0
-            region_start = 1
-            if len(context_messages) > 1 and self._is_summary_block(
-                context_messages[1]
-            ):
-                existing_summary = self._summary_of(context_messages[1])
-                region_start = 2
+            return -1, 1, self._summary_of(context_messages[0])
+        if not isinstance(context_messages[0], UserMessage):
+            return -1, 0, ""
+        if len(context_messages) > 1 and self._is_summary_block(context_messages[1]):
+            return 0, 2, self._summary_of(context_messages[1])
+        return 0, 1, ""
 
-        split = self._compute_protected_split(context_messages)
-        if split <= region_start:
-            return None, messages_to_add
-
-        # 目标一：完全落在压缩区间内的完整轮次（user 起始、至少 2 条）
+    def _select_targets(
+        self, context_messages: List[BaseMessage], split: int, region_start: int
+    ) -> List[Tuple[int, int]]:
+        """选出待压缩区间：完整轮次 + 锚点/摘要之后、首个完整轮次之前的残余片段。"""
         rounds = self._split_rounds(context_messages)
         targets: List[Tuple[int, int]] = []
         for start, end in rounds:
             if start >= region_start and end <= split and (end - start) >= 2:
                 targets.append((start, end))
-        # 目标二：头部残余片段（锚点/摘要之后、首个完整轮次之前），
-        # 保证锚点轮次的后续工具/回复与摘要后的残余内容也可被压缩
         first_round_start = len(context_messages)
         for round_start, _ in rounds:
             if round_start >= region_start:
@@ -378,17 +375,60 @@ class FlatHistoryCompressor(ContextProcessor):
                 break
         if region_start < first_round_start <= split:
             targets.append((region_start, first_round_start))
-        if not targets:
-            return None, messages_to_add
+        return targets
 
+    def _collect_compressed_indices(
+        self,
+        context_messages: List[BaseMessage],
+        targets: List[Tuple[int, int]],
+        anchor_idx: int,
+        region_start: int,
+    ) -> set:
+        """目标区间内的消息下标；旧的滚动摘要块一并替换（锚点不参与压缩）。"""
         compressed_indices = set()
         for start, end in targets:
             compressed_indices.update(range(start, end))
-        # 旧的滚动摘要块一并替换（锚点不参与压缩）
         if region_start >= 1 and self._is_summary_block(context_messages[0]):
             compressed_indices.add(0)
         elif anchor_idx == 0 and region_start == 2:
             compressed_indices.add(1)
+        return compressed_indices
+
+    @staticmethod
+    def _rebuild_messages(
+        context_messages: List[BaseMessage],
+        compressed_indices: set,
+        anchor_idx: int,
+        summary: str,
+    ) -> List[BaseMessage]:
+        """重建消息列表：锚点 + 摘要块 + 未被压缩覆盖的消息（保护窗口 + 区间外残留）。"""
+        new_messages: List[BaseMessage] = []
+        if anchor_idx == 0:
+            new_messages.append(context_messages[0])
+        new_messages.append(UserMessage(content=f"{_SUMMARY_BLOCK_PREAMBLE}{summary}"))
+        for idx, msg in enumerate(context_messages):
+            if idx in compressed_indices or idx == anchor_idx:
+                continue
+            new_messages.append(msg)
+        return new_messages
+
+    async def on_add_messages(
+        self, context, messages_to_add: List[BaseMessage], **kwargs: Any
+    ):
+        context_messages = list(context.get_messages()) + list(messages_to_add)
+        if len(context_messages) <= 1:
+            return None, messages_to_add
+
+        anchor_idx, region_start, existing_summary = self._locate_head(context_messages)
+        split = self._compute_protected_split(context_messages)
+        if split <= region_start:
+            return None, messages_to_add
+        targets = self._select_targets(context_messages, split, region_start)
+        if not targets:
+            return None, messages_to_add
+        compressed_indices = self._collect_compressed_indices(
+            context_messages, targets, anchor_idx, region_start
+        )
 
         dialog = self._rounds_to_dialog(context_messages, targets)
         if not dialog:
@@ -406,21 +446,13 @@ class FlatHistoryCompressor(ContextProcessor):
         self._retry_not_before = 0.0
         self._retry_count = 0
 
-        # 重建消息列表：锚点 + 摘要块 + 未被压缩覆盖的消息（保护窗口 + 区间外残留）
-        new_messages: List[BaseMessage] = []
-        if anchor_idx == 0:
-            new_messages.append(context_messages[0])
-        new_messages.append(UserMessage(content=f"{_SUMMARY_BLOCK_PREAMBLE}{summary}"))
-        for idx, msg in enumerate(context_messages):
-            if idx in compressed_indices or idx == anchor_idx:
-                continue
-            new_messages.append(msg)
-
+        new_messages = self._rebuild_messages(
+            context_messages, compressed_indices, anchor_idx, summary
+        )
         context.set_messages(new_messages)
-        modified = sorted(compressed_indices)
         event = ContextEvent(
             event_type=self.processor_type(),
-            messages_to_modify=modified,
+            messages_to_modify=sorted(compressed_indices),
             compact_summary=summary,
             compression_usage=self._current_compression_usage(),
         )

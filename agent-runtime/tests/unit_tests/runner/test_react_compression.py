@@ -748,3 +748,23 @@ class TestFlatHistoryCompressor:
         assert fhc.is_summary_block(multipart) is False
         assert fhc.summary_of(multipart) == ""
         assert fhc.FlatHistoryCompressor._split_rounds(messages) == [(0, 2), (2, 4)]
+
+    @staticmethod
+    def test_summary_of_strips_preamble_metadata():
+        """上一版摘要只取 Summary: 之后的正文，前言元数据（processor/type/authority 等）不得残留。"""
+        from openjiuwen.core.foundation.llm import UserMessage
+
+        from agent_runtime.runner.context import flat_history_compressor as fhc
+
+        block = fhc.UserMessage(
+            content=f"{fhc._SUMMARY_BLOCK_PREAMBLE}已查北京：晴 10 度。"
+        )
+
+        extracted = fhc.summary_of(block)
+
+        assert extracted == "已查北京：晴 10 度。"
+        assert "processor:" not in extracted
+        assert "authority:" not in extracted
+        # 无 Summary: 标签时退化为去标记
+        legacy = UserMessage(content=f"{fhc.SUMMARY_BLOCK_MARKER} 旧格式摘要")
+        assert fhc.summary_of(legacy) == "旧格式摘要"

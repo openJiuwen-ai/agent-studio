@@ -3,11 +3,13 @@
  */
 package com.openjiuwen.studio.agent.manager.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 import io.swagger.annotations.ApiModel;
 import io.swagger.v3.oas.annotations.media.Schema;
 
+import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.Size;
 
@@ -123,6 +125,17 @@ public class ContextCompressionConfig implements Serializable {
     public ContextCompressionConfig setKeepLastRound(Boolean keepLastRound) {
         this.keepLastRound = keepLastRound;
         return this;
+    }
+
+    /**
+     * 跨字段校验：messagesThreshold 必须大于 messagesToKeep（与运行时两条链路的约束一致，
+     * 非法组合在保存时即拒绝，避免 ReAct 静默禁用、Controller 抛错的不一致）。
+     * 任一为 null 时交由缺省值兜底，不做比较；@JsonIgnore 避免被序列化为响应字段。
+     */
+    @JsonIgnore
+    @AssertTrue(message = "messagesThreshold 必须大于 messagesToKeep")
+    public boolean isThresholdOrderValid() {
+        return messagesThreshold == null || messagesToKeep == null || messagesThreshold > messagesToKeep;
     }
 
     public Integer getCompressionTargetTokens() {
