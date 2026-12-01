@@ -92,15 +92,11 @@ class AsyncContextProcessor(BaseContextProcessor):
                 timeout=timeout,
             )
         except TimeoutError as e:
-            logger.error(
-                f"async processor {self._config.processor_type} timeout: {str(e)}"
-            )
+            logger.error("async processor %s timeout: %s", self._config.processor_type, str(e))
             self._callbacks.exception_callback(self)
             return
         except Exception as e:
-            logger.error(
-                f"async processor {self._config.processor_type} error: {str(e)}"
-            )
+            logger.error("async processor %s error: %s", self._config.processor_type, str(e))
             self._callbacks.exception_callback(self)
             return
         self._callbacks.finished_callback(self)

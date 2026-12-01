@@ -100,27 +100,39 @@ class CompressionSettings(BaseModel):
             return None
 
     @staticmethod
-    def _read_int_fields(raw: Dict[str, Any], settings_kwargs: Dict[str, Any]) -> None:
+    def _read_int(raw: Dict[str, Any], ir_key: str) -> Optional[int]:
+        """读取单个阈值字段：缺失返回 None；非法值记录 warning 并回退默认值（None）。"""
+        raw_value = raw.get(ir_key)
+        if raw_value is None:
+            return None
+        try:
+            return int(raw_value)
+        except (TypeError, ValueError):
+            workflow_logger.warning(
+                "invalid compression config field %s=%r, fallback to default",
+                ir_key,
+                raw_value,
+            )
+            return None
+
+    @classmethod
+    def _read_int_fields(cls, raw: Dict[str, Any], settings_kwargs: Dict[str, Any]) -> None:
         """读取阈值字段（IR camelCase → 内部 snake_case）；非法值回退默认值。"""
-        int_fields = (
-            "tokensThreshold",
-            "messagesThreshold",
-            "messagesToKeep",
-            "compressionTargetTokens",
-            "toolResultTokensThreshold",
-        )
-        for field_name in int_fields:
-            raw_value = raw.get(field_name)
-            if raw_value is None:
-                continue
-            try:
-                settings_kwargs[_camel_to_snake(field_name)] = int(raw_value)
-            except (TypeError, ValueError):
-                workflow_logger.warning(
-                    "invalid compression config field %s=%r, fallback to default",
-                    field_name,
-                    raw_value,
-                )
+        tokens_threshold = cls._read_int(raw, "tokensThreshold")
+        messages_threshold = cls._read_int(raw, "messagesThreshold")
+        messages_to_keep = cls._read_int(raw, "messagesToKeep")
+        compression_target_tokens = cls._read_int(raw, "compressionTargetTokens")
+        tool_result_tokens_threshold = cls._read_int(raw, "toolResultTokensThreshold")
+        if tokens_threshold is not None:
+            settings_kwargs["tokens_threshold"] = tokens_threshold
+        if messages_threshold is not None:
+            settings_kwargs["messages_threshold"] = messages_threshold
+        if messages_to_keep is not None:
+            settings_kwargs["messages_to_keep"] = messages_to_keep
+        if compression_target_tokens is not None:
+            settings_kwargs["compression_target_tokens"] = compression_target_tokens
+        if tool_result_tokens_threshold is not None:
+            settings_kwargs["tool_result_tokens_threshold"] = tool_result_tokens_threshold
 
     @staticmethod
     def _read_flags(raw: Dict[str, Any], settings_kwargs: Dict[str, Any]) -> None:
@@ -138,16 +150,6 @@ class CompressionSettings(BaseModel):
                 "invalid compression summaryPrompt %r, fallback to default",
                 summary_prompt,
             )
-
-
-def _camel_to_snake(name: str) -> str:
-    parts: List[str] = []
-    for ch in name:
-        if ch.isupper():
-            parts.append("_" + ch.lower())
-        else:
-            parts.append(ch)
-    return "".join(parts).lstrip("_")
 
 
 def build_react_processors(

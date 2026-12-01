@@ -479,7 +479,11 @@ class ContextManager:
 
     def is_first_user_message(self) -> bool:
         """获取判断是否对话里面只包含当前一次用户query"""
-        return sum(1 for msg in self.engine.get_messages() if msg.role == "user") == 1
+        user_count = 0
+        for msg in self.engine.get_messages():
+            if msg.role == "user":
+                user_count += 1
+        return user_count == 1
 
     def get_latest_assistant_content(self) -> Optional[str]:
         """获取最新的assistant消息的content"""
@@ -803,9 +807,7 @@ class ContextManager:
                 long_term_memory_variables += f"name: {name}, value: {var_value}\n"
             elif default_value:
                 long_term_memory_variables += f"name: {name}, value: {default_value}\n"
-                logger.warning(
-                    f"No value found for variable '{name}', using default value."
-                )
+                logger.warning("No value found for variable '%s', using default value.", name)
             else:
                 continue
         if long_term_memory_variables:
