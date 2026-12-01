@@ -608,6 +608,8 @@ export class PluginMarketComponent implements OnInit {
               limit: info.limit,
               resource_type: 'tool',
               cross_space_only: true,
+              // 显式传资产属主空间，与首次查询一致（#1733 评审反馈）
+              workspace_id: this.ctxServ.currentWorkspaceId,
             },
             true
           )

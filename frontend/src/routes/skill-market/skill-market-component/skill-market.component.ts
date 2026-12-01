@@ -29,6 +29,7 @@ import { CommonUtils } from 'src/utils/common.util';
 import { DeleteRefsModalComponent } from '@routes/datasource-management/components/delete-refs-modal/delete-refs-modal.component';
 import { IPage } from '@routes/agent-center/types/common.types';
 import { MessageComponent } from '@shared/services/cfdata.service';
+import { decideUnpublishAction } from './unpublish-action.util';
 
 @Component({
   selector: 'skill-market',
@@ -119,57 +120,65 @@ export class SkillMarketComponent {
       .queryReferenceForUnpublish(card.skillId, 0, 100, true)
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
-        next: (res: any) => this.confirmUnpublish(card, res?.relations || [], res?.count || 0),
+        next: (res: any) => this.handleUnpublishAction(card, decideUnpublishAction(res, null), res?.relations || [], res?.count || 0),
         // 查询失败阻断：弹"引用检查失败"提示，不弹确认弹窗（不静默下架）
-        error: () => MessageComponent.showError(this._i18n.transform('plaza_offshelf_reference_check_failed', { ns: I18nNamespace.AGENT_CENTER })),
+        error: () => this.handleUnpublishAction(card, decideUnpublishAction(null, true), [], 0),
       });
   }
 
-  /**
-   * 下架二次确认：有引用复用 DeleteRefsModalComponent（引用列表+分页+DELETE二次确认，与插件统一）；
-   * 无引用走通用确认。下架是全局生效（published_asset=0 后存量引用解析失败），故引用须在下架前展示。
-   * 组件 ns 限定 skill/common，plaza_* 文案在 agent-center 命名空间，故显式传 ns。
-   */
-  private confirmUnpublish(card: SkillDetail, relations: any[], count: number): void {
-    const agentCenterNs = { ns: I18nNamespace.AGENT_CENTER };
-    if (count > 0) {
-      const modal = this.nzModal.create({
-        nzContent: DeleteRefsModalComponent,
-        nzWidth: '800px',
-      });
-      const instance = modal.getContentComponent();
-      instance.title = this._i18n.transform('plaza_offshelf', agentCenterNs);
-      instance.alertText = this._i18n.transform('plaza_offshelf_referenced_alert', agentCenterNs);
-      instance.srcData = { data: relations, state: undefined };
-      instance.totalNumber = count;
-      instance.secondConfirmConfig = { supportQuickInput: true, label: this._i18n.transform('plaza_offshelf', agentCenterNs) };
-      instance.confirm.subscribe(() => {
-        this.doUnpublishSkill(card);
-      });
-      instance.pageInfo.subscribe((info: IPage) => {
-        this._skillApi
-          .queryReferenceForUnpublish(card.skillId, (info.offset - 1) * info.limit, info.limit, true)
-          .pipe(takeUntilDestroyed(this.destroyRef))
-          .subscribe(res1 => {
-            instance.srcData = {
-              data: (res1 && res1.relations) || [],
-              state: { searched: false, sorted: false, paginated: true },
-            };
-            instance.totalNumber = (res1 && res1.count) || 0;
-          });
-      });
+  private handleUnpublishAction(card: SkillDetail, action: 'blocked' | 'confirm' | 'refs-modal', relations: any[], count: number): void {
+    if (action === 'blocked') {
+      MessageComponent.showError(this._i18n.transform('plaza_offshelf_reference_check_failed', { ns: I18nNamespace.AGENT_CENTER }));
       return;
     }
-    // 无引用：通用确认
+    if (action === 'refs-modal') {
+      this.openRefsModal(card, relations, count);
+      return;
+    }
+    // confirm：通用确认
     this.nzModal.confirm({
-      nzTitle: this._i18n.transform('plaza_offshelf_confirm', agentCenterNs),
-      nzOkText: this._i18n.transform('plaza_offshelf', agentCenterNs),
+      nzTitle: this._i18n.transform('plaza_offshelf_confirm', { ns: I18nNamespace.AGENT_CENTER }),
+      nzOkText: this._i18n.transform('plaza_offshelf', { ns: I18nNamespace.AGENT_CENTER }),
       nzCancelText: this._i18n.transform('cancel', { ns: I18nNamespace.COMMON }),
       nzOkDanger: true,
       nzOnOk: () => {
         this.doUnpublishSkill(card);
       },
     });
+  }
+
+  private openRefsModal(card: SkillDetail, relations: any[], count: number): void {
+    const agentCenterNs = { ns: I18nNamespace.AGENT_CENTER };
+    const modal = this.nzModal.create({
+      nzContent: DeleteRefsModalComponent,
+      nzWidth: '800px',
+    });
+    const instance = modal.getContentComponent();
+    instance.title = this._i18n.transform('plaza_offshelf', agentCenterNs);
+    instance.alertText = this._i18n.transform('plaza_offshelf_referenced_alert', agentCenterNs);
+    instance.srcData = { data: relations, state: undefined };
+    instance.totalNumber = count;
+    instance.secondConfirmConfig = { supportQuickInput: true, label: this._i18n.transform('plaza_offshelf', agentCenterNs) };
+    instance.confirm.subscribe(() => {
+      this.doUnpublishSkill(card);
+    });
+    instance.pageInfo.subscribe((info: IPage) => {
+        this._skillApi
+          .queryReferenceForUnpublish(card.skillId, (info.offset - 1) * info.limit, info.limit, true)
+          .pipe(takeUntilDestroyed(this.destroyRef))
+          .subscribe({
+            next: res1 => {
+              instance.srcData = {
+                data: (res1 && res1.relations) || [],
+                state: { searched: false, sorted: false, paginated: true },
+              };
+              instance.totalNumber = (res1 && res1.count) || 0;
+            },
+            // 翻页查询失败：弹"引用列表查询失败"提示，与 plugin-market 分页 .catch 对齐
+            // 不静默停留旧数据（否则用户误以为看到完整列表就 DELETE 下架）
+            error: () => MessageComponent.showError(this._i18n.transform('plaza_offshelf_references_query_failed', agentCenterNs)),
+          });
+      });
   }
 
   private doUnpublishSkill(card: SkillDetail): void {
