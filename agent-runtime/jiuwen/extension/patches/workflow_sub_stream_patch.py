@@ -33,6 +33,7 @@ from openjiuwen.core.session import (
     WORKFLOW_STREAM_FRAME_TIMEOUT,
     NodeSession,
     SubWorkflowSession,
+    execution_session_ctx,
 )
 from openjiuwen.core.session.stream import OutputSchema, StreamEmitter
 from openjiuwen.core.workflow.components.base import ComponentAbility
@@ -168,12 +169,17 @@ async def _patched_compiled_invoke(self, inputs, session, config=None):
         result = None
         exception = None
 
+        # This replacement can run without the static-graph wrapper. Dispatch
+        # needs this session when an invoke timeout moves the node into a child task.
+        token = execution_session_ctx.set_workflow_session(session)
         try:
             result = await self._pregel.run(config=config)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             exception = e
+        finally:
+            execution_session_ctx.reset_workflow_session(token)
 
         if is_main:
             await checkpointer.post_workflow_execute(
