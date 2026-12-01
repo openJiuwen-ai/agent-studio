@@ -1872,6 +1872,8 @@ public class AgentImportService {
             mgObsService.uploadObsFile(agent.getAgentId(), objectKey, CommonConstant.AGENT, jsonContent,
                 CommonConstant.DSL_STR);
             // 上传dsl后，再处理元数据和IR信息
+            // IR 由 DB 草稿实体 agent 生成：回填版本快照的压缩配置，避免多版本导入时各版本 IR 串用草稿态
+            agent.setContextCompression(agentInfo.getContextCompression());
             Map<String, Object> agentMetadata = agentCommonService.parseMetadata(agent);
             Map<String, Object> irInfo = CommonConstant.DEEPRESEARCH_TYPE.equals(agent.getSubType())
                 ? irAdapterService.adaptAgentDeepResearch(agentInfo, agentMetadata)

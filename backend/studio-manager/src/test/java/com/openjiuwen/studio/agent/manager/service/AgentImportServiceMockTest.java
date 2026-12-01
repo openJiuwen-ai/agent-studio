@@ -197,6 +197,10 @@ public class AgentImportServiceMockTest {
             assertEquals(Boolean.TRUE, rebuilt.getContextCompression().getEnable(),
                 "版本快照的压缩开关应覆盖草稿态");
             assertEquals(5000, rebuilt.getContextCompression().getTokensThreshold());
+            // IR 由 DB 实体生成：版本快照的压缩配置须一并回填到 agent，否则多版本导入的 IR 串用草稿态
+            verify(irAdapterService).adaptAgent(argThat((Agent imported) -> Boolean.TRUE.equals(
+                    imported.getContextCompression().getEnable())
+                && imported.getContextCompression().getTokensThreshold() == 5000), any());
             verify(obsService).uploadObsFile(eq(agentId), eq(objectKey), eq(CommonConstant.AGENT),
                 argThat((String content) -> content.contains("\"context_compression\"")
                     && content.contains("\"enable\":true") && content.contains("\"tokensThreshold\":5000")),

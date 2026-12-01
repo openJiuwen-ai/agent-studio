@@ -372,6 +372,7 @@ class TestConversationHistory:
         context_engine.create_context.assert_awaited_once_with(
             session=session,
             history_messages=converted_history,
+            processors=None,
         )
         context_engine.save_contexts.assert_awaited_once_with(session)
 
@@ -424,6 +425,7 @@ class TestConversationHistory:
         context_engine.create_context.assert_awaited_once_with(
             session=session,
             history_messages=[],
+            processors=None,
         )
         context_engine.save_contexts.assert_awaited_once_with(session)
 

@@ -252,6 +252,9 @@ class ContextManager:
         enable_history: Optional[bool] = True,
     ) -> None:
         """添加用户消息"""
+        # 用户轮次开始：暂停后台历史压缩（压缩只发生在轮次边界，Issue #1475）
+        if self.engine is not None:
+            self.engine.pause_compression()
         self.engine.add_user_message(
             content=content,
             intent=intent,
@@ -426,6 +429,9 @@ class ContextManager:
 
     def clear_all(self):
         """清理所有上下文内容和状态，包括完全清空工作流上下文"""
+        # 先停止后台历史压缩任务，避免清理期间回写已清空的引擎（Issue #1475）
+        if self.engine is not None:
+            self.engine.end_compression()
         # 清理上下文引擎，包含消息上下文和内存上下文
         self.engine = None
         # 完全清空工作流上下文
@@ -437,6 +443,8 @@ class ContextManager:
     def set_result_message(self, content: str):
         """设置结果消息"""
         self.engine.history.set_result_msg(content)
+        # 用户轮次结束：恢复后台历史压缩（Issue #1475）
+        self.engine.resume_compression()
 
     def get_result_message(self):
         """获取结果消息"""

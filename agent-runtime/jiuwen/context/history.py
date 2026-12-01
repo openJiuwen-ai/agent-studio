@@ -6,6 +6,10 @@ from jiuwen.controller.common.constants import FUNCTION_ROLE
 from jiuwen.serve.controllers.execution.enum import MessageRole
 from pydantic import BaseModel
 
+# 上下文压缩摘要消息标记（Issue #1475）：压缩器产出的滚动摘要以 user 角色
+# 置顶注入历史，窗口取数时该消息始终粘附在头部。
+CONTEXT_SUMMARY_MARKER = "[CONTEXT_SUMMARY]"
+
 
 class ConversationMessage(BaseModel):
     role: str
@@ -135,6 +139,35 @@ class ConversationHistory:
                 return history[idx:]
         return []
 
+    @staticmethod
+    def is_context_summary(msg: ConversationMessage) -> bool:
+        """判断是否为压缩摘要消息（Issue #1475）。"""
+        return (
+            msg is not None
+            and msg.role == MessageRole.USER.value
+            and CONTEXT_SUMMARY_MARKER in (msg.content or "")
+        )
+
+    def _pinned_prefix(self) -> List[ConversationMessage]:
+        """压缩历史的粘附前缀（Issue #1475）。
+
+        压缩后的历史头部固定为 [锚点(可选), 滚动摘要]：
+        - 锚点：首条用户消息（任务目标），由压缩器原样保留、永不摘要；
+        - 滚动摘要：压缩器产出的摘要消息。
+        窗口截断时二者都粘附回窗口头部，避免任务目标与摘要被丢掉。
+        """
+        if not self._msgs:
+            return []
+        if self.is_context_summary(self._msgs[0]):
+            return [self._msgs[0]]
+        if (
+            len(self._msgs) >= 2
+            and self._msgs[0].role == MessageRole.USER.value
+            and self.is_context_summary(self._msgs[1])
+        ):
+            return [self._msgs[0], self._msgs[1]]
+        return []
+
     def add_messages(self, messages: Union[List[Dict], List[ConversationMessage]]):
         """
         直接设置消息上下文中的消息列表，接收字典列表格式的消息
@@ -250,7 +283,13 @@ class ConversationHistory:
         if user_count < num_turns:
             return self._msgs.copy()
 
-        return self._msgs_safe_truncat(self._msgs[start_index:])
+        result = self._msgs_safe_truncat(self._msgs[start_index:])
+        # 压缩摘要/锚点消息粘附窗口头部（Issue #1475）：窗口截断不丢弃
+        if start_index > 0:
+            pinned = self._pinned_prefix()[:start_index]
+            if pinned:
+                result = pinned + result
+        return result
 
     def get_conversation_history(self, filter_history: bool = False) -> List[Dict]:
         """
