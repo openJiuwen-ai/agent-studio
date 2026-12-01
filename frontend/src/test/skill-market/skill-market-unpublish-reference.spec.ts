@@ -29,11 +29,10 @@ describe('bug1733 review2 - decideUnpublishAction 纯函数三分支', () => {
     expect(decideUnpublishAction({ count: 150, relations: [{ app_type: 'agent' }, { app_type: 'workflow' }] }, null)).toBe('refs-modal');
   });
 
-  it('查询成功 + count>0 但 relations 空 → confirm（避免空列表 DeleteRefsModalComponent 跳过 DELETE 校验）', () => {
-    // count>0 但 relations 空（截断/数据异常）→ 走通用确认，不弹空列表 DeleteRefsModalComponent
-    // （DeleteRefsModalComponent.onConfirm 在 data.length=0 时跳过 DELETE 校验直接 confirm.emit）
-    expect(decideUnpublishAction({ count: 150, relations: [] }, null)).toBe('confirm');
-    expect(decideUnpublishAction({ count: 1, relations: null }, null)).toBe('confirm');
+  it('查询成功 + count>0 但 relations 空 → blocked（不放行 confirm：不展示引用数不知情下架；也不弹空列表 DeleteRefsModalComponent 跳过 DELETE）', () => {
+    // count>0 但 relations 空（截断/数据异常）→ 阻断，不放行 confirm（通用确认不展示引用数）
+    expect(decideUnpublishAction({ count: 150, relations: [] }, null)).toBe('blocked');
+    expect(decideUnpublishAction({ count: 1, relations: null }, null)).toBe('blocked');
   });
 
   it('查询成功 + count 缺失或响应异常 → blocked（不兜底为 0 放行，异常成功响应可能是后端 bug）', () => {

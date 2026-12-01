@@ -18,9 +18,13 @@ export function decideUnpublishAction(queryResult: any, queryError: any): Unpubl
     return 'blocked';
   }
   // 查询成功：count>0 且有引用项 → 引用列表弹窗；
-  // count>0 但 relations 空（如被截断/数据异常）→ 通用确认（避免空列表 DeleteRefsModalComponent
-  // 的 onConfirm 在 data.length=0 时跳过 DELETE 校验，致用户无输入就下架）
+  // count>0 但 relations 空（截断/数据异常）→ 阻断（不放行 confirm：通用确认不展示引用数,
+  // 用户不知情下架；也不弹空列表 DeleteRefsModalComponent:onConfirm 在 data.length=0 时跳过 DELETE 校验）
+  // count=0 → 通用确认（无引用,无需引用提示）
   const count = queryResult.count;
   const relations = queryResult.relations || [];
-  return count > 0 && relations.length > 0 ? 'refs-modal' : 'confirm';
+  if (count > 0) {
+    return relations.length > 0 ? 'refs-modal' : 'blocked';
+  }
+  return 'confirm';
 }
