@@ -64,6 +64,9 @@ class ConfigCurrent(Enum):
     TEMPERATURE = "temperature"
     QUESTION_CONTENT = "question_content"
     FIELD_NAMES = "field_names"
+    # 对象提取节点领域对象，domainObjects 为 IR 未经 camel_to_snake 转换的键
+    DOMAIN_OBJECTS = "domain_objects"
+    DOMAIN_OBJECTS_CAMEL = "domainObjects"
     WITH_CHAT_HISTORY = "with_chat_history"
     CHAT_HISTORY_MAX_ROUNDS = "chat_history_max_rounds"
     PROMPT_TEMPLATE = "prompt_template"
@@ -145,6 +148,50 @@ LLM_OUTPUTS = "llm_outputs"
 DEFAULT_ERROR_INFO = {"message": "", "error_code": 0}
 
 
+def _flatten_domain_objects_to_field_names(domain_objects) -> list:
+    """
+    将嵌套的领域对象定义展平为 field_names 结构
+
+    domain_objects 形如 [{"id": "person", "schema": [{"name": "name", "type": "string",
+    "description": "姓名"}, {"name": "address", "type": "object", "schema": [...]}]}]，
+    对象本身不产生字段，叶子字段以所属对象名作前缀，嵌套层级用 ``.`` 连接（person.address.city）。
+    cn_field_name 取字段中文名，缺省时用描述兜底。
+    """
+    field_names = []
+
+    def _flatten(schema, prefix):
+        if not isinstance(schema, list):
+            return
+        for sub_field in schema:
+            if not isinstance(sub_field, dict):
+                continue
+            field_name = sub_field.get(ExtractorKeyword.NAME) or sub_field.get("id")
+            if not field_name:
+                continue
+            full_name = f"{prefix}.{field_name}" if prefix else field_name
+            if str(sub_field.get("type", "")).lower() == "object":
+                _flatten(sub_field.get("schema"), full_name)
+                continue
+            description = sub_field.get(ExtractorKeyword.DESCRIPTION, "")
+            field_names.append(
+                {
+                    ExtractorKeyword.FIELD_NAME: full_name,
+                    ExtractorKeyword.DESCRIPTION: description,
+                    ExtractorKeyword.CN_FIELD_NAME: sub_field.get("cn_name") or description,
+                }
+            )
+
+    if not isinstance(domain_objects, list):
+        return field_names
+    for domain_object in domain_objects:
+        if isinstance(domain_object, dict):
+            _flatten(
+                domain_object.get("schema"),
+                domain_object.get("id") or domain_object.get(ExtractorKeyword.NAME),
+            )
+    return field_names
+
+
 def format_extractor_configs(configs: dict) -> dict:
     """
     Preprocessing compatibility configuration information
@@ -200,12 +247,20 @@ def format_extractor_configs(configs: dict) -> dict:
             ConfigCurrent.EXTRA_PROMPT_FOR_FIELDS_EXTRACTION.value
         ] = configs.get(ConfigCurrent.EXTRA_PROMPT_FOR_FIELDS_EXTRACTION.value)
 
-    if configs.get(ConfigCurrent.FIELD_NAMES.value):
+    # 领域对象嵌套定义展平为 field_names，已有 field_names 时保持原有行为
+    field_names = configs.get(ConfigCurrent.FIELD_NAMES.value)
+    if not field_names:
+        field_names = _flatten_domain_objects_to_field_names(
+            configs.get(ConfigCurrent.DOMAIN_OBJECTS.value)
+            or configs.get(ConfigCurrent.DOMAIN_OBJECTS_CAMEL.value)
+        )
+
+    if field_names:
         formatted_extractor_configs[ExtractorKeyword.CN_FIELDS_NAME] = {
             item.get(ExtractorKeyword.FIELD_NAME): item.get(
                 ExtractorKeyword.CN_FIELD_NAME
             )
-            for item in configs.get(ConfigCurrent.FIELD_NAMES.value)
+            for item in field_names
         }
         formatted_extractor_configs[ExtractorKeyword.KEY_FIELDS] = [
             {
@@ -213,7 +268,7 @@ def format_extractor_configs(configs: dict) -> dict:
                 ExtractorKeyword.DESC: item.get(ExtractorKeyword.DESCRIPTION, ""),
                 "default_value": item.get("default_value"),
             }
-            for item in configs.get(ConfigCurrent.FIELD_NAMES.value)
+            for item in field_names
         ]
     elif configs.get(ConfigPrevious.EXTRACONFIG.value):
         formatted_extractor_configs[ExtractorKeyword.CN_FIELDS_NAME] = {
