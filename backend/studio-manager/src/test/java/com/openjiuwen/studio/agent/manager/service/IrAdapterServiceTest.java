@@ -25,14 +25,17 @@ import com.openjiuwen.studio.agent.common.dto.auth.AuthInfo;
 import com.openjiuwen.studio.agent.common.dto.auth.AuthKeyInfo;
 import com.openjiuwen.studio.agent.manager.constant.Constants;
 import com.openjiuwen.studio.agent.manager.dto.AgentInfo;
+import com.openjiuwen.studio.agent.manager.dto.ContextCompressionConfig;
 import com.openjiuwen.studio.agent.manager.dto.KnowledgeRepoReference;
 import com.openjiuwen.studio.agent.manager.dto.ModelConfig;
 import com.openjiuwen.studio.agent.manager.dto.ToolReference;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowEdgeVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowValidationVOErrors;
+import com.openjiuwen.studio.agent.manager.entity.Agent;
 import com.openjiuwen.studio.agent.manager.entity.McpServiceEntity;
 import com.openjiuwen.studio.agent.manager.entity.ToolEntity;
+import com.openjiuwen.studio.agent.manager.entity.ir.IrContext;
 import com.openjiuwen.studio.agent.manager.enums.PluginCallModeEnum;
 import com.openjiuwen.studio.agent.manager.mapper.ToolCredentialMapper;
 import com.openjiuwen.studio.agent.manager.obs.MgObsService;
@@ -1168,4 +1171,78 @@ class IrAdapterServiceTest extends BaseTest {
         assertNull(result.get("method"));
     }
 
+    // ========== adaptAgent 上下文压缩配置（Issue #1475）测试用例 ==========
+
+    /**
+     * Agent 配置了上下文压缩时，IR configs.context 应携带 compression 配置段，
+     * 且字段名与运行时 IR 解析（camelCase）一致。
+     */
+    @Test
+    void test_adaptAgent_should_write_compression_to_context_when_configured() {
+        Agent agent = new Agent();
+        agent.setAgentId("test-compression-agent");
+        agent.setProjectId("test-project");
+        agent.setWorkspaceId("default");
+        agent.setName("Compression Agent");
+        agent.setSchedulingMode("ReAct");
+        agent.setModelConfig(createTestModelConfig());
+        ContextCompressionConfig compression = new ContextCompressionConfig();
+        compression.setEnable(true);
+        compression.setTokensThreshold(5000);
+        compression.setMessagesThreshold(100);
+        compression.setMessagesToKeep(10);
+        compression.setKeepLastRound(false);
+        compression.setCompressionTargetTokens(900);
+        compression.setToolResultTokensThreshold(4000);
+        compression.setEnableRecall(true);
+        compression.setSummaryPrompt("请总结：{history}，不超过 {target_tokens} tokens");
+        agent.setContextCompression(compression);
+
+        Map<String, Object> result = irAdapterService.adaptAgent(agent, new HashMap<>());
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> configs = (Map<String, Object>) result.get("configs");
+        assertNotNull(configs);
+        Object contextObj = configs.get("context");
+        assertNotNull(contextObj, "IR 应包含 configs.context");
+        assertTrue(contextObj instanceof IrContext, "context 应为 IrContext 结构");
+        IrContext irContext = (IrContext) contextObj;
+        assertNotNull(irContext.getCompression(), "压缩配置应透传进 IR");
+        assertEquals(true, irContext.getCompression().getEnable());
+        assertEquals(5000, irContext.getCompression().getTokensThreshold());
+        assertEquals(100, irContext.getCompression().getMessagesThreshold());
+        assertEquals(10, irContext.getCompression().getMessagesToKeep());
+        assertEquals(false, irContext.getCompression().getKeepLastRound());
+        assertEquals(900, irContext.getCompression().getCompressionTargetTokens());
+        assertEquals(4000, irContext.getCompression().getToolResultTokensThreshold());
+        assertEquals(true, irContext.getCompression().getEnableRecall());
+        assertEquals("请总结：{history}，不超过 {target_tokens} tokens",
+            irContext.getCompression().getSummaryPrompt());
+    }
+
+    /**
+     * Agent 未配置上下文压缩时，IR compression 为 null（运行时按关闭处理），不影响其余字段。
+     */
+    @Test
+    void test_adaptAgent_should_keep_compression_null_when_not_configured() {
+        Agent agent = new Agent();
+        agent.setAgentId("test-no-compression-agent");
+        agent.setProjectId("test-project");
+        agent.setWorkspaceId("default");
+        agent.setName("No Compression Agent");
+        agent.setSchedulingMode("ReAct");
+        agent.setModelConfig(createTestModelConfig());
+
+        Map<String, Object> result = irAdapterService.adaptAgent(agent, new HashMap<>());
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> configs = (Map<String, Object>) result.get("configs");
+        assertNotNull(configs);
+        Object contextObj = configs.get("context");
+        assertNotNull(contextObj);
+        assertTrue(contextObj instanceof IrContext);
+        assertNull(((IrContext) contextObj).getCompression(), "未配置时 compression 应为 null");
+    }
 }
