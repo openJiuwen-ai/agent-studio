@@ -8,6 +8,7 @@ import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { NzSpinModule } from 'ng-zorro-antd/spin';
 import { CustomTreeNode, SkillEditorTab } from '@agentcore/constants/skill.model';
 import { I18nService } from '@agentcore/core/i18n.service';
+import { findSkillMdNode } from '@agentcore/library/skill/utils/skill-md-locator.utils';
 import { CustomFileTreeComponent } from '@agentcore/shared/components/custom-editor/custom-file-tree/custom-file-tree.component';
 import { I18nPipe } from '@agentcore/shared/pipes/i18n.pipe';
 import { CustomEditorService } from '@agentcore/shared/services/custom-editor.service';
@@ -260,21 +261,33 @@ export class SkillSingleEditorComponent {
   }
 
   onFileJump(path: string) {
-    const pathNode = this.findNodeByContext(this.innerData[0], this.selectedFileData.path, path);
+    if (!this.selectedFileData?.path) {
+      return;
+    }
+    // 以当前文件所在的根目录为上下文解析相对链接：
+    // 多根目录包（如 assets/ + my-skill/）中 innerData[0] 不一定是当前文件所在的目录
+    const currentPath = this.selectedFileData.path;
+    const ownerRoot = this.innerData.find(node => currentPath === node.path || currentPath.startsWith(`${node.path}/`));
+    const pathNode = this.findNodeByContext(ownerRoot ?? this.innerData[0], currentPath, path);
     if (pathNode) {
       this.onNodeSelect(pathNode);
     }
   }
 
   openSkillMd() {
-    if (!this.innerData[0]) {
+    if (!this.innerData?.length) {
       // 文件树为空（如下载失败或 zip 解压异常），避免后续访问 .path 抛 TypeError
       return;
     }
-    const skillMd = this.findNodeByContext(this.innerData[0], this.selectedFileData?.path ?? '', `${this.innerData[0].path}/SKILL.md`);
-    if (skillMd) {
-      this.onNodeSelect(skillMd);
+    // 递归查找 SKILL.md：优先树根（或当前包根）下的，否则取最浅的一份；
+    // 不再假定唯一子目录或 innerData[0] 就是 skill 目录（如 assets/ + my-skill/、a/b/SKILL.md）
+    const skillMd = findSkillMdNode(this.innerData);
+    if (!skillMd) {
+      return;
     }
+    // 展开祖先目录，确保 SKILL.md 在文件树中可见
+    skillMd.ancestors.forEach(dir => (dir.expanded = true));
+    this.onNodeSelect(skillMd.node);
   }
 
   changeTree(tree: CustomTreeNode[], node: CustomTreeNode, isSelect, isExpand) {

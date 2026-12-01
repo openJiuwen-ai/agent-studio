@@ -172,8 +172,8 @@
 
 **解决步骤**
 
-> 1. skill包大小需要小于10MB。
-> 2. skill包解压后需要只有一个文件夹，命名与SKILL.md 中的Skill名称一致，SKILL.md需位于文件夹内根目录下。
+> 1. skill包仅支持 ZIP 格式，大小需要小于10MB。
+> 2. 压缩包内需包含 SKILL.md 文件，且 SKILL.md 需位于根目录或任意子目录下（系统优先取根目录下的，否则取最浅层级的那份）；SKILL.md 需含 YAML frontmatter，且 name、description 必填。目录名无需与 name 一致，允许包含其他文件或目录，但不能同时存在多份带 frontmatter 的 SKILL.md。
 
 > 若满足以上条件重试后还是导入失败，则需要进入studio-manager容器内清理/tmp目录下的对应的skill目录再进行重试。
 
