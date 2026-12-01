@@ -36,9 +36,15 @@ describe('bug1733 review2 - decideUnpublishAction 纯函数三分支', () => {
     expect(decideUnpublishAction({ count: 1, relations: null }, null)).toBe('confirm');
   });
 
-  it('查询成功 + count 缺失（兜底为 0）→ confirm', () => {
-    expect(decideUnpublishAction({}, null)).toBe('confirm');
-    expect(decideUnpublishAction(null, null)).toBe('confirm');
+  it('查询成功 + count 缺失或响应异常 → blocked（不兜底为 0 放行，异常成功响应可能是后端 bug）', () => {
+    expect(decideUnpublishAction({}, null)).toBe('blocked');
+    expect(decideUnpublishAction(null, null)).toBe('blocked');
+    expect(decideUnpublishAction(undefined, null)).toBe('blocked');
+    expect(decideUnpublishAction({ relations: [] }, null)).toBe('blocked'); // 缺 count
+  });
+
+  it('查询成功 + count=0 → confirm（通用确认）', () => {
+    expect(decideUnpublishAction({ count: 0, relations: [] }, null)).toBe('confirm');
   });
 });
 
