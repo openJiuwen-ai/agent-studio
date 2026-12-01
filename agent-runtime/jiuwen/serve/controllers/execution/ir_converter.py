@@ -2412,10 +2412,14 @@ class IRConverter:
                 bid = ((conn.get("source") or {}).get("branchId") or "").strip()
                 if not src or not tgt:
                     continue
-                # Skip virtual _input/_output connections (handled below for start/end nodes)
-                # 但循环体内 branch 的分支出边（指向 {node_id}_output 哨兵的退出
-                # 分支）是真实路由，须保留：它由本函数的分支连线注册消费。
-                if src == f"{node_id}_input" or (tgt == f"{node_id}_output" and not bid):
+                # 入口由 start_nodes 统一处理；循环出口必须由专用 pass-through
+                # 节点承接，不能直接 dispatch 到不存在的虚拟哨兵。
+                if src == f"{node_id}_input":
+                    continue
+                if tgt == f"{node_id}_output" and bid:
+                    tgt = loop_exit_node_id
+                    _need_loop_exit_node = True
+                elif tgt == f"{node_id}_output":
                     continue
                 # 循环体内分支连线：source 须在 loop body；target 允许是 loop 出口
                 # 哨兵（{node_id}_output）——循环体内 branch 的「退出」分支指向
@@ -2426,17 +2430,11 @@ class IRConverter:
                 # default-last 排序生效。
                 if src not in loop_body_ids:
                     continue
-                # 分支出边指向 loop 出口哨兵时，target 重写为 loop 体出口节点：
-                # 哨兵本身不在 loop_group 图中（channel 不存在 → 100054），
-                # 而语义上「退出分支」就是走到循环体出口，由循环边界判断是否继续。
+                # 指向循环出口的分支只结束本轮，不能借道另一个有出边的业务
+                # 节点。后者会继续执行赋值等副作用，覆盖本轮刚更新的循环变量。
                 if tgt == f"{node_id}_output" and bid:
-                    tgt = _loop_exit_target_for_branch(src, node_id, ir_connections)
-                    if not tgt:
-                        # 循环体内无其他节点可作出口（如循环体仅一个分支属主
-                        # 节点、所有分支都直连出口）——注册 pass-through 出口
-                        # 节点承接该分支（结束本轮，由循环边界判断是否继续）。
-                        tgt = loop_exit_node_id
-                        _need_loop_exit_node = True
+                    tgt = loop_exit_node_id
+                    _need_loop_exit_node = True
                 if tgt not in loop_body_ids and tgt != loop_exit_node_id:
                     continue
                 if bid:
@@ -4341,24 +4339,6 @@ def _parse_exception_config(node: dict) -> ExceptionConfig | None:
         _node_type=node_type,
         is_config=True,
     )
-
-
-def _loop_exit_target_for_branch(
-    branch_src: str, node_id: str, ir_connections: list
-) -> str:
-    """循环体内 branch 的「退出」分支的合法 target。
-
-    loop 出口哨兵（{loop_id}_output）不在 loop_group 图中，直接作为
-    dispatch target 会 100054 Channel not found。语义上「退出分支」=
-    走到循环体出口节点（由循环边界判断是否继续循环）。取 loop body 内
-    除 branch 自己外、有到哨兵出边的节点（即声明的出口节点）。
-    """
-    for conn in ir_connections or []:
-        src = ((conn.get("source") or {}).get("componentId") or "").strip()
-        tgt = ((conn.get("target") or {}).get("componentId") or "").strip()
-        if tgt == f"{node_id}_output" and src and src != branch_src:
-            return src
-    return ""
 
 
 def _resolve_branch_condition(
