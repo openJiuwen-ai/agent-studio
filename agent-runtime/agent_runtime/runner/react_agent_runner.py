@@ -1026,12 +1026,14 @@ class ReActAgentRunner:
             # 构建 LLM metaData（模型参数）
             # 从 agent 的 ability_manager 获取已注册的工具
             functions = self._get_agent_functions(agent)
+            model_conf = ir_json.get("configs", {}).get("modelConfig", {})
+            hyper_params = model_conf.get("hyperParameters", {})
             llm_meta_data = {
                 "class_name": "Openai",
                 "instance_attributes": {
-                    "model": ir_json.get("configs", {}).get("modelConfig", {}).get("modelName", ""),
-                    "temperature": ir_json.get("configs", {}).get("modelConfig", {}).get("hyperParameters", {}).get("temperature", 0.0),
-                    "top_p": ir_json.get("configs", {}).get("modelConfig", {}).get("hyperParameters", {}).get("top_p", 1.0),
+                    "model": model_conf.get("modelName", ""),
+                    "temperature": hyper_params.get("temperature", 0.0),
+                    "top_p": hyper_params.get("top_p", 1.0),
                     "functions": functions,
                 }
             }

@@ -93,7 +93,9 @@ class AsyncContextExecutor:
                 self._pending_processors = []
                 for async_processor in pending_processors:
                     context_window = self._handler.create_context_window()
-                    if not async_processor.condition(context_window):
+                    # condition 为父类约定的 async 方法，必须 await：未 await 时协程对象
+                    # 恒为真值，条件判断形同虚设
+                    if not await async_processor.condition(context_window):
                         self._pending_processors.append(async_processor)
                         continue
                     asyncio.create_task(async_processor(context_window))

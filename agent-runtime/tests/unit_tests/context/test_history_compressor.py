@@ -86,40 +86,45 @@ def _contents_of(messages) -> List:
 
 
 class TestCondition:
-    """触发条件。"""
+    """触发条件（condition 为父类约定的 async 方法）。"""
 
     @staticmethod
-    def test_no_model_never_triggers():
+    @pytest.mark.asyncio
+    async def test_no_model_never_triggers():
         compressor = _make_compressor(None)
         window = ContextWindow(chat_history=_make_messages(5))
-        assert compressor.condition(window) is False
+        assert await compressor.condition(window) is False
 
     @staticmethod
-    def test_below_threshold_not_triggered():
+    @pytest.mark.asyncio
+    async def test_below_threshold_not_triggered():
         compressor = _make_compressor(_FakeModel(), tokens_threshold=10**9)
         window = ContextWindow(chat_history=_make_messages(3))
-        assert compressor.condition(window) is False
+        assert await compressor.condition(window) is False
 
     @staticmethod
-    def test_tokens_threshold_triggered():
+    @pytest.mark.asyncio
+    async def test_tokens_threshold_triggered():
         compressor = _make_compressor(_FakeModel(), tokens_threshold=100)
         window = ContextWindow(chat_history=_make_messages(3, content_tokens=50))
-        assert compressor.condition(window) is True
+        assert await compressor.condition(window) is True
 
     @staticmethod
-    def test_messages_threshold_triggered():
+    @pytest.mark.asyncio
+    async def test_messages_threshold_triggered():
         compressor = _make_compressor(
             _FakeModel(), tokens_threshold=10**9, messages_threshold=5
         )
         window = ContextWindow(chat_history=_make_messages(3))  # 9 条消息
-        assert compressor.condition(window) is True
+        assert await compressor.condition(window) is True
 
     @staticmethod
-    def test_backoff_blocks_condition():
+    @pytest.mark.asyncio
+    async def test_backoff_blocks_condition():
         compressor = _make_compressor(_FakeModel())
         compressor._retry_not_before = 10**12  # 遥远的未来
         window = ContextWindow(chat_history=_make_messages(50))
-        assert compressor.condition(window) is False
+        assert await compressor.condition(window) is False
 
 
 class TestSplitHistory:
@@ -273,7 +278,7 @@ class TestArun:
 
         new_window = await compressor.arun(window)
         assert new_window is window, "失败时应原样返回"
-        assert compressor.condition(window) is False, "退避期内不应再次触发"
+        assert await compressor.condition(window) is False, "退避期内不应再次触发"
 
     @staticmethod
     @pytest.mark.asyncio
@@ -455,6 +460,26 @@ class TestAsyncExecutorLifecycle:
 
         assert executor._main_coroutine is None
         assert executor._pending_processors == []
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_start_awaits_async_condition():
+        """执行器必须 await 异步 condition：条件为假（空历史）时不触发压缩，处理器回填待处理列表。
+
+        回归背景：此前 _start 对 condition 未 await，协程对象恒为真值，条件判断形同虚设。
+        """
+        from jiuwen.context.base import ContextConstant
+
+        executor = TestAsyncExecutorLifecycle.build_executor()
+        compressor = TestAsyncExecutorLifecycle.build_processor()
+        executor.add_processor(compressor)
+        executor.start_run()
+        await asyncio.sleep(ContextConstant.DEFAULT_ASYNC_TASK_LOOP_PERIOD + 0.2)
+
+        assert compressor._model.calls == [], 条件为假时不应触发摘要调用
+        assert executor._pending_processors == [compressor], 未触发的处理器应回填待处理列表
+        executor.end_run()
+        await asyncio.sleep(0)
 
 
 class TestSummaryStickiness:

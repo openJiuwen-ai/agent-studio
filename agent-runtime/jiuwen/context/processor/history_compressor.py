@@ -171,7 +171,8 @@ class HistoryCompressor(AsyncContextProcessor):
     # ------------------------------------------------------------------
     # 触发条件
     # ------------------------------------------------------------------
-    def condition(self, context: ContextWindow) -> bool:
+    async def condition(self, context: ContextWindow) -> bool:
+        """触发条件；签名与父类 AsyncContextProcessor.condition 保持一致（async）。"""
         if self._model is None:
             return False
         if time.monotonic() < self._retry_not_before:
