@@ -1056,15 +1056,6 @@ class WorkflowHandler(BaseHandler):
             # 首发执行命中 "workflow state exists but non-interactive input
             # and cleanup is disabled"（111121）
             preserve = bool(workflow_status.get("questioner_interrupted"))
-            if not preserve:
-                # 非中断时强制复位 status，保证"清 status"先于"删 checkpoint"，
-                # 防止 INTERRUPTED 残留导致下一轮误走恢复分支（InteractiveInput 替代正常入参 → 空跑）。
-                self.context_manager.update_workflow_status(
-                    workflow_context.workflow_id,
-                    workflow_context.type,
-                    WorkflowStatus.COMPLETED,
-                    current_node,
-                )
             await self._cleanup_workflow_instance(
                 workflow_instance, preserve_state=preserve
             )
