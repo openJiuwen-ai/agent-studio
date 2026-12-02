@@ -212,6 +212,7 @@ def test_no_field_definitions_makes_up_nothing():
     formatted = flow_extractor.format_extractor_configs(config)
     assert formatted[KEY_FIELDS] == [{"name": "city", "desc": "城市"}]
 
+
 def test_array_with_nested_schema_joined_with_dot():
     """array 且带嵌套 schema 的字段继续下钻，展平为 person.tags.xxx，不用空描述当叶子。"""
     tags_schema = [

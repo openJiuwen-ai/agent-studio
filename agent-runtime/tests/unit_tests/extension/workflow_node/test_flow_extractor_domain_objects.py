@@ -222,6 +222,7 @@ async def test_extractor_init_builds_key_fields_from_ir_config():
     assert "person.name:姓名" in prompt_input["required_params_list"]
     assert "person.age:年龄" in prompt_input["required_params_list"]
 
+
 def test_array_with_nested_schema_joined_with_dot():
     """array 且带嵌套 schema 的字段继续下钻，展平为 person.tags.xxx，不用空描述当叶子。"""
     tags_schema = [
