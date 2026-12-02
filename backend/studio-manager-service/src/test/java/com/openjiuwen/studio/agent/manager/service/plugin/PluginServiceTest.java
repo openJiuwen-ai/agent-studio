@@ -1450,26 +1450,28 @@ class PluginServiceTest {
         }
     }
 
-    // ===== #1735 复审：retrievePlugin 资产广场详情内容锚定 plaza_version_id =====
+    // ===== #1735 复审：retrievePlugin 资产广场详情内容锚定 plaza_version_id（只覆盖内容字段，保留调用方凭证） =====
 
     @Test
-    void testRetrievePlugin_PlazaPublished_AnchoredByPlazaVersionId() {
-        // 资产广场上架插件（platform_published=1、published=1、plaza_version_id 非空）：详情内容必须按
-        // plaza_version_id 从 OBS 取锚定版快照，而非读 t_tool 当前行（=最新发布版），避免版本号锚定 v2、
-        // 内容漂移到最新版。getPluginEntityByVersion 取 OBS 快照，回填上架字段后替代 t_tool 当前行转 DTO。
+    void testRetrievePlugin_CrossWorkspace_PlazaPublished_AnchorContentFieldsOnly() {
+        // 消费方视角（跨工作空间）查资产广场上架插件详情：只按 plaza_version_id 从 OBS 取锚定版快照覆盖
+        // 内容字段（request_info/input_schema/output_schema 等），不整体替换 pluginEntity——保留调用方工作空间
+        // JOIN 得到的 credentials/credential_status（review #1735 问题2/3：整体替换会丢失消费方凭证状态、
+        // 泄露属主凭证密文）。状态字段（workspaceId/type/platformPublished 等）保留 t_tool 当前行。
         PluginEntity pluginEntity = new PluginEntity();
         pluginEntity.setPluginId("p-1");
         pluginEntity.setType(ToolType.CUSTOM.type);
-        pluginEntity.setWorkspaceId("ws-1");
+        pluginEntity.setWorkspaceId("ws-owner"); // 属主工作空间（与调用方不同 → 跨空间）
         pluginEntity.setPlatformPublished(1);
         pluginEntity.setPublished(1);
         pluginEntity.setPlazaVersionId("v2-anchor");
+        pluginEntity.setPluginDesc("desc-v100"); // t_tool 当前行（最新版 v100）描述
+        pluginEntity.setCredentialStatus("AUTHENTICATED"); // 调用方凭证状态（须保留，不被快照覆盖）
 
-        // OBS 锚定版快照（内容是 v2 的，与 t_tool 当前行 v100 不同）
+        // OBS 锚定版快照（内容是 v2 的）
         PluginEntity anchoredEntity = new PluginEntity();
         anchoredEntity.setPluginId("p-1");
-        anchoredEntity.setPluginDesc("desc-v2");
-        // 回填上架字段后，transformEntityToDTO 入参应为 anchoredEntity
+        anchoredEntity.setPluginDesc("desc-v2"); // v2 锚定版描述
         PluginDTO pluginDTO = new PluginDTO();
         pluginDTO.setPluginId("p-1");
         pluginDTO.setToolRequestInfo(ToolRequestInfo.builder()
@@ -1477,38 +1479,46 @@ class PluginServiceTest {
             .toolsInfoList(new ArrayList<>(List.of(ToolInfo.builder().toolId("t-1").build())))
             .build());
 
-        when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-1")).thenReturn(pluginEntity);
+        when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-consumer")).thenReturn(pluginEntity);
         when(pluginBase.getPluginEntityByVersion("p-1", "v2-anchor")).thenReturn(anchoredEntity);
-        when(pluginBase.transformEntityToDTO(anchoredEntity)).thenReturn(pluginDTO);
+        when(pluginMapper.selectInfo("p-1")).thenReturn(pluginEntity); // adapterOldPlugin 补 workspaceId/type
+        // 只覆盖内容字段，transformEntityToDTO 入参仍是 t_tool 当前行 pluginEntity（状态字段保留）
+        when(pluginBase.transformEntityToDTO(pluginEntity)).thenReturn(pluginDTO);
         ReleaseVersion anchorVersion = new ReleaseVersion();
         anchorVersion.setVersionId("v2-anchor");
         anchorVersion.setVersionName("v2");
         when(releaseVersionMapper.selectByAppIdAndVersionId("p-1", "v2-anchor")).thenReturn(anchorVersion);
-        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-1"), eq("workflow"), isNull()))
+        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-consumer"), eq("workflow"), isNull()))
             .thenReturn(Collections.emptyList());
-        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-1"), eq("agent"), isNull()))
+        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-consumer"), eq("agent"), isNull()))
             .thenReturn(Collections.emptyList());
 
-        BaseResp resp = pluginService.retrievePlugin("proj-1", "p-1", "ws-1");
+        BaseResp resp = pluginService.retrievePlugin("proj-1", "p-1", "ws-consumer");
 
         assertEquals(200, resp.getCode());
-        // 关键断言：走了 getPluginEntityByVersion（取 OBS 锚定版快照），且用 anchoredEntity 转 DTO
+        // 关键断言：取 OBS 锚定版快照，且只覆盖内容字段（pluginEntity 仍是 t_tool 当前行，转 DTO 入参是它）
         verify(pluginBase).getPluginEntityByVersion("p-1", "v2-anchor");
-        verify(pluginBase).transformEntityToDTO(anchoredEntity);
+        verify(pluginBase).transformEntityToDTO(pluginEntity);
+        // 内容字段被覆盖为锚定版（v2 描述）
+        assertEquals("desc-v2", pluginEntity.getPluginDesc());
+        // 状态字段保留 t_tool 当前行（凭证状态未被快照覆盖）
+        assertEquals("AUTHENTICATED", pluginEntity.getCredentialStatus());
         PluginDTO data = JsonUtils.json2ObjQuietly(JsonUtils.toJson(resp.getData()), PluginDTO.class);
         assertEquals("v2", data.getPlazaVersionName());
     }
 
     @Test
-    void testRetrievePlugin_NotPlazaPublished_KeepsCurrentRow() {
-        // 非广场插件（platform_published != 1）：保持原逻辑，不取 OBS 锚定版快照，
-        // 用 t_tool 当前行转 DTO（最新发布版）。
+    void testRetrievePlugin_OwnerWorkspace_PlazaPublished_NotAnchored() {
+        // 属主视角（同工作空间）查自己已上架插件详情：不锚定 plaza_version_id，显示最新发布版，
+        // 与 listPlugins 属主视角口径一致（review #1735 问题4：属主发新版本后详情应显示最新版，不漂移到旧锚定版）。
         PluginEntity pluginEntity = new PluginEntity();
         pluginEntity.setPluginId("p-1");
         pluginEntity.setType(ToolType.CUSTOM.type);
-        pluginEntity.setWorkspaceId("ws-1");
-        pluginEntity.setPlatformPublished(0);
+        pluginEntity.setWorkspaceId("ws-owner"); // 属主工作空间（调用方同空间）
+        pluginEntity.setPlatformPublished(1);
         pluginEntity.setPublished(1);
+        pluginEntity.setPlazaVersionId("v2-anchor");
+        pluginEntity.setPluginDesc("desc-v100"); // 最新发布版描述（属主视角应显示这个）
 
         PluginDTO pluginDTO = new PluginDTO();
         pluginDTO.setPluginId("p-1");
@@ -1517,29 +1527,36 @@ class PluginServiceTest {
             .toolsInfoList(new ArrayList<>(List.of(ToolInfo.builder().toolId("t-1").build())))
             .build());
 
-        when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-1")).thenReturn(pluginEntity);
+        when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-owner")).thenReturn(pluginEntity);
         when(pluginBase.transformEntityToDTO(pluginEntity)).thenReturn(pluginDTO);
-        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-1"), eq("workflow"), isNull()))
+        ReleaseVersion anchorVersion = new ReleaseVersion();
+        anchorVersion.setVersionId("v2-anchor");
+        anchorVersion.setVersionName("v2");
+        when(releaseVersionMapper.selectByAppIdAndVersionId("p-1", "v2-anchor")).thenReturn(anchorVersion);
+        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-owner"), eq("workflow"), isNull()))
             .thenReturn(Collections.emptyList());
-        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-1"), eq("agent"), isNull()))
+        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-owner"), eq("agent"), isNull()))
             .thenReturn(Collections.emptyList());
 
-        BaseResp resp = pluginService.retrievePlugin("proj-1", "p-1", "ws-1");
+        BaseResp resp = pluginService.retrievePlugin("proj-1", "p-1", "ws-owner");
 
         assertEquals(200, resp.getCode());
-        // 关键断言：未取 OBS 锚定版快照，用 t_tool 当前行转 DTO
+        // 关键断言：属主同空间不锚定，不取 OBS 快照，用 t_tool 当前行（最新版）转 DTO
         verify(pluginBase, never()).getPluginEntityByVersion(anyString(), anyString());
         verify(pluginBase).transformEntityToDTO(pluginEntity);
+        // 描述未被覆盖（仍是最新版 v100）
+        assertEquals("desc-v100", pluginEntity.getPluginDesc());
     }
 
     @Test
-    void testRetrievePlugin_PlazaAnchorVersionRecordNotFound_FailClosed() {
-        // 悬空锚定（t_release_version 查不到锚定版本记录）fail-closed：抛 TOOL_VERSION_NOT_EXIST，
-        // 不降级到最新版（降级复现版本漂移，#1735）。与 getToolEntity chokepoint 口径一致。
+    void testRetrievePlugin_CrossWorkspace_PlazaAnchorVersionRecordNotFound_FailClosed() {
+        // 消费方视角（跨空间）悬空锚定（t_release_version 查不到锚定版本记录）fail-closed：抛 TOOL_VERSION_NOT_EXIST，
+        // 不降级到最新版（降级复现版本漂移，#1735）。getPluginEntityByVersion 内部对 OBS 解析失败也上抛同错误。
+        // 属主视角（同空间）锚定记录缺失不 fail-closed（属主不锚定内容，按最新版展示，不依赖锚定记录）。
         PluginEntity pluginEntity = new PluginEntity();
         pluginEntity.setPluginId("p-1");
         pluginEntity.setType(ToolType.CUSTOM.type);
-        pluginEntity.setWorkspaceId("ws-1");
+        pluginEntity.setWorkspaceId("ws-owner"); // 属主工作空间（调用方跨空间）
         pluginEntity.setPlatformPublished(1);
         pluginEntity.setPublished(1);
         pluginEntity.setPlazaVersionId("v2-anchor");
@@ -1553,14 +1570,15 @@ class PluginServiceTest {
             .toolsInfoList(new ArrayList<>(List.of(ToolInfo.builder().toolId("t-1").build())))
             .build());
 
-        when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-1")).thenReturn(pluginEntity);
+        when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-consumer")).thenReturn(pluginEntity);
         when(pluginBase.getPluginEntityByVersion("p-1", "v2-anchor")).thenReturn(anchoredEntity);
-        when(pluginBase.transformEntityToDTO(anchoredEntity)).thenReturn(pluginDTO);
-        // t_release_version 查不到锚定版本记录 → fail-closed
+        when(pluginMapper.selectInfo("p-1")).thenReturn(pluginEntity);
+        when(pluginBase.transformEntityToDTO(pluginEntity)).thenReturn(pluginDTO);
+        // t_release_version 查不到锚定版本记录 → 消费方视角 fail-closed
         when(releaseVersionMapper.selectByAppIdAndVersionId("p-1", "v2-anchor")).thenReturn(null);
 
         AgentStudioException ex = assertThrows(AgentStudioException.class,
-            () -> pluginService.retrievePlugin("proj-1", "p-1", "ws-1"));
+            () -> pluginService.retrievePlugin("proj-1", "p-1", "ws-consumer"));
         assertEquals(StudioError.TOOL_VERSION_NOT_EXIST, ex.getErrorCode());
     }
 }
