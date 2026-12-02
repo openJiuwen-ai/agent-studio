@@ -393,4 +393,59 @@ describe('skill-md-locator.utils — frontmatter 判定（导入弹窗与详情�
   it('只有起始 --- 没有行首结束 --- → 视为无 frontmatter', () => {
     expect(hasValidSkillMdFrontmatter('---\nname: my-skill\ndescription: x\n')).toBeFalse();
   });
+
+  describe('与后端 ZipValidationUtils YAML 解析对齐（检视意见 Medium）', () => {
+    it('引号标量去掉引号，不把引号原样展示', () => {
+      const content = ['---', 'name: "quoted-skill"', "description: 'Single quoted: description'", '---', '', '# Quoted'].join('\n');
+      expect(parseSkillMdFrontmatter(content)).toEqual({ name: 'quoted-skill', description: 'Single quoted: description' });
+      expect(hasValidSkillMdFrontmatter(content)).toBeTrue();
+    });
+
+    it('description 后跟 block 列表 → 归一成字符串并判有效（后端 String.valueOf(List)）', () => {
+      const content = ['---', 'name: list-skill', 'description:', '  - first item', '  - second item', '---', ''].join('\n');
+      expect(parseSkillMdFrontmatter(content)).toEqual({ name: 'list-skill', description: '[first item, second item]' });
+      expect(hasValidSkillMdFrontmatter(content)).toBeTrue();
+    });
+
+    it('description 为 null / ~ / 下一行为 null → 视为缺失，判无效', () => {
+      expect(parseSkillMdFrontmatter('---\nname: my-skill\ndescription: null\n---\n')).toEqual({ name: 'my-skill', description: '' });
+      expect(hasValidSkillMdFrontmatter('---\nname: my-skill\ndescription: null\n---\n')).toBeFalse();
+      expect(hasValidSkillMdFrontmatter('---\nname: my-skill\ndescription: ~\n---\n')).toBeFalse();
+      expect(hasValidSkillMdFrontmatter('---\nname: my-skill\ndescription:\n  null\n---\n')).toBeFalse();
+    });
+
+    it('description 为 flow 列表 / flow map / 下一行为 map → 归一成字符串并判有效', () => {
+      const flowList = '---\nname: flow-skill\ndescription: [alpha, beta]\n---\n';
+      expect(parseSkillMdFrontmatter(flowList)).toEqual({ name: 'flow-skill', description: '[alpha, beta]' });
+      expect(hasValidSkillMdFrontmatter(flowList)).toBeTrue();
+
+      const flowMap = '---\nname: flow-skill\ndescription: {lang: python, os: linux}\n---\n';
+      expect(parseSkillMdFrontmatter(flowMap)).toEqual({ name: 'flow-skill', description: '{lang=python, os=linux}' });
+      expect(hasValidSkillMdFrontmatter(flowMap)).toBeTrue();
+
+      const blockMap = '---\nname: flow-skill\ndescription:\n  lang: python\n  os: linux\n---\n';
+      expect(parseSkillMdFrontmatter(blockMap)).toEqual({ name: 'flow-skill', description: '{lang=python, os=linux}' });
+      expect(hasValidSkillMdFrontmatter(blockMap)).toBeTrue();
+    });
+
+    it('空引号标量 trim 后为空 → 判无效（不再把引号当成非空）', () => {
+      expect(parseSkillMdFrontmatter('---\nname: ""\ndescription: ""\n---\n')).toEqual({ name: '', description: '' });
+      expect(hasValidSkillMdFrontmatter('---\nname: ""\ndescription: ""\n---\n')).toBeFalse();
+    });
+
+    it('未加引号的 description 含 ": " 时回退逐行解析，仍能取到字符串', () => {
+      const content = '---\nname: lenient-skill\ndescription: Use when: the frontmatter is not strict YAML\nlicense: MIT\n---\n# Lenient';
+      expect(parseSkillMdFrontmatter(content)).toEqual({
+        name: 'lenient-skill',
+        description: 'Use when: the frontmatter is not strict YAML',
+      });
+      expect(hasValidSkillMdFrontmatter(content)).toBeTrue();
+    });
+
+    it('folded block scalar 换行合并为空格', () => {
+      const content = '---\nname: folded-skill\ndescription: >\n  Line one.\n  Line two.\n---\n';
+      expect(parseSkillMdFrontmatter(content)).toEqual({ name: 'folded-skill', description: 'Line one. Line two.' });
+      expect(hasValidSkillMdFrontmatter(content)).toBeTrue();
+    });
+  });
 });

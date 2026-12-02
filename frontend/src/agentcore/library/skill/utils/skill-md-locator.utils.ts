@@ -1,3 +1,5 @@
+import { parse as parseYaml } from 'yaml';
+
 /**
  * Skill 制品包中 SKILL.md 的定位规则（纯函数，无框架依赖，便于单测）。
  *
@@ -12,6 +14,8 @@
  *
  * "带 frontmatter"的判定为解析出的 name、description 均 trim 后非空，由 parseSkillMdFrontmatter /
  * hasValidSkillMdFrontmatter 提供，导入弹窗与详情页共用同一判据。
+ * 解析与后端 ZipValidationUtils.parseYamlFrontmatter 对齐：yaml 库（对应 SnakeYAML）+
+ * name/description/compatibility 类型归一化为字符串；非法 YAML 回退逐行解析。
  *
  * 不再限制目录层级、根级额外文件/目录数量，也不比对目录名与 name 是否一致。
  */
@@ -178,51 +182,129 @@ function isSkillMdNode(node: SkillTreeNodeLike): boolean {
 }
 
 /**
- * 解析 SKILL.md 的 YAML frontmatter，仅取顶层 name、description（支持 | / > block scalar，含 chomping indicator）。
- * 导入弹窗（展示解析结果）与详情页（SKILL.md 定位消歧）共用，保证两处对"带 frontmatter"的判定一致。
+ * 解析 SKILL.md 的 YAML frontmatter，取顶层 name、description（导入预览与 hasValid 判定）。
+ * 与后端 ZipValidationUtils.parseYamlFrontmatter 对齐：
+ * 1. 用 yaml 库解析（对应 SnakeYAML SafeConstructor），引号标量去引号，列表/flow/null 按类型取值；
+ * 2. name、description 归一化为 trim 后的字符串（非字符串走与 Java String.valueOf 相同的 toString，
+ *    null/缺失保持为空）；hasValid 仍只要求这两项非空（与后端 isSkillMdWithFrontmatter 一致，
+ *    compatibility 后端也归一化但不参与该判定，前端预览同样不使用）；
+ * 3. 非法 YAML（未加引号的 ": "、Tab 缩进等）回退逐行解析，避免格式放宽后反而新增拒绝。
+ * 导入弹窗展示与详情页 locateSkillMdEntry / findSkillMdNode / hasValidSkillMdFrontmatter 共用本函数。
  * 无 frontmatter（起始 --- 不在文件开头，或找不到行首的结束 ---）时两字段均为空串。
  */
 export function parseSkillMdFrontmatter(content: string): { name: string; description: string } {
-  const skill = { name: '', description: '' };
-  // 查找 frontmatter：起始 --- 在文件开头，结束 --- 必须在行首（前面是换行符）
-  // 避免匹配 block scalar 内容中的缩进 ---
+  const frontmatterText = extractFrontmatterText(content);
+  if (frontmatterText == null) {
+    return { name: '', description: '' };
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = asStringKeyMap(parseYaml(frontmatterText, { uniqueKeys: false }));
+  } catch {
+    parsed = parseFrontmatterByLines(frontmatterText);
+  }
+  return {
+    name: normalizeTextField(parsed['name']),
+    description: normalizeTextField(parsed['description']),
+  };
+}
+
+/**
+ * 提取 frontmatter 文本：起始 --- 在文件开头，结束 --- 必须在行首（前面是换行符），
+ * 避免匹配 block scalar 内容中的缩进 ---。无 frontmatter 时返回 null。
+ */
+function extractFrontmatterText(content: string): string | null {
   if (!content.startsWith('---')) {
-    return skill;
+    return null;
   }
   let endFront = -1;
   let searchFrom = 3;
   while (true) {
     const pos = content.indexOf('---', searchFrom);
-    if (pos === -1) break;
+    if (pos === -1) {
+      break;
+    }
     if (pos > 0 && content[pos - 1] === '\n') {
       endFront = pos;
       break;
     }
     searchFrom = pos + 3;
   }
-  if (endFront === -1) return skill;
-  const lines = content.substring(3, endFront).trim().split('\n');
+  return endFront === -1 ? null : content.substring(3, endFront).trim();
+}
 
+function asStringKeyMap(loaded: unknown): Record<string, unknown> {
+  if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) {
+    return {};
+  }
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(loaded as Record<string, unknown>)) {
+    result[String(key)] = value;
+  }
+  return result;
+}
+
+/**
+ * 将 name/description/compatibility 统一转为去除首尾空白的字符串（null/缺失保持空串）。
+ * 非 string（数字、布尔、列表、flow map）按 Java String.valueOf / AbstractCollection.toString 处理，
+ * 与 ZipValidationUtils.normalizeTextField 一致。
+ */
+function normalizeTextField(value: unknown): string {
+  if (value === undefined || value === null) {
+    return '';
+  }
+  return stringifyYamlValue(value).trim();
+}
+
+function stringifyYamlValue(value: unknown): string {
+  if (value === undefined || value === null) {
+    return 'null';
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stringifyYamlValue(item)).join(', ')}]`;
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    return `{${entries.map(([key, nested]) => `${key}=${stringifyYamlValue(nested)}`).join(', ')}}`;
+  }
+  return String(value);
+}
+
+/**
+ * 逐行解析 frontmatter（yaml 解析失败时的回退方案）。
+ * 只解析顶层 key: value，跳过缩进行（列表项/嵌套字段）与注释行；
+ * 支持 | / > block scalar（含 chomping indicator），兼容 CRLF 换行。
+ */
+function parseFrontmatterByLines(frontmatterText: string): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  const lines = frontmatterText.split('\n');
   let i = 0;
   while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) {
-      i++;
-      continue;
-    }
-    // 跳过缩进行（非顶层 key）
-    if (line.charAt(0) === ' ' || line.charAt(0) === '\t') {
+    const rawLine = lines[i] ?? '';
+    if (rawLine.length > 0 && (rawLine.charAt(0) === ' ' || rawLine.charAt(0) === '\t')) {
       i++;
       continue;
     }
 
-    if (trimmed.startsWith('name:')) {
-      skill.name = trimmed.slice(5).trim();
-    } else if (trimmed.startsWith('description:')) {
-      let value = trimmed.slice(12).trim();
-      // YAML block scalar: | (literal) 或 > (folded)，支持 chomping indicator (- +)
-      const isBlockScalar = value === '|' || value === '>' || value === '|-' || value === '|+' || value === '>-' || value === '>+';
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) {
+      i++;
+      continue;
+    }
+
+    const colonIndex = line.indexOf(':');
+    if (colonIndex > 0) {
+      const key = line.substring(0, colonIndex).trim();
+      let value = line.substring(colonIndex + 1).trim();
+      const isBlockScalar =
+        value === '|' || value === '>' || value === '|-' || value === '|+' || value === '>-' || value === '>+';
       if (isBlockScalar) {
         const isFolded = value.startsWith('>');
         const blockLines: string[] = [];
@@ -230,10 +312,8 @@ export function parseSkillMdFrontmatter(content: string): { name: string; descri
         let firstLine = true;
         let lastWasBlankLine = false;
         while (i < lines.length) {
-          const bl = lines[i];
-          // 去除行尾 \r 以兼容 Windows CRLF 换行
+          const bl = lines[i] ?? '';
           const blTrimmed = bl.replace(/\r$/, '');
-          // 空行属于 block 内容（段落分隔）
           if (blTrimmed.length === 0) {
             i++;
             if (blockLines.length > 0) {
@@ -242,10 +322,8 @@ export function parseSkillMdFrontmatter(content: string): { name: string; descri
             lastWasBlankLine = true;
             continue;
           }
-          // 缩进行属于 block scalar
           if (bl.charAt(0) === ' ' || bl.charAt(0) === '\t') {
             if (!firstLine && !lastWasBlankLine) {
-              // folded 模式换行合并为空格，但空行后不再追加空格（YAML folded 语义）
               blockLines.push(isFolded ? ' ' : '\n');
             }
             blockLines.push(bl.trim());
@@ -256,14 +334,14 @@ export function parseSkillMdFrontmatter(content: string): { name: string; descri
             break;
           }
         }
-        skill.description = blockLines.join('').trim();
+        result[key] = blockLines.join('').trim();
         continue;
       }
-      skill.description = value;
+      result[key] = value;
     }
     i++;
   }
-  return skill;
+  return result;
 }
 
 /**

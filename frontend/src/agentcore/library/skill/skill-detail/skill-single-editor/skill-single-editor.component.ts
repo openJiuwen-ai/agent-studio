@@ -8,6 +8,7 @@ import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { NzSpinModule } from 'ng-zorro-antd/spin';
 import { CustomTreeNode, SkillEditorTab } from '@agentcore/constants/skill.model';
 import { I18nService } from '@agentcore/core/i18n.service';
+import { findSkillFileByJump } from '@agentcore/library/skill/utils/skill-file-jump.utils';
 import { findSkillMdNode, hasValidSkillMdFrontmatter } from '@agentcore/library/skill/utils/skill-md-locator.utils';
 import { CustomFileTreeComponent } from '@agentcore/shared/components/custom-editor/custom-file-tree/custom-file-tree.component';
 import { I18nPipe } from '@agentcore/shared/pipes/i18n.pipe';
@@ -264,11 +265,9 @@ export class SkillSingleEditorComponent {
     if (!this.selectedFileData?.path) {
       return;
     }
-    // 以当前文件所在的根目录为上下文解析相对链接：
-    // 多根目录包（如 assets/ + my-skill/）中 innerData[0] 不一定是当前文件所在的目录
-    const currentPath = this.selectedFileData.path;
-    const ownerRoot = this.innerData.find(node => currentPath === node.path || currentPath.startsWith(`${node.path}/`));
-    const pathNode = this.findNodeByContext(ownerRoot ?? this.innerData[0], currentPath, path);
+    // 相对链接从当前文件目录起算，允许 ../ 跨过当前根跳到兄弟根（如 assets/ → my-skill/）；
+    // 绝对路径先按制品包根查找，找不到时再按所属根回退（单文件夹包 /SKILL.md 仍可用）
+    const pathNode = findSkillFileByJump(this.innerData, this.selectedFileData.path, path);
     if (pathNode) {
       this.onNodeSelect(pathNode);
     }
