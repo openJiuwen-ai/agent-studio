@@ -42,8 +42,10 @@ describe('bug1733 review2 - decideUnpublishAction 纯函数三分支', () => {
     expect(decideUnpublishAction({ relations: [] }, null)).toBe('blocked'); // 缺 count
   });
 
-  it('查询成功 + count=0 → confirm（通用确认）', () => {
-    expect(decideUnpublishAction({ count: 0, relations: [] }, null)).toBe('confirm');
+  it('查询成功 + count=0 但 relations 非空（矛盾响应）→ blocked（不静默走无引用通用确认放行）', () => {
+    // count=0 但 relations 含引用项（后端 bug 矛盾响应）→ 阻断，不静默当无引用放行
+    expect(decideUnpublishAction({ count: 0, relations: [{ app_type: 'agent' }] }, null)).toBe('blocked');
+    expect(decideUnpublishAction({ count: 0, relations: [{ app_type: 'workflow' }] }, null)).toBe('blocked');
   });
 });
 

@@ -20,11 +20,12 @@ export function decideUnpublishAction(queryResult: any, queryError: any): Unpubl
   // 查询成功：count>0 且有引用项 → 引用列表弹窗；
   // count>0 但 relations 空（截断/数据异常）→ 阻断（不放行 confirm：通用确认不展示引用数,
   // 用户不知情下架；也不弹空列表 DeleteRefsModalComponent:onConfirm 在 data.length=0 时跳过 DELETE 校验）
-  // count=0 → 通用确认（无引用,无需引用提示）
+  // count=0 但 relations 非空（矛盾响应，后端 bug）→ 阻断（不静默走无引用通用确认放行）
+  // count=0 且 relations 空 → 通用确认（无引用,无需引用提示）
   const count = queryResult.count;
   const relations = queryResult.relations || [];
   if (count > 0) {
     return relations.length > 0 ? 'refs-modal' : 'blocked';
   }
-  return 'confirm';
+  return relations.length === 0 ? 'confirm' : 'blocked';
 }
