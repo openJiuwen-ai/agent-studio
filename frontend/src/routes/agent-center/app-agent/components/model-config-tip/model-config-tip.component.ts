@@ -19,7 +19,10 @@ import { ActivatedRoute } from '@angular/router';
 import { AgentDataService } from '@services/agent-center/agent-data.service';
 import { agentCommonLogic, modeSelectTipText } from '../../common-logic-agent';
 import { ContextService } from '@services/context.service';
-import { IUpdateSingleAgentConfig } from '@routes/agent-center/types/my-workspace.types';
+import {
+  IContextCompressionConfig,
+  IUpdateSingleAgentConfig,
+} from '@routes/agent-center/types/my-workspace.types';
 import { LLMSelectComponent } from '@routes/agent-center/app-flow/components/llm-select/llm-select.component';
 import { ModelConfigTipService } from '@routes/agent-center/app-agent/components/model-config-tip/model-config-tip.service';
 import { Subject, Subscription } from 'rxjs';
@@ -187,6 +190,16 @@ export class ModelConfigTipComponent implements OnInit, OnDestroy {
 
   public enable_thinking = true;
 
+  // 上下文压缩配置（Issue #1475）：Agent 级配置，随主模型配置保存
+  public compressionEnable = false;
+  public compressionTokensThreshold = 10000;
+  public compressionMessagesToKeep = 30;
+  public compressionTargetTokens = 1800;
+  public compressionSummaryPrompt = '';
+  public compressionTokensThresholdRange = [1000, 200000];
+  public compressionMessagesToKeepRange = [1, 100];
+  public compressionTargetTokensRange = [200, 10000];
+
   public scales = [0, 1];
 
   public roundScales = [0, 100];
@@ -201,6 +214,20 @@ export class ModelConfigTipComponent implements OnInit, OnDestroy {
   public maxReplyLengthDescTip = this.i18n.transform('model_max_tokens_desc');
 
   public roundsDescTip = this.i18n.transform('roundsDescTip');
+
+  public compressionDescTip = this.i18n.transform('model_context_compression_desc');
+
+  public compressionTokensThresholdDescTip = this.i18n.transform('compression_tokens_threshold_desc');
+
+  public compressionMessagesToKeepDescTip = this.i18n.transform('compression_messages_to_keep_desc');
+
+  public compressionTargetTokensDescTip = this.i18n.transform('compression_target_tokens_desc');
+
+  public compressionSummaryPromptDescTip = this.i18n.transform('compression_summary_prompt_desc');
+
+  public compressionSummaryPromptPlaceholder = this.i18n.transform(
+    'compression_summary_prompt_placeholder',
+  );
 
   public modelFrequencyPenaltyDescTip = this.i18n.transform(
     'model_frequency_penalty_desc',
@@ -284,7 +311,15 @@ export class ModelConfigTipComponent implements OnInit, OnDestroy {
         plan_history_size,
         plan_max_tokens,
         plan_output_format,
+        context_compression,
       } = changes.modelConfig.currentValue;
+
+      // 上下文压缩配置（Agent 级，随详情回填）
+      this.compressionEnable = context_compression?.enable ?? false;
+      this.compressionTokensThreshold = context_compression?.tokensThreshold ?? 10000;
+      this.compressionMessagesToKeep = context_compression?.messagesToKeep ?? 30;
+      this.compressionTargetTokens = context_compression?.compressionTargetTokens ?? 1800;
+      this.compressionSummaryPrompt = context_compression?.summaryPrompt || '';
 
       // 设置模型选择
       this.modelSelected = model_deployment_id;
@@ -685,6 +720,25 @@ export class ModelConfigTipComponent implements OnInit, OnDestroy {
     this.plan_mode = this.plan_modes[3];
   }
 
+  // 构建上下文压缩保存载荷（Issue #1475）
+  public buildCompressionPayload(): IContextCompressionConfig {
+    if (!this.compressionEnable) {
+      return { enable: false };
+    }
+    return {
+      enable: true,
+      tokensThreshold: Number(this.compressionTokensThreshold) || 10000,
+      messagesToKeep: Number(this.compressionMessagesToKeep) || 30,
+      compressionTargetTokens: Number(this.compressionTargetTokens) || 1800,
+      summaryPrompt: this.compressionSummaryPrompt || '',
+    };
+  }
+
+  // 上下文压缩配置变更（防抖保存）
+  public changeCompression(): void {
+    this.triggerSave();
+  }
+
   // 触发保存（防抖）
   public triggerSave(): void {
     this.saveConfigSubject.next();
@@ -758,6 +812,7 @@ export class ModelConfigTipComponent implements OnInit, OnDestroy {
         model_version,
         model_type,
         model,
+        context_compression: this.buildCompressionPayload(),
         plan_qa_independent: false, // 合一模式
       };
     }
@@ -788,6 +843,7 @@ export class ModelConfigTipComponent implements OnInit, OnDestroy {
         model_version,
         model_type,
         model,
+        context_compression: this.buildCompressionPayload(),
         // 不设置 plan_qa_independent，保持原样
       };
     }
@@ -808,6 +864,7 @@ export class ModelConfigTipComponent implements OnInit, OnDestroy {
         plan_model_type: model_type,
         plan_model: model,
         plan_model_name: model_name,
+        context_compression: this.buildCompressionPayload(),
         plan_model_config: {
           temperature: this.plan_temperature,
           top_p: this.plan_top,
