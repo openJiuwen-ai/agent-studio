@@ -345,29 +345,37 @@ public class ZipValidationUtils {
         long centralDirSize = Integer.toUnsignedLong(buffer.getInt(endOfCentralDir + END_OF_CENTRAL_DIR_OFFSET_CEN_SIZE));
         long centralDirOffset = Integer.toUnsignedLong(buffer.getInt(endOfCentralDir + END_OF_CENTRAL_DIR_OFFSET_CEN_OFFSET));
 
-        // ZIP64：经典 EOCD 中对应字段以 0xFFFF / 0xFFFFFFFF 占位，真实值位于其前方的 Zip64 EOCD 记录
+        // ZIP64：经典 EOCD 中对应字段以 0xFFFF / 0xFFFFFFFF 占位，真实值位于其前方的 Zip64 EOCD 记录。
+        // 中央目录之后依次是 Zip64 EOCD（56 字节）和 locator（20 字节），再才是经典 EOCD，
+        // 因此中央目录结束于 Zip64 EOCD 起始，不能按经典 EOCD 回退定位。
+        int centralDirectoryEnd = endOfCentralDir;
         if (entryCount == 0xFFFF || centralDirSize == 0xFFFFFFFFL || centralDirOffset == 0xFFFFFFFFL) {
             int zip64End = endOfCentralDir - ZIP64_END_OF_CENTRAL_DIR_LOCATOR_LENGTH
                     - ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH;
             if (zip64End < 0 || Integer.toUnsignedLong(buffer.getInt(zip64End)) != ZIP64_END_OF_CENTRAL_DIR_SIGNATURE) {
                 throw new ZipException("Zip64 end of central directory record not found");
             }
-            entryCount = (int) buffer.getLong(zip64End + ZIP64_END_OF_CENTRAL_DIR_OFFSET_ENTRY_COUNT);
+            long zip64EntryCount = buffer.getLong(zip64End + ZIP64_END_OF_CENTRAL_DIR_OFFSET_ENTRY_COUNT);
+            if (zip64EntryCount < 0 || zip64EntryCount > MAX_ENTRY_COUNT) {
+                throw new ZipException("Invalid zip64 entry count: " + zip64EntryCount);
+            }
+            entryCount = (int) zip64EntryCount;
             centralDirSize = buffer.getLong(zip64End + ZIP64_END_OF_CENTRAL_DIR_OFFSET_CEN_SIZE);
             centralDirOffset = buffer.getLong(zip64End + ZIP64_END_OF_CENTRAL_DIR_OFFSET_CEN_OFFSET);
+            centralDirectoryEnd = zip64End;
         }
 
-        // 常规情况直接使用记录的偏移；若 zip 前带有附加数据（如自解压头）导致记录的偏移不正确，按 EOCD 位置回退
+        // 常规情况直接使用记录的偏移；若 zip 前带有附加数据（如自解压头）导致记录的偏移不正确，按中央目录结束位置回退
         int pos = (int) centralDirOffset;
-        if (pos + centralDirSize != endOfCentralDir) {
-            pos = endOfCentralDir - (int) centralDirSize;
+        if (pos + centralDirSize != centralDirectoryEnd) {
+            pos = centralDirectoryEnd - (int) centralDirSize;
         }
         if (pos < 0) {
             throw new ZipException("Invalid central directory offset: " + centralDirOffset);
         }
 
         for (int i = 0; i < entryCount; i++) {
-            if (pos + CENTRAL_DIR_HEADER_FIXED_LENGTH > endOfCentralDir
+            if (pos + CENTRAL_DIR_HEADER_FIXED_LENGTH > centralDirectoryEnd
                     || Integer.toUnsignedLong(buffer.getInt(pos)) != CENTRAL_DIR_HEADER_SIGNATURE) {
                 throw new ZipException("Invalid central directory header at offset " + pos);
             }

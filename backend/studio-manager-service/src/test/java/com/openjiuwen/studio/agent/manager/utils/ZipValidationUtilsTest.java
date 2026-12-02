@@ -63,7 +63,15 @@ public class ZipValidationUtilsTest {
      */
     private static final long END_OF_CENTRAL_DIR_SIGNATURE = 0x06054b50L;
 
+    private static final long ZIP64_END_OF_CENTRAL_DIR_SIGNATURE = 0x06064b50L;
+
+    private static final long ZIP64_END_OF_CENTRAL_DIR_LOCATOR_SIGNATURE = 0x07064b50L;
+
     private static final int END_OF_CENTRAL_DIR_MIN_LENGTH = 22;
+
+    private static final int ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH = 56;
+
+    private static final int ZIP64_END_OF_CENTRAL_DIR_LOCATOR_LENGTH = 20;
 
     private static final int CENTRAL_DIR_HEADER_FIXED_LENGTH = 46;
 
@@ -280,6 +288,75 @@ public class ZipValidationUtilsTest {
             out.write(part);
         }
         return out.toByteArray();
+    }
+
+    /**
+     * 把常规 zip 改写成 ZIP64：在中央目录和经典 EOCD 之间插入 56 字节 Zip64 EOCD + 20 字节 locator，
+     * 并把经典 EOCD 的条目数 / 中央目录大小 / 偏移改成 0xFFFF / 0xFFFFFFFF 占位。归档注释保持不变。
+     */
+    private static byte[] rewriteAsZip64(byte[] zip) throws IOException {
+        int eocd = findEndOfCentralDirectory(zip);
+        assertTrue(eocd >= 0, "End of central directory record not found");
+        ByteBuffer src = ByteBuffer.wrap(zip).order(ByteOrder.LITTLE_ENDIAN);
+        int entryCount = Short.toUnsignedInt(src.getShort(eocd + 10));
+        long centralDirSize = Integer.toUnsignedLong(src.getInt(eocd + 12));
+        long centralDirOffset = Integer.toUnsignedLong(src.getInt(eocd + 16));
+        int commentLength = Short.toUnsignedInt(src.getShort(eocd + 20));
+
+        ByteBuffer zip64Eocd = ByteBuffer.allocate(ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH)
+                .order(ByteOrder.LITTLE_ENDIAN);
+        zip64Eocd.putInt((int) ZIP64_END_OF_CENTRAL_DIR_SIGNATURE);
+        zip64Eocd.putLong(ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH - 12);
+        zip64Eocd.putShort((short) 45);
+        zip64Eocd.putShort((short) 45);
+        zip64Eocd.putInt(0);
+        zip64Eocd.putInt(0);
+        zip64Eocd.putLong(entryCount);
+        zip64Eocd.putLong(entryCount);
+        zip64Eocd.putLong(centralDirSize);
+        zip64Eocd.putLong(centralDirOffset);
+
+        ByteBuffer locator = ByteBuffer.allocate(ZIP64_END_OF_CENTRAL_DIR_LOCATOR_LENGTH)
+                .order(ByteOrder.LITTLE_ENDIAN);
+        locator.putInt((int) ZIP64_END_OF_CENTRAL_DIR_LOCATOR_SIGNATURE);
+        locator.putInt(0);
+        locator.putLong(eocd);
+        locator.putInt(1);
+
+        ByteBuffer classic = ByteBuffer.allocate(END_OF_CENTRAL_DIR_MIN_LENGTH).order(ByteOrder.LITTLE_ENDIAN);
+        classic.putInt((int) END_OF_CENTRAL_DIR_SIGNATURE);
+        classic.putShort((short) 0xFFFF);
+        classic.putShort((short) 0xFFFF);
+        classic.putShort((short) 0xFFFF);
+        classic.putShort((short) 0xFFFF);
+        classic.putInt(0xFFFFFFFF);
+        classic.putInt(0xFFFFFFFF);
+        classic.putShort((short) commentLength);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(zip, 0, eocd);
+        out.write(zip64Eocd.array());
+        out.write(locator.array());
+        out.write(classic.array());
+        out.write(zip, eocd + END_OF_CENTRAL_DIR_MIN_LENGTH, commentLength);
+        return out.toByteArray();
+    }
+
+    /**
+     * 断言样本已进入 ZIP64 路径：经典 EOCD 使用占位值，且其前方是 Zip64 EOCD。
+     */
+    private static void assertZip64Layout(byte[] zip) {
+        int eocd = findEndOfCentralDirectory(zip);
+        assertTrue(eocd >= 0, "End of central directory record not found");
+        ByteBuffer buffer = ByteBuffer.wrap(zip).order(ByteOrder.LITTLE_ENDIAN);
+        int entryCount = Short.toUnsignedInt(buffer.getShort(eocd + 10));
+        long centralDirSize = Integer.toUnsignedLong(buffer.getInt(eocd + 12));
+        long centralDirOffset = Integer.toUnsignedLong(buffer.getInt(eocd + 16));
+        assertTrue(entryCount == 0xFFFF || centralDirSize == 0xFFFFFFFFL || centralDirOffset == 0xFFFFFFFFL,
+                "classic EOCD should use ZIP64 placeholders");
+        int zip64End = eocd - ZIP64_END_OF_CENTRAL_DIR_LOCATOR_LENGTH - ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH;
+        assertTrue(zip64End >= 0, "Zip64 EOCD should precede classic EOCD");
+        assertEquals(ZIP64_END_OF_CENTRAL_DIR_SIGNATURE, Integer.toUnsignedLong(buffer.getInt(zip64End)));
     }
 
     // 创建含真实 Unix 符号链接条目的 ZIP（条目内容为链接目标路径，external attributes 高 16 位为 S_IFLNK）
@@ -640,6 +717,86 @@ public class ZipValidationUtilsTest {
         Files.write(validZip.toPath(), concat(stubBytes, Files.readAllBytes(validZipFile.toPath())));
         Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(validZip));
         assertEquals("valid", frontmatter.get("name"));
+    }
+
+    /**
+     * 正向：合法 ZIP64 skill 包（中央目录之后还有 Zip64 EOCD + locator 才到经典 EOCD）应能导入，
+     * 不能按经典 EOCD 回退把 pos 落到 Zip64 EOCD 上误拒为 ILLEGAL_FILE。
+     */
+    @Test
+    public void testValidateZipFile_Zip64ValidSkillImports() throws IOException {
+        File zip = tempDir.resolve("zip64-valid.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: zip64 skill\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        byte[] zip64 = rewriteAsZip64(Files.readAllBytes(zip.toPath()));
+        assertZip64Layout(zip64);
+        Files.write(zip.toPath(), zip64);
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertEquals("my-skill", frontmatter.get("name"));
+        assertEquals("zip64 skill", frontmatter.get("description"));
+    }
+
+    /**
+     * 负向：ZIP64 包的归档注释里嵌入伪造 EOCD，且含真实符号链接。
+     * 合法 EOCD 仍须恰好结束于文件末尾，伪造记录被跳过，按 Zip64 EOCD 定位中央目录后拦截符号链接。
+     */
+    @Test
+    public void testValidateZipFile_Zip64ForgedEocdInArchiveComment_SymlinkStillRejected() throws IOException {
+        File zip = tempDir.resolve("zip64-forged-eocd-symlink.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: zip64 forged eocd\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("my-skill/evil-link"));
+            zos.write("/etc/passwd".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.setComment(forgedEndOfCentralDirectory(0, 0, 0) + "forged-eocd-padding");
+        }
+        setEntryUnixMode(zip, "my-skill/evil-link", UNIX_SYMLINK_MODE | 0777);
+        byte[] zip64 = rewriteAsZip64(Files.readAllBytes(zip.toPath()));
+        assertZip64Layout(zip64);
+        Files.write(zip.toPath(), zip64);
+
+        byte[] bytes = Files.readAllBytes(zip.toPath());
+        int forgedPos = firstEocdSignatureOnBackwardScan(bytes);
+        int realPos = findEndOfCentralDirectory(bytes);
+        assertTrue(forgedPos > realPos, "forged EOCD should be hit first by a backward scan");
+        assertTrue(forgedPos + END_OF_CENTRAL_DIR_MIN_LENGTH < bytes.length, "forged EOCD must not end at EOF");
+
+        AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
+                ZipValidationUtils.validateZipFile(zip));
+        assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+    }
+
+    /**
+     * 正向：同样的 ZIP64 + 伪造 EOCD 注释但包内无符号链接 → 仍按真实 Zip64 EOCD 定位中央目录，正常导入。
+     */
+    @Test
+    public void testValidateZipFile_Zip64ForgedEocdInArchiveComment_NoSymlinkStillImports() throws IOException {
+        File zip = tempDir.resolve("zip64-forged-eocd-valid.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: zip64 forged eocd but harmless\n---"
+                    .getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.setComment(forgedEndOfCentralDirectory(0, 0, 0) + "forged-eocd-padding");
+        }
+        byte[] zip64 = rewriteAsZip64(Files.readAllBytes(zip.toPath()));
+        assertZip64Layout(zip64);
+        Files.write(zip.toPath(), zip64);
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertEquals("my-skill", frontmatter.get("name"));
+        assertEquals("zip64 forged eocd but harmless", frontmatter.get("description"));
     }
 
     /**
