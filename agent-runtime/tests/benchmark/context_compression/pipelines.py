@@ -19,7 +19,9 @@ from typing import Any, Dict, List, Optional
 
 _RUNTIME_ROOT = str(Path(__file__).resolve().parents[3])
 if _RUNTIME_ROOT not in sys.path:
-    sys.path.insert(0, _RUNTIME_ROOT)
+    # 基准脚本既支持 `python -m` 也支持直接执行，直接执行时需把 runtime 根目录
+    # 加入模块搜索路径才能导入 tests/jiuwen 包（对齐 model_service conftest 既有写法）
+    sys.path.insert(0, _RUNTIME_ROOT)  # pylint: disable=no-use-sys-path-insert
 
 from tests.benchmark.context_compression.fake_models import (  # noqa: E402
     FakeJiuwenModel,

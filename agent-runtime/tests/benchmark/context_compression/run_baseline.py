@@ -32,7 +32,9 @@ logging.basicConfig(level=logging.INFO, format="%(message)s")
 
 _RUNTIME_ROOT = str(Path(__file__).resolve().parents[3])
 if _RUNTIME_ROOT not in sys.path:
-    sys.path.insert(0, _RUNTIME_ROOT)
+    # 直接以脚本方式执行时需把 runtime 根目录加入模块搜索路径才能导入
+    # tests.benchmark 包（对齐 model_service conftest 既有写法）
+    sys.path.insert(0, _RUNTIME_ROOT)  # pylint: disable=no-use-sys-path-insert
 
 from tests.benchmark.context_compression.metrics import summarize_rounds  # noqa: E402
 from tests.benchmark.context_compression.pipelines import (  # noqa: E402
@@ -155,7 +157,7 @@ def log_markdown_summary(report: Dict[str, Any]) -> None:
         )
 
 
-def main() -> int:
+def main() -> None:
     # Windows 控制台默认 GBK，强制 UTF-8 避免中文汇总表乱码
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -201,8 +203,7 @@ def main() -> int:
     logger.info("\nreport written: %s", detail_path)
     logger.info("summary written: %s", summary_path)
     log_markdown_summary(report)
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
