@@ -200,8 +200,8 @@ export class SkillMarketComponent {
           this.cards = [];
           this.loadMore();
         },
-        // 下架失败兜底：避免未处理的 rejection
-        error: () => null,
+        // 下架失败：弹失败提示（确认弹窗已关闭，用户需知道下架未成功，不静默吞错）
+        error: () => MessageComponent.showError(this._i18n.transform('plaza_offshelf_failed', { ns: I18nNamespace.AGENT_CENTER })),
       });
   }
 

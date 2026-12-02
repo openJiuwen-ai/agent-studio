@@ -139,10 +139,10 @@ export class SkillApi extends JiuwenBaseApi {
   /**
    * 下架前引用查询专用（#1733 评审反馈）：与 queryReference 同 URL/参数，但
    * 1) 不加 catchError 兜底——查询失败时 error 透传，由调用方阻断下架（不静默放行）；
-   * 2) workspace_id 走 JiuwenBaseApi.baseQuery 的 {workspaceId} 占位符，由框架替换为 getWorkspaceId()
-   *    （下架方=属主，值等价）。BaseApi proxy 的 baseQuery 合并在 params 后，会覆盖 params 显式传的
-   *    workspace_id，且 getUrl 在 config.query 存在时忽略 config.params，故无法在 params/query 显式传
-   *    workspace_id 使其生效；真正"显式固定 ownerWorkspaceId"需后端从请求上下文取（方案 A 范围）。
+   * 2) 显式传 workspace_id：所有参数放 query（非 params）—— BaseApi proxy 的 baseQuery 只合并 params
+   *    不合并 query，故 query.workspace_id 不被 baseQuery 的 {workspaceId} 占位符覆盖；且 getUrl 在
+   *    config.query 存在时用 query 拼 URL（忽略 params），故全放 query 确保所有参数（含 workspace_id）生效。
+   *    workspace_id 取 this.request.getWorkspaceId()（下架方=属主，当前 workspace=ownerWorkspaceId）。
    * 3) showFailMessage:false 作为 request.get 第 2 参数 msgConf（不被默认 true 覆盖），不弹 fail toast。
    * 删除前/引用半模态仍用 queryReference（保留 catchError 静默返空语义）。
    */
@@ -150,10 +150,11 @@ export class SkillApi extends JiuwenBaseApi {
     return this.request
       .get({
         url: this.isHc() ? `/v1/studio/resources/${skillId}/referenced-by` : `/v1/{projectId}/agent-manager/relation/resources/${skillId}`,
-        params: {
+        query: {
           offset,
           limit,
           resource_type: 'skill',
+          workspace_id: this.request.getWorkspaceId(),
           ...(crossSpaceOnly && { cross_space_only: true }),
         },
       } as any, { showFailMessage: false });

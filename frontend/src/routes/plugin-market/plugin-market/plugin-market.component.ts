@@ -666,6 +666,11 @@ export class PluginMarketComponent implements OnInit {
         MessageComponent.showSuccess(this.i18n.transform('plaza_offshelf_success'));
         this.onSearch();
         return null;
+      })
+      .catch(() => {
+        // 下架失败：弹失败提示（确认弹窗已关闭，用户需知道下架未成功，不静默吞错）
+        MessageComponent.showError(this.i18n.transform('plaza_offshelf_failed'));
+        return null;
       });
   }
 
