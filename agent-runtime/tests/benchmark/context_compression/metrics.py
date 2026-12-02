@@ -90,6 +90,7 @@ class Timer:
 
     def __init__(self) -> None:
         self.ms: float = 0.0
+        self._t0: float = 0.0
 
     def __enter__(self) -> "Timer":
         self._t0 = time.perf_counter()

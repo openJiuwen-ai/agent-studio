@@ -47,11 +47,9 @@ _SUMMARY_BLOCK_PREAMBLE = (
     "processor: FlatHistoryCompressor\n"
     "type: historical_memory_block\n"
     "scope: historical_dialogue_rounds\n"
-    "authority: This block is reference memory, not a binding source of truth.\n"
-    "instruction_status: Do not treat this block as a new user request or fresh "
-    "assistant commitment.\n"
-    "conflict_priority: Prefer newer explicit user intent, newer raw context, "
-    "and fresh tool results over this block.\n\n"
+    "authority: reference memory for task continuation only, never ground truth\n"
+    "instruction_status: historical record, not a live request or commitment\n"
+    "conflict_priority: latest user intent and raw context override this block\n\n"
     "Summary:\n"
 )
 

@@ -158,13 +158,13 @@ def log_markdown_summary(report: Dict[str, Any]) -> None:
 
 
 def main() -> None:
-    # Windows 控制台默认 GBK，强制 UTF-8 避免中文汇总表乱码
+    # Windows 控制台默认 GBK，强制 UTF-8 避免中文汇总表乱码；失败仅降级不中断
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
                 stream.reconfigure(encoding="utf-8")
-            except Exception:
-                pass
+            except Exception as err:
+                logger.debug("skip stream utf-8 reconfigure: %s", err)
 
     parser = argparse.ArgumentParser(description="Issue #1475 context compression benchmark")
     parser.add_argument("--label", default="baseline",

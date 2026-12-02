@@ -91,15 +91,9 @@ class ReactPipeline:
 
     @staticmethod
     def _build_processors(compression: dict):
-        from openjiuwen.core.context_engine.processor.compressor import (
-            dialogue_compressor as dc_module,
-        )
-        from openjiuwen.core.context_engine.processor.compressor.dialogue_compressor import (
-            DialogueCompressorConfig,
-        )
-        from openjiuwen.core.context_engine.processor.offloader.tool_result_budget_processor import (
-            ToolResultBudgetProcessorConfig,
-        )
+        # 模块对象一次引入：假摘要模型经 dc_module.Model 注入，Config 同经模块属性构造
+        import openjiuwen.core.context_engine.processor.compressor.dialogue_compressor as dc_module
+        import openjiuwen.core.context_engine.processor.offloader.tool_result_budget_processor as trbp_module
 
         # 注入假摘要模型（离线确定性；与生产构造路径一致：Model(client, request)）
         dc_module.Model = FakeOpenjiuwenModel
@@ -112,7 +106,7 @@ class ReactPipeline:
         return [
             (
                 "ToolResultBudgetProcessor",
-                ToolResultBudgetProcessorConfig(
+                trbp_module.ToolResultBudgetProcessorConfig(
                     tokens_threshold=tool_budget,
                     large_message_threshold=large_message_threshold,
                     trim_size=trim_size,
@@ -120,7 +114,7 @@ class ReactPipeline:
             ),
             (
                 "DialogueCompressor",
-                DialogueCompressorConfig(
+                dc_module.DialogueCompressorConfig(
                     tokens_threshold=compression.get("tokensThreshold", 10000),
                     messages_threshold=compression.get("messagesThreshold", 200),
                     messages_to_keep=compression.get("messagesToKeep", 30),
