@@ -1511,8 +1511,9 @@ class PluginServiceTest {
 
     @Test
     void testRetrievePlugin_OwnerWorkspace_PlazaPublished_NotAnchored() {
-        // 属主视角（同工作空间）查自己已上架插件详情：不锚定 plaza_version_id，显示最新发布版，
-        // 与 listPlugins 属主视角口径一致（review #1735 问题4：属主发新版本后详情应显示最新版，不漂移到旧锚定版）。
+        // 属主视角（同工作空间）查自己已上架插件详情：内容不锚定 plaza_version_id，显示最新发布版；
+        // 版本号也与内容口径一致——显示最新发布版名（非锚定版名），避免版本号锚定 v2、内容 v100 的漂移
+        //（review #1735 三轮：属主视角版本号与内容都显示最新版）。
         PluginEntity pluginEntity = new PluginEntity();
         pluginEntity.setPluginId("p-1");
         pluginEntity.setType(ToolType.CUSTOM.type);
@@ -1520,6 +1521,7 @@ class PluginServiceTest {
         pluginEntity.setPlatformPublished(1);
         pluginEntity.setPublished(1);
         pluginEntity.setPlazaVersionId("v2-anchor");
+        pluginEntity.setLastVersionId("v100-latest"); // 最新发布版 ID（属主视角版本号/内容都显示这个）
         pluginEntity.setPluginDesc("desc-v100"); // 最新发布版描述（属主视角应显示这个）
 
         PluginDTO pluginDTO = new PluginDTO();
@@ -1531,10 +1533,11 @@ class PluginServiceTest {
 
         when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-owner")).thenReturn(pluginEntity);
         when(pluginBase.transformEntityToDTO(pluginEntity)).thenReturn(pluginDTO);
-        ReleaseVersion anchorVersion = new ReleaseVersion();
-        anchorVersion.setVersionId("v2-anchor");
-        anchorVersion.setVersionName("v2");
-        when(releaseVersionMapper.selectByAppIdAndVersionId("p-1", "v2-anchor")).thenReturn(anchorVersion);
+        // 属主视角版本号查最新发布版名（last_version_id），非锚定版名
+        ReleaseVersion latestVersion = new ReleaseVersion();
+        latestVersion.setVersionId("v100-latest");
+        latestVersion.setVersionName("v100");
+        when(releaseVersionMapper.selectByAppIdAndVersionId("p-1", "v100-latest")).thenReturn(latestVersion);
         when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-owner"), eq("workflow"), isNull()))
             .thenReturn(Collections.emptyList());
         when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-owner"), eq("agent"), isNull()))
@@ -1548,6 +1551,9 @@ class PluginServiceTest {
         verify(pluginBase).transformEntityToDTO(pluginEntity);
         // 描述未被覆盖（仍是最新版 v100）
         assertEquals("desc-v100", pluginEntity.getPluginDesc());
+        // 版本号显示最新版名（非锚定版名 v2），与内容口径一致
+        PluginDTO data = JsonUtils.json2ObjQuietly(JsonUtils.toJson(resp.getData()), PluginDTO.class);
+        assertEquals("v100", data.getPlazaVersionName());
     }
 
     @Test
