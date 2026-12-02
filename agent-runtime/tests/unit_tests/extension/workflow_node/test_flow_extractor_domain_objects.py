@@ -223,8 +223,11 @@ async def test_extractor_init_builds_key_fields_from_ir_config():
     assert "person.age:年龄" in prompt_input["required_params_list"]
 
 
-def test_array_with_nested_schema_joined_with_dot():
-    """array 且带嵌套 schema 的字段继续下钻，展平为 person.tags.xxx，不用空描述当叶子。"""
+def test_array_with_list_or_items_schema_joined_with_dot():
+    """兼容形态：array 的 schema 直接是 list 或带 items 时也继续下钻，不用空描述当叶子。
+
+    这两种不是真实 DSL 的形状，真实形状（schema 为单个 item dict）见下一个用例。
+    """
     tags_schema = [
         _leaf("name", "string", "标签名"),
         _leaf("score", "integer", "权重", cn_name="分数"),
@@ -265,5 +268,62 @@ def test_array_with_nested_schema_joined_with_dot():
     ]
     assert formatted[KEY_FIELDS][1]["desc"] == "标签名"
     assert formatted[KEY_FIELDS][4]["desc"] == "爱好"
+    assert formatted[CN_FIELDS_NAME]["person.tags.score"] == "分数"
+    assert formatted[CN_FIELDS_NAME]["person.hobbies"] == "爱好"
+
+
+@pytest.mark.parametrize(
+    "array_item",
+    [
+        pytest.param({"name": "", "type": "object"}, id="dsl"),
+        pytest.param({"id": "", "type": "object"}, id="ir"),
+        pytest.param({"name": "tag", "type": "object"}, id="named-item"),
+    ],
+)
+def test_array_with_dsl_item_schema_joined_with_dot(array_item):
+    """真实 DSL：array 的 schema 是单个 item 定义（dict），元素子字段在 item 的 schema 里。
+
+    展平为 person.tags.name 而不是只留 person.tags；item 自身的 name/id 不多出一层；
+    基本类型数组（item 为 string）没有子字段，数组字段自身即叶子。
+    """
+    config = _domain_objects_config(
+        "domain_objects",
+        [
+            {
+                "id": "person",
+                "schema": [
+                    _leaf("name", "string", "姓名"),
+                    {
+                        "name": "tags",
+                        "type": "array",
+                        "description": "标签列表",
+                        "schema": {
+                            **array_item,
+                            "schema": [
+                                _leaf("name", "string", "标签名"),
+                                _leaf("score", "integer", "权重", cn_name="分数"),
+                            ],
+                        },
+                    },
+                    {
+                        "name": "hobbies",
+                        "type": "array",
+                        "description": "爱好",
+                        "schema": {"name": "", "type": "string"},
+                    },
+                ],
+            }
+        ],
+    )
+
+    formatted = flow_extractor.format_extractor_configs(config)
+
+    assert [item["name"] for item in formatted[KEY_FIELDS]] == [
+        "person.name",
+        "person.tags.name",
+        "person.tags.score",
+        "person.hobbies",
+    ]
+    assert formatted[KEY_FIELDS][1]["desc"] == "标签名"
     assert formatted[CN_FIELDS_NAME]["person.tags.score"] == "分数"
     assert formatted[CN_FIELDS_NAME]["person.hobbies"] == "爱好"

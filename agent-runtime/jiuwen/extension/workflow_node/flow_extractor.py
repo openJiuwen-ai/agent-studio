@@ -219,6 +219,8 @@ def _flatten_domain_objects_to_field_names(domain_objects) -> list:
     domain_objects 形如 [{"id": "person", "schema": [{"name": "name", "type": "string",
     "description": "姓名"}, {"name": "address", "type": "object", "schema": [...]}]}]，
     对象本身不产生字段，叶子字段以所属对象名作前缀，嵌套层级用 ``.`` 连接（person.address.city）。
+    array 字段的 schema 是单个 item 定义（dict），对象数组展开为 person.tags.name，
+    基本类型数组没有子字段，自身即叶子。
     cn_field_name 取字段中文名，缺省时用描述兜底。
     """
     field_names = []
@@ -239,6 +241,10 @@ def _flatten_domain_objects_to_field_names(domain_objects) -> list:
                 continue
             if field_type == "array":
                 nested_schema = sub_field.get("schema")
+                # 真实 DSL 中 array 的 schema 是单个 item 定义（{"name": "", "type": "object",
+                # "schema": [...]}），元素子字段在 item 的 schema 里
+                if isinstance(nested_schema, dict):
+                    nested_schema = nested_schema.get("schema")
                 if not isinstance(nested_schema, list):
                     items = sub_field.get("items")
                     if isinstance(items, list):
