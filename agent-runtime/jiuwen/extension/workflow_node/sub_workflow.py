@@ -77,6 +77,19 @@ MESSAGE_NODE_END = "message_end"
 SUB_WF_INTERRUPT_CHILD_KEY = "__sub_wf_interrupt_child"
 SUB_WF_LAST_CHILD_COMPLETED_KEY = "__sub_wf_last_child_completed"
 
+# SubWorkflow memory 作用域 key（父子工作流共享同一份 global_state 的隔离配套）。
+# 新框架中 SubWorkflowSession 经 create_node_state 直接复用父工作流的
+# io_state/global_state/comp_state，Start 节点会把 MEMORY_VARIABLE.* 写入共享池。
+# 进入子工作流前快照父值，子工作流完成/失败后恢复；中断时保留标记由 checkpoint
+# 承载，下一请求复用同一快照。与旧框架（versatile）语义对齐：默认隔离，
+# 仅 SubWorkflow 节点 memory 映射声明的变量允许上行回写。
+SUB_WF_MEMORY_SCOPE_KEY = "__sub_wf_memory_scope"
+SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS = (
+    "MEMORY_VARIABLE",  # ${node_start.memory.*} 引用的全局键空间
+    "start_user_fields",  # Start 节点写入的 userFields 快照（Questioner 读取）
+    "_session_var_defs",  # Start 节点写入的会话变量定义（LoopSetVariable 读取）
+)
+
 DEFAULT_SUB_WORKFLOW_TIMEOUT = 300
 DEFAULT_STREAM_FRAME_TIMEOUT = 120
 DEFAULT_FIRST_FRAME_TIMEOUT = 10
@@ -367,6 +380,90 @@ class SubWorkflow(WorkflowComponent):
                 val = session.get_global_state(var_name)
             updated_memory[var_name] = val
         return updated_memory
+
+    def _read_memory_scope(self, session: Session) -> Optional[dict]:
+        """读取 checkpoint 中保存的父 memory 作用域快照。"""
+        scope = self._read_session_exec_state(session, SUB_WF_MEMORY_SCOPE_KEY)
+        return scope if isinstance(scope, dict) else None
+
+    def _snapshot_memory_scope(self, session: Session) -> dict:
+        """快照父工作流 memory 作用域（深拷贝，避免后续共享池修改污染快照）。"""
+        snapshot = {}
+        for key in SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS:
+            try:
+                snapshot[key] = deepcopy(session.get_global_state(key))
+            except Exception:
+                workflow_logger.debug(
+                    "Failed to snapshot sub-workflow memory scope key %s",
+                    key,
+                    exc_info=True,
+                )
+                snapshot[key] = None
+        return snapshot
+
+    def _enter_sub_memory_scope(self, session: Session, is_resume: bool) -> dict:
+        """进入子工作流前建立 memory 作用域，返回用于还原的父快照。
+
+        新执行：快照父工作流当前值并写入 session state（由 checkpoint 承载）；
+        恢复请求：复用上次中断时保存的快照，避免把子工作流写入共享池的值
+        误当成父值。全新执行会覆盖可能残留的旧标记，防止上一轮中断残留
+        把新执行误导向恢复路径。
+        """
+        if is_resume:
+            saved = self._read_memory_scope(session)
+            if saved is not None:
+                return saved
+        snapshot = self._snapshot_memory_scope(session)
+        self._write_session_exec_state(session, SUB_WF_MEMORY_SCOPE_KEY, snapshot)
+        return snapshot
+
+    def _exit_sub_memory_scope(
+        self,
+        session: Session,
+        snapshot: dict,
+        updated_memory: Optional[dict],
+    ) -> None:
+        """还原父 memory 作用域，并按 SubWorkflow 映射写回子工作流最终值。
+
+        openjiuwen 的 update_dict 对两个 dict 是 merge 语义，直接写回快照无法
+        删除子工作流新增的键（含 object 变量内部的嵌套键）。因此先删除整棵
+        作用域子树、再写回父快照；删除与写入作为同一节点的 staged update，
+        commit 时按提交顺序生效，得到精确替换语义。
+
+        映射变量（SubWorkflow 节点 memory 映射声明的父变量）在恢复后重放，
+        保持"子最终值回写父"的既有语义；未映射的同名变量恢复父值，子独有
+        变量随子树删除，实现与旧框架一致的默认隔离。
+        """
+        try:
+            session.update_global_state(
+                {key: None for key in SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS}
+            )
+            restored = {
+                key: deepcopy(snapshot[key])
+                for key in SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS
+                if snapshot.get(key) is not None
+            }
+            if restored:
+                session.update_global_state(restored)
+            if updated_memory:
+                session.update_global_state(
+                    {
+                        f"{GLOBAL_REF_PREFIX}{var_name}": deepcopy(value)
+                        for var_name, value in updated_memory.items()
+                    }
+                )
+            # 清空标记并立即提交：父后续节点与 checkpoint 需要看到恢复后的值
+            self._write_session_exec_state(session, SUB_WF_MEMORY_SCOPE_KEY, None)
+            inner_session = getattr(session, "_inner", None)
+            if inner_session is not None:
+                inner_session.state().commit()
+        except Exception as exc:
+            workflow_logger.warning(
+                f"Failed to restore sub-workflow memory scope: {exc}",
+                event_type=LogEventType.WORKFLOW_COMPONENT_ERROR,
+                component_type_str="SubWorkflow",
+                metadata={"node_id": self._node_id},
+            )
 
     def _validate_config(self):
         """使用 Pydantic 校验配置"""
@@ -1095,6 +1192,10 @@ class SubWorkflow(WorkflowComponent):
             await session.trace(data={"memory": global_vars})
         # 进入子工作流前：父子 _REQUEST 隔离，避免父值覆盖子 Start 的输入
         parent_request_snapshot = self._enter_sub_request_scope(session, child_inputs)
+        # 父子 memory 作用域隔离：快照父 MEMORY_VARIABLE 等共享全局键
+        memory_scope_snapshot = self._enter_sub_memory_scope(
+            session, self._should_resume_child_workflow(session)
+        )
         scope_active = True
         try:
             invoke_timeout = self._get_timeout(session)
@@ -1112,7 +1213,8 @@ class SubWorkflow(WorkflowComponent):
             # 子工作流正常返回：还原父 _REQUEST 并选择性同步子的修改
             self._exit_sub_request_scope(session, parent_request_snapshot)
             scope_active = False
-            # 获取更新后的全局变量值
+            # 获取更新后的全局变量值。必须在还原 memory 作用域之前采集：
+            # 还原会恢复父值并删除子工作流写入的键
             updated_memory = self._collect_updated_memory(session, global_var_names)
 
             if isinstance(result, dict):
@@ -1132,6 +1234,11 @@ class SubWorkflow(WorkflowComponent):
             else:
                 response_content = str(result)
                 user_fields = {}
+
+            # 子工作流正常结束：还原父 memory 作用域，并把映射变量写回父
+            self._exit_sub_memory_scope(
+                session, memory_scope_snapshot, updated_memory
+            )
 
             # 成功完成：清空上一轮中断标记 + 记录完成标记（session state 通道）
             self._write_last_child_completed(session, True)
@@ -1176,8 +1283,11 @@ class SubWorkflow(WorkflowComponent):
             await session.interact(child_inputs.get("query", ""))
         except JiuWenBaseException:
             self._write_last_child_completed(session, False)
+            # 非中断失败：还原父 memory 作用域，避免子工作流半途值残留
+            self._exit_sub_memory_scope(session, memory_scope_snapshot, None)
             raise
         except GraphInterrupt:
+            # 交互中断：保留 memory 作用域与快照标记，等下一请求恢复后统一还原
             self._write_last_child_completed(session, False)
             partial_state = get_stream_final_output() or {}
             await self._trace_interrupt_marker(
@@ -1188,6 +1298,7 @@ class SubWorkflow(WorkflowComponent):
             raise
         except Exception as exc:
             self._write_last_child_completed(session, False)
+            self._exit_sub_memory_scope(session, memory_scope_snapshot, None)
             workflow_logger.error(
                 "SubWorkflow invoke error",
                 event_type=LogEventType.WORKFLOW_COMPONENT_ERROR,
@@ -1273,6 +1384,10 @@ class SubWorkflow(WorkflowComponent):
 
         # 进入子工作流前：父子 _REQUEST 隔离，避免父值覆盖子 Start 的输入
         parent_request_snapshot = self._enter_sub_request_scope(session, child_inputs)
+        # 父子 memory 作用域隔离：快照父 MEMORY_VARIABLE 等共享全局键
+        memory_scope_snapshot = self._enter_sub_memory_scope(
+            session, is_child_resume
+        )
         scope_active = True
         try:
             # 多控制器诉求：只透出「挂在控制器上的工作流」那一条 workflow_start + workflow_id。
@@ -1376,8 +1491,13 @@ class SubWorkflow(WorkflowComponent):
             scope_active = False
 
             final_res = messages[-1] if messages else final_res
-            # 获取更新后的全局变量值
+            # 获取更新后的全局变量值。必须在还原 memory 作用域之前采集：
+            # 还原会恢复父值并删除子工作流写入的键
             updated_memory = self._collect_updated_memory(session, global_var_names)
+            # 子工作流正常结束：还原父 memory 作用域，并把映射变量写回父
+            self._exit_sub_memory_scope(
+                session, memory_scope_snapshot, updated_memory
+            )
             # 成功完成：清空上一轮中断标记 + 记录完成标记（session state 通道）
             self._write_last_child_completed(session, True)
             self._write_interrupt_child_node_id(session, None)
@@ -1430,8 +1550,11 @@ class SubWorkflow(WorkflowComponent):
             return
         except JiuWenBaseException:
             self._write_last_child_completed(session, False)
+            # 非中断失败：还原父 memory 作用域，避免子工作流半途值残留
+            self._exit_sub_memory_scope(session, memory_scope_snapshot, None)
             raise
         except GraphInterrupt:
+            # 交互中断：保留 memory 作用域与快照标记，等下一请求恢复后统一还原
             self._write_last_child_completed(session, False)
             await self._trace_interrupt_marker(
                 session, final_res, final_val
@@ -1439,6 +1562,7 @@ class SubWorkflow(WorkflowComponent):
             raise
         except Exception as exc:
             self._write_last_child_completed(session, False)
+            self._exit_sub_memory_scope(session, memory_scope_snapshot, None)
             workflow_logger.error(
                 "SubWorkflow stream error",
                 event_type=LogEventType.WORKFLOW_COMPONENT_ERROR,
