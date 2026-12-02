@@ -126,9 +126,15 @@ export class SkillMarketComponent {
       });
   }
 
-  private handleUnpublishAction(card: SkillDetail, action: 'blocked' | 'confirm' | 'refs-modal', relations: any[], count: number): void {
-    if (action === 'blocked') {
+  private handleUnpublishAction(card: SkillDetail, action: 'blocked-error' | 'blocked-inconsistent' | 'confirm' | 'refs-modal', relations: any[], count: number): void {
+    if (action === 'blocked-error') {
+      // 查询失败/响应异常：可重试，弹"引用检查失败,请重试"
       MessageComponent.showError(this._i18n.transform('plaza_offshelf_reference_check_failed', { ns: I18nNamespace.AGENT_CENTER }));
+      return;
+    }
+    if (action === 'blocked-inconsistent') {
+      // 查询成功但 count 与 relations 不一致（重试必然复现）：弹"引用数据异常,请联系管理员"
+      MessageComponent.showError(this._i18n.transform('plaza_offshelf_reference_inconsistent', { ns: I18nNamespace.AGENT_CENTER }));
       return;
     }
     if (action === 'refs-modal') {
@@ -169,10 +175,14 @@ export class SkillMarketComponent {
           .subscribe({
             next: res1 => {
               // 翻页响应复用 decideUnpublishAction 校验：count>0 但 relations 空（越界/数据变化）/
-              // count 缺失时关闭弹窗阻断（不清空 srcData：置空会被 onConfirm 在 data.length=0 时跳过 DELETE 放行）
-              if (decideUnpublishAction(res1, null) !== 'refs-modal') {
+              // 翻页响应校验：非 refs-modal 时关闭弹窗阻断（不清空 srcData：置空会被 onConfirm 在 data.length=0 时跳过 DELETE 放行）
+              const pageAction = decideUnpublishAction(res1, null);
+              if (pageAction !== 'refs-modal') {
                 modal.destroy();
-                MessageComponent.showError(this._i18n.transform('plaza_offshelf_references_query_failed', agentCenterNs));
+                const msgKey = pageAction === 'blocked-inconsistent'
+                  ? 'plaza_offshelf_reference_inconsistent'
+                  : 'plaza_offshelf_references_query_failed';
+                MessageComponent.showError(this._i18n.transform(msgKey, agentCenterNs));
                 return;
               }
               instance.srcData = {
@@ -193,14 +203,15 @@ export class SkillMarketComponent {
 
   private doUnpublishSkill(card: SkillDetail): void {
     this._skillApi
-      .unpublishSkill(card.skillId)
+      .unpublishSkill(card.skillId, { showFailMessage: false })
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: () => {
           this.cards = [];
           this.loadMore();
         },
-        // 下架失败：弹失败提示（确认弹窗已关闭，用户需知道下架未成功，不静默吞错）
+        // 下架失败：弹失败提示（showFailMessage:false 不弹框架默认 toast，避免双重提示；
+        // 确认弹窗已关闭，用户需知道下架未成功，不静默吞错）
         error: () => MessageComponent.showError(this._i18n.transform('plaza_offshelf_failed', { ns: I18nNamespace.AGENT_CENTER })),
       });
   }

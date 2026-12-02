@@ -1469,6 +1469,7 @@
   "plaza_offshelf_success": "下架成功",
   "plaza_offshelf_failed": "下架失败，请稍后重试。",
   "plaza_offshelf_reference_check_failed": "引用检查失败，无法确认是否安全下架，请稍后重试。",
+  "plaza_offshelf_reference_inconsistent": "引用数据异常，无法确认引用情况，请联系管理员。",
   "plaza_published_tag": "已上架",
   "plaza_user_published": "用户上架",
   "plaza_category": "行业分类",

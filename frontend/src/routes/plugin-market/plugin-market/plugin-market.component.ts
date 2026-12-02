@@ -573,11 +573,15 @@ export class PluginMarketComponent implements OnInit {
     this.cardService
       .selectQuoteList(plugin.plugin_id, param, true)
       .then(res => {
-        // 复用 decideUnpublishAction 三分支校验（与 skill-market 对齐）：
-        // 查询成功但响应异常/缺 count（blocked）/ count>0 但 relations 空（blocked）/ count=0（confirm）/ count>0+有引用（refs-modal）
+        // 复用 decideUnpublishAction 四分支校验（与 skill-market 对齐）：
+        // blocked-error（查询失败/响应异常,可重试）/ blocked-inconsistent（count 与 relations 不一致,不可重试）/ confirm（无引用）/ refs-modal（有引用）
         const action = decideUnpublishAction(res, null);
-        if (action === 'blocked') {
+        if (action === 'blocked-error') {
           MessageComponent.showError(this.i18n.transform('plaza_offshelf_reference_check_failed'));
+          return;
+        }
+        if (action === 'blocked-inconsistent') {
+          MessageComponent.showError(this.i18n.transform('plaza_offshelf_reference_inconsistent'));
           return;
         }
         const relations = (res && res.relations) || [];
@@ -590,9 +594,13 @@ export class PluginMarketComponent implements OnInit {
       });
   }
 
-  private confirmUnpublishPlugin(plugin: any, action: 'blocked' | 'confirm' | 'refs-modal', relations: any[], count: number): void {
-    if (action === 'blocked') {
+  private confirmUnpublishPlugin(plugin: any, action: 'blocked-error' | 'blocked-inconsistent' | 'confirm' | 'refs-modal', relations: any[], count: number): void {
+    if (action === 'blocked-error') {
       MessageComponent.showError(this.i18n.transform('plaza_offshelf_reference_check_failed'));
+      return;
+    }
+    if (action === 'blocked-inconsistent') {
+      MessageComponent.showError(this.i18n.transform('plaza_offshelf_reference_inconsistent'));
       return;
     }
     if (action === 'refs-modal') {
@@ -626,11 +634,15 @@ export class PluginMarketComponent implements OnInit {
             true
           )
           .then(res1 => {
-            // 翻页响应复用 decideUnpublishAction 校验：count>0 但 relations 空/缺 count 时关闭弹窗阻断
+            // 翻页响应复用 decideUnpublishAction 校验：非 refs-modal 时关闭弹窗阻断
             // （不清空 srcData：置空会被 onConfirm 在 data.length=0 时跳过 DELETE 放行）
-            if (decideUnpublishAction(res1, null) !== 'refs-modal') {
+            const pageAction = decideUnpublishAction(res1, null);
+            if (pageAction !== 'refs-modal') {
               modal.destroy();
-              MessageComponent.showError(this.i18n.transform('plaza_offshelf_references_query_failed'));
+              const msgKey = pageAction === 'blocked-inconsistent'
+                ? 'plaza_offshelf_reference_inconsistent'
+                : 'plaza_offshelf_references_query_failed';
+              MessageComponent.showError(this.i18n.transform(msgKey));
               return;
             }
             instance.srcData = {
@@ -661,14 +673,15 @@ export class PluginMarketComponent implements OnInit {
 
   private doUnpublishPlugin(plugin: any): Promise<any> {
     return this.appPluginRepoServ
-      .unpublishPlugin(plugin.plugin_id)
+      .unpublishPlugin(plugin.plugin_id, true)
       .then(() => {
         MessageComponent.showSuccess(this.i18n.transform('plaza_offshelf_success'));
         this.onSearch();
         return null;
       })
       .catch(() => {
-        // 下架失败：弹失败提示（确认弹窗已关闭，用户需知道下架未成功，不静默吞错）
+        // 下架失败：弹失败提示（cancelGlobalError:true 不弹框架默认 toast，避免双重提示；
+        // 确认弹窗已关闭，用户需知道下架未成功，不静默吞错）
         MessageComponent.showError(this.i18n.transform('plaza_offshelf_failed'));
         return null;
       });

@@ -52,14 +52,15 @@ export class SkillApi extends JiuwenBaseApi {
 
   /**
    * 将 Skill 从资产广场下架
+   * messageConfig: 下架失败时不弹框架默认全局 toast（由调用方弹自定义提示，避免双重提示）
    */
-  unpublishSkill(skillId: string) {
+  unpublishSkill(skillId: string, messageConfig?: MessageConfig) {
     return this.request.post({
       url: `${this.prefix}/${skillId}/off-shelf`,
       query: {
         workspace_id: this.request.getWorkspaceId(),
       },
-    } as any);
+    } as any, messageConfig);
   }
 
   exportSkillVersion(skillId: string) {

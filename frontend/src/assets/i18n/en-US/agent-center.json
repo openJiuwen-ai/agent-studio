@@ -1449,6 +1449,7 @@
   "plaza_offshelf_success": "Unpublished successfully",
   "plaza_offshelf_failed": "Unpublish failed, please retry later.",
   "plaza_offshelf_reference_check_failed": "Reference check failed. Cannot confirm safe unpublish, please retry later.",
+  "plaza_offshelf_reference_inconsistent": "Reference data is inconsistent. Cannot confirm references, please contact the administrator.",
   "plaza_published_tag": "Published",
   "plaza_user_published": "User Published",
   "plaza_category": "Category",
