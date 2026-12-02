@@ -1466,12 +1466,14 @@ class PluginServiceTest {
         pluginEntity.setPublished(1);
         pluginEntity.setPlazaVersionId("v2-anchor");
         pluginEntity.setPluginDesc("desc-v100"); // t_tool 当前行（最新版 v100）描述
+        pluginEntity.setMetadata("meta-v100"); // t_tool 当前行（最新版）metadata
         pluginEntity.setCredentialStatus("AUTHENTICATED"); // 调用方凭证状态（须保留，不被快照覆盖）
 
         // OBS 锚定版快照（内容是 v2 的）
         PluginEntity anchoredEntity = new PluginEntity();
         anchoredEntity.setPluginId("p-1");
         anchoredEntity.setPluginDesc("desc-v2"); // v2 锚定版描述
+        anchoredEntity.setMetadata("meta-v2"); // v2 锚定版 metadata
         PluginDTO pluginDTO = new PluginDTO();
         pluginDTO.setPluginId("p-1");
         pluginDTO.setToolRequestInfo(ToolRequestInfo.builder()
@@ -1481,7 +1483,6 @@ class PluginServiceTest {
 
         when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-consumer")).thenReturn(pluginEntity);
         when(pluginBase.getPluginEntityByVersion("p-1", "v2-anchor")).thenReturn(anchoredEntity);
-        when(pluginMapper.selectInfo("p-1")).thenReturn(pluginEntity); // adapterOldPlugin 补 workspaceId/type
         // 只覆盖内容字段，transformEntityToDTO 入参仍是 t_tool 当前行 pluginEntity（状态字段保留）
         when(pluginBase.transformEntityToDTO(pluginEntity)).thenReturn(pluginDTO);
         ReleaseVersion anchorVersion = new ReleaseVersion();
@@ -1499,8 +1500,9 @@ class PluginServiceTest {
         // 关键断言：取 OBS 锚定版快照，且只覆盖内容字段（pluginEntity 仍是 t_tool 当前行，转 DTO 入参是它）
         verify(pluginBase).getPluginEntityByVersion("p-1", "v2-anchor");
         verify(pluginBase).transformEntityToDTO(pluginEntity);
-        // 内容字段被覆盖为锚定版（v2 描述）
+        // 内容字段被覆盖为锚定版（v2 描述 + metadata）
         assertEquals("desc-v2", pluginEntity.getPluginDesc());
+        assertEquals("meta-v2", pluginEntity.getMetadata());
         // 状态字段保留 t_tool 当前行（凭证状态未被快照覆盖）
         assertEquals("AUTHENTICATED", pluginEntity.getCredentialStatus());
         PluginDTO data = JsonUtils.json2ObjQuietly(JsonUtils.toJson(resp.getData()), PluginDTO.class);
@@ -1572,7 +1574,6 @@ class PluginServiceTest {
 
         when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-consumer")).thenReturn(pluginEntity);
         when(pluginBase.getPluginEntityByVersion("p-1", "v2-anchor")).thenReturn(anchoredEntity);
-        when(pluginMapper.selectInfo("p-1")).thenReturn(pluginEntity);
         when(pluginBase.transformEntityToDTO(pluginEntity)).thenReturn(pluginDTO);
         // t_release_version 查不到锚定版本记录 → 消费方视角 fail-closed
         when(releaseVersionMapper.selectByAppIdAndVersionId("p-1", "v2-anchor")).thenReturn(null);
