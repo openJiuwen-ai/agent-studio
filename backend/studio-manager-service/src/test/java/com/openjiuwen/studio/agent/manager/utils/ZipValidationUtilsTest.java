@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
@@ -198,13 +199,8 @@ public class ZipValidationUtilsTest {
         byte[] bytes = Files.readAllBytes(zipFile.toPath());
         ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
 
-        int endOfCentralDir = -1;
-        for (int pos = bytes.length - END_OF_CENTRAL_DIR_MIN_LENGTH; pos >= 0; pos--) {
-            if (Integer.toUnsignedLong(buffer.getInt(pos)) == END_OF_CENTRAL_DIR_SIGNATURE) {
-                endOfCentralDir = pos;
-                break;
-            }
-        }
+        // 与生产代码一致：只认恰好结束于文件末尾的 EOCD（归档注释里可能嵌有伪造记录）
+        int endOfCentralDir = findEndOfCentralDirectory(bytes);
         assertTrue(endOfCentralDir >= 0, "End of central directory record not found");
 
         int entryCount = Short.toUnsignedInt(buffer.getShort(endOfCentralDir + 10));
@@ -222,6 +218,68 @@ public class ZipValidationUtilsTest {
             pos += CENTRAL_DIR_HEADER_FIXED_LENGTH + nameLength + extraLength + commentLength;
         }
         fail("Entry not found in zip: " + entryName);
+    }
+
+    /**
+     * 文件中位置最大（反向扫描最先命中）的 EOCD 签名偏移，不校验其注释长度；不存在返回 -1
+     */
+    private static int firstEocdSignatureOnBackwardScan(byte[] bytes) {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        for (int pos = bytes.length - END_OF_CENTRAL_DIR_MIN_LENGTH; pos >= 0; pos--) {
+            if (Integer.toUnsignedLong(buffer.getInt(pos)) == END_OF_CENTRAL_DIR_SIGNATURE) {
+                return pos;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 与生产代码 findEndOfCentralDirectory 相同的规则：取恰好结束于文件末尾（pos + 22 + commentLength == 文件长度）的 EOCD；不存在返回 -1
+     */
+    private static int findEndOfCentralDirectory(byte[] bytes) {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        for (int pos = bytes.length - END_OF_CENTRAL_DIR_MIN_LENGTH; pos >= 0; pos--) {
+            if (Integer.toUnsignedLong(buffer.getInt(pos)) == END_OF_CENTRAL_DIR_SIGNATURE) {
+                int commentLength = Short.toUnsignedInt(buffer.getShort(pos + 20));
+                if (pos + END_OF_CENTRAL_DIR_MIN_LENGTH + commentLength == bytes.length) {
+                    return pos;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 构造一条伪造的 EOCD 记录（22 字节，commentLength 为 0），可直接作为 ZipOutputStream.setComment 的归档注释：
+     * 每个字节都以同值的 char（均 <= 0x7F）表示，UTF-8 编码后与原字节一一对应。
+     * 伪造记录本身并不结束于文件末尾，其 commentLength 只是用来骗过"反向扫描取第一个签名"的 EOCD 定位逻辑。
+     */
+    private static String forgedEndOfCentralDirectory(int entryCount, int centralDirSize, int centralDirOffset) {
+        ByteBuffer record = ByteBuffer.allocate(END_OF_CENTRAL_DIR_MIN_LENGTH).order(ByteOrder.LITTLE_ENDIAN);
+        record.putInt((int) END_OF_CENTRAL_DIR_SIGNATURE);
+        record.putShort((short) 0);           // number of this disk
+        record.putShort((short) 0);           // disk where central directory starts
+        record.putShort((short) entryCount);  // entries on this disk
+        record.putShort((short) entryCount);  // total entries
+        record.putInt(centralDirSize);        // size of central directory
+        record.putInt(centralDirOffset);      // offset of central directory
+        record.putShort((short) 0);           // ZIP comment length
+        StringBuilder comment = new StringBuilder();
+        for (byte b : record.array()) {
+            comment.append((char) (b & 0xFF));
+        }
+        return comment.toString();
+    }
+
+    /**
+     * 拼接多段字节（用于构造"zip 前带附加数据"的文件）
+     */
+    private static byte[] concat(byte[]... parts) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (byte[] part : parts) {
+            out.write(part);
+        }
+        return out.toByteArray();
     }
 
     // 创建含真实 Unix 符号链接条目的 ZIP（条目内容为链接目标路径，external attributes 高 16 位为 S_IFLNK）
@@ -499,6 +557,89 @@ public class ZipValidationUtilsTest {
         AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
                 ZipValidationUtils.validateZipFile(symlinkZip));
         assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+    }
+
+    /**
+     * 负向：真实 EOCD 的归档注释里嵌入伪造的 EOCD（PK\x05\x06 签名 + 较小的 commentLength = 0，条目数 0），
+     * 且伪造记录是文件中最后一个签名：反向扫描会先命中它，并按其指向的（攻击者控制的）中央目录解析，
+     * 从而漏掉真实符号链接条目（JDK ZipFile 仍按真实 EOCD 解压，符号链接条目会随包入库）。
+     * 合法 EOCD 必须恰好结束于文件末尾，伪造记录不满足该条件被跳过 → 真实符号链接仍被拦截。
+     */
+    @Test
+    public void testValidateZipFile_ForgedEocdInArchiveComment_SymlinkStillRejected() throws IOException {
+        File zip = tempDir.resolve("forged-eocd-symlink.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: forged eocd\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("my-skill/evil-link"));
+            zos.write("/etc/passwd".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            // 注释 = 伪造 EOCD（commentLength = 0）+ 填充字节：伪造记录本身并不结束于文件末尾
+            zos.setComment(forgedEndOfCentralDirectory(0, 0, 0) + "forged-eocd-padding");
+        }
+        setEntryUnixMode(zip, "my-skill/evil-link", UNIX_SYMLINK_MODE | 0777);
+
+        // 攻击几何：反向扫描最先命中的签名是伪造记录（位于真实 EOCD 之后），且它不结束于文件末尾
+        byte[] bytes = Files.readAllBytes(zip.toPath());
+        int forgedPos = firstEocdSignatureOnBackwardScan(bytes);
+        int realPos = findEndOfCentralDirectory(bytes);
+        assertTrue(forgedPos > realPos, "forged EOCD should be hit first by a backward scan");
+        assertTrue(forgedPos + END_OF_CENTRAL_DIR_MIN_LENGTH < bytes.length, "forged EOCD must not end at EOF");
+
+        AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
+                ZipValidationUtils.validateZipFile(zip));
+        assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+    }
+
+    /**
+     * 正向：同样的伪造 EOCD 注释但包内无符号链接 → 仍按真实 EOCD 定位中央目录，正常导入（不因修复误拒）
+     */
+    @Test
+    public void testValidateZipFile_ForgedEocdInArchiveComment_NoSymlinkStillImports() throws IOException {
+        File zip = tempDir.resolve("forged-eocd-valid.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: forged eocd but harmless\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.setComment(forgedEndOfCentralDirectory(0, 0, 0) + "forged-eocd-padding");
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertEquals("my-skill", frontmatter.get("name"));
+        assertEquals("forged eocd but harmless", frontmatter.get("description"));
+    }
+
+    /**
+     * 回归：zip 前带附加数据（如自解压头，文件首 4 字节仍是 PK\x03\x04）时，EOCD 记录的中央目录偏移与实际位置不符，
+     * validateNoSymbolicLink 按 EOCD 位置回退定位真实中央目录：含符号链接 → 拒绝；不含 → 正常导入。
+     * EOCD 改为"必须恰好结束于文件末尾"后，该回退逻辑保持不变。
+     */
+    @Test
+    public void testValidateZipFile_PrependedDataBeforeZip() throws IOException {
+        File stub = tempDir.resolve("stub.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(stub);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("stub/readme.txt"));
+            zos.write("prepended data".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        byte[] stubBytes = Files.readAllBytes(stub.toPath());
+
+        File symlinkZip = tempDir.resolve("prepended-symlink.zip").toFile();
+        Files.write(symlinkZip.toPath(), concat(stubBytes, Files.readAllBytes(symlinkFile.toPath())));
+        AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
+                ZipValidationUtils.validateZipFile(symlinkZip));
+        assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+
+        File validZip = tempDir.resolve("prepended-valid.zip").toFile();
+        Files.write(validZip.toPath(), concat(stubBytes, Files.readAllBytes(validZipFile.toPath())));
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(validZip));
+        assertEquals("valid", frontmatter.get("name"));
     }
 
     /**

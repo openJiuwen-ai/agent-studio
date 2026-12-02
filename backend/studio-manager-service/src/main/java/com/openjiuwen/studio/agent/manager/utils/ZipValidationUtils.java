@@ -386,8 +386,12 @@ public class ZipValidationUtils {
     }
 
     /**
-     * 从文件尾部向前查找 End of Central Directory 记录（签名 0x06054b50），
-     * 允许其后存在最长 64KB 的注释；未找到返回 -1。
+     * 从文件尾部向前查找 End of Central Directory 记录（签名 0x06054b50），允许其后存在最长 64KB 的注释；未找到返回 -1。
+     *
+     * <p>合法 EOCD 必须恰好结束于文件末尾（pos + 22 + commentLength == 文件长度）：按 ZIP 规范，EOCD 之后的归档注释是文件中
+     * 最后一段数据，JDK {@link ZipFile} 定位 EOCD 时同样优先取结束于文件末尾的那条。若只要求 {@code <=}，攻击者可在真实 EOCD
+     * 的注释里嵌入一个带较小 commentLength 的伪造 EOCD，反向扫描会先命中它，随后按攻击者控制的中央目录解析，漏掉真实符号链接
+     * 条目；因此不满足该条件的签名一律视为注释内容跳过。EOCD 之后另有额外数据的包（规范外）由此按 ILLEGAL_FILE 拒绝（失败关闭）。</p>
      */
     private static int findEndOfCentralDirectory(ByteBuffer buffer) {
         int lastPos = buffer.limit() - END_OF_CENTRAL_DIR_MIN_LENGTH;
@@ -395,7 +399,7 @@ public class ZipValidationUtils {
         for (int pos = lastPos; pos >= firstPos; pos--) {
             if (Integer.toUnsignedLong(buffer.getInt(pos)) == END_OF_CENTRAL_DIR_SIGNATURE) {
                 int commentLength = Short.toUnsignedInt(buffer.getShort(pos + END_OF_CENTRAL_DIR_OFFSET_COMMENT_LENGTH));
-                if (pos + END_OF_CENTRAL_DIR_MIN_LENGTH + commentLength <= buffer.limit()) {
+                if (pos + END_OF_CENTRAL_DIR_MIN_LENGTH + commentLength == buffer.limit()) {
                     return pos;
                 }
             }
