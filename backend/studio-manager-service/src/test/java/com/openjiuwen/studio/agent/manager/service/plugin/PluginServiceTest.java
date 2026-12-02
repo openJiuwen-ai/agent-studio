@@ -1449,4 +1449,118 @@ class PluginServiceTest {
             verify(pluginMapper, never()).updatePlazaShelf(anyString(), anyInt(), anyString());
         }
     }
+
+    // ===== #1735 复审：retrievePlugin 资产广场详情内容锚定 plaza_version_id =====
+
+    @Test
+    void testRetrievePlugin_PlazaPublished_AnchoredByPlazaVersionId() {
+        // 资产广场上架插件（platform_published=1、published=1、plaza_version_id 非空）：详情内容必须按
+        // plaza_version_id 从 OBS 取锚定版快照，而非读 t_tool 当前行（=最新发布版），避免版本号锚定 v2、
+        // 内容漂移到最新版。getPluginEntityByVersion 取 OBS 快照，回填上架字段后替代 t_tool 当前行转 DTO。
+        PluginEntity pluginEntity = new PluginEntity();
+        pluginEntity.setPluginId("p-1");
+        pluginEntity.setType(ToolType.CUSTOM.type);
+        pluginEntity.setWorkspaceId("ws-1");
+        pluginEntity.setPlatformPublished(1);
+        pluginEntity.setPublished(1);
+        pluginEntity.setPlazaVersionId("v2-anchor");
+
+        // OBS 锚定版快照（内容是 v2 的，与 t_tool 当前行 v100 不同）
+        PluginEntity anchoredEntity = new PluginEntity();
+        anchoredEntity.setPluginId("p-1");
+        anchoredEntity.setPluginDesc("desc-v2");
+        // 回填上架字段后，transformEntityToDTO 入参应为 anchoredEntity
+        PluginDTO pluginDTO = new PluginDTO();
+        pluginDTO.setPluginId("p-1");
+        pluginDTO.setToolRequestInfo(ToolRequestInfo.builder()
+            .basicInfo(BasicInfo.builder().host("host").protocol("https").build())
+            .toolsInfoList(new ArrayList<>(List.of(ToolInfo.builder().toolId("t-1").build())))
+            .build());
+
+        when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-1")).thenReturn(pluginEntity);
+        when(pluginBase.getPluginEntityByVersion("p-1", "v2-anchor")).thenReturn(anchoredEntity);
+        when(pluginBase.transformEntityToDTO(anchoredEntity)).thenReturn(pluginDTO);
+        ReleaseVersion anchorVersion = new ReleaseVersion();
+        anchorVersion.setVersionId("v2-anchor");
+        anchorVersion.setVersionName("v2");
+        when(releaseVersionMapper.selectByAppIdAndVersionId("p-1", "v2-anchor")).thenReturn(anchorVersion);
+        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-1"), eq("workflow"), isNull()))
+            .thenReturn(Collections.emptyList());
+        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-1"), eq("agent"), isNull()))
+            .thenReturn(Collections.emptyList());
+
+        BaseResp resp = pluginService.retrievePlugin("proj-1", "p-1", "ws-1");
+
+        assertEquals(200, resp.getCode());
+        // 关键断言：走了 getPluginEntityByVersion（取 OBS 锚定版快照），且用 anchoredEntity 转 DTO
+        verify(pluginBase).getPluginEntityByVersion("p-1", "v2-anchor");
+        verify(pluginBase).transformEntityToDTO(anchoredEntity);
+        PluginDTO data = JsonUtils.json2ObjQuietly(JsonUtils.toJson(resp.getData()), PluginDTO.class);
+        assertEquals("v2", data.getPlazaVersionName());
+    }
+
+    @Test
+    void testRetrievePlugin_NotPlazaPublished_KeepsCurrentRow() {
+        // 非广场插件（platform_published != 1）：保持原逻辑，不取 OBS 锚定版快照，
+        // 用 t_tool 当前行转 DTO（最新发布版）。
+        PluginEntity pluginEntity = new PluginEntity();
+        pluginEntity.setPluginId("p-1");
+        pluginEntity.setType(ToolType.CUSTOM.type);
+        pluginEntity.setWorkspaceId("ws-1");
+        pluginEntity.setPlatformPublished(0);
+        pluginEntity.setPublished(1);
+
+        PluginDTO pluginDTO = new PluginDTO();
+        pluginDTO.setPluginId("p-1");
+        pluginDTO.setToolRequestInfo(ToolRequestInfo.builder()
+            .basicInfo(BasicInfo.builder().host("host").protocol("https").build())
+            .toolsInfoList(new ArrayList<>(List.of(ToolInfo.builder().toolId("t-1").build())))
+            .build());
+
+        when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-1")).thenReturn(pluginEntity);
+        when(pluginBase.transformEntityToDTO(pluginEntity)).thenReturn(pluginDTO);
+        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-1"), eq("workflow"), isNull()))
+            .thenReturn(Collections.emptyList());
+        when(mappingMapper.selectByResourceIdAndVersionId(eq("p-1"), isNull(), eq("ws-1"), eq("agent"), isNull()))
+            .thenReturn(Collections.emptyList());
+
+        BaseResp resp = pluginService.retrievePlugin("proj-1", "p-1", "ws-1");
+
+        assertEquals(200, resp.getCode());
+        // 关键断言：未取 OBS 锚定版快照，用 t_tool 当前行转 DTO
+        verify(pluginBase, never()).getPluginEntityByVersion(anyString(), anyString());
+        verify(pluginBase).transformEntityToDTO(pluginEntity);
+    }
+
+    @Test
+    void testRetrievePlugin_PlazaAnchorVersionRecordNotFound_FailClosed() {
+        // 悬空锚定（t_release_version 查不到锚定版本记录）fail-closed：抛 TOOL_VERSION_NOT_EXIST，
+        // 不降级到最新版（降级复现版本漂移，#1735）。与 getToolEntity chokepoint 口径一致。
+        PluginEntity pluginEntity = new PluginEntity();
+        pluginEntity.setPluginId("p-1");
+        pluginEntity.setType(ToolType.CUSTOM.type);
+        pluginEntity.setWorkspaceId("ws-1");
+        pluginEntity.setPlatformPublished(1);
+        pluginEntity.setPublished(1);
+        pluginEntity.setPlazaVersionId("v2-anchor");
+
+        PluginEntity anchoredEntity = new PluginEntity();
+        anchoredEntity.setPluginId("p-1");
+        PluginDTO pluginDTO = new PluginDTO();
+        pluginDTO.setPluginId("p-1");
+        pluginDTO.setToolRequestInfo(ToolRequestInfo.builder()
+            .basicInfo(BasicInfo.builder().host("host").protocol("https").build())
+            .toolsInfoList(new ArrayList<>(List.of(ToolInfo.builder().toolId("t-1").build())))
+            .build());
+
+        when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-1")).thenReturn(pluginEntity);
+        when(pluginBase.getPluginEntityByVersion("p-1", "v2-anchor")).thenReturn(anchoredEntity);
+        when(pluginBase.transformEntityToDTO(anchoredEntity)).thenReturn(pluginDTO);
+        // t_release_version 查不到锚定版本记录 → fail-closed
+        when(releaseVersionMapper.selectByAppIdAndVersionId("p-1", "v2-anchor")).thenReturn(null);
+
+        AgentStudioException ex = assertThrows(AgentStudioException.class,
+            () -> pluginService.retrievePlugin("proj-1", "p-1", "ws-1"));
+        assertEquals(StudioError.TOOL_VERSION_NOT_EXIST, ex.getErrorCode());
+    }
 }

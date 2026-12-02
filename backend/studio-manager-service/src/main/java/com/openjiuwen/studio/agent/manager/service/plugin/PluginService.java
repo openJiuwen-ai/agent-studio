@@ -1521,6 +1521,23 @@ public class PluginService implements IPluginService {
                     String.format("%s.", pluginId));
             }
         }
+        // 资产广场上架插件内容锚定（#1735 复审）：插件内容（request_info/input_schema/output_schema 等）
+        // 必须按 plaza_version_id 从 OBS 取锚定版快照，而非读 t_tool 当前行（=最新发布版），
+        // 否则"上架锚定 v2、发 v100 后详情页内容展示 v100"——版本号文本锚定了、内容却漂移到最新版。
+        // 权限/上架状态判断仍基于 t_tool 当前行（快照是发布时状态，缺 platformPublished/plazaVersionId 等上架字段），
+        // 只用快照的内容字段覆盖；上架相关字段回填自 t_tool，保持后续 plazaVersionName 回填判断口径不变。
+        // 悬空锚定（plaza_version_id 指向已删版本/OBS 读取失败）fail-closed 上抛，不降级到最新版——
+        // 降级会复现本 PR 要修复的版本漂移，与 getToolEntity chokepoint 口径一致。
+        if (Integer.valueOf(1).equals(pluginEntity.getPlatformPublished())
+            && StringUtils.isNotBlank(pluginEntity.getPlazaVersionId())) {
+            PluginEntity anchoredEntity = pluginBase.getPluginEntityByVersion(pluginId,
+                pluginEntity.getPlazaVersionId());
+            // 回填上架状态字段：OBS 快照是发布时状态，不含上架写入的 platformPublished/plazaVersionId/published
+            anchoredEntity.setPlatformPublished(pluginEntity.getPlatformPublished());
+            anchoredEntity.setPlazaVersionId(pluginEntity.getPlazaVersionId());
+            anchoredEntity.setPublished(pluginEntity.getPublished());
+            pluginEntity = anchoredEntity;
+        }
         PluginDTO pluginDTO = pluginBase.transformEntityToDTO(pluginEntity);
         pluginDTO.setAuthInfo(anonymizeAuthInfo(pluginDTO.getAuthInfo()));
         pluginDTO.setToolDependencyList(new ArrayList<>());
@@ -1530,16 +1547,18 @@ public class PluginService implements IPluginService {
         // 前端不再用本地版本列表匹配（避免非属主拿不到列表 / 跨空间 find 不到导致的脏展示或 "--"）。
         if (Integer.valueOf(1).equals(pluginEntity.getPlatformPublished())
             && StringUtils.isNotBlank(pluginEntity.getPlazaVersionId())) {
-            try {
-                ReleaseVersion anchorVersion = releaseVersionMapper.selectByAppIdAndVersionId(
-                    pluginEntity.getPluginId(), pluginEntity.getPlazaVersionId());
-                if (anchorVersion != null) {
-                    pluginDTO.setPlazaVersionName(anchorVersion.getVersionName());
-                }
-            } catch (Exception e) {
-                log.warn("Failed to resolve plaza anchor version name, pluginId: {}, versionId: {}",
-                    pluginEntity.getPluginId(), pluginEntity.getPlazaVersionId(), e);
+            ReleaseVersion anchorVersion = releaseVersionMapper.selectByAppIdAndVersionId(
+                pluginEntity.getPluginId(), pluginEntity.getPlazaVersionId());
+            if (anchorVersion == null) {
+                // 悬空锚定（t_release_version 查不到锚定版本记录）fail-closed：与 OBS 读取失败一致上抛，
+                // 不降级到最新版（降级复现版本漂移，#1735）。getPluginEntityByVersion 已对 OBS 解析失败上抛，
+                // 此处补 t_release_version 记录缺失的兜底。
+                log.error("Plaza anchor version record not found, fail-closed. pluginId={}, plazaVersionId={}",
+                    pluginId, pluginEntity.getPlazaVersionId());
+                throw new AgentStudioException(StudioError.TOOL_VERSION_NOT_EXIST, pluginId,
+                    pluginEntity.getPlazaVersionId());
             }
+            pluginDTO.setPlazaVersionName(anchorVersion.getVersionName());
         }
 
         // 构建tool_dependency_list字段
