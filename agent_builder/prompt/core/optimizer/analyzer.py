@@ -62,4 +62,4 @@ class BaseAnalyzer(Modifier):
             if len(text_match) >= 1
             else llm_response.get("content", "")
         )
-        return feedback_summary.replace(" ", "")
+        return feedback_summary
