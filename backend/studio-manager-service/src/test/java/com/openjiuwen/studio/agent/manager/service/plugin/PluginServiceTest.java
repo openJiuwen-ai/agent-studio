@@ -1467,15 +1467,22 @@ class PluginServiceTest {
         pluginEntity.setPlazaVersionId("v2-anchor");
         pluginEntity.setPluginDesc("desc-v100"); // t_tool 当前行（最新版 v100）描述
         pluginEntity.setMetadata("meta-v100"); // t_tool 当前行（最新版）metadata
+        pluginEntity.setRequestInfo("req-v100"); // t_tool 当前行（最新版）request_info
+        pluginEntity.setInputSchema("input-v100"); // t_tool 当前行（最新版）input_schema
+        pluginEntity.setOutputSchema("output-v100"); // t_tool 当前行（最新版）output_schema
         pluginEntity.setCredentialStatus("AUTHENTICATED"); // 调用方凭证状态（须保留，不被快照覆盖）
 
-        // OBS 锚定版快照（内容是 v2 的）
+        // OBS 锚定版快照（内容是 v2 的，与 t_tool 当前行 v100 不同）
         PluginEntity anchoredEntity = new PluginEntity();
         anchoredEntity.setPluginId("p-1");
         anchoredEntity.setPluginDesc("desc-v2"); // v2 锚定版描述
         anchoredEntity.setMetadata("meta-v2"); // v2 锚定版 metadata
+        anchoredEntity.setRequestInfo("req-v2"); // v2 锚定版 request_info
+        anchoredEntity.setInputSchema("input-v2"); // v2 锚定版 input_schema
+        anchoredEntity.setOutputSchema("output-v2"); // v2 锚定版 output_schema
         PluginDTO pluginDTO = new PluginDTO();
         pluginDTO.setPluginId("p-1");
+        pluginDTO.setCredentialStatus("AUTHENTICATED"); // 凭证状态经 DTO 回显（须保留调用方状态）
         pluginDTO.setToolRequestInfo(ToolRequestInfo.builder()
             .basicInfo(BasicInfo.builder().host("host").protocol("https").build())
             .toolsInfoList(new ArrayList<>(List.of(ToolInfo.builder().toolId("t-1").build())))
@@ -1483,8 +1490,21 @@ class PluginServiceTest {
 
         when(pluginMapper.selectByPrimaryKeyAndWorkspaceAndCredential("p-1", null, "ws-consumer")).thenReturn(pluginEntity);
         when(pluginBase.getPluginEntityByVersion("p-1", "v2-anchor")).thenReturn(anchoredEntity);
-        // 只覆盖内容字段，transformEntityToDTO 入参仍是 t_tool 当前行 pluginEntity（状态字段保留）
-        when(pluginBase.transformEntityToDTO(pluginEntity)).thenReturn(pluginDTO);
+        // transformEntityToDTO 用 thenAnswer 从入参现场构造 DTO，避免固定桩掩盖覆盖时序/漏拷问题
+        //（review #1735 四轮：固定桩 + 事后断言同一对象对漂移无回归保护）
+        when(pluginBase.transformEntityToDTO(any(PluginEntity.class))).thenAnswer(inv -> {
+            PluginEntity src = inv.getArgument(0);
+            PluginDTO dto = new PluginDTO();
+            dto.setPluginId(src.getPluginId());
+            dto.setPluginDesc(src.getPluginDesc());
+            dto.setMetadata(src.getMetadata());
+            dto.setCredentialStatus(src.getCredentialStatus());
+            dto.setToolRequestInfo(ToolRequestInfo.builder()
+                .basicInfo(BasicInfo.builder().host("host").protocol("https").build())
+                .toolsInfoList(new ArrayList<>(List.of(ToolInfo.builder().toolId("t-1").build())))
+                .build());
+            return dto;
+        });
         ReleaseVersion anchorVersion = new ReleaseVersion();
         anchorVersion.setVersionId("v2-anchor");
         anchorVersion.setVersionName("v2");
@@ -1497,16 +1517,26 @@ class PluginServiceTest {
         BaseResp resp = pluginService.retrievePlugin("proj-1", "p-1", "ws-consumer");
 
         assertEquals(200, resp.getCode());
-        // 关键断言：取 OBS 锚定版快照，且只覆盖内容字段（pluginEntity 仍是 t_tool 当前行，转 DTO 入参是它）
+        // 关键断言：用 ArgumentCaptor 捕获 transformEntityToDTO 入参，验证调用那一刻内容字段已是 v2 锚定版
+        //（若覆盖在 transformEntityToDTO 之后或漏拷 request_info/input_schema，此处会失败）
+        ArgumentCaptor<PluginEntity> captor = ArgumentCaptor.forClass(PluginEntity.class);
         verify(pluginBase).getPluginEntityByVersion("p-1", "v2-anchor");
-        verify(pluginBase).transformEntityToDTO(pluginEntity);
-        // 内容字段被覆盖为锚定版（v2 描述 + metadata）
-        assertEquals("desc-v2", pluginEntity.getPluginDesc());
-        assertEquals("meta-v2", pluginEntity.getMetadata());
+        verify(pluginBase).transformEntityToDTO(captor.capture());
+        PluginEntity passedToTransform = captor.getValue();
+        assertEquals("req-v2", passedToTransform.getRequestInfo(), "request_info 必须是 v2 锚定版");
+        assertEquals("input-v2", passedToTransform.getInputSchema(), "input_schema 必须是 v2 锚定版");
+        assertEquals("output-v2", passedToTransform.getOutputSchema(), "output_schema 必须是 v2 锚定版");
+        assertEquals("desc-v2", passedToTransform.getPluginDesc(), "plugin_desc 必须是 v2 锚定版");
+        assertEquals("meta-v2", passedToTransform.getMetadata(), "metadata 必须是 v2 锚定版");
         // 状态字段保留 t_tool 当前行（凭证状态未被快照覆盖）
-        assertEquals("AUTHENTICATED", pluginEntity.getCredentialStatus());
+        assertEquals("AUTHENTICATED", passedToTransform.getCredentialStatus(),
+            "凭证状态必须保留调用方工作空间 JOIN 结果，不被属主快照覆盖");
+        // 响应体内容字段 + 凭证状态断言（不仅断言版本号）
         PluginDTO data = JsonUtils.json2ObjQuietly(JsonUtils.toJson(resp.getData()), PluginDTO.class);
         assertEquals("v2", data.getPlazaVersionName());
+        assertEquals("desc-v2", data.getPluginDesc(), "响应 plugin_desc 必须是 v2 锚定版");
+        assertEquals("meta-v2", data.getMetadata(), "响应 metadata 必须是 v2 锚定版");
+        assertEquals("AUTHENTICATED", data.getCredentialStatus(), "响应凭证状态必须保留调用方状态");
     }
 
     @Test
