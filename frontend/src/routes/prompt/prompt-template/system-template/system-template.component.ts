@@ -244,6 +244,11 @@ export class SystemTemplateComponent implements OnInit, OnDestroy {
     return [tabName, this.lang === 'zh-cn' ? '' : ' '].join('');
   });
 
+  /** 按当前语言取标签页标题，口径与 pageTitle() 一致（英文取 name_en，缺失时回退中文） */
+  public getTabTitle(tab: AssertSquareTagType): string {
+    return this.lang === 'zh-cn' ? tab.name : tab.name_en || tab.name;
+  }
+
   get totalCount() {
     if (this.searchedItems.length === 0 && this.totalCardNumber === 0) {
       return '';
