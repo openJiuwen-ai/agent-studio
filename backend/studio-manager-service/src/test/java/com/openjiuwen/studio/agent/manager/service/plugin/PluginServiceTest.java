@@ -1471,6 +1471,10 @@ class PluginServiceTest {
         pluginEntity.setInputSchema("input-v100"); // t_tool 当前行（最新版）input_schema
         pluginEntity.setOutputSchema("output-v100"); // t_tool 当前行（最新版）output_schema
         pluginEntity.setCredentialStatus("AUTHENTICATED"); // 调用方凭证状态（须保留，不被快照覆盖）
+        AuthInfo authInfoV100 = new AuthInfo();
+        authInfoV100.setScope(AuthInfo.ScopeEnum.USER); // t_tool 当前行鉴权定义（须保留，不被快照覆盖）
+        pluginEntity.setAuthInfo(authInfoV100);
+        pluginEntity.setAuthRequired(true);
 
         // OBS 锚定版快照（内容是 v2 的，与 t_tool 当前行 v100 不同）
         PluginEntity anchoredEntity = new PluginEntity();
@@ -1480,6 +1484,10 @@ class PluginServiceTest {
         anchoredEntity.setRequestInfo("req-v2"); // v2 锚定版 request_info
         anchoredEntity.setInputSchema("input-v2"); // v2 锚定版 input_schema
         anchoredEntity.setOutputSchema("output-v2"); // v2 锚定版 output_schema
+        AuthInfo authInfoV2 = new AuthInfo();
+        authInfoV2.setScope(AuthInfo.ScopeEnum.HIS_IAM); // v2 锚定版鉴权定义（不应覆盖 t_tool 当前行）
+        anchoredEntity.setAuthInfo(authInfoV2);
+        anchoredEntity.setAuthRequired(false);
         PluginDTO pluginDTO = new PluginDTO();
         pluginDTO.setPluginId("p-1");
         pluginDTO.setCredentialStatus("AUTHENTICATED"); // 凭证状态经 DTO 回显（须保留调用方状态）
@@ -1531,6 +1539,11 @@ class PluginServiceTest {
         // 状态字段保留 t_tool 当前行（凭证状态未被快照覆盖）
         assertEquals("AUTHENTICATED", passedToTransform.getCredentialStatus(),
             "凭证状态必须保留调用方工作空间 JOIN 结果，不被属主快照覆盖");
+        // 鉴权字段保留 t_tool 当前行（与 credentialStatus 同源，review #1735 六轮：不覆盖 authInfo/authRequired）
+        assertEquals(AuthInfo.ScopeEnum.USER, passedToTransform.getAuthInfo().getScope(),
+            "authInfo 必须保留 t_tool 当前行，不被锚定版快照覆盖");
+        assertTrue(passedToTransform.getAuthRequired(),
+            "authRequired 必须保留 t_tool 当前行，不被锚定版快照覆盖");
         // 响应体内容字段 + 凭证状态断言（不仅断言版本号）
         PluginDTO data = JsonUtils.json2ObjQuietly(JsonUtils.toJson(resp.getData()), PluginDTO.class);
         assertEquals("v2", data.getPlazaVersionName());
@@ -1607,5 +1620,64 @@ class PluginServiceTest {
         AgentStudioException ex = assertThrows(AgentStudioException.class,
             () -> pluginService.retrievePlugin("proj-1", "p-1", "ws-consumer"));
         assertEquals(StudioError.TOOL_VERSION_NOT_EXIST, ex.getErrorCode());
+    }
+
+    // ===== #1735 六轮：deletePluginVersion 锚定版本保护（阻止删除产生悬空锚定） =====
+
+    @Test
+    void testDeletePluginVersion_PlazaAnchorVersion_Rejected() {
+        // 删除广场上架锚定版本会产生悬空锚定，导致消费方详情抛 TOOL_VERSION_NOT_EXIST、仍上架插件对消费方
+        // 完全不可见。阻止删除锚定版本，提示先重新上架换锚定（review #1735 六轮）。
+        PluginEntity pluginEntity = new PluginEntity();
+        pluginEntity.setCreatorId("uid-1");
+        pluginEntity.setPlatformPublished(1);
+        pluginEntity.setPlazaVersionId("v2-anchor"); // 锚定版本
+
+        when(pluginMapper.selectByPrimaryKeyAndWorkspace("p-1", "proj-1", "ws-1")).thenReturn(pluginEntity);
+        when(shareInnerService.cancelPluginVersionShared(anyString(), anyString(), anyString(), anyString()))
+            .thenReturn(true);
+
+        try (MockedStatic<RequestContextUtils> ctx = mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestUserId).thenReturn("uid-1"); // 属主校验通过
+
+            AgentStudioException ex = assertThrows(AgentStudioException.class,
+                () -> pluginService.deletePluginVersion("proj-1", "v2-anchor", "p-1", "ws-1"));
+            assertEquals(StudioError.RESOURCE_PUBLISHED_CANNOT_BE_DELETE, ex.getErrorCode());
+            // 关键断言：未执行删除（OBS 文件/版本记录/last_version_id 均未动）
+            verify(releaseVersionMapper, never()).selectByAppIdAndVersionId(anyString(), anyString());
+            verify(mgObsService, never()).deleteObsFile(anyString());
+            verify(releaseVersionMapper, never()).deleteByAppIdAndVersionId(anyString(), anyString());
+        }
+    }
+
+    @Test
+    void testDeletePluginVersion_NonAnchorVersion_Allowed() {
+        // 删除非锚定版本（versionId != plaza_version_id）不受锚定保护，正常删除。
+        PluginEntity pluginEntity = new PluginEntity();
+        pluginEntity.setCreatorId("uid-1");
+        pluginEntity.setPlatformPublished(1);
+        pluginEntity.setPlazaVersionId("v2-anchor"); // 锚定版本是 v2-anchor
+
+        ReleaseVersion rv = new ReleaseVersion();
+        rv.setDslPath("/dsl/path");
+        rv.setVersionId("v1"); // 删除 v1（非锚定版本）
+
+        when(pluginMapper.selectByPrimaryKeyAndWorkspace("p-1", "proj-1", "ws-1")).thenReturn(pluginEntity);
+        when(shareInnerService.cancelPluginVersionShared(anyString(), anyString(), anyString(), anyString()))
+            .thenReturn(true);
+        when(releaseVersionMapper.selectByAppIdAndVersionId("p-1", "v1")).thenReturn(rv);
+        when(releaseVersionMapper.selectByAppId("p-1")).thenReturn(List.of(rv));
+
+        try (MockedStatic<RequestContextUtils> ctx = mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestUserId).thenReturn("uid-1"); // 属主校验通过
+
+            CommonDeleteRsp result = pluginService.deletePluginVersion("proj-1", "v1", "p-1", "ws-1");
+
+            assertNotNull(result);
+            assertEquals("v1", result.getVersionId());
+            // 关键断言：非锚定版本正常删除（执行了 OBS 文件删除 + 版本记录删除）
+            verify(mgObsService).deleteObsFile("/dsl/path");
+            verify(releaseVersionMapper).deleteByAppIdAndVersionId("p-1", "v1");
+        }
     }
 }

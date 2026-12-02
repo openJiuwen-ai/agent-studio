@@ -460,6 +460,13 @@ public class PluginService implements IPluginService {
             throw new AgentStudioException(StudioError.NO_PERMISSION_DELETE_TOOL);
         }
         shareInnerService.cancelPluginVersionShared(projectId, workspaceId, pluginId, versionId);
+        // 锚定版本保护（review #1735 六轮）：删除广场上架锚定版本会产生悬空锚定，导致消费方详情抛
+        // TOOL_VERSION_NOT_EXIST、仍上架插件对消费方完全不可见。阻止删除锚定版本，提示先重新上架换锚定。
+        if (pluginEntity.getPlatformPublished() != null && pluginEntity.getPlatformPublished() == 1
+            && StringUtils.equals(versionId, pluginEntity.getPlazaVersionId())) {
+            log.error("Cannot delete plaza anchor version, pluginId={}, plazaVersionId={}", pluginId, versionId);
+            throw new AgentStudioException(StudioError.RESOURCE_PUBLISHED_CANNOT_BE_DELETE);
+        }
         // 删除OBS资源
         ReleaseVersion releaseVersion = releaseVersionMapper.selectByAppIdAndVersionId(pluginId, versionId);
         mgObsService.deleteObsFile(releaseVersion.getDslPath());
@@ -1551,15 +1558,16 @@ public class PluginService implements IPluginService {
             pluginEntity.setIsInputList(anchoredEntity.getIsInputList());
             pluginEntity.setIsOutputList(anchoredEntity.getIsOutputList());
             pluginEntity.setCallMode(anchoredEntity.getCallMode());
-            pluginEntity.setAuthInfo(anchoredEntity.getAuthInfo());
             pluginEntity.setMetadata(anchoredEntity.getMetadata());
+            // 鉴权字段不覆盖（review #1735 六轮）：authInfo/authRequired 保留 t_tool 当前行，与
+            // credentialStatus/credentials 同源（调用方工作空间 JOIN 结果），避免锚定版鉴权定义与最新版
+            // 绑定状态不一致导致前端鉴权提示与内容错配。
             pluginEntity.setPluginDesc(anchoredEntity.getPluginDesc());
             pluginEntity.setPluginDescEn(anchoredEntity.getPluginDescEn());
             pluginEntity.setPluginDisplayName(anchoredEntity.getPluginDisplayName());
             pluginEntity.setPluginChineseName(anchoredEntity.getPluginChineseName());
             pluginEntity.setIcon(anchoredEntity.getIcon());
             pluginEntity.setIconName(anchoredEntity.getIconName());
-            pluginEntity.setAuthRequired(anchoredEntity.getAuthRequired());
             pluginEntity.setCustomizeNode(anchoredEntity.getCustomizeNode());
         }
         PluginDTO pluginDTO = pluginBase.transformEntityToDTO(pluginEntity);
