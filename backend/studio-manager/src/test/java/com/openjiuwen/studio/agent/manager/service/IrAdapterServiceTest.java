@@ -1245,4 +1245,63 @@ class IrAdapterServiceTest extends BaseTest {
         assertTrue(contextObj instanceof IrContext);
         assertNull(((IrContext) contextObj).getCompression(), "未配置时 compression 应为 null");
     }
+
+    // ========== adaptAgentDeepResearch 上下文压缩透传（PR !2809 评审意见，Issue #1475） ==========
+
+    /**
+     * 深度研究 Agent 配置了上下文压缩时，IR configs.context 同样携带 compression 配置段，
+     * 不再被静默丢弃，与普通链路口径一致（配置保存与 IR 生效一致）。
+     */
+    @Test
+    void test_adaptAgentDeepResearch_should_write_compression_to_context_when_configured() {
+        AgentInfo agentInfo = createTestAgentInfo();
+        ContextCompressionConfig compression = new ContextCompressionConfig();
+        compression.setEnable(true);
+        compression.setTokensThreshold(5000);
+        compression.setMessagesThreshold(100);
+        compression.setMessagesToKeep(10);
+        compression.setKeepLastRound(true);
+        compression.setCompressionTargetTokens(900);
+        compression.setToolResultTokensThreshold(4000);
+        compression.setEnableRecall(false);
+        compression.setSummaryPrompt("深度研究摘要：{history}");
+        agentInfo.setContextCompression(compression);
+
+        Map<String, Object> result = irAdapterService.adaptAgentDeepResearch(agentInfo, new HashMap<>());
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> configs = (Map<String, Object>) result.get("configs");
+        assertNotNull(configs);
+        Object contextObj = configs.get("context");
+        assertNotNull(contextObj, "配置压缩时深度研究 IR 应包含 configs.context");
+        assertTrue(contextObj instanceof IrContext, "context 应为 IrContext 结构");
+        IrContext irContext = (IrContext) contextObj;
+        assertNotNull(irContext.getCompression(), "压缩配置应透传进深度研究 IR");
+        assertEquals(true, irContext.getCompression().getEnable());
+        assertEquals(5000, irContext.getCompression().getTokensThreshold());
+        assertEquals(100, irContext.getCompression().getMessagesThreshold());
+        assertEquals(10, irContext.getCompression().getMessagesToKeep());
+        assertEquals(true, irContext.getCompression().getKeepLastRound());
+        assertEquals(900, irContext.getCompression().getCompressionTargetTokens());
+        assertEquals(4000, irContext.getCompression().getToolResultTokensThreshold());
+        assertEquals(false, irContext.getCompression().getEnableRecall());
+        assertEquals("深度研究摘要：{history}", irContext.getCompression().getSummaryPrompt());
+    }
+
+    /**
+     * 深度研究 Agent 未配置上下文压缩时不写 context 键，保持既有深度研究 IR 结构不变。
+     */
+    @Test
+    void test_adaptAgentDeepResearch_should_not_write_context_when_compression_absent() {
+        AgentInfo agentInfo = createTestAgentInfo();
+
+        Map<String, Object> result = irAdapterService.adaptAgentDeepResearch(agentInfo, new HashMap<>());
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> configs = (Map<String, Object>) result.get("configs");
+        assertNotNull(configs);
+        assertFalse(configs.containsKey("context"), "未配置压缩时不应写 context 键");
+    }
 }
