@@ -79,8 +79,8 @@ class FlowCard(Invokable, MessageComponentBase):
     def invoke(self, inputs, **kwargs):
         ...
 
-    async def ainvoke(self, inputs, **kwargs):
-        """Invoke to assemble card outputs."""
+    async def _ainvoke_non_stream(self, inputs, **kwargs):
+        """Assemble card outputs for the non-streaming path."""
         try:
             flow_card = await self.template.ainvoke(inputs.get(USER_FIELDS))
         except JiuWenBaseException:
@@ -107,7 +107,7 @@ class FlowCard(Invokable, MessageComponentBase):
         """Asynchronous invoke to assemble end outputs."""
         stream_callback = kwargs.get("stream_callback")
         if stream_callback is None:
-            return self.invoke(inputs, **kwargs)
+            return await self._ainvoke_non_stream(inputs, **kwargs)
 
         inputs = inputs.get(USER_FIELDS)
         span: Span = kwargs.get("span")
