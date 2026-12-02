@@ -5,7 +5,10 @@
  * spec 直接 import 测真实断言（非自证式字面量），任何实现回退都会导致用例失败。
  * i18n key 从真实语言包 json 读取校验（非 spec 内死字典），确保 key 在语言包中真实存在。
  */
+import 'reflect-metadata'; // polyfill：import SkillApi → skill.model @autoProp → prop.ts 用 Reflect.defineMetadata，spec tsconfig 缺 reflect-metadata types 需补
 import { decideUnpublishAction } from '@routes/skill-market/skill-market-component/unpublish-action.util';
+import { SkillApi } from '@agentcore/api/skill.api';
+import { throwError } from 'rxjs';
 import zhJson from '../../assets/i18n/zh-CN/agent-center.json';
 import enJson from '../../assets/i18n/en-US/agent-center.json';
 
@@ -89,6 +92,33 @@ describe('bug1733 review2 - i18n key 真实语言包存在性', () => {
     deadKeys.forEach(k => {
       expect(zhDict[k]).toBeUndefined();
       expect(enDict[k]).toBeUndefined();
+    });
+  });
+});
+
+/**
+ * bug1733 review2 接线用例：queryReferenceForUnpublish 查询失败时 error 透传（不被 catchError 吞成空 {relations:[]}）。
+ * 这是"查询失败阻断下架"的 API 层护栏——若回退到加 catchError(() => of({relations:[]})),
+ * 组件会收到空响应走 confirm 静默下架，本用例失败。
+ */
+describe('bug1733 review2 - queryReferenceForUnpublish 错误透传（查询失败阻断下架的 API 层护栏）', () => {
+  it('http 失败 → Observable 走 error，不返空 {relations:[]}（不被 catchError 吞错）', done => {
+    // mock httpRequest（RequestService）：get 返回 throwError；getWorkspaceId 返回测试 workspace
+    const httpMock = {
+      get: jasmine.createSpy('get').and.returnValue(throwError(() => new Error('network'))),
+      getWorkspaceId: jasmine.createSpy('getWorkspaceId').and.returnValue('ws-test'),
+    };
+    const skillApi = new SkillApi({} as any, {} as any, httpMock as any);
+    skillApi.queryReferenceForUnpublish('skill-1', 0, 10, true).subscribe({
+      next: () => {
+        fail('不应 next：查询失败必须 error 透传，不返空 {relations:[]}（否则组件走 confirm 静默下架）');
+        done();
+      },
+      error: err => {
+        expect(err).toBeTruthy();
+        expect(err.message).toBe('network');
+        done();
+      },
     });
   });
 });
