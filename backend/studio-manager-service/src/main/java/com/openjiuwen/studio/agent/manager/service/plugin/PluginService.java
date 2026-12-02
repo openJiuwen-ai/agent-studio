@@ -1566,36 +1566,39 @@ public class PluginService implements IPluginService {
         pluginDTO.setAuthInfo(anonymizeAuthInfo(pluginDTO.getAuthInfo()));
         pluginDTO.setToolDependencyList(new ArrayList<>());
 
-        // 回填详情页"版本号"展示（FRS-091 + #1735 复审）：版本号须与展示内容口径一致，避免版本号锚定 v2、
-        // 内容却显示 v100 的漂移。消费方视角（跨空间）内容锚定 plaza_version_id，版本号显示锚定版名；
-        // 属主视角（同空间）内容显示最新发布版，版本号显示最新版名（与内容口径一致，review #1735 三轮）。
-        // 复用 plazaVersionName 字段承载版本号文本（前端 plugin-header-new 唯一版本号展示位）。
+        // 回填资产广场上架锚定版本名（FRS-091 + #1735 复审）：详情页"版本号"展示。
+        // 由后端按 plaza_version_id 直接查 t_release_version 取 version_name，属主与消费方视角均一致
+        //（FRS-091 既有口径：plazaVersionName 字段语义=锚定版名，属主与他人看到同一锚定版本号）。
+        // 属主视角内容显示最新发布版（t_tool 当前行）、版本号显示锚定版名——属主可自行重新上架刷新锚定；
+        // 消费方视角内容与版本号都锚定 plaza_version_id（review #1735 三轮曾改属主显示最新版名，四轮回滚：
+        // 破坏 FRS-091「属主与他人视角均一致」+ plazaVersionName 语义不符 + 草稿场景版本号/内容不一致）。
         if (Integer.valueOf(1).equals(pluginEntity.getPlatformPublished())
             && StringUtils.isNotBlank(pluginEntity.getPlazaVersionId())) {
             try {
-                String displayVersionId = crossWorkspace
-                    ? pluginEntity.getPlazaVersionId() // 消费方：锚定版（内容锚定版，getPluginEntityByVersion 已校验存在）
-                    : pluginEntity.getLastVersionId(); // 属主：最新发布版（与内容口径一致）
-                if (StringUtils.isNotBlank(displayVersionId)) {
-                    ReleaseVersion displayVersion = releaseVersionMapper.selectByAppIdAndVersionId(
-                        pluginEntity.getPluginId(), displayVersionId);
-                    if (displayVersion != null) {
-                        pluginDTO.setPlazaVersionName(displayVersion.getVersionName());
-                    } else if (crossWorkspace) {
-                        // 消费方锚定版记录缺失：getPluginEntityByVersion 已先校验 t_release_version 并抛
-                        // TOOL_VERSION_NOT_EXIST，正常不可达；兜底 fail-closed 不降级最新版（避免漂移）。
+                ReleaseVersion anchorVersion = releaseVersionMapper.selectByAppIdAndVersionId(
+                    pluginEntity.getPluginId(), pluginEntity.getPlazaVersionId());
+                if (anchorVersion == null) {
+                    // 悬空锚定（t_release_version 查不到锚定版本记录）fail-closed：与 OBS 读取失败一致上抛，
+                    // 不降级到最新版（降级复现版本漂移，#1735）。getPluginEntityByVersion 已对 OBS 解析失败上抛，
+                    // 此处补 t_release_version 记录缺失的兜底。fail-closed 仅对消费方视角（跨空间，已走内容锚定）：
+                    // 属主在自己空间查详情不锚定内容，锚定记录缺失不应阻断属主查看自己的插件详情。
+                    if (crossWorkspace) {
                         log.error("Plaza anchor version record not found, fail-closed. pluginId={}, plazaVersionId={}",
-                            pluginId, displayVersionId);
-                        throw new AgentStudioException(StudioError.TOOL_VERSION_NOT_EXIST, pluginId, displayVersionId);
+                            pluginId, pluginEntity.getPlazaVersionId());
+                        throw new AgentStudioException(StudioError.TOOL_VERSION_NOT_EXIST, pluginId,
+                            pluginEntity.getPlazaVersionId());
                     }
-                    // 属主最新版记录缺失：降级（版本号留空），不阻断详情查看
+                    log.warn("Plaza anchor version record not found, owner view skip anchor name. pluginId={}",
+                        pluginId);
+                } else {
+                    pluginDTO.setPlazaVersionName(anchorVersion.getVersionName());
                 }
             } catch (AgentStudioException e) {
                 throw e; // fail-closed 版本缺失异常透传（消费方视角）
             } catch (Exception e) {
                 // DB 异常等非缺失类异常降级：版本名缺失仅影响"版本号"展示（留空），不阻断详情查看
-                log.warn("Failed to resolve display version name, pluginId={}, crossWorkspace={}",
-                    pluginId, crossWorkspace, e);
+                log.warn("Failed to resolve plaza anchor version name, pluginId={}, plazaVersionId={}",
+                    pluginId, pluginEntity.getPlazaVersionId(), e);
             }
         }
 
