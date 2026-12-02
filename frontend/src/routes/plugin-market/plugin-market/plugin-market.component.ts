@@ -43,6 +43,7 @@ import { AppLibraryRepoService } from '@services/app-library/app-library-repo.se
 import { CardService } from '@routes/agent-center/my-card/card.service';
 import { DeleteRefsModalComponent } from '@routes/datasource-management/components/delete-refs-modal/delete-refs-modal.component';
 import { IPage } from '@routes/agent-center/types/common.types';
+import { decideUnpublishAction } from '@routes/skill-market/skill-market-component/unpublish-action.util';
 import { PromptService } from '@services/prompt.service';
 import { SetSidebarVisibilityService } from '@shared/services/set-sidebar-visibility.service';
 import { getQuotaTag } from '../../agent-center/utils';
@@ -572,9 +573,16 @@ export class PluginMarketComponent implements OnInit {
     this.cardService
       .selectQuoteList(plugin.plugin_id, param, true)
       .then(res => {
+        // 复用 decideUnpublishAction 三分支校验（与 skill-market 对齐）：
+        // 查询成功但响应异常/缺 count（blocked）/ count>0 但 relations 空（blocked）/ count=0（confirm）/ count>0+有引用（refs-modal）
+        const action = decideUnpublishAction(res, null);
+        if (action === 'blocked') {
+          MessageComponent.showError(this.i18n.transform('plaza_offshelf_reference_check_failed'));
+          return;
+        }
         const relations = (res && res.relations) || [];
         const count = (res && res.count) || 0;
-        this.confirmUnpublishPlugin(plugin, relations, count);
+        this.confirmUnpublishPlugin(plugin, action, relations, count);
       })
       .catch(() => {
         // 查询失败阻断：弹"引用检查失败"提示，不弹确认弹窗（不静默放行，#1733 评审反馈）
@@ -582,8 +590,12 @@ export class PluginMarketComponent implements OnInit {
       });
   }
 
-  private confirmUnpublishPlugin(plugin: any, relations: any[], count: number): void {
-    if (count > 0) {
+  private confirmUnpublishPlugin(plugin: any, action: 'blocked' | 'confirm' | 'refs-modal', relations: any[], count: number): void {
+    if (action === 'blocked') {
+      MessageComponent.showError(this.i18n.transform('plaza_offshelf_reference_check_failed'));
+      return;
+    }
+    if (action === 'refs-modal') {
       // 有受影响引用：复用删除引用的确认弹窗（引用列表 + DELETE 二次确认），统一交互风格（评审反馈）
       const modal = this.nzModalService.create({
         nzContent: DeleteRefsModalComponent,
@@ -614,6 +626,13 @@ export class PluginMarketComponent implements OnInit {
             true
           )
           .then(res1 => {
+            // 翻页响应复用 decideUnpublishAction 校验：count>0 但 relations 空/缺 count 时关闭弹窗阻断
+            // （不清空 srcData：置空会被 onConfirm 在 data.length=0 时跳过 DELETE 放行）
+            if (decideUnpublishAction(res1, null) !== 'refs-modal') {
+              modal.destroy();
+              MessageComponent.showError(this.i18n.transform('plaza_offshelf_references_query_failed'));
+              return;
+            }
             instance.srcData = {
               data: (res1 && res1.relations) || [],
               state: { searched: false, sorted: false, paginated: true },

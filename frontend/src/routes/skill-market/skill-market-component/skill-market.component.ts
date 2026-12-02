@@ -168,6 +168,13 @@ export class SkillMarketComponent {
           .pipe(takeUntilDestroyed(this.destroyRef))
           .subscribe({
             next: res1 => {
+              // 翻页响应复用 decideUnpublishAction 校验：count>0 但 relations 空（越界/数据变化）/
+              // count 缺失时关闭弹窗阻断（不清空 srcData：置空会被 onConfirm 在 data.length=0 时跳过 DELETE 放行）
+              if (decideUnpublishAction(res1, null) !== 'refs-modal') {
+                modal.destroy();
+                MessageComponent.showError(this._i18n.transform('plaza_offshelf_references_query_failed', agentCenterNs));
+                return;
+              }
               instance.srcData = {
                 data: (res1 && res1.relations) || [],
                 state: { searched: false, sorted: false, paginated: true },
