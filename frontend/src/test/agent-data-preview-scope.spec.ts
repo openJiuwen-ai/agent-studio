@@ -21,7 +21,7 @@ describe("AgentDataService preview debug scope", () => {
     expect(service.getInputMemoryInPreviewDebugger()[0].value).toBe("Bearer x");
   });
 
-  it("同智能体写入累积 editedKeys（后续编辑不清掉之前的标记）", () => {
+  it("同智能体写入以传入集合替换 editedKeys（调用方负责合并既有标记）", () => {
     const service = new AgentDataService();
     service.setInputMemoryInPreviewDebugger([debugVar("A", "1")], {
       agentId: "agent-1",
@@ -31,7 +31,7 @@ describe("AgentDataService preview debug scope", () => {
       agentId: "agent-1",
       editedKeys: ["B"],
     });
-    expect(service.getInputMemoryInPreviewDebuggerEditedKeys().sort()).toEqual(["A", "B"]);
+    expect(service.getInputMemoryInPreviewDebuggerEditedKeys()).toEqual(["B"]);
   });
 
   it("切换智能体重置 editedKeys（防跨智能体凭证串用）", () => {

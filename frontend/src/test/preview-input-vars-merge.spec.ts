@@ -10,8 +10,10 @@
  */
 import {
   applyDebugValues,
+  buildDebugInputsPayload,
   isProvidedDebugValue,
   mergeDebugInputVars,
+  resolveEditedKeys,
 } from "../routes/agent-center/app-agent/components/preview-debug/preview-input-vars.utils";
 
 function debugVar(key: string, value: string | number | boolean) {
@@ -119,5 +121,74 @@ describe("preview input vars merge (issue #1805)", () => {
     expect(isProvidedDebugValue(0)).toBe(true);
     expect(isProvidedDebugValue(false)).toBe(true);
     expect(isProvidedDebugValue("tok")).toBe(true);
+  });
+});
+
+describe("buildDebugInputsPayload 调试请求载荷 (issue #1805)", () => {
+  it("未填（空/空白）变量不发送，运行时按键缺失回退默认值", () => {
+    const payload = buildDebugInputsPayload([
+      debugVar("Authorization", "   "),
+      debugVar("mcp-session-id", ""),
+    ]);
+    expect(payload).toEqual({});
+  });
+
+  it("已填变量保留，0/false 等有效值不丢", () => {
+    const payload = buildDebugInputsPayload([
+      debugVar("Authorization", "Bearer x"),
+      debugVar("count", 0),
+      debugVar("enabled", false),
+    ]);
+    expect(payload).toEqual({ Authorization: "Bearer x", count: 0, enabled: false });
+  });
+
+  it("跳过无 key 的畸形条目", () => {
+    const payload = buildDebugInputsPayload([
+      { key: "", value: "x", type: "string", description: "", isRight: true },
+      debugVar("Authorization", "Bearer x"),
+    ]);
+    expect(payload).toEqual({ Authorization: "Bearer x" });
+  });
+});
+
+describe("resolveEditedKeys 编辑标记解析 (issue #1805 评审)", () => {
+  it("本次修改且不同于 DSL 默认值 → 标记为编辑", () => {
+    const edited = resolveEditedKeys(
+      [debugVar("Authorization", "Bearer new")],
+      [debugVar("Authorization", "")],
+      new Map([["Authorization", ""]]),
+      [],
+    );
+    expect(edited).toEqual(["Authorization"]);
+  });
+
+  it("改回 DSL 默认值 → 移除既有编辑标记（默认值更新不再失效）", () => {
+    const edited = resolveEditedKeys(
+      [debugVar("Authorization", "Bearer d1")],
+      [debugVar("Authorization", "Bearer edited")],
+      new Map([["Authorization", "Bearer d1"]]),
+      ["Authorization"],
+    );
+    expect(edited).toEqual([]);
+  });
+
+  it("未变化的键不新增标记，既有标记保留", () => {
+    const edited = resolveEditedKeys(
+      [debugVar("Authorization", "Bearer x"), debugVar("other", "v")],
+      [debugVar("Authorization", "Bearer x"), debugVar("other", "v")],
+      new Map([["Authorization", ""], ["other", ""]]),
+      ["Authorization"],
+    );
+    expect(edited).toEqual(["Authorization"]);
+  });
+
+  it("无打开基准（异常路径）不做增量判断，保持既有标记", () => {
+    const edited = resolveEditedKeys(
+      [debugVar("Authorization", "Bearer x")],
+      [],
+      new Map([["Authorization", ""]]),
+      ["Authorization"],
+    );
+    expect(edited).toEqual(["Authorization"]);
   });
 });

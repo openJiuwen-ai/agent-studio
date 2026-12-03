@@ -204,7 +204,8 @@ export class AgentDataService {
    * 写入调试入参值。
    *
    * @param scope.agentId 值所属智能体：与上次不同时重置编辑标记（防跨智能体串值）
-   * @param scope.editedKeys 本次用户显式编辑的变量键，累积记录
+   * @param scope.editedKeys 用户编辑标记的**全量集合**（替换语义；调用方负责
+   *   合并既有标记并剔除已回到 DSL 默认值的键，避免"只增不删"导致默认值更新失效）
    */
   public setInputMemoryInPreviewDebugger(
     vars: MemoryVariableInputParamType[],
@@ -217,7 +218,9 @@ export class AgentDataService {
       }
       this.inputMemoryInPreviewDebuggerAgentId = scope.agentId;
     }
-    (scope?.editedKeys || []).forEach((key) => this.inputMemoryInPreviewDebuggerEditedKeys.add(key));
+    if (scope?.editedKeys) {
+      this.inputMemoryInPreviewDebuggerEditedKeys = new Set(scope.editedKeys);
+    }
     this.inputMemoryInPreviewDebugger$.next(vars);
   }
 

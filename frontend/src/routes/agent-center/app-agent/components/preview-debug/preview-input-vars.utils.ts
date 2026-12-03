@@ -65,6 +65,68 @@ export function mergeDebugInputVars(
 }
 
 /**
+ * 解析用户编辑标记的全量集合（VIEW 弹窗确认时调用）。
+ *
+ * - 同智能体的既有标记保留（多次打开编辑不丢）；
+ * - 本次与打开时基准不同且值不等于当前 DSL 默认值 → 标记为编辑；
+ * - 值已回到当前 DSL 默认值（含用户主动改回）→ 移除标记，跟随后续
+ *   默认值更新（避免"只增不删"导致凭证轮换/默认值更新后发送陈旧值）。
+ */
+export function resolveEditedKeys(
+  currentVars: MemoryVariableInputParamType[] | null | undefined,
+  initialVars: MemoryVariableInputParamType[] | null | undefined,
+  dslDefaults: Map<string, unknown> | null | undefined,
+  prevEditedKeys?: readonly string[] | null,
+): string[] {
+  const edited = new Set<string>(prevEditedKeys || []);
+  if (!initialVars || !initialVars.length) {
+    // 无打开基准（异常路径）不做增量判断，保持既有标记，避免误标全部变量
+    return Array.from(edited);
+  }
+  const initial = new Map<string, unknown>();
+  initialVars.forEach((item) => {
+    if (item && item.key) {
+      initial.set(item.key, item.value);
+    }
+  });
+  (currentVars || []).forEach((item) => {
+    if (!item || !item.key) {
+      return;
+    }
+    const dslDefault = dslDefaults?.get(item.key);
+    const backToDslDefault = dslDefault !== undefined
+      && isProvidedDebugValue(item.value)
+      && String(item.value) === String(dslDefault);
+    if (backToDslDefault) {
+      edited.delete(item.key);
+      return;
+    }
+    if (!initial.has(item.key) || initial.get(item.key) !== item.value) {
+      edited.add(item.key);
+    }
+  });
+  return Array.from(edited);
+}
+
+/**
+ * 调试请求的 inputs 载荷：跳过未提供（空/空白）的变量——"未填=不发送"，
+ * 运行时按"键缺失"回退 IR 默认值（显式空值键会阻断回退；前端在此层保证
+ * 调试语义，不改变运行时通用接口的显式清空语义）。
+ */
+export function buildDebugInputsPayload(
+  inputParams: MemoryVariableInputParamType[] | null | undefined,
+): Record<string, string | number | boolean> {
+  const payload: Record<string, string | number | boolean> = {};
+  (inputParams || []).forEach((item) => {
+    if (!item || !item.key || !isProvidedDebugValue(item.value)) {
+      return;
+    }
+    payload[item.key] = item.value;
+  });
+  return payload;
+}
+
+/**
  * 将调试中已填的非空值应用到弹窗副本（VIEW 模式打开时初始化用），
  * 避免弹窗重开显示旧 DSL 值、确认后被写回覆盖调试值。
  */

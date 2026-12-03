@@ -19,7 +19,7 @@ import { formatTime } from "src/utils/commonFn";
 import { AppAgentRepoService } from "@services/agent-center/app-agent-repo.service";
 import { NzMessageService } from "ng-zorro-antd/message";
 import { AgentVarInfo, InputVarInfo } from "@routes/agent-center/types/my-workspace.types";
-import { applyDebugValues } from "../preview-debug/preview-input-vars.utils";
+import { applyDebugValues, resolveEditedKeys } from "../preview-debug/preview-input-vars.utils";
 import { Subject, Subscription, takeUntil } from "rxjs";
 import { WindowResizeService } from "@shared/base/window-resize.service";
 import {
@@ -90,6 +90,8 @@ export class VarMemoryModalComponent implements OnInit {
   public oldCopyInputParams: MemoryVariableInputParamType[] = [];
   // VIEW 打开时的初始副本（含已应用调试值），确认时 diff 出用户显式修改的变量键
   public initialCopyInputParams: MemoryVariableInputParamType[] = [];
+  // 当前 DSL 默认值快照（variable_key → default_value），用于"改回默认值即移除编辑标记"
+  public dslDefaultValues = new Map<string, unknown>();
   // 用户变量
   public oldCustomParamsName: Array<string> = [];
   isCanReset = true;
@@ -149,7 +151,9 @@ export class VarMemoryModalComponent implements OnInit {
     this.agentDataService.inputMemoryVarsUpdate$().pipe(takeUntil(this.destroy$)).subscribe((list) => {
       this.copyInputParams = [];
       this.oldCopyInputParams = [];
+      this.dslDefaultValues.clear();
       list?.map(varData => {
+        this.dslDefaultValues.set(varData.variable_key, varData.default_value);
         this.copyInputParams.push({
           key: varData.variable_key,
           value: varData.default_value,
@@ -184,6 +188,9 @@ export class VarMemoryModalComponent implements OnInit {
 
   public closeAndSaveMemoryVar(): void {
     if (this.actionType === "VIEW" && this.variableMemoryTabs[1].active) {
+      // 评审加固：先回滚非法输入再写调试入参——否则非法非空值会进入 store
+      // 并被标记为用户编辑值，后续合并还原 isRight=true 后持续随调试请求发送
+      this.setRollbackCopyInputParams();
       this.setInputMemoryToPreview();
       this.beforeHideModal();
       return;
@@ -238,16 +245,15 @@ export class VarMemoryModalComponent implements OnInit {
     });
   }
 
-  /** 对比打开时基准，收集用户本次显式修改的变量键（editedKeys 由服务累积）。 */
+  /** 解析用户编辑标记全量集合：同智能体保留既有标记；改回 DSL 默认值的键移除标记。 */
   private collectEditedKeys(): string[] {
-    if (!this.initialCopyInputParams.length) {
-      return [];
-    }
-    const initial = new Map<string, unknown>();
-    this.initialCopyInputParams.forEach((item) => initial.set(item.key, item.value));
-    return this.copyInputParams
-      .filter((item) => !initial.has(item.key) || initial.get(item.key) !== item.value)
-      .map((item) => item.key);
+    const sameAgent = this.agentDataService.getInputMemoryInPreviewDebuggerAgentId() === this.agentId;
+    return resolveEditedKeys(
+      this.copyInputParams,
+      this.initialCopyInputParams,
+      this.dslDefaultValues,
+      sameAgent ? this.agentDataService.getInputMemoryInPreviewDebuggerEditedKeys() : []
+    );
   }
 
   // 监听copyInputParams数据格式是否有问题
