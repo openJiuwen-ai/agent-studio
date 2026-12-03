@@ -52,6 +52,26 @@ class TestRoutingPattern:
         assert await validator.validate_pattern(PatternType.ROUTING, trace) is True
 
     @pytest.mark.asyncio
+    async def test_recognizes_branch_after_studio_trace_conversion(self, validator):
+        trace = _trace({"type": "trace", "payload": {"status": "finish", "component_type": "BranchComponent"}})
+        assert await validator.validate_pattern(PatternType.ROUTING, trace) is True
+
+
+    @pytest.mark.asyncio
+    async def test_recognizes_native_branch_type(self, validator):
+        trace = _trace({"type": "tracer_workflow", "payload": {"componentType": "BranchComponent"}})
+        assert await validator.validate_pattern(PatternType.ROUTING, trace) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["start", "interrupted", "agent"])
+    async def test_ignores_unfinished_workflow_and_agent_trace(self, validator, status):
+        trace = _trace(
+            {"type": "trace", "payload": {"status": status, "component_type": "BranchComponent"}}
+        )
+        assert await validator.validate_pattern(PatternType.ROUTING, trace) is False
+
+
+    @pytest.mark.asyncio
     async def test_no_if_returns_false(self, validator):
         trace = _trace(_tracer_chunk(1), _tracer_chunk(2))
         assert await validator.validate_pattern(PatternType.ROUTING, trace) is False

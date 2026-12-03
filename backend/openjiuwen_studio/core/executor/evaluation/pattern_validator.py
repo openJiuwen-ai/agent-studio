@@ -21,6 +21,10 @@ _COMPONENT_TYPE_SET_VARIABLE = 15
 _COMPONENT_TYPE_VARIABLE_MERGE = 18
 
 
+def _trace_field(value: Any, field: str) -> Any:
+    return value.get(field) if isinstance(value, dict) else getattr(value, field, None)
+
+
 class PatternValidator:
     """Validates that an execution trace exhibits a specific workflow pattern."""
 
@@ -69,16 +73,18 @@ class PatternValidator:
         """Return list of component type integers seen in tracer spans."""
         types: List[int] = []
         for chunk in execution_trace.get("chunks", []):
-            # Chunks may be Pydantic models or plain dicts
-            chunk_type = getattr(chunk, "type", None) or (chunk.get("type") if isinstance(chunk, dict) else None)
-            if chunk_type != "tracer_workflow":
+            chunk_type = _trace_field(chunk, "type")
+            if chunk_type not in ("tracer_workflow", "trace"):
                 continue
-            payload = getattr(chunk, "payload", None) or (chunk.get("payload") if isinstance(chunk, dict) else {})
-            if not payload:
+            payload = _trace_field(chunk, "payload")
+            if chunk_type == "trace" and _trace_field(payload, "status") != "finish":
                 continue
-            ct = (getattr(payload, "component_type", None)
-                  or (payload.get("component_type") if isinstance(payload, dict) else None))
-            if ct is not None:
+            ct = _trace_field(payload, "component_type")
+            if ct is None:
+                ct = _trace_field(payload, "componentType")
+            if isinstance(ct, str) and ct.rsplit(".", 1)[-1].casefold() == "branchcomponent":
+                types.append(_COMPONENT_TYPE_IF)
+            elif ct is not None:
                 try:
                     types.append(int(ct))
                 except (ValueError, TypeError):
