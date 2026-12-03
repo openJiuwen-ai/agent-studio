@@ -1955,12 +1955,6 @@ class IRConverter:
                 batch_connection_targets.add(target)
             branch_connections.append((source, target, branch_id))
 
-        IRConverter._add_branch_connections_with_default_last(
-            component_by_id, node_by_id, branch_connections
-        )
-
-        IRConverter._register_pending_branch_nodes(workflow, pending_branch_nodes)
-
         # 先建立异常边索引，后续正常/异常连线才能统一互斥分发。
         error_branch_groups: dict[str, list[tuple[str, str]]] = {}
         for connection in connections:
@@ -1970,6 +1964,36 @@ class IRConverter:
                 _tgt = ((connection.get("target") or {}).get("componentId") or "").strip()
                 if _src and _tgt and _src not in _loop_body_ids:
                     error_branch_groups.setdefault(_src, []).append((_tgt, _bid))
+
+        IRConverter._add_branch_connections_with_default_last(
+            component_by_id, node_by_id, branch_connections
+        )
+
+        routed_error_sources: set[str] = set()
+        routed_error_connections: list[tuple[str, str, str]] = []
+        for source_id, errors in error_branch_groups.items():
+            errors.sort(
+                key=lambda item: IRConverter._branch_registration_sort_key(
+                    source_id, item[1], node_by_id
+                )
+            )
+            source_node = node_by_id.get(source_id) or {}
+            source_type = source_node.get("type", "")
+            if source_type not in {"jiuwen.branch", "jiuwen.intentDetection"}:
+                continue
+            component = component_by_id.get(source_id)
+            if not hasattr(component, "add_branch"):
+                raise ValueError(f"router not found for component: {source_id}")
+            routed_error_connections.extend(
+                (source_id, target, branch_id) for target, branch_id in errors
+            )
+            routed_error_sources.add(source_id)
+
+        # The graph registers all targets when each configured router is added.
+        IRConverter._add_branch_connections_with_default_last(
+            component_by_id, node_by_id, routed_error_connections
+        )
+        IRConverter._register_pending_branch_nodes(workflow, pending_branch_nodes)
 
         # Phase 2: batch/stream edges and non-branch connections
         for connection in connections:
@@ -2024,51 +2048,14 @@ class IRConverter:
             else:
                 workflow.add_connection(source, target)
 
-        error_branch_groups: dict[str, list[tuple[str, str]]] = {}
-        for connection in connections:
-            _bid = ((connection.get("source") or {}).get("branchId") or "").strip()
-            if _bid and "@@" in _bid:
-                _src = (
-                    (connection.get("source") or {}).get("componentId") or ""
-                ).strip()
-                _tgt = (
-                    (connection.get("target") or {}).get("componentId") or ""
-                ).strip()
-                if _src and _tgt and _src not in _loop_body_ids:
-                    error_branch_groups.setdefault(_src, []).append((_tgt, _bid))
-
         for _src_id, _branches in error_branch_groups.items():
-            _branch_comp = BranchComponent()
-            _branch_node_id = f"{_src_id}_error_branch"
-            _branches.sort(
-                key=lambda item: IRConverter._branch_registration_sort_key(
-                    _src_id, item[1], node_by_id
-                )
-            )
+            if _src_id in routed_error_sources:
+                continue
             _source_node = node_by_id.get(_src_id) or {}
             _source_type = _source_node.get("type", "")
-            if _source_type in {"jiuwen.branch", "jiuwen.intentDetection"}:
-                # 外层条件节点：将异常恢复分支并入其实际路由器。
-                _routed_component = component_by_id.get(_src_id)
-                if not hasattr(_routed_component, "add_branch"):
-                    raise ValueError(f"router not found for component: {_src_id}")
-                _grouped_outer: dict[str, list[str]] = {}
-                for _target, _branch_id in _branches:
-                    _grouped_outer.setdefault(_branch_id, []).append(_target)
-                for _branch_id, _targets in _grouped_outer.items():
-                    _routed_component.add_branch(
-                        _resolve_branch_condition(_source_node, _source_type, _branch_id),
-                        _targets,
-                        branch_id=_branch_id,
-                    )
-                _router = getattr(_routed_component, "_router", None)
-                if _router is not None:
-                    workflow._internal._graph.register_branch_targets(
-                        _src_id, _router.all_targets
-                    )
-                continue
             # 普通节点和 CID 共用节点级异常路由组件，成功/失败互斥。
             _branch_comp = _ExecutionScopedBranchComponent()
+            _branch_node_id = f"{_src_id}_error_branch"
             _outer_targets: dict[str, list[str]] = {}
             for _target, _branch_id in _branches:
                 _outer_targets.setdefault(_branch_id, []).append(_target)
@@ -2078,12 +2065,14 @@ class IRConverter:
                     _targets,
                     branch_id=_branch_id,
                 )
-            _normal_targets = [
-                ((connection.get("target") or {}).get("componentId") or "").strip()
-                for connection in connections
-                if ((connection.get("source") or {}).get("componentId") or "").strip() == _src_id
-                and not ((connection.get("source") or {}).get("branchId") or "").strip()
-            ]
+            _normal_targets = []
+            for connection in connections:
+                source = connection.get("source") or {}
+                source_id = (source.get("componentId") or "").strip()
+                branch_id = (source.get("branchId") or "").strip()
+                if source_id == _src_id and not branch_id:
+                    target = connection.get("target") or {}
+                    _normal_targets.append((target.get("componentId") or "").strip())
             if _normal_targets:
                 _branch_comp.add_branch("True", _normal_targets)
             workflow.add_workflow_comp(
@@ -2558,7 +2547,6 @@ class IRConverter:
                 loop_group.add_workflow_comp(
                     loop_exit_node_id, _LoopPassThroughComponent()
                 )
-                loop_component_by_id[loop_exit_node_id] = _LoopPassThroughComponent()
 
             IRConverter._add_branch_connections_with_default_last(
                 loop_component_by_id,
@@ -2589,27 +2577,13 @@ class IRConverter:
                 if tgt == f"{node_id}_output" and src in loop_body_by_id and not bid:
                     if src not in end_nodes:
                         end_nodes.append(src)
-                # 注册 pass-through 出口节点：若循环体分支 target 全部指向哨兵
-                # 且无其他节点可作出口，把该出口节点纳入 end_nodes 并挂到哨兵。
-                if src == loop_exit_node_id and tgt == f"{node_id}_output":
-                    if loop_exit_node_id not in end_nodes:
-                        end_nodes.append(loop_exit_node_id)
-
-            # Fallback: first body node is start, last is end
+            # Fall back to body order only when the IR declares no terminal.
             if not start_nodes and loop_body:
                 start_nodes = [loop_body[0].get("id")]
-            if not end_nodes and loop_body:
-                # 有专用异常出口时，源节点不再作为额外的普通末端；否则同一轮
-                # 会同时从源节点和出口触发两次 break 判断。
-                if loop_error_branches and _need_loop_exit_node:
-                    end_nodes = []
-                else:
-                    end_nodes = [loop_body[-1].get("id")]
-            # 注册 pass-through 出口节点（_LoopPassThroughComponent）到 end_nodes：
-            # 循环体内分支 target 全部指向哨兵且无其他节点可作出口时，把该出口
-            # 节点纳入 end_nodes 并挂到哨兵，使循环边界正常收尾。
-            if _need_loop_exit_node and loop_exit_node_id not in end_nodes:
+            if _need_loop_exit_node:
                 end_nodes.append(loop_exit_node_id)
+            elif not end_nodes and loop_body:
+                end_nodes = [loop_body[-1].get("id")]
             # Handle break condition: use BranchComponent + LoopBreakComponent (official pattern).
             #
             # Reference: test_workflow_with_loop_component_always_true test case.
@@ -4464,68 +4438,6 @@ def _parse_exception_config(node: dict) -> ExceptionConfig | None:
         _node_type=node_type,
         is_config=True,
     )
-
-
-def _loop_exit_target_for_branch(
-    branch_src: str, node_id: str, ir_connections: list
-) -> str:
-    """循环体内 branch 的「退出」分支的合法 target。
-
-    loop 出口哨兵（{loop_id}_output）不在 loop_group 图中，直接作为
-    dispatch target 会 100054 Channel not found。语义上「退出分支」=
-    走到循环体出口节点（由循环边界判断是否继续循环）。取 loop body 内
-    除 branch 自己外、有到哨兵出边的节点（即声明的出口节点）。
-    """
-    for conn in ir_connections or []:
-        src = ((conn.get("source") or {}).get("componentId") or "").strip()
-        tgt = ((conn.get("target") or {}).get("componentId") or "").strip()
-        if tgt == f"{node_id}_output" and src and src != branch_src:
-            return src
-    return ""
-
-
-def _find_loop_id_for_source(source_id: str, components: list[dict]) -> str | None:
-    """Find the loop that owns a body component without guessing."""
-    for node in components:
-        if node.get("type") != "jiuwen.loop":
-            continue
-        if source_id in ((node.get("configs") or {}).get("loopBody") or []):
-            return node.get("id")
-    return None
-
-
-def _find_loop_group_for_source(
-    workflow: Workflow, source_id: str, components: list[dict]
-) -> LoopGroup | None:
-    loop_id = _find_loop_id_for_source(source_id, components)
-    if not loop_id:
-        return None
-    vertex = workflow._internal._graph.get_nodes().get(loop_id)
-    loop_component = getattr(vertex, "_executable", None)
-    loop_group = getattr(loop_component, "_loop_group", None)
-    if loop_group is None:
-        raise ValueError(f"loop group not found for component: {source_id}")
-    return loop_group
-
-
-def _register_loop_exit(loop_group: LoopGroup, loop_id: str) -> None:
-    """Register a branch exit as a real loop terminal, including break checks."""
-    exit_id = f"_loop_exit_{loop_id}"
-    if exit_id not in loop_group._workflow_spec.comp_configs:
-        loop_group.add_workflow_comp(exit_id, _LoopPassThroughComponent())
-    if exit_id not in loop_group._end_nodes:
-        loop_group._end_nodes.append(exit_id)
-    break_branch_id = f"_break_branch_{loop_id}"
-    if break_branch_id in loop_group._workflow_spec.comp_configs:
-        # 专用出口已经接到 break branch，旧的源节点直连会造成同一轮重复求值。
-        for source_id in tuple(loop_group._workflow_spec.comp_configs):
-            if source_id != exit_id and (source_id, break_branch_id) in loop_group._graph.edges:
-                loop_group._graph.edges.remove((source_id, break_branch_id))
-                loop_group._graph._structure_cache = None
-        if (exit_id, break_branch_id) not in loop_group._graph.edges:
-            loop_group.add_connection(exit_id, break_branch_id)
-    else:
-        loop_group.end_comp(exit_id)
 
 
 def _resolve_branch_condition(
