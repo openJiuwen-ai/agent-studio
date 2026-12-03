@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 单测用：避免加载生产 log4j2.xml 的 /opt/cloud 文件 Appender（与
+     studio-manager-service 的 log4j2-test.xml 同款；本模块依赖 service
+     的 main classpath，其 test-only 配置不可见，缺失时 Spring 测试加载
+     生产配置因日志目录不可写而初始化失败） -->
+<Configuration status="OFF">
+    <Appenders>
+        <Console name="CONSOLE" target="SYSTEM_OUT">
+            <PatternLayout pattern="%d{HH:mm:ss.SSS} %-5level %logger{36} - %msg%n"/>
+        </Console>
+    </Appenders>
+    <Loggers>
+        <Root level="warn">
+            <AppenderRef ref="CONSOLE"/>
+        </Root>
+    </Loggers>
+</Configuration>

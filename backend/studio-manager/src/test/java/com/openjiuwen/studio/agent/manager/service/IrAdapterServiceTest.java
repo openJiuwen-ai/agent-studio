@@ -880,6 +880,32 @@ class IrAdapterServiceTest extends BaseTest {
     }
 
     @Test
+    @DisplayName("#1806 动态鉴权头与 server_config 固定头同名：同名固定头参数被动态参数替换（运行期绑定值覆盖固定值）")
+    public void test_parseAgentMcpParams_dynamic_auth_same_name_replaces_fixed_header() throws Exception {
+        McpServiceEntity mcpEntity = mockDynamicMcpEntity(buildDynamicAuthInfo());
+        when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
+
+        try (MockedStatic<CommonUtil> commonUtilMock = mockStatic(CommonUtil.class)) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Authorization", "Bearer fixed-token");
+            headers.put("X-Keep", "keep");
+            commonUtilMock.when(() -> CommonUtil.parseMcpConfigHeaderInfo("decryptedServerConfig")).thenReturn(headers);
+
+            List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
+
+            // 同名 Authorization 只剩动态参数条目（固定值条目被替换），X-Keep 不受影响
+            List<Map<String, Object>> authParams = result.stream()
+                    .filter(p -> "Authorization".equals(p.get("name"))).toList();
+            assertEquals(1, authParams.size(), "same-name header must yield exactly one param entry");
+            assertEquals(IrAdapterService.DYNAMIC_AUTH_PARAM_DESC, authParams.get(0).get("description"));
+            assertNull(authParams.get(0).get("default_value"), "fixed credential value must not leak to runtime binding");
+            assertEquals(1, result.stream().filter(p -> "X-Keep".equals(p.get("name"))).count());
+            assertEquals("keep", result.stream()
+                    .filter(p -> "X-Keep".equals(p.get("name"))).findFirst().orElseThrow().get("default_value"));
+        }
+    }
+
+    @Test
     public void test_parseAgentMcpParams_with_validation() throws Exception {
         McpServiceEntity mcpEntity = mock(McpServiceEntity.class);
         when(mcpEntity.getServerConfig()).thenReturn("encryptedServerConfig");
@@ -937,8 +963,8 @@ class IrAdapterServiceTest extends BaseTest {
     }
 
     @Test
-    @DisplayName("FEAT-093 动态鉴权：与 server_config headers 同名参数去重（server_config 优先）")
-    public void test_parseAgentMcpParams_dynamic_auth_dedup_with_server_headers() throws Exception {
+    @DisplayName("#1806 动态鉴权：与 server_config headers 同名时动态参数替换固定头参数（运行期绑定值覆盖语义）")
+    public void test_parseAgentMcpParams_dynamic_auth_same_name_replaces_server_header() throws Exception {
         McpServiceEntity mcpEntity = mockDynamicMcpEntity(buildDynamicAuthInfo());
         when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
 
@@ -951,13 +977,15 @@ class IrAdapterServiceTest extends BaseTest {
             List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
 
             assertEquals(1, result.size());
-            assertEquals("static-value", result.get(0).get("default_value"));
+            assertEquals("Authorization", result.get(0).get("name"));
+            assertEquals(IrAdapterService.DYNAMIC_AUTH_PARAM_DESC, result.get(0).get("description"));
+            assertNull(result.get(0).get("default_value"));
         }
     }
 
     @Test
-    @DisplayName("FEAT-093 动态鉴权：与 server_config headers 仅大小写不同视为同名去重（HTTP 头名大小写不敏感）")
-    public void test_parseAgentMcpParams_dynamic_auth_dedup_case_insensitive() throws Exception {
+    @DisplayName("#1806 动态鉴权：与 server_config headers 仅大小写不同同名时同样替换（HTTP 头名大小写不敏感）")
+    public void test_parseAgentMcpParams_dynamic_auth_same_name_case_insensitive_replaces() throws Exception {
         McpServiceEntity mcpEntity = mockDynamicMcpEntity(buildDynamicAuthInfo());
         when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
 
@@ -969,9 +997,11 @@ class IrAdapterServiceTest extends BaseTest {
 
             List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
 
+            // 固定头条目（authorization/static-value）被动态条目（Authorization）替换
             assertEquals(1, result.size());
-            assertEquals("authorization", result.get(0).get("name"));
-            assertEquals("static-value", result.get(0).get("default_value"));
+            assertEquals("Authorization", result.get(0).get("name"));
+            assertEquals(IrAdapterService.DYNAMIC_AUTH_PARAM_DESC, result.get(0).get("description"));
+            assertNull(result.get(0).get("default_value"));
         }
     }
 
