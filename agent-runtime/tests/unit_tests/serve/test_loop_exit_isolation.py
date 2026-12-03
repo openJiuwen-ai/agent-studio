@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import pytest
 
-from agent_runtime.extension.workflow_node.flow_code import FlowCode
+from jiuwen.extension.workflow_node.loop_set_variable import LoopSetVariable
 from jiuwen.serve.controllers.execution.ir_converter import IRConverter
 from openjiuwen.core.workflow import create_workflow_session
+from openjiuwen.core.workflow.components.flow.branch_comp import BranchComponent
+from openjiuwen.core.workflow.components.flow.loop.loop_comp import LoopGroup
 
 
 def _node(node_id: str, node_type: str, **extra: dict) -> dict:
     return {"id": node_id, "type": node_type, **extra}
-
-
-def _code(node_id: str) -> dict:
-    return _node(node_id, "jiuwen.code", configs={"code": "def main(args): return {}"})
 
 
 def _assignment(node_id: str, value: str) -> dict:
@@ -74,45 +72,84 @@ def _mixed_exit_ir() -> dict:
     }
 
 
+async def _collect_answers(workflow, session_id):
+    answers = []
+    async for chunk in workflow.stream(
+        {"query": "test"}, create_workflow_session(session_id=session_id)
+    ):
+        if chunk.type == "workflow_final":
+            answers.append(chunk.payload["answer"])
+    return answers
+
+
 @pytest.mark.asyncio
-async def test_branch_exit_uses_pass_through_not_another_terminal():
+async def test_branch_exit_uses_pass_through_not_another_terminal(monkeypatch):
     """IF 直连出口时不能执行另一条 default 分支的赋值节点。"""
-    ir = _mixed_exit_ir()
     calls = []
-
-    async def fake_code(self, inputs, session, context):
-        calls.append(session.get_component_id())
-        return {"userFields": {"result": "ok"}}
-
-    # setVariable 的真实实现也会留下调用证据；本用例不依赖外部执行器。
-    original_assignment = IRConverter._create_component.__globals__["LoopSetVariable"].invoke
+    original_assignment = LoopSetVariable.invoke
 
     async def traced_assignment(self, inputs, session, context):
         calls.append(session.get_component_id())
         return await original_assignment(self, inputs, session, context)
 
-    IRConverter._create_component.__globals__["LoopSetVariable"].invoke = traced_assignment
-    try:
-        wf = await IRConverter.build_openjiuwen_workflow_from_ir(ir)
-        group = wf._internal._graph.get_nodes()["loop"]._executable._loop_group
-        routes = {
-            b.branch_id: b.target
-            for branch in group._graph.branches["branch"].values()
-            for b in branch.condition._branches
-        }
-        assert routes == {
-            "branch-if": ["_loop_exit_loop"],
-            "default": ["default_assignment"],
-        }
-        assert "exit_assignment" not in routes["branch-if"]
-        finals = []
-        async for chunk in wf.stream(
-            {"query": "test"}, create_workflow_session(session_id="loop-exit-isolation")
-        ):
-            if chunk.type == "workflow_final":
-                finals.append(chunk.payload["answer"])
-        assert "default_assignment" not in calls
-        assert "exit_assignment" not in calls
-        assert finals == ["default"]
-    finally:
-        IRConverter._create_component.__globals__["LoopSetVariable"].invoke = original_assignment
+    monkeypatch.setattr(LoopSetVariable, "invoke", traced_assignment)
+    workflow = await IRConverter.build_openjiuwen_workflow_from_ir(_mixed_exit_ir())
+    assert await _collect_answers(workflow, "loop-exit-isolation") == ["default"]
+    assert calls == []
+
+
+@pytest.mark.parametrize("connection_location", ["root", "loop_config"])
+@pytest.mark.parametrize("multiple_branches", [False, True])
+@pytest.mark.asyncio
+async def test_branch_exits_use_only_the_dedicated_terminal(monkeypatch, connection_location, multiple_branches):
+    ir = _mixed_exit_ir()
+    loop = next(component for component in ir["components"] if component["id"] == "loop")
+    loop["configs"]["loopBody"] = ["branch"]
+    ir["components"] = [
+        component for component in ir["components"] if component["type"] != "jiuwen.setVariable"
+    ]
+    body_edges = [_edge("loop_input", "branch"), _edge("branch", "loop_output", "branch-if")]
+    if multiple_branches:
+        loop["configs"]["loopBody"].append("other_branch")
+        ir["components"].append(_node(
+            "other_branch", "jiuwen.branch", configs={
+                "branches": [{"id": "other-if", "boolExpression": "True"}],
+            },
+        ))
+        # The other branch's exit is listed first to catch order-dependent rewrites.
+        body_edges = [
+            _edge("other_branch", "loop_output", "other-if"),
+            *body_edges,
+            _edge("branch", "other_branch", "default"),
+        ]
+    ir["connections"] = [_edge("node_start", "loop"), _edge("loop", "node_end")]
+    if connection_location == "root":
+        ir["connections"].extend(body_edges)
+    else:
+        loop["configs"]["connections"] = body_edges
+
+    routes = {}
+    add_branch = BranchComponent.add_branch
+
+    def record_branch(component, condition, target, branch_id=None):
+        if branch_id:
+            routes[branch_id] = target
+        return add_branch(component, condition, target, branch_id=branch_id)
+
+    terminals = []
+    end_nodes = LoopGroup.end_nodes
+
+    def record_terminals(group, nodes):
+        terminals.extend(nodes)
+        return end_nodes(group, nodes)
+
+    monkeypatch.setattr(BranchComponent, "add_branch", record_branch)
+    monkeypatch.setattr(LoopGroup, "end_nodes", record_terminals)
+    workflow = await IRConverter.build_openjiuwen_workflow_from_ir(ir)
+    assert routes.get("branch-if") == ["_loop_exit_loop"]
+    if multiple_branches:
+        assert routes.get("other-if") == ["_loop_exit_loop"]
+        assert routes.get("default") == ["other_branch"]
+    assert terminals == ["_loop_exit_loop"]
+    session_id = f"loop-exit-{connection_location}-{multiple_branches}"
+    assert await _collect_answers(workflow, session_id) == ["default"]

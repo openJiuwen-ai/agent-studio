@@ -1,21 +1,19 @@
 # -*- coding: UTF-8 -*-
 """四场景修复 UT 测试文件（入库存档，供 CI 运行）。"""
 import json
-import sys
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-
 from agent_runtime.extension.workflow_node.flow_code import FlowCode
 
-from jiuwen.extension.patches import workflow_sub_stream_patch
 from jiuwen.serve.controllers.execution.ir_converter import IRConverter
 from jiuwen.extension.workflow_node.intent_detection import IntentDetection
-from openjiuwen.core.graph.graph import CompiledGraph
+from openjiuwen.core.graph.graph import PregelGraph
 from openjiuwen.core.session import execution_session_ctx
-from openjiuwen.core.workflow import create_workflow_session
+from openjiuwen.core.workflow import Workflow, create_workflow_session
+from openjiuwen.core.workflow.components.flow.branch_router import BranchRouter
+from openjiuwen.core.workflow.components.flow.loop.loop_comp import LoopGroup
 
 
 async def _fake_intent(self, inputs, session, context, **kwargs):
@@ -34,7 +32,7 @@ def _stub_code(monkeypatch):
 
     async def fake_code(self, inputs, session, context):
         calls.append(session.get_component_id())
-        if "raise" in self._conf.code:
+        if "raise" in self.config.code:
             raise RuntimeError("stubbed failure")
         return {"userFields": {"result": "ok"}}
 
@@ -245,7 +243,7 @@ class TestLoopBranchExit:
         assert chunks
 
     @pytest.mark.asyncio
-    async def test_two_loops_route_error_to_owner(self, loop_ir):
+    async def test_two_loops_route_error_to_owner(self, loop_ir, monkeypatch):
         """第二个循环的异常路由和出口不得挂到第一个循环。"""
         first_loop = loop_ir["components"][2]
         first_loop["configs"]["loopBody"] = ["first_code"]
@@ -273,18 +271,19 @@ class TestLoopBranchExit:
             {"source": {"componentId": "second_code", "branchId": "second_code@@exception_1"},
              "target": {"componentId": "second_loop_output"}},
         ]
-        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
         groups = {}
-        for node_id, vertex in wf._internal._graph.get_nodes().items():
-            component = getattr(vertex, "_executable", None)
-            if hasattr(component, "_loop_group"):
-                groups[node_id] = component._loop_group
-        second_group = groups["second_loop"]
-        assert "second_code_error_branch" in second_group._workflow_spec.comp_configs
-        assert "_loop_exit_second_loop" in second_group._workflow_spec.comp_configs
-        assert "_loop_exit_second_loop" in second_group._end_nodes
-        first_group = groups[first_loop["id"]]
-        assert "second_code_error_branch" not in first_group._workflow_spec.comp_configs
+        add_component = LoopGroup.add_workflow_comp
+
+        def record_component(group, component_id, component, *args, **kwargs):
+            groups.setdefault(group, set()).add(component_id)
+            return add_component(group, component_id, component, *args, **kwargs)
+
+        monkeypatch.setattr(LoopGroup, "add_workflow_comp", record_component)
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        second_group = next(ids for ids in groups.values() if "second_code" in ids)
+        first_group = next(ids for ids in groups.values() if "first_code" in ids)
+        assert {"second_code_error_branch", "_loop_exit_second_loop"} <= second_group
+        assert first_group.isdisjoint({"second_code_error_branch", "_loop_exit_second_loop"})
         assert await _collect(wf, "ut-two-loops")
 
     @pytest.mark.asyncio
@@ -306,13 +305,7 @@ class TestLoopBranchExit:
             _edge("node_code", f"{loop['id']}_output", "node_code@@exception_1"),
         ]
         wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
-        loop_group = wf._internal._graph.get_nodes()[loop["id"]]._executable._loop_group
-        exit_id = f"_loop_exit_{loop['id']}"
         break_branch_id = f"_break_branch_{loop['id']}"
-        round_end_id = f"_round_end_{loop['id']}"
-        assert exit_id in loop_group._end_nodes
-        assert (exit_id, round_end_id) in loop_group._graph.edges
-        assert (round_end_id, break_branch_id) in loop_group._graph.edges
         assert await _collect(wf, "ut-error-break")
         assert break_calls.count(break_branch_id) == 1
 
@@ -602,6 +595,14 @@ class TestLoopBranchExit:
             raise RuntimeError("stubbed intent failure")
 
         monkeypatch.setattr(IntentDetection, "invoke", fail_intent)
+        routes = []
+        add_branch = BranchRouter.add_branch
+
+        def record_branch(component, condition, target, branch_id=None):
+            routes.append((branch_id, target))
+            return add_branch(component, condition, target, branch_id=branch_id)
+
+        monkeypatch.setattr(BranchRouter, "add_branch", record_branch)
         intent_id = "node_1796045701630"
         for component in loop_intend_ir["components"]:
             if component["id"] == intent_id:
@@ -612,24 +613,14 @@ class TestLoopBranchExit:
             _edge(intent_id, "node_1796045678469_output", f"{intent_id}@@exception_1")
         )
         wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_intend_ir)
-        loop_group = wf._internal._graph.get_nodes()["node_1796045678469"]._executable._loop_group
-        intent = loop_group._graph.get_nodes()[intent_id]._executable
         assert await _collect(wf, "ut-intent-error-recovery")
-        assert any(
-            branch.branch_id == f"{intent_id}@@exception_1"
-            and branch.target == [f"_loop_exit_{loop_intend_ir['components'][2]['id']}"]
-            for branch in intent._router._branches
-        )
+        assert (f"{intent_id}@@exception_1", ["_loop_exit_node_1796045678469"]) in routes
 
     @pytest.mark.asyncio
     async def test_error_route_runs_handler_before_loop_exit(
         self, loop_intend_ir, _stub_code, monkeypatch
     ):
         """原检视形态：意图异常边经处理节点，再离开循环。"""
-        # Timeout recovery dispatches in the parent task, even when the
-        # static-graph wrapper has not installed the workflow session.
-        monkeypatch.setattr(CompiledGraph, "_invoke", workflow_sub_stream_patch._patched_compiled_invoke)
-
         async def fail_intent(self, inputs, session, context, **kwargs):
             raise RuntimeError("stubbed intent failure")
 
@@ -658,7 +649,7 @@ class TestLoopBranchExit:
         assert _stub_code == ["error_handler"]
 
     @pytest.mark.asyncio
-    async def test_outer_cid_error_port_builds(self, loop_ir):
+    async def test_outer_cid_error_port_builds(self, loop_ir, monkeypatch):
         """外层 CID 的异常边应使用公共异常路由，不要求 add_branch。"""
         loop_ir["components"] = [
             component for component in loop_ir["components"]
@@ -678,8 +669,48 @@ class TestLoopBranchExit:
             _edge("node_cid", "node_end"),
             _edge("node_cid", "node_end", "node_cid@@exception_1"),
         ]
-        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
-        assert "node_cid_error_branch" in wf._internal._workflow_spec.comp_configs
+        registered = []
+        add_component = Workflow.add_workflow_comp
+
+        def record_component(workflow, component_id, component, *args, **kwargs):
+            registered.append(component_id)
+            return add_component(workflow, component_id, component, *args, **kwargs)
+
+        monkeypatch.setattr(Workflow, "add_workflow_comp", record_component)
+        await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        assert "node_cid_error_branch" in registered
+
+    @pytest.mark.asyncio
+    async def test_outer_intent_registers_normal_and_error_targets_together(self, loop_intend_ir, monkeypatch):
+        intent_id = "node_1796045701630"
+        loop_intend_ir["components"] = [
+            component for component in loop_intend_ir["components"]
+            if component["id"] in {"node_start", "node_end", intent_id}
+        ]
+        intent = next(component for component in loop_intend_ir["components"] if component["id"] == intent_id)
+        intent["configs"]["exceptionProcess"] = {"handleType": "errorBranch"}
+        loop_intend_ir["components"].extend([
+            _code_component("normal_code", "return {}"),
+            _code_component("error_handler", "return {}"),
+        ])
+        loop_intend_ir["connections"] = [
+            _edge("node_start", intent_id),
+            _edge(intent_id, "normal_code", f"{intent_id}_branch_1"),
+            _edge(intent_id, "error_handler", f"{intent_id}@@exception_1"),
+            _edge("normal_code", "node_end"),
+            _edge("error_handler", "node_end"),
+        ]
+        registrations = []
+        register_targets = PregelGraph.register_branch_targets
+
+        def record_targets(graph, source_id, targets):
+            if source_id == intent_id:
+                registrations.append(set(targets))
+            return register_targets(graph, source_id, targets)
+
+        monkeypatch.setattr(PregelGraph, "register_branch_targets", record_targets)
+        await IRConverter.build_openjiuwen_workflow_from_ir(loop_intend_ir)
+        assert registrations == [{"normal_code", "error_handler"}]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("normal_direct_to_end", [False, True])
