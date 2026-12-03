@@ -18,6 +18,7 @@ import com.openjiuwen.studio.agent.manager.entity.McpServiceEntity;
 import com.openjiuwen.studio.agent.manager.mapper.MappingMapper;
 import com.openjiuwen.studio.agent.manager.service.mcp.model.dao.McpServiceDao;
 import com.openjiuwen.studio.agent.manager.utils.CommonUtil;
+import com.openjiuwen.studio.agent.manager.utils.McpJsonUtils;
 import com.openjiuwen.studio.common.service.service.EncryptionAdapter;
 
 import jakarta.annotation.Resource;
@@ -206,6 +207,78 @@ public class McpBaseImpl implements IMcpBase {
 
         return decryptedKey.charAt(0) + CommonConstant.ANONYMIZED_TEXT.substring(1,
                 CommonConstant.ANONYMIZED_TEXT.length() - 1) + decryptedKey.charAt(decryptedKey.length() - 1);
+    }
+
+    /**
+     * #1785 「有效鉴权」判定：null 与全空对象（含嵌套空对象、空 map、空列表）
+     * 均为无鉴权；scope、auth_keys、iam_credentials 或任一嵌套鉴权对象含
+     * 实际字段则为有鉴权。判定用 JSON 投影逐字段检查，不依赖 toString()。
+     *
+     * @param authInfo 鉴权信息
+     * @return true 表示存在实际鉴权内容
+     */
+    @Override
+    public boolean hasEffectiveAuthInfo(AuthInfo authInfo) {
+        if (authInfo == null) {
+            return false;
+        }
+        // 业务约定：配置鉴权必带 scope（前端 selectedAuthType → auth_info.scope）
+        if (authInfo.getScope() != null) {
+            return true;
+        }
+        if (!CollectionUtils.isEmpty(authInfo.getAuthKeys())) {
+            return true;
+        }
+        if (authInfo.getIamCredentials() != null && !authInfo.getIamCredentials().isEmpty()) {
+            return true;
+        }
+        return hasAnyEffectiveField(authInfo.getHisIamInfo())
+            || hasAnyEffectiveField(authInfo.getHisSgov())
+            || hasAnyEffectiveField(authInfo.getCustomIamCredentials())
+            || hasAnyEffectiveField(authInfo.getCustomOauth());
+    }
+
+    /**
+     * #1785 空鉴权对象归一化：无实际鉴权内容（典型为前端无鉴权时提交的 {}）
+     * 归一化为 null，避免空凭据落库。
+     *
+     * @param authInfo 鉴权信息
+     * @return 有效鉴权原样返回；null/空对象返回 null
+     */
+    @Override
+    public AuthInfo normalizeAuthInfo(AuthInfo authInfo) {
+        return hasEffectiveAuthInfo(authInfo) ? authInfo : null;
+    }
+
+    /**
+     * 嵌套鉴权对象的「实际内容」检查：仅判非 null 不够（{"custom_oauth":{}}
+     * 仍是空鉴权），用 JSON 投影逐字段检查，null/空容器/空白字符串均视为空。
+     */
+    private static boolean hasAnyEffectiveField(Object obj) {
+        if (obj == null) {
+            return false;
+        }
+        com.fasterxml.jackson.databind.JsonNode node =
+            McpJsonUtils.strToJson(McpJsonUtils.toJson(obj));
+        if (node == null || !node.isObject() || node.isEmpty()) {
+            return false;
+        }
+        for (com.fasterxml.jackson.databind.JsonNode field : node) {
+            if (!isEffectivelyEmpty(field)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isEffectivelyEmpty(com.fasterxml.jackson.databind.JsonNode value) {
+        if (value.isNull()) {
+            return true;
+        }
+        if (value.isObject() || value.isArray()) {
+            return value.isEmpty();
+        }
+        return value.isTextual() && StringUtils.isBlank(value.asText());
     }
 
     /**

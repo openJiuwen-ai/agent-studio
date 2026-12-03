@@ -17,6 +17,7 @@ import com.openjiuwen.studio.agent.manager.enums.EnumMcpStatus;
 import com.openjiuwen.studio.agent.manager.mapper.McpServiceMapper;
 import com.openjiuwen.studio.agent.common.utils.UrlCheckUtils;
 import com.openjiuwen.studio.agent.manager.service.mcp.McpServiceManager;
+import com.openjiuwen.studio.agent.manager.service.mcp.auth.IMcpBase;
 import com.openjiuwen.studio.agent.manager.service.mcp.model.dao.McpServiceDao;
 import com.openjiuwen.studio.agent.manager.utils.CommonUtil;
 import com.openjiuwen.studio.agent.manager.utils.McpJsonUtils;
@@ -34,6 +35,7 @@ import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -83,6 +85,10 @@ public class McpTransferService {
 
     @Autowired
     private McpTransferSanitizer sanitizer;
+
+    /** #1785 「有效鉴权」统一判定（空对象 {} 不算鉴权），与创建/修改链路共用口径。 */
+    @Autowired
+    private IMcpBase mcpBase;
 
     @Autowired
     private McpOperationDao operationDao;
@@ -181,8 +187,10 @@ public class McpTransferService {
             entity.setSnapshotRevision(0L);
             entity.setImportConfigPending(definition.getRequiresAuthConfiguration() != null
                 && definition.getRequiresAuthConfiguration());
-            entity.setImportConfigPaths(definition.getRedactedFields() != null
-                ? StringUtils.join(definition.getRedactedFields(), ",") : null);
+            // #1785：待补配路径只取 pending_fields（目标环境需重填的连接参数），
+            // 不得复用 redacted_fields（安全审计清单，含工具 schema 样例清理）；
+            // 重复路径按首次出现去重
+            entity.setImportConfigPaths(joinDistinct(definition.getPendingFields()));
             serviceMapper.insert(entity);
             createdEntities.add(entity);
 
@@ -216,6 +224,16 @@ public class McpTransferService {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /**
+     * #1785 待补配路径去重拼接（保序）：null/空列表返回 null（无待补配路径）。
+     */
+    static String joinDistinct(List<String> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return null;
+        }
+        return String.join(",", new LinkedHashSet<>(paths));
+    }
 
     /**
      * 导入 URL 的 SSRF/黑名单校验（与正常创建同口径）；整串占位符跳过。
@@ -293,12 +311,12 @@ public class McpTransferService {
         def.setOrgType(normalizeOrgType(entity.getOrgType()));
         def.setDeployType(entity.getDeployType());
 
-        boolean hasAuth = entity.getAuthInfo() != null || entity.getAuth() != null
+        // #1785 有效鉴权判定：空对象 {} 不算鉴权（旧 `!= null` 会把无鉴权服务
+        // 误标 requires_auth_configuration=true）；DB 中的 authInfo 为加密后形态
+        boolean hasAuth = mcpBase.hasEffectiveAuthInfo(entity.getAuthInfo())
+            || mcpBase.hasEffectiveAuthInfo(entity.getAuth())
             || StringUtils.isNotBlank(entity.getTempToken())
             || StringUtils.isNotBlank(entity.getAuthType());
-        if (entity.getAuthInfo() != null && StringUtils.isNotBlank(entity.getAuthInfo().toString())) {
-            knownSecrets.add(entity.getAuthInfo() != null ? entity.getAuthInfo().toString() : null);
-        }
 
         String decryptedConfig;
         try {
@@ -321,7 +339,9 @@ public class McpTransferService {
         def.setServerConfig(sanitized.serverConfig);
         def.setToolsSnapshot(sanitized.toolsSnapshot);
         def.setRequiresAuthConfiguration(sanitized.requiresAuth);
-        def.setRedactedFields(sanitized.redactedPaths);
+        // #1785：审计清单与待补配清单分别落文件（redacted=安全审计，pending=目标环境补配）
+        def.setRedactedFields(new ArrayList<>(sanitized.redactedPaths));
+        def.setPendingFields(new ArrayList<>(sanitized.pendingPaths));
         return def;
     }
 

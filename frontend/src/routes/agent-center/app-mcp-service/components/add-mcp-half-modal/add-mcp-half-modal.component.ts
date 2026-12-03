@@ -22,6 +22,7 @@ import { I18NEXT_NAMESPACE } from 'angular-i18next';
 import { mockMcpList } from '../../../../../mock/mcp';
 import { cdnAssetUrl } from '../../../../../single-spa/assets-url';
 import { CommonUtils } from '../../../../../utils/common.util';
+import { formatImportConfigPaths } from './add-mcp-half-modal.utils';
 import { NzDrawerModule, NzDrawerRef } from 'ng-zorro-antd/drawer';
 import { NzEmptyModule } from 'ng-zorro-antd/empty';
 import { NzModalRef } from 'ng-zorro-antd/modal';
@@ -157,9 +158,8 @@ export class AddMcpHalfModalComponent implements OnInit {
     return this.action === 'edit' && this.mcpModalSelected?.import_config_pending === true;
   }
   public get importConfigPathsDisplay(): string {
-    const paths = this.mcpModalSelected?.import_config_paths;
-    if (!paths) return '';
-    return paths.split(',').filter(p => p).join('\n');
+    // #1785: 去重 + 剔除 /tools/ 审计路径；过滤后为空时模板只保留确认勾选框
+    return formatImportConfigPaths(this.mcpModalSelected?.import_config_paths);
   }
   /** FEAT-093 动态鉴权头 vs 固定请求头同名冲突（冲突头名，空=无冲突；确认按钮置灰 + 红字提示） */
   public dynamicAuthHeaderConflict: string = '';

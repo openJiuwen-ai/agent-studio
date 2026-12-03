@@ -18,6 +18,7 @@ import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
 import com.openjiuwen.studio.agent.common.utils.UrlCheckUtils;
 import com.openjiuwen.studio.agent.manager.constant.CommonConstant;
 import com.openjiuwen.studio.agent.manager.dto.McpServerDetailInfoDto;
+import com.openjiuwen.studio.agent.manager.dto.McpServiceModifyReq;
 import com.openjiuwen.studio.agent.manager.dto.EnvironmentVariable;
 import com.openjiuwen.studio.agent.manager.dto.EnvironmentVariableValue;
 import com.openjiuwen.studio.agent.manager.entity.EnvironmentManagerEntity;
@@ -859,6 +860,126 @@ class McpServiceManagerTest {
         AgentStudioException ex = Assertions.assertThrows(AgentStudioException.class,
             () -> mcpServiceManager.queryServerDetail("p1", "ws1", "server-off-shelf"));
         Assertions.assertEquals(StudioError.MCP_SERVICE_NOT_EXIST, ex.getErrorCode());
+    }
+
+    // ================================================================ #1785 空鉴权归一化接线
+
+    private static com.openjiuwen.studio.agent.common.dto.auth.AuthInfo storedServiceAuth() {
+        com.openjiuwen.studio.agent.common.dto.auth.AuthInfo authInfo =
+            new com.openjiuwen.studio.agent.common.dto.auth.AuthInfo();
+        authInfo.setScope(com.openjiuwen.studio.agent.common.dto.auth.AuthInfo.ScopeEnum.SERVICE);
+        com.openjiuwen.studio.agent.common.dto.auth.AuthKeyInfo keyInfo =
+            new com.openjiuwen.studio.agent.common.dto.auth.AuthKeyInfo();
+        keyInfo.setTargetName("Authorization");
+        keyInfo.setAuthKey("stored-secret");
+        authInfo.setAuthKeys(java.util.List.of(keyInfo));
+        return authInfo;
+    }
+
+    private McpServiceEntity sseEntityWithAuth() {
+        McpServiceEntity fromDb = new McpServiceEntity();
+        fromDb.setId("svc-1785");
+        fromDb.setName("svc-1785");
+        fromDb.setOrgType("SSE");
+        fromDb.setDeployType("sse");
+        fromDb.setServerConfig("cipher-config");
+        fromDb.setFcInstanceStatus("running");
+        fromDb.setAuthInfo(storedServiceAuth());
+        return fromDb;
+    }
+
+    /**
+     * 用例描述：编辑页无鉴权保存（前端提交 auth_info={}）且存量确有有效鉴权时，
+     * #1785 须把空对象归一化为 null 并显式清空数据库 auth_info（dynamic update
+     * 对 null 跳过列，须走 updateAuthInfo 置 NULL），同时视为鉴权变更触发重部署。
+     * 预期结果：normalizeAuthInfo 被调用、updateAuthInfo(id, null, ...) 落库、返回 true
+     */
+    @Test
+    void testModifyService_ExplicitEmptyAuth_ClearsStoredAuth() {
+        McpServiceEntity fromDb = sseEntityWithAuth();
+        when(serviceDao.getMcpServiceById(anyString(), anyString(), any(), anyString(), anyString()))
+            .thenReturn(fromDb, (McpServiceEntity) null);
+        when(encryptionAdapter.decrypt("cipher-config")).thenReturn("{}");
+        when(mcpBase.normalizeAuthInfo(any())).thenReturn(null);
+        when(mcpBase.decryptedAuthInfo(any())).thenReturn(storedServiceAuth());
+        when(mcpBase.hasEffectiveAuthInfo(any())).thenReturn(true);
+        when(mcpBase.encryptedAuthInfo(any())).thenReturn(null);
+        when(mcpBase.validIsNeedToUpdateAuthInfo(any(), any())).thenReturn(null);
+        when(serviceDao.update(any())).thenReturn(1);
+
+        McpServiceModifyReq req = new McpServiceModifyReq();
+        req.setId("svc-1785");
+        com.openjiuwen.studio.agent.common.dto.auth.AuthInfo originalEmptyAuth =
+            new com.openjiuwen.studio.agent.common.dto.auth.AuthInfo();
+        req.setAuthInfo(originalEmptyAuth);
+
+        Boolean result = mcpServiceManager.modifyService("proj-1", "ws-1", req);
+
+        Assertions.assertTrue(result);
+        // 归一化在 validAuthInfo/加密/落库之前被调用（收到的是原始空对象；
+        // modifyService 会把归一化结果写回 req，故断言用调用前引用）
+        verify(mcpBase).normalizeAuthInfo(originalEmptyAuth);
+        // 显式清空：auth_info 置 NULL（updateAuthInfo 无条件 SET，null 即写 NULL）
+        verify(serviceDao).updateAuthInfo(
+            org.mockito.ArgumentMatchers.eq("svc-1785"),
+            org.mockito.ArgumentMatchers.isNull(),
+            anyString(), anyString());
+    }
+
+    /**
+     * 用例描述：编辑请求未传 auth_info（null）时语义为「保持原值」，
+     * 不得触发清空写库，也不应调用归一化后的 updateAuthInfo。
+     * 预期结果：updateAuthInfo 从未被调用、返回 true
+     */
+    @Test
+    void testModifyService_AuthAbsent_KeepsStoredAuth() {
+        McpServiceEntity fromDb = sseEntityWithAuth();
+        when(serviceDao.getMcpServiceById(anyString(), anyString(), any(), anyString(), anyString()))
+            .thenReturn(fromDb);
+        when(encryptionAdapter.decrypt("cipher-config")).thenReturn("{}");
+        // 未传 auth_info 走归一化（null → null），stub 在接线前后均合法
+        lenient().when(mcpBase.normalizeAuthInfo(any())).thenReturn(null);
+        when(mcpBase.decryptedAuthInfo(any())).thenReturn(storedServiceAuth());
+        when(mcpBase.encryptedAuthInfo(any())).thenReturn(null);
+        when(mcpBase.validIsNeedToUpdateAuthInfo(any(), any())).thenReturn(null);
+        when(serviceDao.update(any())).thenReturn(1);
+
+        McpServiceModifyReq req = new McpServiceModifyReq();
+        req.setId("svc-1785");
+        // auth_info 未传（null）＝保持原值
+
+        Boolean result = mcpServiceManager.modifyService("proj-1", "ws-1", req);
+
+        Assertions.assertTrue(result);
+        verify(serviceDao, org.mockito.Mockito.never()).updateAuthInfo(anyString(), any(), anyString(),
+            anyString());
+    }
+
+    /**
+     * 用例描述：单独修改鉴权接口提交空对象 {}（清空鉴权）时，归一化为 null 并
+     * 通过 updateAuthInfo 置 NULL 落库（不再把空凭据写回数据库）。
+     * 预期结果：normalizeAuthInfo 被调用、updateAuthInfo(id, null, ...) 落库
+     */
+    @Test
+    void testUpdateMcpAuthInfo_EmptyAuth_Clears() {
+        McpServiceEntity fromDb = sseEntityWithAuth();
+        when(serviceDao.getMcpServiceById(anyString(), anyString(), any(), anyString(), anyString()))
+            .thenReturn(fromDb, (McpServiceEntity) null);
+        when(mcpBase.normalizeAuthInfo(any())).thenReturn(null);
+        when(mcpBase.encryptedAuthInfo(any())).thenReturn(null);
+        when(serviceDao.updateAuthInfo(anyString(), any(), anyString(), anyString())).thenReturn(1);
+
+        com.openjiuwen.studio.agent.common.dto.auth.AuthInfo emptyAuth =
+            new com.openjiuwen.studio.agent.common.dto.auth.AuthInfo();
+
+        Boolean result = mcpServiceManager.updateMcpAuthInfo("proj-1", "svc-1785", "ws-1", emptyAuth);
+
+        Assertions.assertTrue(result);
+        verify(mcpBase).normalizeAuthInfo(emptyAuth);
+        verify(serviceDao).updateAuthInfo(
+            org.mockito.ArgumentMatchers.eq("svc-1785"),
+            org.mockito.ArgumentMatchers.isNull(),
+            anyString(), anyString());
     }
 
 }
