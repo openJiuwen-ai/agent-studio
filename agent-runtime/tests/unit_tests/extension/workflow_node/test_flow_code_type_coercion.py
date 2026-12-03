@@ -2,25 +2,23 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from agent_runtime.extension.workflow_node.code_runner.inprocess_code_runner import (
-    InprocessCodeRunner,
-)
+from agent_runtime.common.config import settings
 from agent_runtime.extension.workflow_node.flow_code import FlowCode
 from agent_runtime.runner import workflow_stream_data_wrapper  # noqa: F401
 from jiuwen.extension.workflow_node.utils import JiuWenBaseException
 from jiuwen.serve.controllers.execution.ir_converter import _attach_node_def
 from openjiuwen.core.session.internal.workflow import NodeSession
+from openjiuwen.core.session.node import Session
 
 
-async def _invoke_code(script, fields, inputs, outputs):
+async def _invoke_code(script, fields, inputs, outputs, *, use_workflow_callbacks=True):
     configs = {"code": script, "userFields": {"inputs": inputs, "outputs": outputs}}
     node = FlowCode(configs)
     _attach_node_def(node, {"name": "Code", "type": "jiuwen.code"}, configs)
-    node._code_runner = InprocessCodeRunner()
 
     session = MagicMock(spec=NodeSession)
     session.node_config.return_value = None
@@ -29,7 +27,10 @@ async def _invoke_code(script, fields, inputs, outputs):
     session.workflow_id.return_value = "workflow"
     session.session_id.return_value = "session"
     session.skip_trace.return_value = True
-    return await node.to_executable().on_invoke({"userFields": fields}, session=session)
+    with patch.object(settings.code_execution, "local_exec_mode", "inprocess"):
+        if not use_workflow_callbacks:
+            return await node.invoke({"userFields": fields}, session=Session(session), context=None)
+        return await node.to_executable().on_invoke({"userFields": fields}, session=session)
 
 
 @pytest.mark.asyncio
@@ -55,8 +56,6 @@ def main(args):
         ({"type": "string"}, "[]", "[]"),
         ({"type": "integer"}, "1", 1),
         ({"type": "number"}, "1.5", 1.5),
-        # The legacy converter uses Python truthiness for a nonempty string.
-        ({"type": "boolean"}, "false", True),
         ({"type": "array", "schema": {"type": "integer"}}, '["1"]', [1]),
         (
             {"type": "object", "schema": [{"id": "count", "type": "integer"}]},
@@ -78,6 +77,55 @@ async def test_code_uses_legacy_conversion_for_inputs_and_outputs(definition, va
     assert result["userFields"] == {"seen": expected, "converted": expected}
     assert type(result["userFields"]["seen"]) is type(expected)
     assert type(result["userFields"]["converted"]) is type(expected)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("false", False),
+        ("0", False),
+        ("no", False),
+        ("False", False),
+        ("true", True),
+        ("1", True),
+        ("yes", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_code_parses_boolean_output_strings(value, expected):
+    result = await _invoke_code(
+        "def main(args): return {'flag': args['raw'], 'flags': [args['raw']]}",
+        {"raw": value},
+        [{"id": "raw"}],
+        [
+            {"id": "flag", "type": "boolean"},
+            {"id": "flags", "type": "array", "schema": {"type": "boolean"}},
+        ],
+    )
+    assert result["userFields"]["flag"] is expected
+    assert result["userFields"]["flags"][0] is expected
+
+
+@pytest.mark.parametrize("use_workflow_callbacks", [True, False])
+@pytest.mark.asyncio
+async def test_code_applies_null_input_defaults(use_workflow_callbacks):
+    result = await _invoke_code(
+        "def main(args): return {'inputs': args, 'text_length': len(args['text'])}",
+        {"text": None, "items": None, "data": None, "details": None, "untyped": None},
+        [
+            {"id": "text", "type": "string"},
+            {"id": "items", "type": "array", "schema": {"type": "string"}},
+            {"id": "data", "type": "object"},
+            {"id": "details", "type": "object", "schema": [{"id": "name", "type": "string"}]},
+            {"id": "untyped"},
+        ],
+        [],
+        use_workflow_callbacks=use_workflow_callbacks,
+    )
+    assert result["userFields"] == {
+        "inputs": {"text": "", "items": [], "data": {}, "details": {"name": ""}, "untyped": None},
+        "text_length": 0,
+    }
 
 
 @pytest.mark.asyncio

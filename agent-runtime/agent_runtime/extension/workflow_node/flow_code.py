@@ -15,6 +15,8 @@ from typing import AsyncIterator, Optional, Union
 from agent_runtime.extension.workflow_node.code_runner import (
     CodeRunner,
 )
+from jiuwen.common.exception.base import JiuWenBaseException
+from jiuwen.orchestration.flow.utils import force_convert
 from openjiuwen.core.common.constants.constant import USER_FIELDS
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -25,6 +27,48 @@ from openjiuwen.core.session.node import Session
 from openjiuwen.core.workflow.components.component import WorkflowComponent
 
 JIUWEN_CODE_TYPE = "jiuwen.code"
+
+
+def _default_object_input(field_id: str, definition: dict) -> dict:
+    try:
+        converted, errors = force_convert({field_id: {}}, [definition])
+    except JiuWenBaseException as exc:
+        errors = exc
+    else:
+        if not errors:
+            return converted[field_id]
+    workflow_logger.warning("Code input object default conversion failed for %r: %s", field_id, errors)
+    return {}
+
+
+def _fill_null_inputs(user_fields: dict, definitions: list[dict] | dict) -> dict:
+    """Apply code node defaults to null inputs and unexpanded empty objects."""
+    if not isinstance(user_fields, dict):
+        return user_fields
+    if isinstance(definitions, dict):
+        definitions = [definitions]
+
+    defaults = {}
+    for definition in definitions:
+        if not isinstance(definition, dict):
+            continue
+        field_id = definition.get("id")
+        if field_id not in user_fields:
+            continue
+        value = user_fields[field_id]
+        field_type = str(definition.get("type", "")).lower()
+        if field_type == "object" and (
+            value is None or (isinstance(value, dict) and not value and definition.get("schema"))
+        ):
+            defaults[field_id] = _default_object_input(field_id, definition)
+        elif value is not None:
+            continue
+        elif field_type == "string":
+            defaults[field_id] = ""
+        elif field_type == "array" or field_type.startswith("array<"):
+            defaults[field_id] = []
+    return {**user_fields, **defaults} if defaults else user_fields
+
 
 @dataclass
 class FlowCodeConfig:
@@ -248,8 +292,11 @@ class FlowCode(WorkflowComponent):
             # 2. 懒加载 CodeRunner
             self._ensure_code_runner()
 
-            # Workflow callbacks apply the shared schema to inputs and outputs.
+            # Shared callbacks handle type conversion. Fill remaining null inputs
+            # here so direct component calls also receive the code node defaults.
             user_fields = inputs.get(USER_FIELDS, inputs) if inputs else {}
+            input_definitions = (self._conf.user_fields or {}).get("inputs") or []
+            user_fields = _fill_null_inputs(user_fields, input_definitions)
 
             # 4. 执行代码（带 sandbox 失败 fallback 到 local）
             from agent_runtime.common.config import settings

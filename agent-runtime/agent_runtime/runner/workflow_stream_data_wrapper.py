@@ -1573,6 +1573,7 @@ def _register_jiuwen_callbacks() -> None:
                 },
                 node_info=node_info,
                 structure_pos=STRUCTURE_POSITION_OUTPUTS,
+                parse_boolean_strings=ctx["node_type"] == "jiuwen.code",
             )
 
         # ---------- 节点执行耗时性能日志 ----------
