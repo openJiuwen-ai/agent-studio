@@ -14,7 +14,6 @@ import { TriggerHalfmodalComponent } from "@routes/agent-center/app-agent/compon
 import { AgentDeepResearch } from "@routes/agent-center/app-deep-research/developing/agent-deep-research";
 import { AppFlowService } from "@routes/agent-center/app-flow/app-flow.service";
 import { IContentReview } from "@routes/agent-center/app-flow/node.type";
-import { MemoryVariableInputParamType } from "@routes/agent-center/interfaces/agent/app-agent.interface";
 import { IMemoryLibBaseInfo } from "@routes/memory-lib/memory-lib-interfaces";
 import { AgentCenterHomeService, TabIndex } from "@services/agent-center/agent-center-home.service";
 import { AgentDataService } from "@services/agent-center/agent-data.service";
@@ -43,6 +42,7 @@ import { IKbParam } from "../components/config-tools/kb-conf.component";
 import { IMemoParam } from "../components/create-memo/types";
 import { InfoAndPromptBuilderComponent } from "../components/info-and-prompt-builder/info-and-prompt-builder.component";
 import { PreviewDebugComponent } from "../components/preview-debug/preview-debug.component";
+import { mergeDebugInputVars } from "../components/preview-debug/preview-input-vars.utils";
 import { AGENT_MODE_CODE, DISPATCH_MODE, URL_FROM_MULTI_AGENT } from "./agent-bot-page.constant";
 import { ToolListComponent } from "@routes/agent-center/app-agent/components/tool-list/tool-list.component";
 
@@ -1151,18 +1151,20 @@ export class AgentBotPageComponent implements OnInit, OnDestroy {
   }
 
   // 在这里发送数据给预览调试
+  // issue #1805：合并而非覆盖——保存智能体（如配置插件参数引用）触发的 loadAgent
+  // 不得冲掉调试面板已填的入参变量值；DSL 默认值仅填充未提供（空/缺失）的变量。
+  // 评审加固：调试值是 root 单例，须按 agentId 隔离（切换智能体不迁移旧值，防
+  // 同名变量凭证串用）；且只有用户显式编辑过的键保留调试值，其余跟随 DSL 默认值
+  // （DSL 改默认值后调试即时生效，避免固化旧值导致过期凭证）。
   public setInputMemoryToPreview() {
-    const data: MemoryVariableInputParamType[] = [];
-    for (let index = 0; index < this.input_variables.length; index++) {
-      data.push({
-        key: this.input_variables[index].variable_key,
-        value: this.input_variables[index].default_value,
-        type: this.input_variables[index].input_type,
-        description: this.input_variables[index].description,
-        isRight: true
-      });
-    }
-    this.agentDataServe.setInputMemoryInPreviewDebugger(data);
+    const storeAgentId = this.agentDataServe.getInputMemoryInPreviewDebuggerAgentId();
+    const sameAgent = !!storeAgentId && storeAgentId === this.agentId;
+    const data = mergeDebugInputVars(
+      sameAgent ? this.agentDataServe.getInputMemoryInPreviewDebugger() : [],
+      this.input_variables,
+      sameAgent ? this.agentDataServe.getInputMemoryInPreviewDebuggerEditedKeys() : []
+    );
+    this.agentDataServe.setInputMemoryInPreviewDebugger(data, { agentId: this.agentId });
   }
 
   private setAgentMode(defaultIsDeep: boolean = false) {
