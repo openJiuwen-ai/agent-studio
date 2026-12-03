@@ -36,6 +36,19 @@ def _trace(*chunks) -> dict:
     return {"chunks": list(chunks), "final_output": "result"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pattern", [PatternType.CHAINING, PatternType.PARALLELIZATION])
+async def test_only_completed_converted_workflow_spans_are_counted(pattern):
+    first = {"type": "trace", "payload": {"status": "finish", "start_time": 100, "end_time": 300}}
+    second = {"type": "trace", "payload": {"status": "finish", "start_time": 200, "end_time": 400}}
+    started = {"type": "trace", "payload": dict(second["payload"], status="start")}
+    agent = {"type": "trace", "payload": dict(second["payload"], status="agent")}
+    validator = PatternValidator()
+
+    assert await validator.validate_pattern(pattern, _trace(first, second, started, agent))
+    assert not await validator.validate_pattern(pattern, _trace(first, started, agent))
+
+
 @pytest.fixture
 def validator():
     return PatternValidator()

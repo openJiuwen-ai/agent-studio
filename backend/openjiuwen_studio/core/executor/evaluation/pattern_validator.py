@@ -7,7 +7,7 @@ Pattern-aware workflow execution validator.
 Inspects execution traces and verifies that the expected workflow pattern
 (routing, chaining, parallelization, etc.) was actually exercised.
 """
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen_studio.schemas.evaluation import PatternType
@@ -23,6 +23,17 @@ _COMPONENT_TYPE_VARIABLE_MERGE = 18
 
 def _trace_field(value: Any, field: str) -> Any:
     return value.get(field) if isinstance(value, dict) else getattr(value, field, None)
+
+
+def iter_completed_workflow_payloads(execution_trace: Dict[str, Any]) -> Iterator[Any]:
+    """Read completed component spans in SDK and Studio response formats."""
+    for chunk in execution_trace.get("chunks", []):
+        chunk_type = _trace_field(chunk, "type")
+        payload = _trace_field(chunk, "payload")
+        if chunk_type == "tracer_workflow":
+            yield payload
+        elif chunk_type == "trace" and _trace_field(payload, "status") == "finish":
+            yield payload
 
 
 class PatternValidator:
@@ -72,13 +83,7 @@ class PatternValidator:
     def _component_types_used(execution_trace: Dict[str, Any]) -> List[int]:
         """Return list of component type integers seen in tracer spans."""
         types: List[int] = []
-        for chunk in execution_trace.get("chunks", []):
-            chunk_type = _trace_field(chunk, "type")
-            if chunk_type not in ("tracer_workflow", "trace"):
-                continue
-            payload = _trace_field(chunk, "payload")
-            if chunk_type == "trace" and _trace_field(payload, "status") != "finish":
-                continue
+        for payload in iter_completed_workflow_payloads(execution_trace):
             ct = _trace_field(payload, "component_type")
             if ct is None:
                 ct = _trace_field(payload, "componentType")
@@ -93,13 +98,8 @@ class PatternValidator:
 
     @staticmethod
     def _span_count(execution_trace: Dict[str, Any]) -> int:
-        """Count tracer_workflow spans (completed component executions)."""
-        count = 0
-        for chunk in execution_trace.get("chunks", []):
-            chunk_type = getattr(chunk, "type", None) or (chunk.get("type") if isinstance(chunk, dict) else None)
-            if chunk_type == "tracer_workflow":
-                count += 1
-        return count
+        """Count completed component executions."""
+        return sum(1 for _ in iter_completed_workflow_payloads(execution_trace))
 
     # ──────────────────────────────────────────────────────────────────────────
     # Pattern implementations
@@ -121,17 +121,9 @@ class PatternValidator:
         branches with the same parent component (heuristic).
         """
         time_windows: List[tuple] = []
-        for chunk in execution_trace.get("chunks", []):
-            chunk_type = getattr(chunk, "type", None) or (chunk.get("type") if isinstance(chunk, dict) else None)
-            if chunk_type != "tracer_workflow":
-                continue
-            payload = getattr(chunk, "payload", None) or (chunk.get("payload") if isinstance(chunk, dict) else {})
-            if not payload:
-                continue
-            start = (getattr(payload, "start_time", None)
-                     or (payload.get("start_time") if isinstance(payload, dict) else None))
-            end = (getattr(payload, "end_time", None)
-                   or (payload.get("end_time") if isinstance(payload, dict) else None))
+        for payload in iter_completed_workflow_payloads(execution_trace):
+            start = _trace_field(payload, "start_time")
+            end = _trace_field(payload, "end_time")
             if start and end:
                 time_windows.append((int(start), int(end)))
 
