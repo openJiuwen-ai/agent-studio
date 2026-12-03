@@ -616,8 +616,8 @@ export class PluginMarketComponent implements OnInit {
       instance.totalNumber = count;
       instance.secondConfirmConfig = { supportQuickInput: true, label: this.i18n.transform('plaza_offshelf') };
       instance.confirm.subscribe(() => {
-        // 与无引用分支一致兜底：弹窗已先关闭，下架失败不能形成未处理的 rejection
-        this.doUnpublishPlugin(plugin).catch(() => null);
+        // doUnpublishPlugin 内部已 .catch 弹失败提示（不重复 catch：外层 .catch 不可达，doUnpublishPlugin 不会 reject）
+        this.doUnpublishPlugin(plugin);
       });
       instance.pageInfo.subscribe((info: IPage) => {
         this.cardService
