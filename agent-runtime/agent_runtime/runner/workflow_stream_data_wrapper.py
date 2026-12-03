@@ -1261,10 +1261,8 @@ _node_start_time_ctx: contextvars.ContextVar = contextvars.ContextVar(
 def memory_var_type_default(inputs: dict, field_key: str):
     """记忆变量引用未填时按节点 userFields.inputs 类型声明补默认值。
 
-    与代码节点 _coerce_inputs 语义一致：从节点定义里找该输入字段的
-    type 声明，经 force_convert 按 schema 物化默认值（string→""，
-    integer/number/boolean→0/0.0/False 或定制配置；object 传 {} 使
-    子 schema 物化，与代码节点 _coerce_empty_object_input 对齐）；
+    从节点定义查找输入类型，经 force_convert 补默认值。对象以 {} 为初始值，
+    以便按子 schema 初始化未赋值的记忆变量。
     字段无类型声明时返回 None（保持既有行为）。
 
     模块级公开：测试直接 import 此函数注入 fake session state 驱动，

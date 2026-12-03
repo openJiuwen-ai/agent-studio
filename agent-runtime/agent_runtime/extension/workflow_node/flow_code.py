@@ -15,8 +15,6 @@ from typing import AsyncIterator, Optional, Union
 from agent_runtime.extension.workflow_node.code_runner import (
     CodeRunner,
 )
-from jiuwen.common.exception.base import JiuWenBaseException
-from jiuwen.orchestration.flow.utils import force_convert
 from openjiuwen.core.common.constants.constant import USER_FIELDS
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -27,232 +25,6 @@ from openjiuwen.core.session.node import Session
 from openjiuwen.core.workflow.components.component import WorkflowComponent
 
 JIUWEN_CODE_TYPE = "jiuwen.code"
-
-_TYPE_COERCION_MAP: dict[str, type] = {
-    "string": str,
-    "integer": int,
-    "number": float,
-    "boolean": bool,
-    "object": dict,
-    "array": list,
-}
-
-_ARRAY_ITEM_TYPE_MAP: dict[str, type] = {
-    "string": str,
-    "integer": int,
-    "number": float,
-    "boolean": bool,
-    "object": dict,
-}
-
-
-def _coerce_value(value, target_type: str, *, input_mode: bool = False):
-    """根据 schema type 定义对值做强制类型转换。
-
-    Args:
-        value: 原始值
-        target_type: IR schema 中的 type 字段值（如 "integer", "array<number>" 等）
-        input_mode: 输入模式，为 True 时对 None 做默认值填充（如 string → ""）
-
-    Returns:
-        转换后的值；转换失败时返回原值不做变更
-    """
-    if value is None:
-        if input_mode:
-            if target_type == "string":
-                return ""
-            if target_type == "array" or target_type.startswith("array<"):
-                return []
-            if target_type == "object":
-                return {}
-        return value
-
-    # 处理 array<T> 类型，如 "array<string>", "array<number>", "array<integer>"
-    if target_type.startswith("array<") and target_type.endswith(">"):
-        item_type_str = target_type[6:-1].strip()
-        item_type = _ARRAY_ITEM_TYPE_MAP.get(item_type_str)
-        # 如果值是字符串，先尝试 JSON 解析为列表
-        if isinstance(value, str):
-            try:
-                value = json.loads(value)
-            except json.JSONDecodeError:
-                return value
-        if not isinstance(value, list):
-            return value
-        if item_type is None:
-            return value
-        return [_coerce_value(item, item_type_str) for item in value]
-
-    # 基础类型转换
-    coercion_fn = _TYPE_COERCION_MAP.get(target_type)
-    if coercion_fn is None:
-        return value
-
-    try:
-        # bool 必须在 int 之前判断，因为 bool 是 int 的子类
-        if target_type == "boolean":
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, str):
-                return value.lower() in ("true", "1", "yes")
-            return bool(value)
-
-        if target_type == "integer":
-            if isinstance(value, bool):
-                return int(value)
-            if isinstance(value, int):
-                return value
-            return int(value)
-
-        if target_type == "number":
-            if isinstance(value, bool):
-                return float(value)
-            return float(value)
-
-        if target_type == "string":
-            if isinstance(value, bool):
-                return str(value)
-            return coercion_fn(value)
-
-        if target_type == "object":
-            if isinstance(value, dict):
-                return value
-            if isinstance(value, str):
-                return json.loads(value)
-            return value
-
-        if target_type == "array":
-            if isinstance(value, list):
-                return value
-            if isinstance(value, str):
-                return json.loads(value)
-            return value
-
-        return coercion_fn(value)
-    except (ValueError, TypeError):
-        return value
-
-
-def _resolve_field_type(field_def: dict) -> str | None:
-    """从 IR 字段定义中解析完整类型。
-
-    当 type 为 "array" 时，从 schema 子字段读取元素类型，合成为 "array<T>" 格式。
-
-    Args:
-        field_def: IR 字段定义，包含 id, type, 可选 schema 等字段
-
-    Returns:
-        解析后的完整类型字符串，如 "integer", "array<integer>" 等
-    """
-    field_type = field_def.get("type")
-    if not field_type:
-        return None
-
-    if field_type == "array":
-        schema = field_def.get("schema")
-        if isinstance(schema, dict) and schema.get("type"):
-            return f"array<{schema['type']}>"
-
-    return field_type
-
-
-def _coerce_outputs(result_dict: dict, outputs_schema: list[dict]) -> dict:
-    """根据 output schema 对 Code 节点的输出结果做类型转换。
-
-    Args:
-        result_dict: 代码执行返回的原始结果字典
-        outputs_schema: IR 中定义的 outputs schema 列表，每项包含 id, type 等字段
-
-    Returns:
-        类型转换后的结果字典
-    """
-    if not outputs_schema or not isinstance(result_dict, dict):
-        return result_dict
-
-    type_map: dict[str, str] = {}
-    for field_def in outputs_schema:
-        if isinstance(field_def, dict) and "id" in field_def:
-            resolved = _resolve_field_type(field_def)
-            if resolved:
-                type_map[field_def["id"]] = resolved
-
-    if not type_map:
-        return result_dict
-
-    coerced = {}
-    for key, value in result_dict.items():
-        target_type = type_map.get(key)
-        if target_type:
-            coerced[key] = _coerce_value(value, target_type)
-        else:
-            coerced[key] = value
-    return coerced
-
-
-def _coerce_object_input(value: dict | None, field_def: dict) -> dict:
-    """按旧架构补齐 object 默认值；schema 校验失败时保留原 dict 或回退 {}。"""
-    field_id = field_def["id"]
-    original = {} if value is None else dict(value)
-    try:
-        converted, errors = force_convert({field_id: {}}, [field_def])
-    except JiuWenBaseException as e:
-        workflow_logger.warning(
-            f"Code input object schema conversion failed for '{field_id}': {e}, "
-            "fallback to unexpanded object"
-        )
-        return original
-    if errors:
-        workflow_logger.warning(
-            f"Code input object schema conversion failed for '{field_id}': {errors}, "
-            "fallback to unexpanded object"
-        )
-        return original
-    return {**converted[field_id], **original}
-
-
-def _coerce_inputs(user_fields: dict, inputs_schema: list[dict]) -> dict:
-    """根据 input schema 对 Code 节点的输入做类型转换（含 None 默认值填充）。
-
-    当上游节点未提供值导致输入为 None 时，根据 schema 类型做合理默认值填充：
-    - string 类型: None → ""
-    - array 类型: None → []
-    - object 类型: None 或 dict 按旧架构补齐缺失的直接子字段，保留已有值
-    - 其他类型: 保持 None 不变
-
-    Args:
-        user_fields: 上游传入的原始输入字典
-        inputs_schema: IR 中定义的 inputs schema 列表，每项包含 id, type 等字段
-
-    Returns:
-        类型转换后的输入字典
-    """
-    if not inputs_schema or not isinstance(user_fields, dict):
-        return user_fields
-
-    type_map: dict[str, str] = {}
-    field_map: dict[str, dict] = {}
-    for field_def in inputs_schema:
-        if isinstance(field_def, dict) and "id" in field_def:
-            resolved = _resolve_field_type(field_def)
-            if resolved:
-                field_id = field_def["id"]
-                type_map[field_id] = resolved
-                field_map[field_id] = field_def
-
-    if not type_map:
-        return user_fields
-
-    coerced = {}
-    for key, value in user_fields.items():
-        target_type = type_map.get(key)
-        if target_type == "object" and (value is None or isinstance(value, dict)):
-            coerced[key] = _coerce_object_input(value, field_map[key])
-        elif target_type:
-            coerced[key] = _coerce_value(value, target_type, input_mode=True)
-        else:
-            coerced[key] = value
-    return coerced
-
 
 @dataclass
 class FlowCodeConfig:
@@ -476,13 +248,8 @@ class FlowCode(WorkflowComponent):
             # 2. 懒加载 CodeRunner
             self._ensure_code_runner()
 
-            # 3. 获取用户输入
+            # Workflow callbacks apply the shared schema to inputs and outputs.
             user_fields = inputs.get(USER_FIELDS, inputs) if inputs else {}
-
-            # 3.5 根据 input schema 做类型转换（None → 默认值）
-            inputs_schema = self._conf.user_fields.get("inputs", [])
-            if inputs_schema:
-                user_fields = _coerce_inputs(user_fields, inputs_schema)
 
             # 4. 执行代码（带 sandbox 失败 fallback 到 local）
             from agent_runtime.common.config import settings
@@ -537,12 +304,6 @@ class FlowCode(WorkflowComponent):
                 session_id=session.get_session_id(),
             )
 
-            # 5. 根据 output schema 做类型转换
-            outputs_schema = self._conf.user_fields.get("outputs", [])
-            if outputs_schema:
-                result_dict = _coerce_outputs(result_dict, outputs_schema)
-
-            # 5.5 记录代码执行信息到 on_invoke_data
             if hasattr(session, 'trace'):
                 await session.trace(data={
                     "code_info": {
