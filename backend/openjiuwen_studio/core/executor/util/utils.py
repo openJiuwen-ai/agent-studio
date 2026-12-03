@@ -254,7 +254,7 @@ def result_convert(chunk: Any, business_type: str, mapping: Optional[Dict[str, s
 
                 parent_id=data.loop_node_id if data.loop_node_id else data.parent_invoke_id,
                 loop_index=data.loop_index,
-            ).model_dump()
+            ).model_dump() | {"component_type": data.component_type}
         ).model_dump(), data, _workflowspan_2_tracedetail(business_type, data, mapping)
 
     # Agent Trace

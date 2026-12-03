@@ -17,6 +17,7 @@ import traceback
 from typing import Any, Dict, List, Optional
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen_studio.core.executor.evaluation.pattern_validator import iter_completed_workflow_payloads
 from openjiuwen_studio.schemas.evaluation import GraderType
 
 
@@ -211,11 +212,7 @@ class GraderEngine:
         if metric == "tool_call_count":
             actual_value = len(self._extract_tool_calls(trace))
         elif metric == "component_count":
-            actual_value = 0
-            for c in trace.get("chunks", []):
-                chunk_type = getattr(c, "type", None) or (c.get("type") if isinstance(c, dict) else None)
-                if chunk_type == "tracer_workflow":
-                    actual_value += 1
+            actual_value = sum(1 for _ in iter_completed_workflow_payloads(trace))
         else:
             actual_value = 0
 
