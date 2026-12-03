@@ -3246,8 +3246,12 @@ public class McpServiceManager implements IMcpServiceManagerService {
         if (serviceReq.getAuthInfo() != null) {
             isAUthInfoUpdated = !serviceReq.getAuthInfo().equals(mcpBase.decryptedAuthInfo(mcpServiceFromDb.getAuthInfo()));
         } else if (authInfoPresent) {
-            // #1785 显式提交空鉴权 = 清空：存量确有有效鉴权时视为鉴权变更（触发重部署）
-            isAUthInfoUpdated = mcpBase.hasEffectiveAuthInfo(mcpBase.decryptedAuthInfo(mcpServiceFromDb.getAuthInfo()));
+            // #1785 显式提交空鉴权 = 清空：存量确有有效鉴权时视为鉴权变更（触发重部署）。
+            // 注意不能再用 decryptedAuthInfo：上方 effectiveAuthInfo 已对同一对象
+            // 原地解密（SERVICE authKey / OAUTH clientSecret 被改写为明文），二次解密
+            // 会把明文当密文（解密失败日志/脏值）；有效鉴权判定只看结构与字段存在性，
+            // 直接对 DB 原对象判定即可（PR 2827 二轮评审）
+            isAUthInfoUpdated = mcpBase.hasEffectiveAuthInfo(mcpServiceFromDb.getAuthInfo());
         }
         // authInfo信息加密
         serviceReq.setAuthInfo(mcpBase.encryptedAuthInfo(serviceReq.getAuthInfo()));

@@ -926,6 +926,10 @@ class McpServiceManagerTest {
         verify(serviceDao).clearAuthInfo("svc-1785");
         verify(serviceDao, org.mockito.Mockito.never()).updateAuthInfo(anyString(), any(), anyString(),
             anyString());
+        // PR 2827 二轮评审：存量鉴权只允许解密一次（行 3242 的 effectiveAuthInfo 已
+        // 原地解密；有效鉴权判定只看结构，不得对同一对象二次解密——明文当密文会
+        // 产生解密失败日志/脏值，并使清空链路依赖异常吞没）
+        verify(mcpBase, org.mockito.Mockito.times(1)).decryptedAuthInfo(any());
     }
 
     /**

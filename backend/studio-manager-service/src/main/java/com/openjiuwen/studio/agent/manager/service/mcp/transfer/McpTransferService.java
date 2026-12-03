@@ -248,6 +248,8 @@ public class McpTransferService {
      * PR 2827 评审 E：旧格式导出文件没有 pending_fields，真实待补配路径
      * （env/headers/args 等）记在 redacted_fields 中——回退取用并剔除
      * 工具 schema 审计路径（/tools/*），避免旧文件导入后丢失补配提示。
+     * 二轮评审：旧 redacted 还混有不可回填的审计路径（/url/userinfo、
+     * /url/fragment、节点未知键等），按可补配白名单过滤后再回退。
      */
     static List<String> effectivePendingFields(McpTransferServiceDefinition definition) {
         List<String> pendingFields = definition.getPendingFields();
@@ -260,11 +262,24 @@ public class McpTransferService {
         }
         List<String> fallback = new ArrayList<>();
         for (String path : redactedFields) {
-            if (StringUtils.isNotBlank(path) && !path.startsWith("/tools/")) {
+            if (StringUtils.isNotBlank(path) && isRequirablePendingPath(path)) {
                 fallback.add(path);
             }
         }
         return fallback;
+    }
+
+    /**
+     * 旧文件回退的可补配路径白名单：仅 env / headers / args / URL query 值
+     * 这类目标环境可重新填写的项。排除 /tools/*（样例清理）、/url/userinfo 与
+     * /url/fragment（整体剔除不可回填）、节点未知键（不可投影）等安全审计路径。
+     */
+    private static boolean isRequirablePendingPath(String path) {
+        if (path.startsWith("/url/query/")) {
+            return true;
+        }
+        return path.contains("/env/") || path.contains("/headers/")
+            || path.contains("/args/") || path.endsWith("/args");
     }
 
     /**

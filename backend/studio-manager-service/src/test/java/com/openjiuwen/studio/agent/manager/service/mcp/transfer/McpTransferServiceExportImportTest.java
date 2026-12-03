@@ -307,6 +307,56 @@ class McpTransferServiceExportImportTest {
     }
 
     @Test
+    @DisplayName("PR 2827 二轮评审: 旧文件回退只保留可补配路径（排除 /url/userinfo、/url/fragment、未知节点键）")
+    void legacyFileFallbackExcludesNonRequirableAuditPaths() {
+        // 旧版 redacted_fields 还混有不可回填的安全审计路径：
+        // /url/userinfo、/url/fragment（整体剔除）、节点未知键（不可投影）
+        McpTransferServiceDefinition def = definitionForImport(true,
+            List.of("/tools/default",
+                "/url/userinfo",
+                "/url/fragment",
+                "/server_config/mcpServers/svc/unknown_key",
+                "/server_config/mcpServers/svc/env/API_KEY",
+                "/server_config/mcpServers/svc/headers/Authorization",
+                "/server_config/mcpServers/svc/args/--token"), null);
+        when(serviceDao.getMcpServiceCountByTenantId(anyString())).thenReturn(0L);
+        when(serviceDao.listMcpServiceByTenant(anyString(), anyString())).thenReturn(List.of());
+
+        try (MockedStatic<RequestContextUtils> ctx = Mockito.mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestUserDomainId).thenReturn("tenant-1");
+            ctx.when(RequestContextUtils::getRequestUserId).thenReturn("user-1");
+            service.importServices("project-1", "ws-1", line(def));
+        }
+
+        ArgumentCaptor<McpServiceEntity> captor = ArgumentCaptor.forClass(McpServiceEntity.class);
+        Mockito.verify(serviceMapper).insert(captor.capture());
+        McpServiceEntity created = captor.getValue();
+        // 仅 env/headers/args 等目标环境可重填的路径进入待补配展示
+        assertEquals("/server_config/mcpServers/svc/env/API_KEY,"
+            + "/server_config/mcpServers/svc/headers/Authorization,"
+            + "/server_config/mcpServers/svc/args/--token", created.getImportConfigPaths());
+    }
+
+    @Test
+    @DisplayName("旧格式文件 redacted 中的 URL query 路径仍可回退（可补配）")
+    void legacyFileFallbackKeepsUrlQueryPaths() {
+        McpTransferServiceDefinition def = definitionForImport(true,
+            List.of("/url/query/token"), null);
+        when(serviceDao.getMcpServiceCountByTenantId(anyString())).thenReturn(0L);
+        when(serviceDao.listMcpServiceByTenant(anyString(), anyString())).thenReturn(List.of());
+
+        try (MockedStatic<RequestContextUtils> ctx = Mockito.mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestUserDomainId).thenReturn("tenant-1");
+            ctx.when(RequestContextUtils::getRequestUserId).thenReturn("user-1");
+            service.importServices("project-1", "ws-1", line(def));
+        }
+
+        ArgumentCaptor<McpServiceEntity> captor = ArgumentCaptor.forClass(McpServiceEntity.class);
+        Mockito.verify(serviceMapper).insert(captor.capture());
+        assertEquals("/url/query/token", captor.getValue().getImportConfigPaths());
+    }
+
+    @Test
     @DisplayName("PR 2827 评审 F: pending_fields 含 null/空白元素时过滤（不产出字面 \"null\" 坏路径）")
     void pendingFieldsNullAndBlankElementsFiltered() {
         McpTransferServiceDefinition def = definitionForImport(true,
