@@ -128,6 +128,7 @@ from jiuwen.serve.controllers.execution.ir_parallel_utils import (
     ParallelJoinPlan,
     _sanitize_node_id,
     build_parallel_join_plan,
+    collect_batch_lane_skip_routes,
     collect_parallel_join_nodes,
 )
 from agent_runtime.common.ir_exceptions import IRBuildException
@@ -1931,6 +1932,12 @@ class IRConverter:
             if target in end_node_ids:
                 batch_connection_targets.add(target)
             branch_connections.append((source, target, branch_id))
+
+        branch_connections.extend(
+            collect_batch_lane_skip_routes(
+                connections, parallel_join_plan, node_by_id, set(parallel_stream_done_inputs)
+            )
+        )
 
         IRConverter._add_branch_connections_with_default_last(
             component_by_id, node_by_id, branch_connections
