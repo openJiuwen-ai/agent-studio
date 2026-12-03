@@ -333,10 +333,10 @@ class NativeWorkflowConverter(WorkflowConverter):
                 if value.get("type") == "constant":
                     return  # JSON literals may themselves contain ref-shaped data.
                 content = value.get("content")
-                if (value.get("type") == "ref" and isinstance(content, list)
-                        and content and isinstance(content[0], str)
-                        and content[0] in id_mapping):
-                    content[0] = id_mapping[content[0]]
+                if value.get("type") == "ref" and isinstance(content, list) and content:
+                    old_ref_id = content[0]
+                    if isinstance(old_ref_id, str) and old_ref_id in id_mapping:
+                        content[0] = id_mapping[old_ref_id]
                 for child in value.values():
                     rewrite_refs(child)
             elif isinstance(value, list):
