@@ -26,6 +26,10 @@ import { ContextService } from '@services/context.service';
 import { PromptService } from '@services/prompt.service';
 import { AssertSquareTagType } from '@routes/agent-center/app-agent/common-logic-agent';
 import { CommonUtils } from 'src/utils/common.util';
+import { DeleteRefsModalComponent } from '@routes/datasource-management/components/delete-refs-modal/delete-refs-modal.component';
+import { IPage } from '@routes/agent-center/types/common.types';
+import { MessageComponent } from '@shared/services/cfdata.service';
+import { decideUnpublishAction } from './unpublish-action.util';
 
 @Component({
   selector: 'skill-market',
@@ -111,71 +115,105 @@ export class SkillMarketComponent {
 
   unpublishSkill(card: SkillDetail): void {
     // 下架前查引用：存量引用会因下架失效，引用确认让用户知情（方案 B，#1733）
-    // queryReference 默认 catchError 吞错返空，故查询失败时 count=0 走无引用通用确认，不阻塞下架
+    // 用 queryReferenceForUnpublish（无 catchError 兜底）：查询失败时 error 透传 → 阻断下架，不静默放行
     this._skillApi
-      .queryReference(card.skillId, 0, 100, { showFailMessage: false }, true)
+      .queryReferenceForUnpublish(card.skillId, 0, 10, true)
       .pipe(takeUntilDestroyed(this.destroyRef))
-      .subscribe((res: any) => this.confirmUnpublish(card, res?.relations || [], res?.count || 0));
+      .subscribe({
+        next: (res: any) => this.handleUnpublishAction(card, decideUnpublishAction(res, null), res?.relations || [], res?.count || 0),
+        // 查询失败阻断：弹"引用检查失败"提示，不弹确认弹窗（不静默下架）
+        error: () => this.handleUnpublishAction(card, decideUnpublishAction(null, true), [], 0),
+      });
   }
 
-  /**
-   * 下架二次确认：有引用时动态文案展示引用方数量与名称，无引用走通用确认。
-   * 下架是全局生效（published_asset=0 后存量引用解析失败），故引用数量须在下架前展示。
-   * 组件 ns 限定 skill/common，plaza_* 文案在 agent-center 命名空间，故显式传 ns。
-   */
-  private confirmUnpublish(card: SkillDetail, relations: any[], count: number): void {
-    const agentCenterNs = { ns: I18nNamespace.AGENT_CENTER };
-    const commonNs = { ns: I18nNamespace.COMMON };
-    const confirmTitle =
-      count > 0
-        ? this.buildReferenceWarningTitle(relations, count, agentCenterNs)
-        : this._i18n.transform('plaza_offshelf_confirm', agentCenterNs);
+  private handleUnpublishAction(card: SkillDetail, action: 'blocked-error' | 'blocked-inconsistent' | 'confirm' | 'refs-modal', relations: any[], count: number): void {
+    if (action === 'blocked-error') {
+      // 查询失败/响应异常：可重试，弹"引用检查失败,请重试"
+      MessageComponent.showError(this._i18n.transform('plaza_offshelf_reference_check_failed', { ns: I18nNamespace.AGENT_CENTER }));
+      return;
+    }
+    if (action === 'blocked-inconsistent') {
+      // 查询成功但 count 与 relations 不一致（重试必然复现）：弹"引用数据异常,请联系管理员"
+      MessageComponent.showError(this._i18n.transform('plaza_offshelf_reference_inconsistent', { ns: I18nNamespace.AGENT_CENTER }));
+      return;
+    }
+    if (action === 'refs-modal') {
+      this.openRefsModal(card, relations, count);
+      return;
+    }
+    // confirm：通用确认
     this.nzModal.confirm({
-      nzTitle: confirmTitle,
-      nzOkText: this._i18n.transform('plaza_offshelf', agentCenterNs),
-      // cancel 在 common 命名空间，组件 ns 含 common 默认可访问；显式传 ns 防御 ns 解析差异
-      nzCancelText: this._i18n.transform('cancel', commonNs),
+      nzTitle: this._i18n.transform('plaza_offshelf_confirm', { ns: I18nNamespace.AGENT_CENTER }),
+      nzOkText: this._i18n.transform('plaza_offshelf', { ns: I18nNamespace.AGENT_CENTER }),
+      nzCancelText: this._i18n.transform('cancel', { ns: I18nNamespace.COMMON }),
       nzOkDanger: true,
       nzOnOk: () => {
-        this._skillApi
-          .unpublishSkill(card.skillId)
-          .pipe(takeUntilDestroyed(this.destroyRef))
-          .subscribe(() => {
-            this.cards = [];
-            this.loadMore();
-          });
+        this.doUnpublishSkill(card);
       },
     });
   }
 
-  /**
-   * 构造引用提示文案：分类计数（workflow/agent，基于 relations）+ count 总数兜底
-   * （count>relations.length 时显示"共 count 个引用"，因 limit 截断时分类计数不全但总数准）
-   * + 名称用 relations 前 3 个 app_name，分隔符走 i18n（zh=、 en=, ）避免硬编码顿号。
-   * app_type 实测值为 'agent'/'workflow'（后端 MappingEntity.app_type）。
-   */
-  private buildReferenceWarningTitle(relations: any[], count: number, ns: { ns: I18nNamespace }): string {
-    const workflowCount = relations.filter(r => r?.app_type === 'workflow').length;
-    const agentCount = relations.filter(r => r?.app_type === 'agent').length;
-    const separator = this._i18n.transform('plaza_offshelf_referenced_name_separator', ns);
-    const names = relations
-      .map(r => r?.app_name)
-      .filter((n): n is string => !!n)
-      .slice(0, 3)
-      .join(separator);
-    const summary = this._i18n.transform('plaza_offshelf_referenced_summary', {
-      ...ns,
-      workflow: workflowCount,
-      agent: agentCount,
+  private openRefsModal(card: SkillDetail, relations: any[], count: number): void {
+    const agentCenterNs = { ns: I18nNamespace.AGENT_CENTER };
+    const modal = this.nzModal.create({
+      nzContent: DeleteRefsModalComponent,
+      nzWidth: '800px',
     });
-    // count>relations.length 说明 relations 被 limit 截断，分类计数不全，补总数兜底
-    const total = count > relations.length
-      ? this._i18n.transform('plaza_offshelf_referenced_total', { ...ns, count })
-      : '';
-    const tail = names
-      ? this._i18n.transform('plaza_offshelf_referenced_names', { ...ns, names })
-      : this._i18n.transform('plaza_offshelf_referenced_no_names', ns);
-    return `${this._i18n.transform('plaza_offshelf_referenced_prefix', ns)}${summary}${total}${tail}`;
+    const instance = modal.getContentComponent();
+    instance.title = this._i18n.transform('plaza_offshelf', agentCenterNs);
+    instance.alertText = this._i18n.transform('plaza_offshelf_referenced_alert', agentCenterNs);
+    instance.srcData = { data: relations, state: undefined };
+    instance.totalNumber = count;
+    instance.secondConfirmConfig = { supportQuickInput: true, label: this._i18n.transform('plaza_offshelf', agentCenterNs) };
+    instance.confirm.subscribe(() => {
+      this.doUnpublishSkill(card);
+    });
+    instance.pageInfo.subscribe((info: IPage) => {
+        this._skillApi
+          .queryReferenceForUnpublish(card.skillId, (info.offset - 1) * info.limit, info.limit, true)
+          .pipe(takeUntilDestroyed(this.destroyRef))
+          .subscribe({
+            next: res1 => {
+              // 翻页响应复用 decideUnpublishAction 校验：count>0 但 relations 空（越界/数据变化）/
+              // 翻页响应校验：非 refs-modal 时关闭弹窗阻断（不清空 srcData：置空会被 onConfirm 在 data.length=0 时跳过 DELETE 放行）
+              const pageAction = decideUnpublishAction(res1, null);
+              if (pageAction !== 'refs-modal') {
+                modal.destroy();
+                const msgKey = pageAction === 'blocked-inconsistent'
+                  ? 'plaza_offshelf_reference_inconsistent'
+                  : 'plaza_offshelf_references_query_failed';
+                MessageComponent.showError(this._i18n.transform(msgKey, agentCenterNs));
+                return;
+              }
+              instance.srcData = {
+                data: (res1 && res1.relations) || [],
+                state: { searched: false, sorted: false, paginated: true },
+              };
+              instance.totalNumber = (res1 && res1.count) || 0;
+            },
+            // 翻页查询失败：关闭弹窗 + 弹"引用列表查询失败"提示（阻断，不清空 srcData：
+            // 清空后 DeleteRefsModalComponent.onConfirm 在 data.length=0 时跳过 DELETE 校验直接放行）
+            error: () => {
+              modal.destroy();
+              MessageComponent.showError(this._i18n.transform('plaza_offshelf_references_query_failed', agentCenterNs));
+            },
+          });
+      });
+  }
+
+  private doUnpublishSkill(card: SkillDetail): void {
+    this._skillApi
+      .unpublishSkill(card.skillId, { showFailMessage: false })
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: () => {
+          this.cards = [];
+          this.loadMore();
+        },
+        // 下架失败：弹失败提示（showFailMessage:false 不弹框架默认 toast，避免双重提示；
+        // 确认弹窗已关闭，用户需知道下架未成功，不静默吞错）
+        error: () => MessageComponent.showError(this._i18n.transform('plaza_offshelf_failed', { ns: I18nNamespace.AGENT_CENTER })),
+      });
   }
 
   ngAfterViewInit() {
