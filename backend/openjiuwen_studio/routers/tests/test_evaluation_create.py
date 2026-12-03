@@ -19,7 +19,10 @@ from openjiuwen_studio.routers.evaluation import evaluation_router, get_current_
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
-    engine = create_engine(f"sqlite:///{(tmp_path / 'evaluation.sqlite3').as_posix()}")
+    engine = create_engine(
+        f"sqlite:///{(tmp_path / 'evaluation.sqlite3').as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
     EvaluationDB.__table__.create(engine)
     monkeypatch.setattr(repository_module, "get_db_jw", sessionmaker(bind=engine))
 
