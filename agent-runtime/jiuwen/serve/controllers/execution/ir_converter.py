@@ -54,6 +54,9 @@ from jiuwen.extension.workflow_node.exception_handler import (
 from jiuwen.extension.patches.parallel_branch_grouping_patch import (
     apply_parallel_branch_grouping_patch,
 )
+from jiuwen.extension.patches.parallel_checkpoint_flush_patch import (
+    apply_parallel_checkpoint_flush_patch,
+)
 from jiuwen.extension.workflow_node.flow_agent import FlowAgent, FlowAgentConfig
 from jiuwen.extension.workflow_node.flow_aggregate import Aggregate
 from jiuwen.extension.workflow_node.flow_api import FlowApi
@@ -1708,6 +1711,7 @@ class IRConverter:
 
         register_error_recovery_handler()
         apply_parallel_branch_grouping_patch()
+        apply_parallel_checkpoint_flush_patch()
         from jiuwen.extension.patches.nested_branch_barrier_patch import (
             apply_nested_branch_barrier_patch,
         )
