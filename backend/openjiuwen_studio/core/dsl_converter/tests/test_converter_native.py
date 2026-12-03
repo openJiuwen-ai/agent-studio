@@ -143,6 +143,36 @@ class TestNativeWorkflowConverter:
         assert input_param["content"][0] in node_ids
 
     @staticmethod
+    def test_regenerate_canvas_ids_rewrites_nested_branch_references(converter):
+        """Branch expressions use the regenerated ID and preserve literal values."""
+        condition = {
+            "left": {"type": "ref", "content": ["start_1", "mode"]},
+            "right": {"type": "constant", "content": {"type": "ref", "content": ["start_1", "mode"]}},
+        }
+        external_ref = {"type": "ref", "content": ["external_1", "mode"]}
+        schema = {
+            "nodes": [
+                {"id": "start_1", "type": "1"},
+                {
+                    "id": "branch_1",
+                    "type": "4",
+                    "data": {
+                        "branches": [{"conditions": [condition]}],
+                        "inputs": {"inputParameters": {"external": external_ref}},
+                    },
+                },
+            ],
+            "edges": [],
+        }
+
+        _, ids = converter.regenerate_canvas_ids(schema)
+
+        assert condition["left"]["content"] == [ids["start_1"], "mode"]
+        assert condition["right"]["content"]["content"] == ["start_1", "mode"]
+        assert external_ref["content"] == ["external_1", "mode"]
+
+
+    @staticmethod
     def test_convert_clears_version_fields(converter, openjiuwen_export):
         """Test that version fields are cleared"""
         # openjiuwen_export has workflow_version field
@@ -204,7 +234,12 @@ class TestNativeWorkflowConverter:
     @staticmethod
     def test_regenerate_canvas_ids_creates_mapping(converter, minimal_workflow):
         """Test that regenerate_canvas_ids creates correct ID mapping"""
-        schema = minimal_workflow["schema"]
+        # The shared minimal_workflow fixture is the supported top-level
+        # nodes/edges format; build the canvas schema expected by this helper.
+        schema = {
+            "nodes": minimal_workflow["nodes"],
+            "edges": minimal_workflow["edges"],
+        }
 
         new_schema, id_mapping = converter.regenerate_canvas_ids(schema)
 
@@ -219,12 +254,15 @@ class TestNativeWorkflowConverter:
     @staticmethod
     def test_convert_partial_workflow_only_schema(converter, minimal_workflow):
         """Test that partial workflow with only schema field is accepted"""
-        # minimal_workflow.json has only schema field
-        assert "schema" in minimal_workflow
-        assert "name" not in minimal_workflow
-        assert "workflow_id" not in minimal_workflow
+        # Wrap the shared top-level fixture in the alternate schema format.
+        schema_only_workflow = {
+            "schema": {
+                "nodes": minimal_workflow["nodes"],
+                "edges": minimal_workflow["edges"],
+            }
+        }
 
-        result = converter.convert(minimal_workflow)
+        result = converter.convert(schema_only_workflow)
 
         # Should successfully convert
         assert result.workflow_data is not None
@@ -254,7 +292,7 @@ class TestNativeWorkflowConverter:
             "desc": "This has no schema"
         }
 
-        with pytest.raises(ValueError, match="Missing required field: 'schema'"):
+        with pytest.raises(ValueError, match="Missing required fields"):
             converter.convert(workflow_without_schema)
 
     @staticmethod
