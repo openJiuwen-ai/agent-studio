@@ -357,6 +357,28 @@ class McpTransferServiceExportImportTest {
     }
 
     @Test
+    @DisplayName("PR 2827 三轮评审: pending_fields=[] 视为明确无待补配，不回退 redacted_fields")
+    void emptyPendingFieldsDoesNotFallBackToRedacted() {
+        // 新格式导出总会写出 pending_fields:[]（Jackson 默认序列化空列表）；
+        // 空列表语义 = 明确无待补配路径，不得回退 redacted（审计清单）——
+        // 否则语义分离在 pending 为空的新格式文件上被重新击穿
+        McpTransferServiceDefinition def = definitionForImport(true,
+            List.of("/server_config/mcpServers/svc/env/API_KEY"), List.of());
+        when(serviceDao.getMcpServiceCountByTenantId(anyString())).thenReturn(0L);
+        when(serviceDao.listMcpServiceByTenant(anyString(), anyString())).thenReturn(List.of());
+
+        try (MockedStatic<RequestContextUtils> ctx = Mockito.mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestUserDomainId).thenReturn("tenant-1");
+            ctx.when(RequestContextUtils::getRequestUserId).thenReturn("user-1");
+            service.importServices("project-1", "ws-1", line(def));
+        }
+
+        ArgumentCaptor<McpServiceEntity> captor = ArgumentCaptor.forClass(McpServiceEntity.class);
+        Mockito.verify(serviceMapper).insert(captor.capture());
+        assertNull(captor.getValue().getImportConfigPaths());
+    }
+
+    @Test
     @DisplayName("PR 2827 评审 F: pending_fields 含 null/空白元素时过滤（不产出字面 \"null\" 坏路径）")
     void pendingFieldsNullAndBlankElementsFiltered() {
         McpTransferServiceDefinition def = definitionForImport(true,

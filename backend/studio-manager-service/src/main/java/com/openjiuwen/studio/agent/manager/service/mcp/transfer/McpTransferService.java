@@ -250,10 +250,12 @@ public class McpTransferService {
      * 工具 schema 审计路径（/tools/*），避免旧文件导入后丢失补配提示。
      * 二轮评审：旧 redacted 还混有不可回填的审计路径（/url/userinfo、
      * /url/fragment、节点未知键等），按可补配白名单过滤后再回退。
+     * 三轮评审：仅 pending_fields 缺失（null＝旧格式）才回退；空列表 []
+     * 是新格式导出的「明确无待补配」语义，不得回退 redacted 审计清单。
      */
     static List<String> effectivePendingFields(McpTransferServiceDefinition definition) {
         List<String> pendingFields = definition.getPendingFields();
-        if (pendingFields != null && !pendingFields.isEmpty()) {
+        if (pendingFields != null) {
             return pendingFields;
         }
         List<String> redactedFields = definition.getRedactedFields();
