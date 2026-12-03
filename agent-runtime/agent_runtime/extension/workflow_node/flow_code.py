@@ -57,16 +57,15 @@ def _fill_null_inputs(user_fields: dict, definitions: list[dict] | dict) -> dict
             continue
         value = user_fields[field_id]
         field_type = str(definition.get("type", "")).lower()
-        if field_type == "object" and (
-            value is None or (isinstance(value, dict) and not value and definition.get("schema"))
-        ):
-            defaults[field_id] = _default_object_input(field_id, definition)
-        elif value is not None:
-            continue
-        elif field_type == "string":
-            defaults[field_id] = ""
-        elif field_type == "array" or field_type.startswith("array<"):
-            defaults[field_id] = []
+        if field_type == "object":
+            is_empty_object = isinstance(value, dict) and not value
+            if value is None or (is_empty_object and definition.get("schema")):
+                defaults[field_id] = _default_object_input(field_id, definition)
+        elif value is None:
+            if field_type == "string":
+                defaults[field_id] = ""
+            elif field_type == "array" or field_type.startswith("array<"):
+                defaults[field_id] = []
     return {**user_fields, **defaults} if defaults else user_fields
 
 
