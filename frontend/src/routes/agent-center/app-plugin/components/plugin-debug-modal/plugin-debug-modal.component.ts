@@ -142,9 +142,12 @@ export class PluginDebugModalComponent {
     //插件路径参数
     let pluginPathArgs = pluginSchemaStr2Path(this.pluginBodyParams?.request_info?.basic_info?.input_schema)
     pluginPathArgs = pluginPathArgs.map((item) => initializeReqItem(item))
+    // FEAT-093 动态鉴权：剔除后端追加进 input_schema 的动态鉴权头回环条目，
+    // 避免其与上方 dynamicAuthHeaders 调试值输入区同名重复渲染（单一渲染入口）
+    const filteredRequestArgs = this.filterDynamicAuthRoundtripArgs(this.requestArgs || []);
     // requestArgs 为 @Input（与父组件共享引用）：浅拷贝每项并单独复制 value，回填环境变量时
     // 不会污染父组件状态（避免影响父组件展示、保存或再次打开弹窗的初始值）
-    const requestArgToDynamicForm = [...this.requestArgs, ...pluginPathArgs].map((item) => ({
+    const requestArgToDynamicForm = [...filteredRequestArgs, ...pluginPathArgs].map((item) => ({
       ...item,
       value: { ...(item?.value || {}) },
     }));
@@ -154,6 +157,33 @@ export class PluginDebugModalComponent {
       // 参数就绪后才允许调测，避免异步回填完成前提交空参数/未回填参数
       this.isParamsReady = true;
       this.registerJSONValidationSchema();
+    });
+  }
+
+  /**
+   * FEAT-093：剔除后端追加进 tool input_schema 的动态鉴权头回环条目。
+   * 动态鉴权头在调试弹窗中由 dynamicAuthHeaders 区块作为唯一渲染与提交入口，
+   * 若继续保留 schema 中的同名 Headers 条目会导致参数重复显示。
+   * 仅过滤 Headers 位置且命中 auth_info DYNAMIC 的 target_name（并带后端专属描述标记）
+   * 的条目，避免误伤用户自定义的同名 Headers 参数。
+   */
+  private filterDynamicAuthRoundtripArgs(args: any[]): any[] {
+    if (!Array.isArray(args) || !this.dynamicAuthHeaders.length) {
+      return args || [];
+    }
+    const marker = 'dynamic auth credential, bind value in workflow';
+    const dynamicNames = new Set(
+      this.dynamicAuthHeaders.map((header) => header.name.toLowerCase()),
+    );
+    return args.filter((arg) => {
+      if (arg?.location !== 'Headers') {
+        return true;
+      }
+      const name = (arg?.name ?? '').trim().toLowerCase();
+      if (!name || !dynamicNames.has(name)) {
+        return true;
+      }
+      return !(arg?.description === marker || arg?.value?.content === marker);
     });
   }
 
