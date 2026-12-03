@@ -35,19 +35,27 @@ function indexDebugVars(
 /**
  * 合并调试值到 DSL 入参变量声明，返回预览调试应发送的入参列表。
  *
- * 类型/描述以 DSL 为权威来源，仅值沿用调试中已填的非空值。
+ * 类型/描述以 DSL 为权威来源。调试值仅在"用户显式编辑过该变量"（editedKeys）
+ * 且值非空时保留；其余变量一律取 DSL 默认值——避免把 DSL 初始化值固化后
+ * 无法跟随默认值更新，也避免上一个智能体的调试值串入。editedKeys 缺省为
+ * undefined 时按旧行为保留全部非空调试值（仅供兼容，业务调用方须显式传入）。
  */
 export function mergeDebugInputVars(
   debugVars: MemoryVariableInputParamType[] | null | undefined,
   dslVars: InputVarInfo[] | null | undefined,
+  editedKeys?: readonly string[] | null,
 ): MemoryVariableInputParamType[] {
   const debugByKey = indexDebugVars(debugVars);
+  const edited = editedKeys ? new Set(editedKeys) : null;
   const merged: MemoryVariableInputParamType[] = [];
   (dslVars || []).forEach((dsl) => {
     const debug = debugByKey.get(dsl.variable_key);
+    const useDebugValue = debug !== undefined
+      && isProvidedDebugValue(debug.value)
+      && (edited === null || edited.has(dsl.variable_key));
     merged.push({
       key: dsl.variable_key,
-      value: debug && isProvidedDebugValue(debug.value) ? debug.value : dsl.default_value,
+      value: useDebugValue && debug ? debug.value : dsl.default_value,
       type: dsl.input_type,
       description: dsl.description,
       isRight: true,

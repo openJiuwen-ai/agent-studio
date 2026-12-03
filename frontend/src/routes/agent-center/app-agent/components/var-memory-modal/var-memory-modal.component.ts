@@ -88,6 +88,8 @@ export class VarMemoryModalComponent implements OnInit {
   public copyInputParams: MemoryVariableInputParamType[] = [];
   // 复制一份旧的copyInputParamsName的值，用于预览调试时，用户填写错误数据时，数据能复原
   public oldCopyInputParams: MemoryVariableInputParamType[] = [];
+  // VIEW 打开时的初始副本（含已应用调试值），确认时 diff 出用户显式修改的变量键
+  public initialCopyInputParams: MemoryVariableInputParamType[] = [];
   // 用户变量
   public oldCustomParamsName: Array<string> = [];
   isCanReset = true;
@@ -230,7 +232,22 @@ export class VarMemoryModalComponent implements OnInit {
 
   // 在这里发送数据给预览调试
   public setInputMemoryToPreview() {
-    this.agentDataService.setInputMemoryInPreviewDebugger(this.copyInputParams);
+    this.agentDataService.setInputMemoryInPreviewDebugger(this.copyInputParams, {
+      agentId: this.agentId,
+      editedKeys: this.collectEditedKeys()
+    });
+  }
+
+  /** 对比打开时基准，收集用户本次显式修改的变量键（editedKeys 由服务累积）。 */
+  private collectEditedKeys(): string[] {
+    if (!this.initialCopyInputParams.length) {
+      return [];
+    }
+    const initial = new Map<string, unknown>();
+    this.initialCopyInputParams.forEach((item) => initial.set(item.key, item.value));
+    return this.copyInputParams
+      .filter((item) => !initial.has(item.key) || initial.get(item.key) !== item.value)
+      .map((item) => item.key);
   }
 
   // 监听copyInputParams数据格式是否有问题
@@ -291,6 +308,10 @@ export class VarMemoryModalComponent implements OnInit {
         this.copyInputParams,
         this.agentDataService.getInputMemoryInPreviewDebugger()
       );
+      // 评审加固：回滚基准同步为"用户看到的初始状态"（含调试值），非法输入回滚
+      // 时不再退化成 DSL 值；编辑基准用于确认时 diff 出用户显式修改的变量键
+      this.oldCopyInputParams = cloneDeep(this.copyInputParams);
+      this.initialCopyInputParams = cloneDeep(this.copyInputParams);
     } else {
       this.selectedTabIndex = 0;
       if (data?.length) {

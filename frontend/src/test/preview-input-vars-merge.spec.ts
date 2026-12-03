@@ -3,6 +3,10 @@
  * 调试面板已填的非空值不被 DSL 默认值（含空默认值）覆盖；
  * 保存智能体触发的 loadAgent 重整调试入参时保留用户填写的值，
  * 避免空串入参阻断运行时 IR 默认值回退、动态凭证 {{inputs.*}} 无值可取。
+ *
+ * 评审加固：只有用户显式编辑过的键（editedKeys）保留调试值，其余跟随 DSL
+ * 默认值——DSL 默认值更新即时生效；跨智能体时由调用方传入空调试值/空编辑
+ * 键集合，旧智能体凭证不迁移。
  */
 import {
   applyDebugValues,
@@ -24,10 +28,11 @@ function dslVar(key: string, defaultValue: string) {
 }
 
 describe("preview input vars merge (issue #1805)", () => {
-  it("调试已填非空值优先保留，不被 DSL 空默认值覆盖", () => {
+  it("用户编辑过的非空值优先保留，不被 DSL 空默认值覆盖", () => {
     const merged = mergeDebugInputVars(
       [debugVar("Authorization", "Bearer I-token"), debugVar("mcp-session-id", "0b-session")],
       [dslVar("Authorization", ""), dslVar("mcp-session-id", "")],
+      ["Authorization", "mcp-session-id"],
     );
     expect(merged.length).toBe(2);
     expect(merged[0].key).toBe("Authorization");
@@ -35,10 +40,20 @@ describe("preview input vars merge (issue #1805)", () => {
     expect(merged[1].value).toBe("0b-session");
   });
 
+  it("未编辑的变量即使调试值非空也回退 DSL 默认值（DSL 默认值更新即时生效）", () => {
+    const merged = mergeDebugInputVars(
+      [debugVar("Authorization", "Bearer old-default")],
+      [dslVar("Authorization", "Bearer new-default")],
+      [],
+    );
+    expect(merged[0].value).toBe("Bearer new-default");
+  });
+
   it("未填写的变量回退 DSL 默认值", () => {
     const merged = mergeDebugInputVars(
       [debugVar("Authorization", "")],
       [dslVar("Authorization", "Bearer dsl-default"), dslVar("mcp-session-id", "0b-dsl")],
+      ["Authorization"],
     );
     expect(merged[0].value).toBe("Bearer dsl-default");
     expect(merged[1].value).toBe("0b-dsl");
@@ -48,6 +63,7 @@ describe("preview input vars merge (issue #1805)", () => {
     const merged = mergeDebugInputVars(
       [debugVar("Authorization", "   ")],
       [dslVar("Authorization", "Bearer dsl-default")],
+      ["Authorization"],
     );
     expect(merged[0].value).toBe("Bearer dsl-default");
   });
@@ -56,19 +72,30 @@ describe("preview input vars merge (issue #1805)", () => {
     const merged = mergeDebugInputVars(
       [debugVar("gone", "stale"), debugVar("Authorization", "Bearer x")],
       [dslVar("Authorization", "")],
+      ["gone", "Authorization"],
     );
     expect(merged.map((item) => item.key)).toEqual(["Authorization"]);
   });
 
-  it("类型与描述以 DSL 为权威来源，值沿用调试值", () => {
+  it("类型与描述以 DSL 为权威来源，值沿用用户编辑值", () => {
     const merged = mergeDebugInputVars(
       [{ key: "Authorization", value: "Bearer x", type: "old", description: "old desc", isRight: false }],
       [dslVar("Authorization", "")],
+      ["Authorization"],
     );
     expect(merged[0].type).toBe("string");
     expect(merged[0].description).toBe("Authorization desc");
     expect(merged[0].value).toBe("Bearer x");
     expect(merged[0].isRight).toBe(true);
+  });
+
+  it("editedKeys 缺省时保持兼容语义：保留全部非空调试值", () => {
+    const merged = mergeDebugInputVars(
+      [debugVar("Authorization", "Bearer x"), debugVar("other", "v")],
+      [dslVar("Authorization", "d"), dslVar("other", "d2")],
+    );
+    expect(merged[0].value).toBe("Bearer x");
+    expect(merged[1].value).toBe("v");
   });
 
   it("applyDebugValues 仅用非空调试值覆盖弹窗副本", () => {
