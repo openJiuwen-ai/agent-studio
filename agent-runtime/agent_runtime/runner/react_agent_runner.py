@@ -34,6 +34,53 @@ from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 DEFAULT_AGENT_HISTORY_SIZE = 20
 
 
+def _is_unprovided_value(value) -> bool:
+    """入参变量值"未提供"判定：None 或纯空白字符串。
+
+    与 restful_api_new 动态凭证空值跳过注入（出站头值空白 = 无值）语义一致：
+    前端调试面板未填写的入参变量以空串随请求发送，空串必须视为未提供，
+    IR 默认值回退才能生效（issue #1805）。
+    """
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _merge_input_defaults(ir_input_vars, global_variables: dict) -> None:
+    """IR 顶层 inputs[]（name/default）默认值回退，就地更新 global_variables。
+
+    旧逻辑仅在键缺失时回退：前端发送空串键（调试面板未填值）会阻断回退，
+    动态凭证 {{inputs.<key>}} 绑定取到空值后跳过出站头注入（上游 401）。
+    改为"键缺失或值为空白"均视为未提供。
+    """
+    for var in ir_input_vars or []:
+        if not isinstance(var, dict):
+            continue
+        name = var.get("name")
+        if name is None:
+            continue
+        default = var.get("default")
+        if default is None:
+            continue
+        key = str(name)
+        if _is_unprovided_value(global_variables.get(key)):
+            global_variables[key] = default
+
+
+def _merge_declared_defaults(declared_vars, global_variables: dict) -> None:
+    """configs.inputVariables（variable_key/default_value）默认值回退，就地更新。
+
+    提示词模板与 IR 顶层 inputs[] 共用同一回退语义：调试面板传入的空串
+    不应阻止 DSL 声明的默认值生效。
+    """
+    for var in declared_vars or []:
+        if not isinstance(var, dict):
+            continue
+        key = var.get("variable_key", "")
+        if not key:
+            continue
+        if _is_unprovided_value(global_variables.get(key)):
+            global_variables[key] = var.get("default_value", "")
+
+
 def _adapt_react_agent_config(ir_json: dict) -> dict:
     """将 IR 配置适配为 IRModelConfigProvider 期望的格式"""
     configs = ir_json.get("configs", {})
@@ -236,14 +283,9 @@ class ReActAgentRunner:
         configs = ir_json.get("configs", {})
         sys_prompt = configs.get("sysPromptTemplate", "")
 
-        # 将 IR 中声明的入参变量默认值合并到 global_variables（用户未传值时回退到默认值）
+        # 将 IR 中声明的入参变量默认值合并到 global_variables（用户未传值或值为空白时回退）
         if global_variables is not None:
-            input_vars = configs.get("inputVariables", [])
-            for var in (input_vars or []):
-                key = var.get("variable_key", "")
-                default = var.get("default_value", "")
-                if key and key not in global_variables:
-                    global_variables[key] = default
+            _merge_declared_defaults(configs.get("inputVariables"), global_variables)
 
         # 替换 {{inputs.xxx}} 入参变量
         if global_variables and sys_prompt:
@@ -798,16 +840,12 @@ class ReActAgentRunner:
             )
 
             set_request_global_variables(global_variables)
-            # 入参变量默认值合并（请求未提供时回退）：agent IR 的入参声明在顶层
+            # 入参变量默认值合并（请求未提供或值为空白时回退）：agent IR 的入参声明在顶层
             # ir["inputs"]（{name, default}）；提示词侧 configs.inputVariables 合并
             # 读的是另一形态字段（variable_key/default_value），agent IR 不含，
-            # 此前默认值从未生效（{{inputs.*}} 绑定值源随之缺省）
-            for var in ir_json.get("inputs") or []:
-                if not isinstance(var, dict) or var.get("name") is None:
-                    continue
-                default = var.get("default")
-                if default is not None and str(var["name"]) not in global_variables:
-                    global_variables[str(var["name"])] = default
+            # 此前默认值从未生效（{{inputs.*}} 绑定值源随之缺省）。
+            # issue #1805：前端调试面板未填值以空串发送，空串键须同样回退默认值。
+            _merge_input_defaults(ir_json.get("inputs"), global_variables)
             # 记忆变量（{{memory.*}} 绑定值源）：IR metadata.memoryVariables 的
             # value > default_value 合并（编辑器记忆面板填写即落 DSL；旧编排链
             # 走 ContextEngine 加载，react 链路在此以 DSL 声明为源）

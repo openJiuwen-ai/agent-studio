@@ -197,6 +197,11 @@ export class AgentDataService {
     this.inputMemoryInPreviewDebugger$.next(vars);
   }
 
+  /** 调试面板当前入参变量值（合并 DSL 默认值时保留用户已填值，issue #1805）。 */
+  public getInputMemoryInPreviewDebugger(): MemoryVariableInputParamType[] {
+    return this.inputMemoryInPreviewDebugger$.getValue();
+  }
+
   public inputMemoryInPreviewDebuggerUpdate$() {
     return this.inputMemoryInPreviewDebugger$.asObservable();
   }

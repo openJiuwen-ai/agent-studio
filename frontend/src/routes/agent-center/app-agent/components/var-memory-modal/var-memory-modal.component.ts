@@ -19,6 +19,7 @@ import { formatTime } from "src/utils/commonFn";
 import { AppAgentRepoService } from "@services/agent-center/app-agent-repo.service";
 import { NzMessageService } from "ng-zorro-antd/message";
 import { AgentVarInfo, InputVarInfo } from "@routes/agent-center/types/my-workspace.types";
+import { applyDebugValues } from "../preview-debug/preview-input-vars.utils";
 import { Subject, Subscription, takeUntil } from "rxjs";
 import { WindowResizeService } from "@shared/base/window-resize.service";
 import {
@@ -284,6 +285,12 @@ export class VarMemoryModalComponent implements OnInit {
       if(this.isShowUserVars){
         this.queryMemoryVarList();
       }
+      // issue #1805：VIEW 打开时用调试面板当前值初始化副本（非空优先），
+      // 避免重开弹窗显示 DSL 旧默认值、确认后被写回覆盖用户已填的调试值
+      this.copyInputParams = applyDebugValues(
+        this.copyInputParams,
+        this.agentDataService.getInputMemoryInPreviewDebugger()
+      );
     } else {
       this.selectedTabIndex = 0;
       if (data?.length) {
