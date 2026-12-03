@@ -49,6 +49,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -70,6 +71,7 @@ import java.util.concurrent.TimeUnit;
 @ExtendWith(MockitoExtension.class)
 class McpServiceManagerTest {
 
+    @Spy
     @InjectMocks
     private McpServiceManager mcpServiceManager;
 
@@ -919,11 +921,11 @@ class McpServiceManagerTest {
         // 归一化在 validAuthInfo/加密/落库之前被调用（收到的是原始空对象；
         // modifyService 会把归一化结果写回 req，故断言用调用前引用）
         verify(mcpBase).normalizeAuthInfo(originalEmptyAuth);
-        // 显式清空：auth_info 置 NULL（updateAuthInfo 无条件 SET，null 即写 NULL）
-        verify(serviceDao).updateAuthInfo(
-            org.mockito.ArgumentMatchers.eq("svc-1785"),
-            org.mockito.ArgumentMatchers.isNull(),
-            anyString(), anyString());
+        // 显式清空：auth_info 置 NULL（走只清 auth_info 的专用语句，
+        // 不触碰部署状态——重部署由 shouldTriggerAsync 分支触发）
+        verify(serviceDao).clearAuthInfo("svc-1785");
+        verify(serviceDao, org.mockito.Mockito.never()).updateAuthInfo(anyString(), any(), anyString(),
+            anyString());
     }
 
     /**
@@ -980,6 +982,100 @@ class McpServiceManagerTest {
             org.mockito.ArgumentMatchers.eq("svc-1785"),
             org.mockito.ArgumentMatchers.isNull(),
             anyString(), anyString());
+    }
+
+    /**
+     * 用例描述：编辑页无鉴权保存（前端固定提交 auth_info={}）且存量本就无有效鉴权、
+     * 配置未变、状态非失败时（普通改名/改描述编辑），PR #2827 评审 A：
+     * 清空写库不得把 fc_instance_status 无条件置为 CREATING_STACK（shouldTriggerAsync
+     * 为 false 时不投递异步任务，服务会永久卡在“部署中”）——须用只清 auth_info 的
+     * 专用语句，不动部署状态。
+     * 预期结果：清空走 clearAuthInfo（不触 updateAuthInfo 的状态写入）、返回 true
+     */
+    @Test
+    void testModifyService_ExplicitEmptyAuth_NoOtherChange_KeepsStatus() {
+        // @Value 字段不被 @InjectMocks 注入：传 name 会走名称查重，需要它非 null
+        ReflectionTestUtils.setField(mcpServiceManager, "mcpNameEnCheck", false);
+        McpServiceEntity fromDb = sseEntityWithAuth();
+        // 存量本就无有效鉴权（{} 脏数据或 null）：显式空提交不算鉴权变更
+        fromDb.setAuthInfo(null);
+        when(serviceDao.getMcpServiceById(anyString(), anyString(), any(), anyString(), anyString()))
+            .thenReturn(fromDb);
+        when(encryptionAdapter.decrypt("cipher-config")).thenReturn("{}");
+        when(mcpBase.normalizeAuthInfo(any())).thenReturn(null);
+        when(mcpBase.decryptedAuthInfo(any())).thenReturn(null);
+        when(mcpBase.hasEffectiveAuthInfo(any())).thenReturn(false);
+        when(mcpBase.encryptedAuthInfo(any())).thenReturn(null);
+        when(mcpBase.validIsNeedToUpdateAuthInfo(any(), any())).thenReturn(null);
+        when(serviceDao.update(any())).thenReturn(1);
+
+        McpServiceModifyReq req = new McpServiceModifyReq();
+        req.setId("svc-1785");
+        req.setName("renamed-service");
+        com.openjiuwen.studio.agent.common.dto.auth.AuthInfo originalEmptyAuth =
+            new com.openjiuwen.studio.agent.common.dto.auth.AuthInfo();
+        req.setAuthInfo(originalEmptyAuth);
+
+        Boolean result = mcpServiceManager.modifyService("proj-1", "ws-1", req);
+
+        Assertions.assertTrue(result);
+        // 清空凭据须走只清 auth_info 的专用语句（与部署状态解耦）
+        verify(serviceDao).clearAuthInfo("svc-1785");
+        // 不得借 updateAuthInfo 写状态（无条件 SET fc_instance_status 会卡“部署中”）
+        verify(serviceDao, org.mockito.Mockito.never()).updateAuthInfo(anyString(), any(), anyString(),
+            anyString());
+    }
+
+    /**
+     * 用例描述：PR 2827 评审 C：deploy 接口对已存在服务（serviceId 命中 DB）提交
+     * 无鉴权（前端固定 auth_info={}）时，归一化为 null 后 updateMcp 走动态 update
+     * 会跳过 auth_info 列，存量旧凭据残留（exchangeTokenByAuth 仍会读库注入出站
+     * 请求）——须与 modifyService 同口径显式置 NULL。
+     * 预期结果：updateMcp 分支执行后 clearAuthInfo 被调用
+     */
+    @Test
+    void testDeploy_ExplicitEmptyAuth_ClearsExistingAuth() {
+        ReflectionTestUtils.setField(mcpServiceManager, "mcpQuota", "30");
+        // 空黑名单短路 checkSwaggerUrlValid（@Value 字段 mock 未注入，null 会 NPE）
+        ReflectionTestUtils.setField(mcpServiceManager, "connectorConfigHostBlacklist", "");
+
+        String serverConfig = "{\"url\":\"https://example.com/mcp\"}";
+        when(CommonUtil.parseUrlFromMcpConfig(any(), anyInt()))
+            .thenReturn("https://example.com/mcp");
+        when(urlCheckUtils.hasEnvPlaceholder(anyString())).thenReturn(false);
+        when(mcpBase.normalizeAuthInfo(any())).thenReturn(null);
+        when(mcpBase.encryptedAuthInfo(any())).thenReturn(null);
+
+        com.openjiuwen.studio.agent.manager.dto.McpServiceDetailInfoDto serviceDetail =
+            new com.openjiuwen.studio.agent.manager.dto.McpServiceDetailInfoDto();
+        serviceDetail.setId("svc-1785");
+        serviceDetail.setOrgType("SSE");
+        serviceDetail.setServerConfig(serverConfig);
+        when(mcpUtil.serviceReq2McpServiceDetailInfoDto(any())).thenReturn(serviceDetail);
+        when(mcpUtil.mcpServiceDetailInfoDto2ServiceEntity(any(), anyString()))
+            .thenReturn(sseEntityWithAuth());
+        when(serviceDao.getMcpServiceOnlyById("svc-1785")).thenReturn(sseEntityWithAuth());
+        when(serviceDao.getMcpServiceByIdAndTenantDeptCode(anyString(), anyString(), anyString()))
+            .thenReturn(sseEntityWithAuth());
+        when(serviceDao.getMcpServiceCountByTenantId(anyString())).thenReturn(0L);
+        when(serviceDao.update(any())).thenReturn(1);
+        when(encryptionAdapter.encrypt(anyString(), anyString())).thenReturn("encrypted");
+
+        com.openjiuwen.studio.agent.manager.dto.McpServiceDeployReq deployReq =
+            new com.openjiuwen.studio.agent.manager.dto.McpServiceDeployReq();
+        deployReq.setId("svc-1785");
+        deployReq.setName("svc-1785");
+        deployReq.setOrgType("SSE");
+        deployReq.setServerConfig(serverConfig);
+        deployReq.setAuthInfo(new com.openjiuwen.studio.agent.common.dto.auth.AuthInfo());
+
+        // customMcpDeployment 的异步块内部异常有 catch(Throwable) 兜底（mock 同步执行
+        // 也不会外抛），deploy 走完整流程正常返回
+        mcpServiceManager.deploy("proj-1", "ws-1", "1", deployReq);
+
+        // 显式空鉴权（{} 归一化 null）后，已存在服务的旧凭据须被清掉
+        // （updateMcp 分支的动态 update 对 null 跳列，须专门置 NULL）
+        verify(serviceDao).clearAuthInfo("svc-1785");
     }
 
 }

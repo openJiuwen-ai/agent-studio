@@ -280,4 +280,50 @@ class McpTransferServiceExportImportTest {
         assertTrue(created.getImportConfigPending());
         assertNull(created.getImportConfigPaths());
     }
+
+    @Test
+    @DisplayName("PR 2827 评审 E: 旧格式文件 redacted_fields 中的真实路径回退（过滤 /tools/ 后生效）")
+    void legacyFileRealPathsFallBackFromRedacted() {
+        // 旧版本导出文件没有 pending_fields，真实待补配路径记在 redacted_fields 中
+        McpTransferServiceDefinition def = definitionForImport(true,
+            List.of("/tools/default",
+                "/server_config/mcpServers/svc/env/API_KEY",
+                "/server_config/mcpServers/svc/headers/Authorization"), null);
+        when(serviceDao.getMcpServiceCountByTenantId(anyString())).thenReturn(0L);
+        when(serviceDao.listMcpServiceByTenant(anyString(), anyString())).thenReturn(List.of());
+
+        try (MockedStatic<RequestContextUtils> ctx = Mockito.mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestUserDomainId).thenReturn("tenant-1");
+            ctx.when(RequestContextUtils::getRequestUserId).thenReturn("user-1");
+            service.importServices("project-1", "ws-1", line(def));
+        }
+
+        ArgumentCaptor<McpServiceEntity> captor = ArgumentCaptor.forClass(McpServiceEntity.class);
+        Mockito.verify(serviceMapper).insert(captor.capture());
+        McpServiceEntity created = captor.getValue();
+        // /tools/ 审计路径剔除，真实路径保留（顺序保持）
+        assertEquals("/server_config/mcpServers/svc/env/API_KEY,"
+            + "/server_config/mcpServers/svc/headers/Authorization", created.getImportConfigPaths());
+    }
+
+    @Test
+    @DisplayName("PR 2827 评审 F: pending_fields 含 null/空白元素时过滤（不产出字面 \"null\" 坏路径）")
+    void pendingFieldsNullAndBlankElementsFiltered() {
+        McpTransferServiceDefinition def = definitionForImport(true,
+            List.of(),
+            java.util.Arrays.asList("/env/API_KEY", null, "  "));
+        when(serviceDao.getMcpServiceCountByTenantId(anyString())).thenReturn(0L);
+        when(serviceDao.listMcpServiceByTenant(anyString(), anyString())).thenReturn(List.of());
+
+        try (MockedStatic<RequestContextUtils> ctx = Mockito.mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestUserDomainId).thenReturn("tenant-1");
+            ctx.when(RequestContextUtils::getRequestUserId).thenReturn("user-1");
+            service.importServices("project-1", "ws-1", line(def));
+        }
+
+        ArgumentCaptor<McpServiceEntity> captor = ArgumentCaptor.forClass(McpServiceEntity.class);
+        Mockito.verify(serviceMapper).insert(captor.capture());
+        McpServiceEntity created = captor.getValue();
+        assertEquals("/env/API_KEY", created.getImportConfigPaths());
+    }
 }

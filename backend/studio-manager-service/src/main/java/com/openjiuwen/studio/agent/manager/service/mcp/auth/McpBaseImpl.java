@@ -229,7 +229,9 @@ public class McpBaseImpl implements IMcpBase {
         if (!CollectionUtils.isEmpty(authInfo.getAuthKeys())) {
             return true;
         }
-        if (authInfo.getIamCredentials() != null && !authInfo.getIamCredentials().isEmpty()) {
+        // PR 2827 评审：与其他嵌套鉴权对象同口径——键存在但值全空白
+        // 的 iam_credentials 仍是无鉴权（防空白凭据落库与误判 requires_auth）
+        if (hasAnyEffectiveEntry(authInfo.getIamCredentials())) {
             return true;
         }
         return hasAnyEffectiveField(authInfo.getHisIamInfo())
@@ -279,6 +281,22 @@ public class McpBaseImpl implements IMcpBase {
             return value.isEmpty();
         }
         return value.isTextual() && StringUtils.isBlank(value.asText());
+    }
+
+    /**
+     * iam_credentials map 的「实际内容」检查：任一 value 非空白即有效，
+     * 空 map 与全空白值 map 均视为无鉴权（与其他嵌套对象口径一致）。
+     */
+    private static boolean hasAnyEffectiveEntry(Map<String, String> credentials) {
+        if (credentials == null || credentials.isEmpty()) {
+            return false;
+        }
+        for (String value : credentials.values()) {
+            if (StringUtils.isNotBlank(value)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

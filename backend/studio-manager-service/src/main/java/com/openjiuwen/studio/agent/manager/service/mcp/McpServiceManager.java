@@ -1080,7 +1080,9 @@ public class McpServiceManager implements IMcpServiceManagerService {
             ImageBase64Utils.validateImage(serviceDeployReq.getIcon());
         }
 
-        // #1785 空鉴权对象归一化（{} → null）：无鉴权创建不再落空凭据
+        // #1785 空鉴权对象归一化（{} → null）：无鉴权创建不再落空凭据；
+        // 显式提交 {} 视为清空鉴权（authInfoPresent 记录归一化前的提交事实）
+        boolean authInfoPresent = serviceDeployReq.getAuthInfo() != null;
         serviceDeployReq.setAuthInfo(mcpBase.normalizeAuthInfo(serviceDeployReq.getAuthInfo()));
         mcpBase.validAuthInfo(serviceDeployReq.getAuthInfo());
         // FEAT-093 动态鉴权头 vs serverConfig 固定请求头同名拒绝
@@ -1113,6 +1115,13 @@ public class McpServiceManager implements IMcpServiceManagerService {
                 }
                 // updateMcp 方法已修改，会将状态置为 CREATING_STACK
                 updateMcp(serviceDetail, tenantId, projectId, workspaceId);
+                // PR 2827 评审 C：显式空鉴权（{} 归一化 null）走动态 update 会跳过
+                // auth_info 列，已存在服务的旧凭据须专门置 NULL（与 modifyService
+                // 清空口径一致，防 exchangeTokenByAuth 继续读旧凭据注入出站请求）
+                if (authInfoPresent && serviceDeployReq.getAuthInfo() == null) {
+                    log.info("FEAT-1785: clearing auth_info for existing service {} on deploy", serviceId);
+                    this.serviceDao.clearAuthInfo(serviceId);
+                }
             } else {
                 log.info("Creating new service.");
 
@@ -3268,11 +3277,13 @@ public class McpServiceManager implements IMcpServiceManagerService {
         log.info("Service update result: {} rows affected.", count);
 
         // #1785 显式清空鉴权：update 的 dynamic SQL 对 authInfo=null 跳过该列，
-        // 须专门置 NULL 才能把存量鉴权真正清掉（updateAuthInfo 无条件 SET）
+        // 须专门置 NULL 才能把存量鉴权真正清掉。走只清 auth_info 的专用语句
+        // （PR 2827 评审：updateAuthInfo 无条件 SET fc_instance_status，若在此
+        // 借道清空，shouldTriggerAsync=false 的普通编辑会把服务永久卡在“部署中”；
+        // 部署状态由上方 shouldTriggerAsync 分支与异步任务管理）
         if (count > 0 && authInfoPresent && serviceReq.getAuthInfo() == null) {
             log.info("FEAT-1785: clearing auth_info for service {} on explicit empty auth", serviceReq.getId());
-            this.serviceDao.updateAuthInfo(serviceReq.getId(), null,
-                EnumMcpStatus.CREATING_STACK.getValue(), "");
+            this.serviceDao.clearAuthInfo(serviceReq.getId());
         }
 
         // 使用 shouldTriggerAsync 判断，且在异步线程中重新查询完整实体

@@ -189,8 +189,10 @@ public class McpTransferService {
                 && definition.getRequiresAuthConfiguration());
             // #1785：待补配路径只取 pending_fields（目标环境需重填的连接参数），
             // 不得复用 redacted_fields（安全审计清单，含工具 schema 样例清理）；
-            // 重复路径按首次出现去重
-            entity.setImportConfigPaths(joinDistinct(definition.getPendingFields()));
+            // 重复路径按首次出现去重。
+            // PR 2827 评审 E：旧格式文件（无 pending_fields）的真实待补配路径
+            // 记在 redacted_fields 中，回退时剔除 /tools/* 审计路径后生效
+            entity.setImportConfigPaths(joinDistinct(effectivePendingFields(definition)));
             serviceMapper.insert(entity);
             createdEntities.add(entity);
 
@@ -226,13 +228,43 @@ public class McpTransferService {
     // ---------------------------------------------------------------- helpers
 
     /**
-     * #1785 待补配路径去重拼接（保序）：null/空列表返回 null（无待补配路径）。
+     * #1785 待补配路径去重拼接（保序）：null/空列表返回 null（无待补配路径）；
+     * PR 2827 评审 F：剔除 null 与空白元素（否则会拼接出字面 "null" 坏路径）。
      */
     static String joinDistinct(List<String> paths) {
         if (paths == null || paths.isEmpty()) {
             return null;
         }
-        return String.join(",", new LinkedHashSet<>(paths));
+        LinkedHashSet<String> distinct = new LinkedHashSet<>();
+        for (String path : paths) {
+            if (StringUtils.isNotBlank(path)) {
+                distinct.add(path);
+            }
+        }
+        return distinct.isEmpty() ? null : String.join(",", distinct);
+    }
+
+    /**
+     * PR 2827 评审 E：旧格式导出文件没有 pending_fields，真实待补配路径
+     * （env/headers/args 等）记在 redacted_fields 中——回退取用并剔除
+     * 工具 schema 审计路径（/tools/*），避免旧文件导入后丢失补配提示。
+     */
+    static List<String> effectivePendingFields(McpTransferServiceDefinition definition) {
+        List<String> pendingFields = definition.getPendingFields();
+        if (pendingFields != null && !pendingFields.isEmpty()) {
+            return pendingFields;
+        }
+        List<String> redactedFields = definition.getRedactedFields();
+        if (redactedFields == null || redactedFields.isEmpty()) {
+            return null;
+        }
+        List<String> fallback = new ArrayList<>();
+        for (String path : redactedFields) {
+            if (StringUtils.isNotBlank(path) && !path.startsWith("/tools/")) {
+                fallback.add(path);
+            }
+        }
+        return fallback;
     }
 
     /**

@@ -183,6 +183,18 @@ public class McpServiceDao {
         return mcpServiceMapper.updateAuthInfo(params);
     }
 
+    /**
+     * #1785 显式清空鉴权：仅置 auth_info = NULL，不触碰 fc_instance_status
+     * （动态 update 对 null 跳列，清空凭据须走本语句；部署状态由调用方
+     * 的重部署链路管理，避免无部署任务时服务卡在“部署中”）。
+     */
+    public int clearAuthInfo(String id) {
+        Map<String, Object> params = new HashMap<>();
+        params.put("id", id);
+        params.put("lastUpdatedDate", new Timestamp(System.currentTimeMillis()));
+        return mcpServiceMapper.clearAuthInfo(params);
+    }
+
     public int markAsDeleted(String id, String tenantId, String deptCode) {
         Map<String, Object> params = new HashMap<>();
         params.put("id", id);

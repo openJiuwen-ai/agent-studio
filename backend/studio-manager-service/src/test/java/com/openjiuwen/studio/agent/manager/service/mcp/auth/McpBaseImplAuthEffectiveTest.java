@@ -108,6 +108,14 @@ class McpBaseImplAuthEffectiveTest {
         }
 
         @Test
+        @DisplayName("PR 2827 评审: iam_credentials 键存在但值全空白 → 无效（与其他嵌套对象口径一致）")
+        void blankIamCredentialsValuesAreNotEffective() {
+            AuthInfo authInfo = new AuthInfo();
+            authInfo.setIamCredentials(new HashMap<>(java.util.Map.of("account", "", "secret", " ")));
+            assertFalse(mcpBase.hasEffectiveAuthInfo(authInfo));
+        }
+
+        @Test
         @DisplayName("嵌套空对象（custom_oauth={}）→ 无效（不能只判嵌套对象非 null）")
         void emptyNestedOauthIsNotEffective() {
             AuthInfo authInfo = new AuthInfo();
