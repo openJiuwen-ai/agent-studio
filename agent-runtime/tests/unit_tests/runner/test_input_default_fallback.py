@@ -32,36 +32,36 @@ class TestInputDefaultFallback:
             ],
             global_vars,
         )
-        assert global_vars["Authorization"] == "Bearer I-token"
-        assert global_vars["mcp-session-id"] == "0b-session"
+        assert global_vars.get("Authorization") == "Bearer I-token"
+        assert global_vars.get("mcp-session-id") == "0b-session"
 
     @staticmethod
     def test_missing_key_falls_back_to_default():
         """键缺失 → 回退默认值（既有语义保持）。"""
         global_vars = {}
         _merge_input_defaults([{"name": "Authorization", "default": "Bearer d"}], global_vars)
-        assert global_vars["Authorization"] == "Bearer d"
+        assert global_vars.get("Authorization") == "Bearer d"
 
     @staticmethod
     def test_non_empty_value_kept():
         """用户已填非空值 → 不被默认值覆盖。"""
         global_vars = {"Authorization": "Bearer user-filled"}
         _merge_input_defaults([{"name": "Authorization", "default": "Bearer d"}], global_vars)
-        assert global_vars["Authorization"] == "Bearer user-filled"
+        assert global_vars.get("Authorization") == "Bearer user-filled"
 
     @staticmethod
     def test_whitespace_value_falls_back():
         """纯空白串视为未提供（与 wrapper 出站头空值跳过语义一致）。"""
         global_vars = {"Authorization": "   "}
         _merge_input_defaults([{"name": "Authorization", "default": "Bearer d"}], global_vars)
-        assert global_vars["Authorization"] == "Bearer d"
+        assert global_vars.get("Authorization") == "Bearer d"
 
     @staticmethod
     def test_none_default_skipped():
         """IR 未声明默认值 → 不回填（保持原空值）。"""
         global_vars = {"Authorization": ""}
         _merge_input_defaults([{"name": "Authorization", "default": None}], global_vars)
-        assert global_vars["Authorization"] == ""
+        assert global_vars.get("Authorization") == ""
 
     @staticmethod
     def test_non_string_typed_value_kept():
@@ -71,8 +71,8 @@ class TestInputDefaultFallback:
             [{"name": "count", "default": 5}, {"name": "enabled", "default": True}],
             global_vars,
         )
-        assert global_vars["count"] == 0
-        assert global_vars["enabled"] is False
+        assert global_vars.get("count") == 0
+        assert global_vars.get("enabled") is False
 
     @staticmethod
     def test_malformed_entries_ignored():
@@ -96,7 +96,7 @@ class TestDeclaredDefaultsMerging:
             [{"variable_key": "Authorization", "default_value": "Bearer d"}],
             global_vars,
         )
-        assert global_vars["Authorization"] == "Bearer d"
+        assert global_vars.get("Authorization") == "Bearer d"
 
     @staticmethod
     def test_declared_non_empty_value_kept():
@@ -106,4 +106,4 @@ class TestDeclaredDefaultsMerging:
             [{"variable_key": "Authorization", "default_value": "Bearer dsl-default"}],
             global_vars,
         )
-        assert global_vars["Authorization"] == "Bearer debug-filled"
+        assert global_vars.get("Authorization") == "Bearer debug-filled"
