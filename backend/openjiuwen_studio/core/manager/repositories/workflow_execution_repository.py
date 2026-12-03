@@ -31,6 +31,22 @@ def calc_duration_ms(start: datetime | None, end: datetime | None) -> int | None
     return int((end - start).total_seconds() * 1000) if start and end else None
 
 
+def _workflow_error_fields(error: object) -> tuple[int | None, str]:
+    if not isinstance(error, dict):
+        return None, str(error)
+
+    code = error.get("code")
+    message = error.get("message", "unknown")
+    # Stream failures store the numeric code as the only key.
+    if code is None and len(error) == 1:
+        code, message = next(iter(error.items()))
+
+    try:
+        return int(code), str(message)
+    except (TypeError, ValueError):
+        return None, str(error.get("message", "unknown"))
+
+
 class WorkflowExecutionRepository():
     def __init__(self) -> None:
         # log中抽取至summary的共同字段, 这些字段只存于summary数据表，不会存于details数据表中
@@ -225,16 +241,7 @@ class WorkflowExecutionRepository():
         )
         summary_db.execute_info_list = [execute_info.model_dump(exclude_none=True)]
         if summary_db.status == ComponentExecuteStatus.error:
-            if isinstance(log_data[-1].error, dict):
-                _code = log_data[-1].error.get("code", None)
-                try:
-                    summary_db.error_code = int(_code) if _code is not None else None
-                except (TypeError, ValueError):
-                    summary_db.error_code = None
-                summary_db.fail_reason = str(log_data[-1].error.get("message", "unknown"))
-            else:
-                summary_db.error_code = None
-                summary_db.fail_reason = str(log_data[-1].error)
+            summary_db.error_code, summary_db.fail_reason = _workflow_error_fields(log_data[-1].error)
         return summary_db
     
     def _log_data_2_details_db(self, log_data: list[TraceWorkflowSpan]) -> list[WorkflowExecutionDetailsDB]:
