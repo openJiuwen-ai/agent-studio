@@ -10,6 +10,7 @@ from jiuwen.common.llm_service.language_model.base import LanguageModelInput
 from jiuwen.common.llm_service.messages import BaseMessage
 from jiuwen.common.llm_service.model_util import ModelUtil
 from jiuwen.common.log.base import logger
+from jiuwen.common.vision_utils import build_multimodal_content
 from jiuwen.controller.common.message import Message
 from jiuwen.controller.context_manager.context_manager import ContextManager
 from jiuwen.controller.task_planner.planning_modules.prompt_module import ChatContent
@@ -243,18 +244,14 @@ class LLMModule:
                 self.op_config.reserved_max_chat_rounds
             )
         )
-        # 处理文件，多模态场景需要转成文本和图片混合message
-        if hasattr(self.llm, "vl_enable") and self.llm.vl_enable:
-            for i, prompt_item in enumerate(prompt):
-                if "files" in prompt_item:
-                    mix_content = [{"type": "text", "text": prompt_item["content"]}]
-                    mix_content.extend(
-                        file
-                        for file in prompt_item["files"]
-                        if file.get("type") == "image_url"
-                    )
-                    prompt[i]["content"] = mix_content
-                    prompt[i].pop("files")
+        # 处理文件，多模态场景需要转成文本和图片混合 message。
+        # 不能依赖 llm.vl_enable：模型注册类型不一定反映视觉能力（如 deepseek-flash
+        # 注册为 LLM 但支持图片输入），且 agent-core 模型层没有该属性。附件中的图片
+        # 统一交给模型；模型服务不支持时返回明确错误，避免静默丢图。
+        for i, prompt_item in enumerate(prompt):
+            if prompt_item.get("files"):
+                prompt[i]["content"] = await build_multimodal_content(prompt_item)
+                prompt[i].pop("files")
         # user variable memory
         user_variable_str = await self.context_manager.get_memory_variables()
         if user_variable_str.strip():
