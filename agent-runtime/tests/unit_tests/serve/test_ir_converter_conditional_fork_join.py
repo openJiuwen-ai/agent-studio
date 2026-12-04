@@ -344,9 +344,10 @@ async def test_error_branch_join_keeps_wait_for_all():
     assert "node_code" in graph.waits
     # node_p 本身是 jiuwen.branch，异常分支并入其自身路由器直连原 join target
     error_targets = _collect_branch_targets(graph, "node_p")
-    error_branch_targets = [
-        t for bid, ts in error_targets.items() if bid and "@@" in bid for t in ts
-    ]
+    error_branch_targets = []
+    for bid, ts in error_targets.items():
+        if bid and "@@" in bid:
+            error_branch_targets.extend(ts)
     assert "node_code" in error_branch_targets
 
 
