@@ -127,17 +127,54 @@ class TestLoopBranchExit:
         assert len(chunks) > 0
 
     @pytest.mark.asyncio
-    async def test_loop_mixed_if_else_independent(self, loop_ir):
+    async def test_loop_mixed_if_else_independent(self, loop_ir, monkeypatch):
         """IF 直连出口、ELSE 经后续节点：IF 命中不误执行 ELSE 后续节点。"""
+        from jiuwen.extension.workflow_node.flow_qa import FlowQA
+        from jiuwen.extension.workflow_node.loop_set_variable import LoopSetVariable
+
+        qa_calls = []
+        set_var_calls = []
+
+        async def fake_loop_code(self, inputs, session, context):
+            comp_id = session.get_component_id()
+            if comp_id == "node_1796034743851":
+                return {"userFields": {"qDate": "2026-11"}}
+            if comp_id == "node_1796034776687":
+                return {"userFields": {"isValidLength": "1"}}
+            return {"userFields": {"result": "ok"}}
+
+        async def traced_qa(self, inputs, session, context):
+            qa_calls.append(session.get_component_id())
+            return {"userFields": {"response": ""}}
+
+        orig_set_var = LoopSetVariable.invoke
+
+        async def traced_set_var(self, inputs, session, context):
+            set_var_calls.append(session.get_component_id())
+            return await orig_set_var(self, inputs, session, context)
+
+        monkeypatch.setattr(FlowCode, "invoke", fake_loop_code)
+        monkeypatch.setattr(FlowQA, "invoke", traced_qa)
+        monkeypatch.setattr(LoopSetVariable, "invoke", traced_set_var)
+
         for c in loop_ir["components"]:
             if c["type"] == "jiuwen.code":
                 c["configs"]["exec_env"] = "local"
         wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
         chunks = []
-        async for chunk in wf.stream({"query": "查今年工资"}, create_workflow_session(session_id="ut-loop-mixed")):
+        async for chunk in wf.stream({"query": "查11月"}, create_workflow_session(session_id="ut-loop-mixed")):
             chunks.append(chunk)
         assert chunks, "混合场景应有输出帧"
-        assert len(chunks) > 0
+        assert qa_calls == [], f"IF 命中不应执行 ELSE 问答节点，实际调用: {qa_calls}"
+        assert set_var_calls == ["node_1796032219151"], (
+            f"IF 命中不应执行 ELSE 后续赋值节点 node_1796037772482，实际调用: {set_var_calls}"
+        )
+        final_answers = [
+            chunk.payload.get("answer", "")
+            for chunk in chunks
+            if getattr(chunk, "type", "") == "workflow_final" and isinstance(chunk.payload, dict)
+        ]
+        assert any("2026-11" in str(ans) for ans in final_answers)
 
     @pytest.mark.asyncio
     async def test_cid_inside_loop(self, loop_ir):
@@ -741,3 +778,142 @@ class TestLoopBranchExit:
         chunks = await _collect(wf, f"ut-outer-error-failure-{normal_direct_to_end}")
         assert [chunk.payload["answer"] for chunk in chunks if chunk.type == "workflow_final"] == ["ok"]
         assert _stub_code == ["node_code", "error_handler"]
+
+    @pytest.mark.asyncio
+    async def test_outer_error_branch_preserves_stream_connection(self, loop_ir, monkeypatch):
+        """带 @@ 异常边的流式源节点：流式正常出边保留在 stream_edges，不退化为 batch 条件臂。"""
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end"}
+        ] + [
+            _code_component("node_stream_src", "return {}", {"handleType": "errorBranch"}),
+            _code_component("downstream_code", "return {}"),
+            _code_component("error_handler", "return {}"),
+        ]
+        loop_ir["connections"] = [
+            _edge("node_start", "node_stream_src"),
+            _edge("node_stream_src", "downstream_code"),
+            _edge("node_stream_src", "error_handler", "node_stream_src@@exception_1"),
+            _edge("downstream_code", "node_end"),
+            _edge("error_handler", "node_end"),
+        ]
+
+        orig_is_stream = getattr(IRConverter, "_is_stream_connection")
+
+        def fake_is_stream(components, source, target, stream_source_ids=None):
+            if source == "node_stream_src" and target == "downstream_code":
+                return True
+            return orig_is_stream(components, source, target, stream_source_ids)
+
+        monkeypatch.setattr(IRConverter, "_is_stream_connection", staticmethod(fake_is_stream))
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        internal = getattr(wf, "_internal")
+        spec = internal.config().spec
+        assert "downstream_code" in (spec.stream_edges.get("node_stream_src") or [])
+        assert "node_stream_src_error_branch" in spec.comp_configs
+        graph = getattr(internal, "_graph")
+        error_exec = getattr(graph.nodes["node_stream_src_error_branch"], "_executable")
+        router = error_exec.router()
+        routed_targets = []
+        for branch in getattr(router, "_branches", []):
+            routed_targets.extend(branch.target)
+        assert "error_handler" in routed_targets
+        assert "downstream_code" not in routed_targets
+
+    @pytest.mark.asyncio
+    async def test_outer_error_branch_filters_empty_and_rewrites_parallel_target(self, loop_ir):
+        """外层 @@ 异常节点的正常批出边：过滤空/锚点 target，并保留并行 lane 改写。"""
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end"}
+        ] + [
+            _code_component("lane_a", "return {}", {"handleType": "errorBranch"}),
+            _code_component("lane_b", "return {}"),
+            _code_component("join_node", "return {}"),
+            _code_component("error_handler", "return {}"),
+        ]
+        loop_ir["connections"] = [
+            {"source": {"componentId": "node_start", "parallelBranchId": "p1"}, "target": {"componentId": "lane_a"}},
+            {"source": {"componentId": "node_start", "parallelBranchId": "p1"}, "target": {"componentId": "lane_b"}},
+            {"source": {"componentId": "lane_a"}, "target": {"componentId": "join_node", "parallelBranchId": "p1"}},
+            _edge("lane_a", ""),
+            _edge("lane_a", "fake_loop_output"),
+            _edge("lane_a", "error_handler", "lane_a@@exception_1"),
+            {"source": {"componentId": "lane_b"}, "target": {"componentId": "join_node", "parallelBranchId": "p1"}},
+            _edge("join_node", "node_end"),
+            _edge("error_handler", "node_end"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        internal = getattr(wf, "_internal")
+        spec = internal.config().spec
+        graph = getattr(internal, "_graph")
+        error_exec = getattr(graph.nodes["lane_a_error_branch"], "_executable")
+        router = error_exec.router()
+        routed_targets = []
+        for branch in getattr(router, "_branches", []):
+            routed_targets.extend(branch.target)
+        done_ids = [
+            cid for cid in spec.comp_configs
+            if cid.startswith("_parallel_done__") and "__join_node__" in cid and "__lane_a" in cid
+        ]
+        assert done_ids, f"并行 lane_a 应生成 lane-done 标记，实际 comp_configs={list(spec.comp_configs)}"
+        assert done_ids[0] in routed_targets
+        assert "join_node" not in routed_targets
+        assert "error_handler" in routed_targets
+        assert "" not in routed_targets
+        assert "fake_loop_output" not in routed_targets
+
+    @pytest.mark.asyncio
+    async def test_inline_loop_body_branch_error_attaches_to_own_router(self, loop_ir, monkeypatch):
+        """inline loopBody 中的 branch 节点带 @@ 异常边时，异常边挂到自身路由器而非合成独立节点。"""
+        loop = next(c for c in loop_ir["components"] if c["type"] == "jiuwen.loop")
+        inline_branch = {
+            "id": "inline_branch",
+            "type": "jiuwen.branch",
+            "configs": {
+                "branches": [
+                    {"id": "inline_branch-if", "boolExpression": "True"},
+                    {"id": "default"},
+                ],
+                "exceptionProcess": {"handleType": "errorBranch"},
+            },
+            "inputs": {},
+            "outputs": {},
+        }
+        inline_normal = _code_component("inline_normal", "return {}")
+        inline_error = _code_component("inline_error", "return {}")
+        loop["configs"]["loopBody"] = [inline_branch, inline_normal, inline_error]
+        loop["configs"]["connections"] = [
+            _edge(f"{loop['id']}_input", "inline_branch"),
+            _edge("inline_branch", "inline_normal", "inline_branch-if"),
+            _edge("inline_branch", f"{loop['id']}_output", "default"),
+            _edge("inline_branch", "inline_error", "inline_branch@@exception_1"),
+            _edge("inline_normal", f"{loop['id']}_output"),
+            _edge("inline_error", f"{loop['id']}_output"),
+        ]
+        loop_ir["components"] = [
+            c for c in loop_ir["components"]
+            if c["type"] in {"jiuwen.start", "jiuwen.end"}
+        ] + [loop]
+        loop_ir["connections"] = [
+            _edge("node_start", loop["id"]),
+            _edge(loop["id"], "node_end"),
+        ]
+
+        captured_groups = []
+        orig_start = LoopGroup.start_nodes
+
+        def capture_group(self, nodes):
+            captured_groups.append(self)
+            return orig_start(self, nodes)
+
+        monkeypatch.setattr(LoopGroup, "start_nodes", capture_group)
+        await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        assert captured_groups
+        loop_group = captured_groups[0]
+        group_nodes = set(getattr(loop_group, "_node_ids", []))
+        assert "inline_branch" in group_nodes
+        assert "inline_branch_error_branch" not in group_nodes
+        branch_exec = getattr(getattr(loop_group, "_graph").nodes["inline_branch"], "_executable")
+        routed_ids = [b.branch_id for b in getattr(branch_exec.router(), "_branches", [])]
+        assert "inline_branch@@exception_1" in routed_ids

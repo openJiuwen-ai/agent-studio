@@ -2189,6 +2189,10 @@ class IRConverter:
         IRConverter._register_pending_branch_nodes(workflow, pending_branch_nodes)
 
         # Phase 2: batch/stream edges and non-branch connections
+        # 收集带 @@ 异常分支的普通节点的正常批出边（已完成空端点/锚点过滤与并行 lane 改写），
+        # 供下方 _ExecutionScopedBranchComponent 统一以 "True" 条件臂互斥分发；
+        # 流式出边保持 add_stream_connection 不退化为 batch。
+        error_source_normal_batch_targets: dict[str, list[str]] = {}
         for connection in connections:
             source = ((connection.get("source") or {}).get("componentId") or "").strip()
             target = ((connection.get("target") or {}).get("componentId") or "").strip()
@@ -2205,7 +2209,9 @@ class IRConverter:
             is_stream = IRConverter._is_stream_connection(
                 components, source, target, ir_stream_source_ids
             )
-            rewritten_target = None
+            _use_error_router = (
+                source in error_branch_groups and source not in routed_error_sources
+            )
             rewritten_target = parallel_join_plan.rewrite_target(source, target)
             if rewritten_target:
                 existing_connections.add((source, target))
@@ -2217,7 +2223,13 @@ class IRConverter:
                 # OR-group satisfied by whichever branch fires.
                 if source in lane_sentinels:
                     sentinel_id = lane_sentinels[source]
-                    if (source, sentinel_id) not in existing_connections:
+                    if _use_error_router:
+                        _batch_targets = error_source_normal_batch_targets.setdefault(
+                            source, []
+                        )
+                        if sentinel_id not in _batch_targets:
+                            _batch_targets.append(sentinel_id)
+                    elif (source, sentinel_id) not in existing_connections:
                         workflow.add_connection(source, sentinel_id)
                         existing_connections.add((source, sentinel_id))
                     if (sentinel_id, rewritten_target) not in existing_connections:
@@ -2231,11 +2243,21 @@ class IRConverter:
             if target in end_node_ids:
                 if not is_stream:
                     batch_connection_targets.add(target)
-                if source not in error_branch_groups:
+                if _use_error_router and not is_stream:
+                    _batch_targets = error_source_normal_batch_targets.setdefault(
+                        source, []
+                    )
+                    if target not in _batch_targets:
+                        _batch_targets.append(target)
+                else:
                     deferred_connections.append((source, target, is_stream))
-            elif source in error_branch_groups:
-                # 正常/异常目标由下方同一条件路由互斥分发。
-                continue
+            elif _use_error_router and not is_stream:
+                # 正常批出边与异常边由下方同一条件路由互斥分发；流式边不退化为 batch。
+                _batch_targets = error_source_normal_batch_targets.setdefault(
+                    source, []
+                )
+                if target not in _batch_targets:
+                    _batch_targets.append(target)
             elif is_stream:
                 workflow.add_stream_connection(source, target)
             else:
@@ -2266,14 +2288,7 @@ class IRConverter:
                     _targets,
                     branch_id=_branch_id,
                 )
-            _normal_targets = []
-            for connection in connections:
-                source = connection.get("source") or {}
-                source_id = (source.get("componentId") or "").strip()
-                branch_id = (source.get("branchId") or "").strip()
-                if source_id == _src_id and not branch_id:
-                    target = connection.get("target") or {}
-                    _normal_targets.append((target.get("componentId") or "").strip())
+            _normal_targets = error_source_normal_batch_targets.get(_src_id, [])
             if _normal_targets:
                 _branch_comp.add_branch("True", _normal_targets)
             workflow.add_workflow_comp(
@@ -2838,7 +2853,7 @@ class IRConverter:
                 component = loop_component_by_id.get(src)
                 if component is None:
                     continue
-                if node_by_id.get(src, {}).get("type") in {
+                if loop_body_by_id.get(src, {}).get("type") in {
                     "jiuwen.branch", "jiuwen.intentDetection",
                     "EI.ComplexIntentDetection", "EI.complexIntentDetection",
                 } and hasattr(component, "add_branch"):
