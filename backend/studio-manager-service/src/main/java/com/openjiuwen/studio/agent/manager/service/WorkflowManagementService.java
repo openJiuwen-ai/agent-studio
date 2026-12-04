@@ -572,10 +572,13 @@ public class WorkflowManagementService implements IWorkflowManagementService {
         // 添加共享引用相关
         if (WORKFLOW.equals(type) || TOOL.equals(type) || MCP.equals(type)) {
             String[] resourceSplit = configs.get(Constants.ID).toString().split("#");
-            List<ShareResourceEntity> shareResourceEntities
-                = shareResourceManagerService.queryShareResourceEntityByResourceIdList(Collections.singletonList(resourceSplit[0]));
-            if (!CollectionUtils.isEmpty(shareResourceEntities)) {
-                ShareResourceEntity shareResourceEntity = shareResourceEntities.get(0);
+            String resourceId = resourceSplit[0];
+            ShareResourceEntity shareResourceEntity = ImportWorkflowReferences.findSharedResource(resourceId, () -> {
+                List<ShareResourceEntity> sharedResources = shareResourceManagerService
+                    .queryShareResourceEntityByResourceIdList(Collections.singletonList(resourceId));
+                return CollectionUtils.isEmpty(sharedResources) ? null : sharedResources.get(0);
+            });
+            if (shareResourceEntity != null) {
                 mappingEntity.setReferenceType(getReferenceType(type, shareResourceEntity));
                 mappingEntity.setAppWorkspaceId(RequestContextUtils.getRequestWorkspaceId());
                 mappingEntity.setResourceWorkspaceId(shareResourceEntity.getWorkspaceId());
@@ -672,21 +675,22 @@ public class WorkflowManagementService implements IWorkflowManagementService {
             .collect(
                 Collectors.toMap(WorkflowManagementService::getRefKey, entity -> entity, (oldVal, newVal) -> oldVal));
 
-        // 查询草稿态版本应用中，所有已失效的引用
-        List<MappingEntity> oldRefs = mappingMapper.selectByAppIdAndAppVersion(workflowVo.getId(), null, null, false);
-        Set<String> invalidateRefs =
-            oldRefs.stream().map(WorkflowManagementService::getRefKey).collect(Collectors.toSet());
-
-        // 新的引用，如果已失效，依然为已失效
-        for (Map.Entry<String, MappingEntity> entry : newRefs.entrySet()) {
-            if (invalidateRefs.contains(entry.getKey())) {
-                entry.getValue().setValid(false);
+        if (appVersionId != null || !ImportWorkflowReferences.consumeEmptyDraft(workflowVo.getId())) {
+            // 继承已有的失效引用，包括历史版本的失效引用。
+            List<MappingEntity> oldRefs = mappingMapper.selectByAppIdAndAppVersion(
+                workflowVo.getId(), null, null, false);
+            Set<String> invalidateRefs =
+                oldRefs.stream().map(WorkflowManagementService::getRefKey).collect(Collectors.toSet());
+            for (Map.Entry<String, MappingEntity> entry : newRefs.entrySet()) {
+                if (invalidateRefs.contains(entry.getKey())) {
+                    entry.getValue().setValid(false);
+                }
             }
-        }
 
-        // 清空关联关系，只有草稿态需要清空，发布新版本为新增一套
-        if (appVersionId == null) {
-            mappingMapper.deleteBatchByAppId(workflowVo.getId(), null, false);
+            // 草稿替换已有映射，发布版本新增独立映射。
+            if (appVersionId == null) {
+                mappingMapper.deleteBatchByAppId(workflowVo.getId(), null, false);
+            }
         }
         // 添加新的有效的关联关系
         if (!CollectionUtils.isEmpty(newRefs)) {
