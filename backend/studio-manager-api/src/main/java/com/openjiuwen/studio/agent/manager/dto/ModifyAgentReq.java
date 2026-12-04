@@ -242,6 +242,11 @@ public class ModifyAgentReq implements Serializable {
     @Valid
     private AgentMemoryConfig memoryConfig = null;
 
+    @JsonProperty("context_compression")
+    @Schema(description = "超长上下文压缩配置", example = "{}")
+    @Valid
+    private ContextCompressionConfig contextCompression = null;
+
     @JsonProperty("content_review")
     @Schema(description = "内容审核配置", example = "")
     @Valid
@@ -671,6 +676,15 @@ public class ModifyAgentReq implements Serializable {
         return this;
     }
 
+    public ContextCompressionConfig getContextCompression() {
+        return contextCompression;
+    }
+
+    public ModifyAgentReq setContextCompression(ContextCompressionConfig contextCompression) {
+        this.contextCompression = contextCompression;
+        return this;
+    }
+
     public Map<String, Object> getContentReview() {
         return contentReview;
     }
@@ -850,6 +864,7 @@ public class ModifyAgentReq implements Serializable {
         sb.append("    agentVariables: ").append(toIndentedString(agentVariables)).append("\n");
         sb.append("    inputVariables: ").append(toIndentedString(inputVariables)).append("\n");
         sb.append("    memoryConfig: ").append(toIndentedString(memoryConfig)).append("\n");
+        sb.append("    contextCompression: ").append(toIndentedString(contextCompression)).append("\n");
         sb.append("    contentReview: ").append(toIndentedString(contentReview)).append("\n");
         sb.append("    safetyBarrier: ").append(toIndentedString(safetyBarrier)).append("\n");
         sb.append("    status: ").append(toIndentedString(status)).append("\n");
@@ -904,7 +919,8 @@ public class ModifyAgentReq implements Serializable {
             this.voiceInteraction, modifyAgentReq.voiceInteraction) && Objects.equals(this.knowledgeRetrievePolicy,
             modifyAgentReq.knowledgeRetrievePolicy) && Objects.equals(this.agentVariables,
             modifyAgentReq.agentVariables) && Objects.equals(this.inputVariables, modifyAgentReq.inputVariables)
-            && Objects.equals(this.memoryConfig, modifyAgentReq.memoryConfig) && Objects.equals(this.contentReview,
+            && Objects.equals(this.memoryConfig, modifyAgentReq.memoryConfig) && Objects.equals(
+            this.contextCompression, modifyAgentReq.contextCompression) && Objects.equals(this.contentReview,
             modifyAgentReq.contentReview) && Objects.equals(this.safetyBarrier, modifyAgentReq.safetyBarrier)
             && Objects.equals(this.status, modifyAgentReq.status) && Objects.equals(this.creator,
             modifyAgentReq.creator) && Objects.equals(this.schedulingMode, modifyAgentReq.schedulingMode)
@@ -923,7 +939,8 @@ public class ModifyAgentReq implements Serializable {
             planModelDeploymentId, planModelName, planModelConfig, planModelType, tools, toolDetails, workflows,
             workflowDetails, mcpServers, mcpChooseTools, mcpDetails, knowledgeRepos, triggerList, memoryVariables,
             prologue, isTemplate, searchEngine, suggestQueries, additionalQuestionsConfig, voiceInteraction,
-            knowledgeRetrievePolicy, agentVariables, inputVariables, memoryConfig, contentReview, safetyBarrier, status,
+            knowledgeRetrievePolicy, agentVariables, inputVariables, memoryConfig, contextCompression, contentReview,
+            safetyBarrier, status,
             creator, schedulingMode, workflowSwitchEnabled, createTime, updateTime, publishTime, reference, scenes,
             subType, skills, skillDetails);
     }
