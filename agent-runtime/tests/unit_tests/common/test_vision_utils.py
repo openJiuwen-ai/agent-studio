@@ -8,17 +8,36 @@ import pytest
 from jiuwen.common import vision_utils
 
 
-class _FakeResponse:
-    headers = {"content-type": "image/png; charset=utf-8"}
-    content = b"fake-image"
+class _FakeStreamResponse:
+    def __init__(self, content_type="image/png; charset=utf-8", chunks=(b"fake-image",)):
+        self.headers = {"content-type": content_type}
+        self._chunks = chunks
 
     def raise_for_status(self):
         return None
 
+    async def aiter_bytes(self):
+        for chunk in self._chunks:
+            yield chunk
+
+
+class _FakeStreamContext:
+    def __init__(self, response):
+        self._response = response
+
+    async def __aenter__(self):
+        return self._response
+
+    async def __aexit__(self, *args):
+        return False
+
 
 class _FakeClient:
+    response_factory = staticmethod(lambda: _FakeStreamResponse())
+    last_kwargs = None
+
     def __init__(self, *args, **kwargs):
-        pass
+        type(self).last_kwargs = kwargs
 
     async def __aenter__(self):
         return self
@@ -26,8 +45,21 @@ class _FakeClient:
     async def __aexit__(self, *args):
         return False
 
-    async def get(self, url):
-        return _FakeResponse()
+    def stream(self, method, url):
+        return _FakeStreamContext(self.response_factory())
+
+
+@pytest.fixture(autouse=True)
+def _isolate_network(monkeypatch):
+    """隔离存储配置与 DNS：默认 host 解析为公网地址。"""
+
+    async def _public_ips(host):
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(vision_utils, "_configured_allowed_hosts", lambda: set())
+    monkeypatch.setattr(vision_utils, "_resolve_host_ips", _public_ips)
+    monkeypatch.delenv(vision_utils._ALLOWED_HOSTS_ENV, raising=False)
+    monkeypatch.delenv(vision_utils._HTTP_VERIFY_ENV, raising=False)
 
 
 @pytest.mark.asyncio
@@ -46,11 +78,88 @@ async def test_download_image_to_data_uri(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_tls_verification_enabled_by_default(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    await vision_utils.resolve_image_url_to_data_uri(
+        "http://minio.example/file/a.png"
+    )
+    assert _FakeClient.last_kwargs.get("verify") is True
+
+
+@pytest.mark.asyncio
 async def test_download_failure_returns_original_url(monkeypatch):
     class _FailingClient(_FakeClient):
-        async def get(self, url):
+        def stream(self, method, url):
             raise RuntimeError("network down")
 
     monkeypatch.setattr(httpx, "AsyncClient", _FailingClient)
     url = "http://minio.example/file/a.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_rejects_non_http_scheme(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    url = "file:///etc/passwd"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_rejects_loopback_literal(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    url = "http://127.0.0.1:9000/internal.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_rejects_hostname_resolving_to_private_ip(monkeypatch):
+    async def _private_ips(host):
+        return ["10.0.0.5"]
+
+    monkeypatch.setattr(vision_utils, "_resolve_host_ips", _private_ips)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    url = "http://internal.example/admin.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_allowlisted_host_bypasses_private_resolution(monkeypatch):
+    async def _private_ips(host):
+        return ["10.0.0.5"]
+
+    monkeypatch.setattr(
+        vision_utils, "_configured_allowed_hosts", lambda: {"storage.example"}
+    )
+    monkeypatch.setattr(vision_utils, "_resolve_host_ips", _private_ips)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    result = await vision_utils.resolve_image_url_to_data_uri(
+        "http://storage.example/bucket/a.png"
+    )
+    assert result == "data:image/png;base64,ZmFrZS1pbWFnZQ=="
+
+
+@pytest.mark.asyncio
+async def test_skips_non_image_content_type(monkeypatch):
+    class _HtmlClient(_FakeClient):
+        response_factory = staticmethod(
+            lambda: _FakeStreamResponse(
+                content_type="text/html", chunks=(b"<html></html>",)
+            )
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _HtmlClient)
+    url = "http://minio.example/file/a.html"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_rejects_oversized_image(monkeypatch):
+    class _BigClient(_FakeClient):
+        response_factory = staticmethod(
+            lambda: _FakeStreamResponse(chunks=(b"a" * 8, b"b" * 8))
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _BigClient)
+    monkeypatch.setattr(vision_utils, "_MAX_IMAGE_BYTES", 10)
+    url = "http://minio.example/file/big.png"
     assert await vision_utils.resolve_image_url_to_data_uri(url) == url

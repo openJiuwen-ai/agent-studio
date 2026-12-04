@@ -2,21 +2,39 @@
 """UserFilesMultimodalRail unit tests."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from openjiuwen.core.foundation.llm import BaseMessage, UserMessage
 
-from agent_runtime.runner import user_files_multimodal_rail as rail_module
 from agent_runtime.runner.user_files_multimodal_rail import (
     UserFilesMultimodalRail,
 )
 
 
+class _StrictModelContext:
+    """按仓库 add_messages 调用惯例校验：只接受 List[BaseMessage]。
+
+    宽松 mock 会放过 wrong shape；这里非列表或元素类型不符直接抛 TypeError。
+    """
+
+    def __init__(self):
+        self.messages = []
+
+    async def add_messages(self, messages):
+        if not isinstance(messages, list):
+            raise TypeError(
+                f"add_messages expects list[BaseMessage], got {type(messages)!r}"
+            )
+        for item in messages:
+            if not isinstance(item, BaseMessage):
+                raise TypeError(
+                    f"add_messages expects list[BaseMessage], got {type(item)!r}"
+                )
+        self.messages.extend(messages)
+
+
 def _make_ctx():
-    ctx = MagicMock()
-    ctx.extra = {}
-    ctx.context = SimpleNamespace(add_messages=AsyncMock())
-    return ctx
+    return SimpleNamespace(extra={}, context=_StrictModelContext())
 
 
 def _image_file(url="https://obs.example.com/img.png"):
@@ -41,8 +59,9 @@ class TestUserFilesMultimodalRail:
         await rail.before_model_call(ctx)
         await rail.before_model_call(ctx)
 
-        assert ctx.context.add_messages.await_count == 1
-        message = ctx.context.add_messages.await_args.args[0]
+        assert len(ctx.context.messages) == 1
+        message = ctx.context.messages[0]
+        assert isinstance(message, UserMessage)
         assert message.content[0] == {"type": "text", "text": "用户本轮上传了以下附件："}
         assert message.content[1] == {
             "type": "image_url",
@@ -56,7 +75,7 @@ class TestUserFilesMultimodalRail:
 
         await rail.before_model_call(ctx)
 
-        ctx.context.add_messages.assert_not_awaited()
+        assert ctx.context.messages == []
 
     @pytest.mark.asyncio
     async def test_unsupported_files_skip_injection(self):
@@ -67,4 +86,4 @@ class TestUserFilesMultimodalRail:
 
         await rail.before_model_call(ctx)
 
-        ctx.context.add_messages.assert_not_awaited()
+        assert ctx.context.messages == []

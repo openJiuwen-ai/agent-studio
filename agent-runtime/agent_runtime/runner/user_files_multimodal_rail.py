@@ -45,4 +45,6 @@ class UserFilesMultimodalRail(AgentRail):
                 "UserFilesMultimodalRail: model context missing, skip file injection"
             )
             return
-        await context.add_messages(UserMessage(content=content))
+        # ModelContext.add_messages 接受 BaseMessage | List[BaseMessage]；
+        # 统一传列表，与仓库内其它 add_messages 调用点保持一致。
+        await context.add_messages([UserMessage(content=content)])

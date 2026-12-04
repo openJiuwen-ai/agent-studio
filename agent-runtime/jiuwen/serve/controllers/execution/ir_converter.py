@@ -4117,29 +4117,52 @@ class IRConverter:
     ):
         """创建 LLM 模型"""
         if IRConverter._use_agent_core_model(model_configs):
-            return await IRConverter._create_agent_core_llm_model(
+            llm = await IRConverter._create_agent_core_llm_model(
                 model_configs,
                 identifiers.task_id,
                 identifiers.agent_id,
                 conversation_id=identifiers.conversation_id,
                 agent_name=identifiers.agent_name,
             )
-
-        runtime_context = {
-            "runtime_context": {
-                "workflow_execute_requests_headers_name": {
-                    "cust_headers": cust_headers
-                },
-                "workflow_execute_project_id": {"project_id": project_id},
+        else:
+            runtime_context = {
+                "runtime_context": {
+                    "workflow_execute_requests_headers_name": {
+                        "cust_headers": cust_headers
+                    },
+                    "workflow_execute_project_id": {"project_id": project_id},
+                }
             }
-        }
-        return ModelFactory().get_model(
-            model_type=model_configs.get("modelType"),
-            model_name=model_configs.get("modelName"),
-            **(model_configs.get("hyperParameters", {})),
-            **(model_configs.get("extension", {})),
-            **runtime_context,
-        )
+            llm = ModelFactory().get_model(
+                model_type=model_configs.get("modelType"),
+                model_name=model_configs.get("modelName"),
+                **(model_configs.get("hyperParameters", {})),
+                **(model_configs.get("extension", {})),
+                **runtime_context,
+            )
+        IRConverter._attach_model_capabilities(llm, model_configs)
+        return llm
+
+    @staticmethod
+    def _attach_model_capabilities(model, model_configs: dict) -> None:
+        """把 IR 中的模型能力标记挂到模型实例，供 Controller 规划器判断视觉输入。
+
+        管理器在 IRUtils.adaptModelExtension 中为视觉模型写入 extension.vl_enable；
+        模型类自身不声明该字段（legacy pydantic 模型会忽略未知扩展参数），
+        因此由这里显式挂到实例上，规划器用 getattr(model, "vl_enable", False) 读取。
+        """
+        extension = model_configs.get("extension") or {}
+        if "vl_enable" not in extension:
+            return
+        raw = extension["vl_enable"]
+        enabled = raw is True or str(raw).strip().lower() in {"true", "1", "yes"}
+        try:
+            setattr(model, "vl_enable", enabled)
+        except Exception:
+            try:
+                object.__setattr__(model, "vl_enable", enabled)
+            except Exception as exc:
+                logger.debug("Failed to attach vl_enable to model: %s", exc)
 
     @staticmethod
     def _use_agent_core_model(model_configs: dict) -> bool:
