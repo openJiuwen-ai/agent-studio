@@ -95,6 +95,43 @@ class TestSessionExists:
         assert result is False
 
 
+class TestHasWorkflowCheckpoint:
+    @pytest.mark.asyncio
+    async def test_sentinel_hit_returns_true(self, checkpointer, mock_redis):
+        """Active checkpoint: workflow_id in sentinel SET → returns True."""
+        mock_redis.sismember = AsyncMock(return_value=1)
+        result = await checkpointer.has_workflow_checkpoint(
+            "test-session-123", "wf-1"
+        )
+        assert result is True
+        mock_redis.sismember.assert_awaited_once_with(
+            "agentBuilder:session_exists:test-session-123", "wf-1"
+        )
+
+    @pytest.mark.asyncio
+    async def test_sentinel_miss_returns_false(self, checkpointer, mock_redis):
+        """Checkpoint cleaned (SREM'd): workflow_id not in sentinel SET → False."""
+        mock_redis.sismember = AsyncMock(return_value=0)
+        result = await checkpointer.has_workflow_checkpoint(
+            "test-session-123", "wf-1"
+        )
+        assert result is False
+        mock_redis.sismember.assert_awaited_once_with(
+            "agentBuilder:session_exists:test-session-123", "wf-1"
+        )
+
+    @pytest.mark.asyncio
+    async def test_redis_error_returns_true_conservatively(
+        self, checkpointer, mock_redis
+    ):
+        """Redis error on SISMEMBER → return True (safe default, keeps recovery)."""
+        mock_redis.sismember = AsyncMock(side_effect=Exception("Redis down"))
+        result = await checkpointer.has_workflow_checkpoint(
+            "test-session-123", "wf-1"
+        )
+        assert result is True
+
+
 class TestPreWorkflowExecute:
     @pytest.mark.asyncio
     async def test_pre_workflow_writes_sentinel(self, checkpointer, mock_delegate, mock_redis):

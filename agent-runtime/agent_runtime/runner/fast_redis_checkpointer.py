@@ -435,6 +435,31 @@ class FastRedisCheckpointer(Checkpointer):
         """
         await self._clear_checkpoint_and_sentinel(session_id, workflow_id, None)
 
+    async def has_workflow_checkpoint(
+        self, session_id: str, workflow_id: str
+    ) -> bool:
+        """Check if a workflow has an active checkpoint via sentinel SET.
+
+        The sentinel SET is populated by pre_workflow_execute (SADD) and
+        cleaned by _clear_checkpoint_and_sentinel (SREM). SISMEMBER provides
+        an O(1) existence check.
+
+        Returns True conservatively on query failure to avoid breaking
+        legitimate recovery flows.
+        """
+        try:
+            return bool(
+                await self._redis.sismember(
+                    _sentinel_key(session_id), workflow_id
+                )
+            )
+        except Exception as e:
+            workflow_logger.warning(
+                f"FastRedisCheckpointer: sentinel SISMEMBER failed for "
+                f"session {session_id}, workflow {workflow_id}: {e}"
+            )
+            return True
+
     # ── Delegate pass-through methods ───────────────────────────
 
     async def pre_agent_execute(self, session, inputs):
