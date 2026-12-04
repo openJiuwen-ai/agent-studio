@@ -34,11 +34,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 @Slf4j
 public class ObsFileStoreImpl implements FileStore {
 
     private final StorageProperties.Obs obsConfig;
+
+    private final ConcurrentMap<String, Object> initializedBuckets = new ConcurrentHashMap<>();
+
     private volatile ObsClient obsClient;
 
     public ObsFileStoreImpl(StorageProperties.Obs obsConfig) {
@@ -64,6 +69,7 @@ public class ObsFileStoreImpl implements FileStore {
             throw new AgentStudioException(StudioError.UNEXPECTED_ERROR);
         }
 
+        initializedBuckets.clear();
         if (obsConfig.isAutoCreateBucket()) {
             ensureBucket(obsConfig.getBucket());
             if (obsConfig.getStagingBucket() != null && !obsConfig.getStagingBucket().isEmpty()) {
@@ -115,7 +121,7 @@ public class ObsFileStoreImpl implements FileStore {
     }
 
     private void doPut(String bucket, String key, InputStream inputStream, int expires) {
-        ensureBucket(bucket);
+        Object bucketState = ensureBucket(bucket);
         try {
             ObjectMetadata metadata = new ObjectMetadata();
             metadata.setContentLength((long) inputStream.available());
@@ -130,6 +136,10 @@ public class ObsFileStoreImpl implements FileStore {
             obsClient.putObject(request);
             log.info("write success: {}/{}", bucket, key);
         } catch (ObsException | IOException e) {
+            if (e instanceof ObsException obsError && "NoSuchBucket".equals(obsError.getErrorCode())) {
+                // A subsequent upload can reinitialize the bucket with a fresh input stream.
+                initializedBuckets.remove(bucket, bucketState);
+            }
             log.error("write failed: {}/{}", bucket, key, e);
             throw new AgentStudioException(StudioError.UPLOAD_FILE_TO_OBS_FAILED);
         }
@@ -372,7 +382,11 @@ public class ObsFileStoreImpl implements FileStore {
         return metas;
     }
 
-    private void ensureBucket(String bucketName) {
+    private Object ensureBucket(String bucketName) {
+        return initializedBuckets.computeIfAbsent(bucketName, this::initializeBucket);
+    }
+
+    private Object initializeBucket(String bucketName) {
         if (!obsClient.headBucket(bucketName)) {
             try {
                 CreateBucketRequest request = new CreateBucketRequest();
@@ -386,6 +400,7 @@ public class ObsFileStoreImpl implements FileStore {
                 throw new AgentStudioException(StudioError.OBS_FAILED);
             }
         }
+        return new Object();
     }
 
     public String getUrl() {
