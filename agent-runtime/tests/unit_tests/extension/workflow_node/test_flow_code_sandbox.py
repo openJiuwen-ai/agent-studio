@@ -168,15 +168,7 @@ class TestFlowCodeSandboxFallback:
         mock_session.trace = AsyncMock()
         mock_context = MagicMock()
 
-        with patch(
-            "agent_runtime.extension.workflow_node.flow_code._coerce_inputs",
-            side_effect=lambda u, s: u,
-        ), patch(
-            "agent_runtime.extension.workflow_node.flow_code._coerce_outputs",
-            side_effect=lambda r, s: r,
-        ), patch.object(
-            flow_code, "_check_blacklist"
-        ):
+        with patch.object(flow_code, "_check_blacklist"):
             from openjiuwen.core.common.constants.constant import USER_FIELDS
 
             result = await flow_code.invoke(
@@ -207,15 +199,7 @@ class TestFlowCodeSandboxFallback:
         mock_session.trace = AsyncMock()
         mock_context = MagicMock()
 
-        with patch(
-            "agent_runtime.extension.workflow_node.flow_code._coerce_inputs",
-            side_effect=lambda u, s: u,
-        ), patch(
-            "agent_runtime.extension.workflow_node.flow_code._coerce_outputs",
-            side_effect=lambda r, s: r,
-        ), patch.object(
-            flow_code, "_check_blacklist"
-        ), patch(
+        with patch.object(flow_code, "_check_blacklist"), patch(
             "agent_runtime.extension.workflow_node.flow_code.workflow_logger"
         ):
             from openjiuwen.core.common.constants.constant import USER_FIELDS
@@ -247,15 +231,7 @@ class TestFlowCodeSandboxFallback:
         mock_session.trace = AsyncMock()
         mock_context = MagicMock()
 
-        with patch(
-            "agent_runtime.extension.workflow_node.flow_code._coerce_inputs",
-            side_effect=lambda u, s: u,
-        ), patch(
-            "agent_runtime.extension.workflow_node.flow_code._coerce_outputs",
-            side_effect=lambda r, s: r,
-        ), patch.object(
-            flow_code, "_check_blacklist"
-        ):
+        with patch.object(flow_code, "_check_blacklist"):
             with pytest.raises(Exception, match="local error"):
                 await flow_code.invoke(
                     inputs={},
@@ -283,15 +259,7 @@ class TestFlowCodeSandboxFallback:
         mock_session.trace = AsyncMock()
         mock_context = MagicMock()
 
-        with patch(
-            "agent_runtime.extension.workflow_node.flow_code._coerce_inputs",
-            side_effect=lambda u, s: u,
-        ), patch(
-            "agent_runtime.extension.workflow_node.flow_code._coerce_outputs",
-            side_effect=lambda r, s: r,
-        ), patch.object(
-            flow_code, "_check_blacklist"
-        ):
+        with patch.object(flow_code, "_check_blacklist"):
             with pytest.raises(Exception, match="Sandbox execution failed.*fallback.*disabled"):
                 await flow_code.invoke(
                     inputs={},
