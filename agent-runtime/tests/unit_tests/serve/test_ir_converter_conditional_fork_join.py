@@ -343,10 +343,9 @@ async def test_error_branch_join_keeps_wait_for_all():
     assert len(done_ids) == 2
     # @@ 错误分支边未被 lane 接管 → 汇聚点保留 wait_for_all 兜底
     assert "node_code" in graph.waits
-    # 错误分支由 _error_branch 节点接管，直连原 join target
-    assert "node_p_error_branch" in spec.comp_configs
-    error_targets = _collect_branch_targets(graph, "node_p_error_branch")
-    assert "node_code" in sum(error_targets.values(), [])
+    # 错误分支由 node_p 路由器接管（!2808 分支源异常端口并入同一路由器），直连原 join target
+    error_targets = _collect_branch_targets(graph, "node_p")
+    assert "node_code" in error_targets.get("node_p@@error_1", [])
 
 
 @pytest.mark.asyncio
@@ -1958,16 +1957,20 @@ async def test_loop_body_non_branch_source_error_branch_not_dropped():
     )
     assert error_node in group_edges.get("lb_MSG", [])
 
-    # 合成的是 BranchComponent，且错误臂路由到 body 内目标 lb_CODE
+    # 合成的是 BranchComponent（!2808 后为 _ExecutionScopedBranchComponent 子类）
+    from openjiuwen.core.workflow.components.flow.branch_comp import BranchComponent
+
     group_graph = getattr(loop_group, "_graph", None)
     error_executable = getattr(group_graph.nodes[error_node], "_executable", None)
-    assert type(error_executable).__name__ == "BranchComponent"
+    assert isinstance(error_executable, BranchComponent)
     branches = getattr(error_executable.router(), "_branches", [])
     routed = [(b.branch_id, tuple(b.target)) for b in branches]
     assert ("lb_MSG@@error_1", ("lb_CODE",)) in routed
 
-    # 正常成功边仍然保留
-    assert "lb_CODE" in group_edges.get("lb_MSG", [])
+    # 正常成功边经错误路由器的兜底分支保留（!2808：正常/异常目标统一由
+    # 条件路由器互斥分发，不再直连 body 出边）
+    assert any("lb_CODE" in targets for _bid, targets in routed)
+    assert "lb_CODE" not in group_edges.get("lb_MSG", [])
 
     # 根图保持干净：只有 start/loop/end，无任何 body 派生错误分支
     root_ids = set(_get_internal(workflow).config().spec.comp_configs)
