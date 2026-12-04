@@ -10,12 +10,15 @@ _has_workflow_checkpoint 保守策略 + _stream_execute_workflow 恢复分支的
 checkpoint 存在性校验与降级（fallback）逻辑。
 """
 import asyncio
-import sys
-import os
-import types
 import ast
+import logging
+import os
+import sys
 import textwrap
+import types
+from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import Any, AsyncGenerator, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -45,9 +48,6 @@ class WorkflowStatus:
 # ============================================================
 # NodeExecutionInfo / WorkflowContext（最小化模拟）
 # ============================================================
-
-from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Optional
 
 @dataclass
 class NodeExecutionInfo:
@@ -111,7 +111,6 @@ if _method_source is None:
 # ============================================================
 
 # logger mock
-import logging
 _logger = logging.getLogger("test")
 
 # MessageConverter mock
@@ -430,17 +429,16 @@ _STREAM_EXEC_NAMESPACE = _exec_method(
 class _Fix2Handler:
     """最小化 Handler，承载从源码提取的 Fix 2 两个真实方法。"""
 
-    def __init__(self):
+    # 从源码提取的真实方法（类体内定义，避免类外绑定受保护成员）
+    _has_workflow_checkpoint = _HAS_CKPT_NAMESPACE["_has_workflow_checkpoint"]
+    _stream_execute_workflow = _STREAM_EXEC_NAMESPACE["_stream_execute_workflow"]
+
+    def __init__(self, **dependencies):
         self.task_id = "test-task-fix2"
         self.context_manager = MagicMock()
-
-
-_Fix2Handler._has_workflow_checkpoint = _HAS_CKPT_NAMESPACE[
-    "_has_workflow_checkpoint"
-]
-_Fix2Handler._stream_execute_workflow = _STREAM_EXEC_NAMESPACE[
-    "_stream_execute_workflow"
-]
+        # 打桩依赖统一在 __init__ 内注入为实例属性（G.CLS.08）
+        for name, mock in dependencies.items():
+            setattr(self, name, mock)
 
 
 def _patch_checkpointer_factory(cp=None, get_error=None):
@@ -540,28 +538,14 @@ class _EmptyAsyncIter:
 
 
 def _make_stream_handler(has_ckpt=True, questioner_interrupted=False):
-    """构造绑定真实 _stream_execute_workflow 源码的 Handler，依赖全部打桩。"""
-    handler = _Fix2Handler()
+    """构造绑定真实 _stream_execute_workflow 源码的 Handler，依赖全部打桩。
+
+    返回 (handler, deps)：deps 持有 captured 与各桩对象的直接引用，
+    供用例断言（G.CLS.11：避免类外访问受保护成员）。
+    """
     captured = {}
-    handler._captured = captured
 
-    # 恢复消息：同步生成器桩（空迭代）
-    handler._generate_workflow_resume_message = MagicMock(return_value=iter([]))
-    handler.initialize_workflow_status = MagicMock(
-        return_value={"questioner_interrupted": questioner_interrupted}
-    )
-    # create_workflow_input 返回真实 dict（方法会原地改写其 "inputs" 键）
-    handler.create_workflow_input = MagicMock(
-        return_value={"inputs": {"_request": "req-body", "query": "user answer"}}
-    )
-    handler._has_workflow_checkpoint = AsyncMock(return_value=has_ckpt)
-
-    workflow_instance = MagicMock(name="workflow_instance")
-    handler.create_workflow_instance = AsyncMock(return_value=workflow_instance)
-    handler._attach_agent_id_to_workflow_context = MagicMock(
-        side_effect=lambda ctx: ctx
-    )
-
+    # 执行流桩：捕获入参并产出 marker
     async def _stream_handle_workflow_execute(
         workflow_input, workflow_context, workflow_instance,
         workflow_status, current_node, from_pe=False,
@@ -570,14 +554,39 @@ def _make_stream_handler(has_ckpt=True, questioner_interrupted=False):
         captured["from_pe"] = from_pe
         yield _EXEC_MARKER
 
-    handler._stream_handle_workflow_execute = _stream_handle_workflow_execute
-    handler._handle_workflow_interruption = MagicMock()
-    handler._generate_final_status_message = MagicMock(
-        return_value=_EmptyAsyncIter()
+    workflow_instance = MagicMock(name="workflow_instance")
+    deps = SimpleNamespace(
+        captured=captured,
+        has_workflow_checkpoint=AsyncMock(return_value=has_ckpt),
+        create_workflow_instance=AsyncMock(return_value=workflow_instance),
+        handle_workflow_interruption=MagicMock(),
+        cleanup_workflow_instance=AsyncMock(),
     )
-    handler._sync_request_variables = MagicMock()
-    handler._cleanup_workflow_instance = AsyncMock()
-    return handler
+    handler = _Fix2Handler(
+        _captured=captured,
+        # 恢复消息：同步生成器桩（空迭代）
+        _generate_workflow_resume_message=MagicMock(return_value=iter([])),
+        initialize_workflow_status=MagicMock(
+            return_value={"questioner_interrupted": questioner_interrupted}
+        ),
+        # create_workflow_input 返回真实 dict（方法会原地改写其 "inputs" 键）
+        create_workflow_input=MagicMock(
+            return_value={"inputs": {"_request": "req-body", "query": "user answer"}}
+        ),
+        _has_workflow_checkpoint=deps.has_workflow_checkpoint,
+        create_workflow_instance=deps.create_workflow_instance,
+        _attach_agent_id_to_workflow_context=MagicMock(
+            side_effect=lambda ctx: ctx
+        ),
+        _stream_handle_workflow_execute=_stream_handle_workflow_execute,
+        _handle_workflow_interruption=deps.handle_workflow_interruption,
+        _generate_final_status_message=MagicMock(
+            return_value=_EmptyAsyncIter()
+        ),
+        _sync_request_variables=MagicMock(),
+        _cleanup_workflow_instance=deps.cleanup_workflow_instance,
+    )
+    return handler, deps
 
 
 def _make_stream_task():
@@ -621,71 +630,71 @@ async def test_fallback_to_fresh_start_when_checkpoint_missing():
       （未被 InteractiveInput 替换，全局变量可正常注入）
     - 全新执行正常启动
     """
-    handler = _make_stream_handler(has_ckpt=False, questioner_interrupted=False)
+    handler, deps = _make_stream_handler(has_ckpt=False, questioner_interrupted=False)
     task = _make_stream_task()
     ctx = _make_stream_ctx(WorkflowStatus.INTERRUPTED)
 
     items = await _drive_stream(handler, task, ctx)
 
     # checkpoint 查询参数：workflow_id + conversation_id
-    handler._has_workflow_checkpoint.assert_awaited_once_with("wf-pay", "conv-1")
+    deps.has_workflow_checkpoint.assert_awaited_once_with("wf-pay", "conv-1")
     # 降级：status 复位为 COMPLETED
     handler.context_manager.update_workflow_status.assert_called_once_with(
         "wf-pay", "workflow", WorkflowStatus.COMPLETED, None
     )
     # 入参保持正常 dict，未被 InteractiveInput 替换
-    inputs = handler._captured["workflow_input"]["inputs"]
+    inputs = deps.captured["workflow_input"]["inputs"]
     assert isinstance(inputs, dict), f"降级应保持 dict 入参，实际: {type(inputs)}"
     assert inputs == {"_request": "req-body", "query": "user answer"}
     # 全新执行确实启动（收到执行流产出）
     assert _EXEC_MARKER in items
     # 工作流实例以正常参数创建（conversation_id + request_json 的 userId）
-    handler.create_workflow_instance.assert_awaited_once_with(
+    deps.create_workflow_instance.assert_awaited_once_with(
         ctx, "conv-1", "test-user"
     )
     # 非中断轮（questioner_interrupted=False）：cleanup 不保留 checkpoint
-    handler._cleanup_workflow_instance.assert_awaited_once_with(
-        handler.create_workflow_instance.return_value, preserve_state=False
+    deps.cleanup_workflow_instance.assert_awaited_once_with(
+        deps.create_workflow_instance.return_value, preserve_state=False
     )
 
 
 @pytest.mark.asyncio
 async def test_normal_resume_unaffected_when_checkpoint_exists():
     """正常提问器中断恢复不受影响：checkpoint 存在 → 仍构建 InteractiveInput。"""
-    handler = _make_stream_handler(has_ckpt=True, questioner_interrupted=False)
+    handler, deps = _make_stream_handler(has_ckpt=True, questioner_interrupted=False)
     task = _make_stream_task()
     ctx = _make_stream_ctx(WorkflowStatus.INTERRUPTED)
 
     items = await _drive_stream(handler, task, ctx)
 
-    handler._has_workflow_checkpoint.assert_awaited_once_with("wf-pay", "conv-1")
+    deps.has_workflow_checkpoint.assert_awaited_once_with("wf-pay", "conv-1")
     # 不触发降级复位
     handler.context_manager.update_workflow_status.assert_not_called()
     # 入参被 InteractiveInput 替换，raw_inputs 携带原 query（含 _request）
-    inputs = handler._captured["workflow_input"]["inputs"]
+    inputs = deps.captured["workflow_input"]["inputs"]
     assert isinstance(inputs, _FakeInteractiveInput), (
         f"正常恢复应构建 InteractiveInput，实际: {type(inputs)}"
     )
     assert inputs.raw_inputs == {"_request": "req-body", "query": "user answer"}
     assert _EXEC_MARKER in items
-    handler._cleanup_workflow_instance.assert_awaited_once_with(
-        handler.create_workflow_instance.return_value, preserve_state=False
+    deps.cleanup_workflow_instance.assert_awaited_once_with(
+        deps.create_workflow_instance.return_value, preserve_state=False
     )
 
 
 @pytest.mark.asyncio
 async def test_non_interrupted_status_skips_checkpoint_query():
     """非 INTERRUPTED 状态（首发/已完成）不查询 checkpoint，行为与修复前一致。"""
-    handler = _make_stream_handler(has_ckpt=True, questioner_interrupted=False)
+    handler, deps = _make_stream_handler(has_ckpt=True, questioner_interrupted=False)
     task = _make_stream_task()
     ctx = _make_stream_ctx(WorkflowStatus.COMPLETED)
 
     await _drive_stream(handler, task, ctx)
 
-    handler._has_workflow_checkpoint.assert_not_awaited()
+    deps.has_workflow_checkpoint.assert_not_awaited()
     handler.context_manager.update_workflow_status.assert_not_called()
     # 首发执行入参保持正常 dict
-    inputs = handler._captured["workflow_input"]["inputs"]
+    inputs = deps.captured["workflow_input"]["inputs"]
     assert isinstance(inputs, dict)
 
 
@@ -695,17 +704,17 @@ async def test_questioner_interrupted_round_preserves_checkpoint():
 
     保证 Fix 2 的存在性校验不破坏“中断保留状态供下一轮恢复”的既有契约。
     """
-    handler = _make_stream_handler(has_ckpt=True, questioner_interrupted=True)
+    handler, deps = _make_stream_handler(has_ckpt=True, questioner_interrupted=True)
     task = _make_stream_task()
     ctx = _make_stream_ctx(WorkflowStatus.INTERRUPTED)
 
     await _drive_stream(handler, task, ctx)
 
-    handler._cleanup_workflow_instance.assert_awaited_once_with(
-        handler.create_workflow_instance.return_value, preserve_state=True
+    deps.cleanup_workflow_instance.assert_awaited_once_with(
+        deps.create_workflow_instance.return_value, preserve_state=True
     )
     # 异常路径兜底：finally 中补设中断状态
-    assert handler._handle_workflow_interruption.call_count >= 1
+    assert deps.handle_workflow_interruption.call_count >= 1
 
 
 async def _run_fix2_tests():
