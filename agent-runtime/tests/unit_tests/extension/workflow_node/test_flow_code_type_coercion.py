@@ -162,8 +162,15 @@ async def test_bpmn_stores_typed_code_outputs_for_downstream_nodes():
     workflow = MagicMock(data={})
     task = MagicMock(workflow=workflow, state=TaskState.READY)
     task.task_spec.bpmn_id = node.id
-    workflow.get_tasks.side_effect = lambda state: [task] if state == TaskState.READY else []
-    workflow.is_completed.side_effect = lambda: task.run.called
+
+    def get_tasks(state):
+        return [task] if state == TaskState.READY else []
+
+    def is_completed():
+        return task.run.called
+
+    workflow.get_tasks.side_effect = get_tasks
+    workflow.is_completed.side_effect = is_completed
     engine.workflow = workflow
     await engine.ainvoke({})
     action.ainvoke.assert_awaited_once()
