@@ -2158,18 +2158,9 @@ class IRConverter:
                 if _src and _tgt and _src not in _loop_body_ids:
                     error_branch_groups.setdefault(_src, []).append((_tgt, _bid))
 
-        IRConverter._add_branch_connections_with_default_last(
-            component_by_id, node_by_id, branch_connections
-        )
-
         routed_error_sources: set[str] = set()
         routed_error_connections: list[tuple[str, str, str]] = []
         for source_id, errors in error_branch_groups.items():
-            errors.sort(
-                key=lambda item: IRConverter._branch_registration_sort_key(
-                    source_id, item[1], node_by_id
-                )
-            )
             source_node = node_by_id.get(source_id) or {}
             source_type = source_node.get("type", "")
             if source_type not in {"jiuwen.branch", "jiuwen.intentDetection"}:
@@ -2182,9 +2173,10 @@ class IRConverter:
             )
             routed_error_sources.add(source_id)
 
-        # The graph registers all targets when each configured router is added.
+        # 正常分支与异常分支合并一次性排序注册（if/elseIf → errorBranch → default），
+        # 避免 default 兜底 True 先于 @@ 异常分支注册而永久遮蔽 errorBranch。
         IRConverter._add_branch_connections_with_default_last(
-            component_by_id, node_by_id, routed_error_connections
+            component_by_id, node_by_id, branch_connections + routed_error_connections
         )
         IRConverter._register_pending_branch_nodes(workflow, pending_branch_nodes)
 

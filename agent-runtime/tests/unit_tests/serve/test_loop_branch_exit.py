@@ -917,3 +917,48 @@ class TestLoopBranchExit:
         branch_exec = getattr(getattr(loop_group, "_graph").nodes["inline_branch"], "_executable")
         routed_ids = [b.branch_id for b in getattr(branch_exec.router(), "_branches", [])]
         assert "inline_branch@@exception_1" in routed_ids
+
+    @pytest.mark.asyncio
+    async def test_outer_branch_error_registered_before_default(self, loop_ir):
+        """外层 jiuwen.branch 同时有 if/default/@@exception 时，异常分支必须排在 default 之前。"""
+        branch_node = {
+            "id": "outer_branch",
+            "type": "jiuwen.branch",
+            "configs": {
+                "branches": [
+                    {"id": "outer_branch-if", "boolExpression": "(1 == 2)"},
+                    {"id": "default"},
+                ],
+                "exceptionProcess": {"handleType": "errorBranch"},
+            },
+            "inputs": {},
+            "outputs": {},
+        }
+        loop_ir["components"] = [
+            c for c in loop_ir["components"]
+            if c["type"] in {"jiuwen.start", "jiuwen.end"}
+        ] + [
+            branch_node,
+            _code_component("if_target", "return {}"),
+            _code_component("default_target", "return {}"),
+            _code_component("error_target", "return {}"),
+        ]
+        loop_ir["connections"] = [
+            _edge("node_start", "outer_branch"),
+            _edge("outer_branch", "if_target", "outer_branch-if"),
+            _edge("outer_branch", "default_target", "outer_branch-default"),
+            _edge("outer_branch", "error_target", "outer_branch@@exception_1"),
+            _edge("if_target", "node_end"),
+            _edge("default_target", "node_end"),
+            _edge("error_target", "node_end"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        internal = getattr(wf, "_internal")
+        graph = getattr(internal, "_graph")
+        branch_exec = getattr(graph.nodes["outer_branch"], "_executable")
+        routed_ids = [b.branch_id for b in getattr(branch_exec.router(), "_branches", [])]
+        assert routed_ids == [
+            "outer_branch-if",
+            "outer_branch@@exception_1",
+            "outer_branch-default",
+        ]
