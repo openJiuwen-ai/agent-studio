@@ -16,6 +16,8 @@ from agent_runtime.extension.workflow_node.code_blacklist import load_code_black
 from agent_runtime.extension.workflow_node.code_runner import (
     CodeRunner,
 )
+from jiuwen.common.exception.base import JiuWenBaseException
+from jiuwen.orchestration.flow.utils import force_convert
 from openjiuwen.core.common.constants.constant import USER_FIELDS
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -30,6 +32,8 @@ _load_code_blacklist = load_code_blacklist
 
 JIUWEN_CODE_TYPE = "jiuwen.code"
 
+
+# FlowTemplateTransform still uses the original input conversion rules.
 _TYPE_COERCION_MAP: dict[str, type] = {
     "string": str,
     "integer": int,
@@ -158,39 +162,6 @@ def _resolve_field_type(field_def: dict) -> str | None:
     return field_type
 
 
-def _coerce_outputs(result_dict: dict, outputs_schema: list[dict]) -> dict:
-    """根据 output schema 对 Code 节点的输出结果做类型转换。
-
-    Args:
-        result_dict: 代码执行返回的原始结果字典
-        outputs_schema: IR 中定义的 outputs schema 列表，每项包含 id, type 等字段
-
-    Returns:
-        类型转换后的结果字典
-    """
-    if not outputs_schema or not isinstance(result_dict, dict):
-        return result_dict
-
-    type_map: dict[str, str] = {}
-    for field_def in outputs_schema:
-        if isinstance(field_def, dict) and "id" in field_def:
-            resolved = _resolve_field_type(field_def)
-            if resolved:
-                type_map[field_def["id"]] = resolved
-
-    if not type_map:
-        return result_dict
-
-    coerced = {}
-    for key, value in result_dict.items():
-        target_type = type_map.get(key)
-        if target_type:
-            coerced[key] = _coerce_value(value, target_type)
-        else:
-            coerced[key] = value
-    return coerced
-
-
 def _coerce_inputs(user_fields: dict, inputs_schema: list[dict]) -> dict:
     """根据 input schema 对 Code 节点的输入做类型转换（含 None 默认值填充）。
 
@@ -226,6 +197,46 @@ def _coerce_inputs(user_fields: dict, inputs_schema: list[dict]) -> dict:
         else:
             coerced[key] = value
     return coerced
+
+
+def _default_object_input(field_id: str, definition: dict) -> dict:
+    try:
+        converted, errors = force_convert({field_id: {}}, [definition])
+    except JiuWenBaseException as exc:
+        errors = exc
+    else:
+        if not errors:
+            return converted[field_id]
+    workflow_logger.warning("Code input object default conversion failed for %r: %s", field_id, errors)
+    return {}
+
+
+def _fill_null_inputs(user_fields: dict, definitions: list[dict] | dict) -> dict:
+    """Apply code node defaults to null inputs and unexpanded empty objects."""
+    if not isinstance(user_fields, dict):
+        return user_fields
+    if isinstance(definitions, dict):
+        definitions = [definitions]
+
+    defaults = {}
+    for definition in definitions:
+        if not isinstance(definition, dict):
+            continue
+        field_id = definition.get("id")
+        if field_id not in user_fields:
+            continue
+        value = user_fields[field_id]
+        field_type = str(definition.get("type", "")).lower()
+        if field_type == "object":
+            is_empty_object = isinstance(value, dict) and not value
+            if value is None or (is_empty_object and definition.get("schema")):
+                defaults[field_id] = _default_object_input(field_id, definition)
+        elif value is None:
+            if field_type == "string":
+                defaults[field_id] = ""
+            elif field_type == "array" or field_type.startswith("array<"):
+                defaults[field_id] = []
+    return {**user_fields, **defaults} if defaults else user_fields
 
 
 @dataclass
@@ -535,13 +546,11 @@ class FlowCode(WorkflowComponent):
             # 2. 懒加载 CodeRunner
             self._ensure_code_runner()
 
-            # 3. 获取用户输入
+            # Shared callbacks handle type conversion. Fill remaining null inputs
+            # here so direct component calls also receive the code node defaults.
             user_fields = inputs.get(USER_FIELDS, inputs) if inputs else {}
-
-            # 3.5 根据 input schema 做类型转换（None → 默认值）
-            inputs_schema = self._conf.user_fields.get("inputs", [])
-            if inputs_schema:
-                user_fields = _coerce_inputs(user_fields, inputs_schema)
+            input_definitions = (self._conf.user_fields or {}).get("inputs") or []
+            user_fields = _fill_null_inputs(user_fields, input_definitions)
 
             # 4. 执行代码（沙箱失败时拒绝执行，不自动回退到本地）
             from agent_runtime.common.config import settings
@@ -616,12 +625,6 @@ class FlowCode(WorkflowComponent):
                 session_id=session.get_session_id(),
             )
 
-            # 5. 根据 output schema 做类型转换
-            outputs_schema = self._conf.user_fields.get("outputs", [])
-            if outputs_schema:
-                result_dict = _coerce_outputs(result_dict, outputs_schema)
-
-            # 5.5 记录代码执行信息到 on_invoke_data
             if hasattr(session, 'trace'):
                 await session.trace(data={
                     "code_info": {
