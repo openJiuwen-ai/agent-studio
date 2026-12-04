@@ -62,6 +62,7 @@ import com.openjiuwen.studio.agent.manager.mapper.md.ProviderAuthMetadataMapper;
 import com.openjiuwen.studio.agent.manager.mapper.md.RouterStrategyMapper;
 import com.openjiuwen.studio.agent.manager.obs.MgObsService;
 import com.openjiuwen.studio.agent.manager.service.md.ModelServiceManager;
+import com.openjiuwen.studio.agent.manager.service.plugin.ImportPluginLookupCache;
 import com.openjiuwen.studio.agent.manager.utils.JsonUtils;
 import com.openjiuwen.studio.agent.manager.utils.MapReadUtil;
 import com.openjiuwen.studio.agent.manager.workflow.resource.adapt.ResourceAdapterFactory;
@@ -90,9 +91,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -118,6 +116,9 @@ public class AgentImportService {
 
     @Value("${export.max-length}")
     private int importMaxLen;
+
+    @Value("${import.plugin-lookup-cache.enabled:true}")
+    private boolean importPluginLookupCacheEnabled;
 
     private static final String IMPORT_FILE_TYPE = ".jsonl";
 
@@ -244,12 +245,11 @@ public class AgentImportService {
 
     private List<ImportInfo> getImportInfos(MultipartFile file) {
         List<ImportInfo> resourceList = new ArrayList<>();
-        try (BufferedReader bufferedReader = new BufferedReader(
-            new InputStreamReader(file.getInputStream(), StandardCharsets.UTF_8))) {
+        try (ImportJsonLines input = new ImportJsonLines(file, jacksonObjectMapper, "v2")) {
             String line;
             // 逐行读取文件中的jsonl配置
-            while (StringUtils.isNotEmpty(line = bufferedReader.readLine())) {
-                ImportInfo importInfo = jacksonObjectMapper.readValue(line, ImportInfo.class);
+            while (StringUtils.isNotEmpty(line = input.readLine())) {
+                ImportInfo importInfo = input.parse(line, ImportInfo.class);
                 if (importInfo.getOrder() == 404) {
                     log.error("the file exist unsupported resource: {}", importInfo.getResourceType());
                     throw new AgentStudioException(StudioError.UNSUPPORTED_RESOURCE_IMPORT, importInfo.getResourceType());
@@ -331,8 +331,10 @@ public class AgentImportService {
      */
     @Transactional(rollbackFor = Exception.class)
     public ImportRsp importFile(String projectId, String workspaceId, MultipartFile file, String mode) {
-        List<ImportInfo> resourceList = getAndValidateImportInfos(workspaceId, file);
-        return doImport(projectId, workspaceId, resourceList, mode);
+        try (ImportPluginLookupCache cache = ImportPluginLookupCache.open(importPluginLookupCacheEnabled)) {
+            List<ImportInfo> resourceList = getAndValidateImportInfos(workspaceId, file);
+            return doImport(projectId, workspaceId, resourceList, mode);
+        }
     }
 
     /**
@@ -346,11 +348,13 @@ public class AgentImportService {
     @Transactional(rollbackFor = Exception.class)
     public ImportRsp importFromExportInfos(String projectId, String targetWorkspaceId,
         List<ExportInfo> exportInfos) {
-        List<ImportInfo> resourceList = sortImportInfos(exportInfos.stream()
-            .map(this::convertToImportInfo)
-            .collect(Collectors.toList()));
-        validateImportAppCount(targetWorkspaceId, resourceList);
-        return doImport(projectId, targetWorkspaceId, resourceList, null);
+        try (ImportPluginLookupCache cache = ImportPluginLookupCache.open(importPluginLookupCacheEnabled)) {
+            List<ImportInfo> resourceList = sortImportInfos(exportInfos.stream()
+                .map(this::convertToImportInfo)
+                .collect(Collectors.toList()));
+            validateImportAppCount(targetWorkspaceId, resourceList);
+            return doImport(projectId, targetWorkspaceId, resourceList, null);
+        }
     }
 
     /**

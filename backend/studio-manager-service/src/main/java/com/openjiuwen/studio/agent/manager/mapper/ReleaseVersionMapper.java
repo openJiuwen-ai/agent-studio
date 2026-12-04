@@ -53,6 +53,8 @@ public interface ReleaseVersionMapper {
      */
     List<ReleaseVersion> selectByAppId(@Param("appId") String appId);
 
+    boolean existsByAppId(@Param("appId") String appId);
+
     /**
      * 根据appId从数据库查询发布版本列表
      *
