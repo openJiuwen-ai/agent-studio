@@ -125,8 +125,6 @@ class LoopSetVariable(LoopSetVariableComponent):
 
             # 获取原始值
             value = LoopSetVariableComponent.generate_value(session, right)
-
-            # 处理自增/自减操作
             operator = self._operator_mapping.get(left, "")
             if operator == "increment":
                 current_value = (
@@ -156,6 +154,14 @@ class LoopSetVariable(LoopSetVariableComponent):
             node_id = keys[0]
             node_session = NodeSession(root_session, node_id)
             node_session.state().set_outputs(output_data)
+            # set_outputs 只暂存 io_state._updates，须 commit 后对同轮后续读取
+            # （branch 路由的 get_global 兜底链、循环边界判断等走已提交层
+            # io_state._state）才可见。缺 commit 会让"先写后判"型循环
+            # （setVariable 置退出标志 → branch 判断退出）读到上一轮旧值，
+            # 按旧值走 default → 交互组件重问 → 用户每轮多答一次、退出
+            # 恒晚一轮（实测复现）。与 _save_to_redis 的 readback 语义
+            # 一致，写入即提交。
+            node_session.state().commit()
 
             # 检查是否是会话级变量
             # 变量路径格式: node_start.userFields.memory.var
