@@ -24,7 +24,7 @@ class _StrictModel:
     """模拟 legacy pydantic 模型：拒绝未知字段赋值。"""
 
     def __setattr__(self, name, value):
-        raise ValueError(f"unknown field: {name}")
+        raise ValueError(f"{type(self).__name__} rejects field: {name}")
 
 
 def test_vision_flag_attached_from_extension():

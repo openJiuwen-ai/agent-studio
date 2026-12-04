@@ -7,7 +7,7 @@ import asyncio
 import base64
 import ipaddress
 import os
-from typing import List, Set, Union
+from typing import List, Set, Tuple, Union
 from urllib.parse import urlsplit
 
 from jiuwen.common.log.base import logger
@@ -39,28 +39,61 @@ def _resolve_http_verify() -> Union[bool, str]:
     return value
 
 
-def _configured_allowed_hosts() -> Set[str]:
-    """允许访问内网地址的 host 白名单。
+def _default_port(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
 
-    默认取对象存储配置的 host（附件 URL 均由对象存储签发），可通过
-    ``JIUWEN_VISION_URL_ALLOWED_HOSTS``（逗号分隔）追加其它内网域名。
+
+def _parse_origin(entry: str):
+    """把 host / host:port / scheme://host:port 解析为 (scheme, host, port)。
+
+    未写 scheme 时返回空串，表示不限制协议；未写端口时返回 None。
     """
-    hosts = set()
+    entry = (entry or "").strip()
+    if not entry:
+        return None
+    has_scheme = "://" in entry
+    try:
+        parts = urlsplit(entry if has_scheme else f"//{entry}")
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    scheme = (parts.scheme or "").lower() if has_scheme else ""
+    return scheme, host, port
+
+
+def _configured_allowed_origins() -> Set[Tuple[str, str, int]]:
+    """允许访问内网地址的 origin 白名单（scheme+host+port）。
+
+    默认取对象存储配置的 origin（附件 URL 均由对象存储签发），可通过
+    ``JIUWEN_VISION_URL_ALLOWED_HOSTS``（逗号分隔）追加。每一项支持
+    ``host``、``host:port`` 或完整 URL；只写 host 时仅匹配 80/443，
+    其它端口必须显式写出，避免把同主机的任意端口都放行。
+    """
+    origins = set()
     for raw in (os.getenv(_ALLOWED_HOSTS_ENV) or "").split(","):
-        host = raw.strip().lower()
-        if host:
-            hosts.add(host)
+        parsed = _parse_origin(raw)
+        if parsed is None:
+            continue
+        scheme, host, port = parsed
+        if port is None:
+            origins.add((scheme, host, 80))
+            origins.add((scheme, host, 443))
+        else:
+            origins.add((scheme, host, port))
     try:
         from storage.ports import get_settings
 
-        server = getattr(get_settings(), "server", "") or ""
-        host = (urlsplit(server).hostname or "").lower()
-        if host:
-            hosts.add(host)
+        parsed = _parse_origin(getattr(get_settings(), "server", "") or "")
+        if parsed is not None:
+            scheme, host, port = parsed
+            origins.add((scheme, host, port or _default_port(scheme)))
     except Exception:
         # 未注册存储配置（单测、独立工具进程）时只做公网地址校验
         pass
-    return hosts
+    return origins
 
 
 def _is_blocked_ip(value: str) -> bool:
@@ -93,16 +126,29 @@ async def _resolve_host_ips(host: str) -> List[str]:
 
 
 async def _is_allowed_url(url: str) -> bool:
-    """仅允许对象存储等白名单 host 访问内网；其它 host 必须解析到公网地址。
+    """仅允许白名单 origin 访问内网；其它 host 必须解析到公网地址。
 
-    附件 URL 来自用户请求，若不加限制，服务端会替用户访问任意内网地址
-    （SSRF）并把响应内容送进模型上下文。
+    白名单按 scheme+host+port 精确匹配：本地部署时对象存储监听
+    127.0.0.1:9000，若只比对 hostname，同主机的任意端口都会绕过私网
+    拦截被服务端抓取（SSRF）。附件 URL 来自用户请求，必须严格限制。
     """
-    parts = urlsplit(url)
-    if parts.scheme.lower() not in _ALLOWED_SCHEMES or not parts.hostname:
+    try:
+        parts = urlsplit(url)
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
         return False
-    host = parts.hostname.lower()
-    if host in _configured_allowed_hosts():
+    if scheme not in _ALLOWED_SCHEMES or not host:
+        return False
+    port = port or _default_port(scheme)
+    for allowed_scheme, allowed_host, allowed_port in (
+        _configured_allowed_origins()
+    ):
+        if allowed_host != host or allowed_port != port:
+            continue
+        if allowed_scheme and allowed_scheme != scheme:
+            continue
         return True
     if _is_blocked_literal_host(host):
         return False
