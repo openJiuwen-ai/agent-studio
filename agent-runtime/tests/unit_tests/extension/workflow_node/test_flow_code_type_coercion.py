@@ -2,16 +2,19 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 import json
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from SpiffWorkflow.task import TaskState
 
 from agent_runtime.common.config import settings
 from agent_runtime.extension.workflow_node.flow_code import FlowCode
 from agent_runtime.runner import workflow_stream_data_wrapper  # noqa: F401
 from jiuwen.extension.workflow_node.utils import JiuWenBaseException
+from jiuwen.orchestration import Invokable
+from jiuwen.orchestration.flow.base_workflow import Node
 from jiuwen.orchestration.flow.bpmn_workflow import BpmnWorkflow
+from jiuwen.orchestration.flow.constant import WORKFLOW_CHAT_MANAGER
 from jiuwen.serve.controllers.execution.ir_converter import _attach_node_def
 from openjiuwen.core.session.internal.workflow import NodeSession
 from openjiuwen.core.session.node import Session
@@ -146,13 +149,24 @@ async def test_code_rejects_array_without_item_schema():
 @pytest.mark.asyncio
 async def test_bpmn_stores_typed_code_outputs_for_downstream_nodes():
     definitions = [{"id": "count", "type": "integer"}, {"id": "flag", "type": "boolean"}]
-    node = SimpleNamespace(id="code", name="Code", type="jiuwen.code", outputs=definitions,
-                           configs={"userFields": {"outputs": definitions}})
     engine = BpmnWorkflow()
-    engine.workflow = SimpleNamespace(data={})
-    raw = {"userFields": {"count": "42", "flag": "false"}}
-    with patch.object(engine, "_post_execution_debug_info", new_callable=AsyncMock):
-        await engine._post_process(raw, {}, node, None)
+    engine.tracer = MagicMock()
+    engine.instantiate(runtime_context={WORKFLOW_CHAT_MANAGER: MagicMock(put_out=AsyncMock())})
+    action = MagicMock(spec=Invokable)
+    action.ainvoke = AsyncMock(return_value={"userFields": {"count": "42", "flag": "false"}})
+    node = Node({"id": "code", "name": "Code", "type": "jiuwen.code",
+                 "configs": {"userFields": {"outputs": definitions}}}, engine.runtime_context, invokable=action)
+    engine.nodes[node.id] = node
+
+    # Schedule one ready task and finish when the engine marks it as run.
+    workflow = MagicMock(data={})
+    task = MagicMock(workflow=workflow, state=TaskState.READY)
+    task.task_spec.bpmn_id = node.id
+    workflow.get_tasks.side_effect = lambda state: [task] if state == TaskState.READY else []
+    workflow.is_completed.side_effect = lambda: task.run.called
+    engine.workflow = workflow
+    await engine.ainvoke({})
+    action.ainvoke.assert_awaited_once()
 
     for key in ("code", "final_output"):
         fields = engine.workflow.data[key]["userFields"]
