@@ -1080,6 +1080,10 @@ public class McpServiceManager implements IMcpServiceManagerService {
             ImageBase64Utils.validateImage(serviceDeployReq.getIcon());
         }
 
+        // #1785 空鉴权对象归一化（{} → null）：无鉴权创建不再落空凭据；
+        // 显式提交 {} 视为清空鉴权（authInfoPresent 记录归一化前的提交事实）
+        boolean authInfoPresent = serviceDeployReq.getAuthInfo() != null;
+        serviceDeployReq.setAuthInfo(mcpBase.normalizeAuthInfo(serviceDeployReq.getAuthInfo()));
         mcpBase.validAuthInfo(serviceDeployReq.getAuthInfo());
 
         // authInfo信息加密
@@ -1107,6 +1111,13 @@ public class McpServiceManager implements IMcpServiceManagerService {
                 }
                 // updateMcp 方法已修改，会将状态置为 CREATING_STACK
                 updateMcp(serviceDetail, tenantId, projectId, workspaceId);
+                // PR 2827 评审 C：显式空鉴权（{} 归一化 null）走动态 update 会跳过
+                // auth_info 列，已存在服务的旧凭据须专门置 NULL（与 modifyService
+                // 清空口径一致，防 exchangeTokenByAuth 继续读旧凭据注入出站请求）
+                if (authInfoPresent && serviceDeployReq.getAuthInfo() == null) {
+                    log.info("FEAT-1785: clearing auth_info for existing service {} on deploy", serviceId);
+                    this.serviceDao.clearAuthInfo(serviceId);
+                }
             } else {
                 log.info("Creating new service.");
 
@@ -3210,11 +3221,21 @@ public class McpServiceManager implements IMcpServiceManagerService {
             }
         }
 
+        // #1785 空鉴权归一化：未传 auth_info（null）按「保持原值」处理；
+        // 显式提交 {}（无鉴权保存）归一化为 null，按「清空鉴权」处理
+        boolean authInfoPresent = serviceReq.getAuthInfo() != null;
+        serviceReq.setAuthInfo(mcpBase.normalizeAuthInfo(serviceReq.getAuthInfo()));
         mcpBase.validAuthInfo(serviceReq.getAuthInfo());
         // 判断oauth是否更新，如果更新，则需要重新部署MCP
         boolean isAUthInfoUpdated = false;
         if (serviceReq.getAuthInfo() != null) {
             isAUthInfoUpdated = !serviceReq.getAuthInfo().equals(mcpBase.decryptedAuthInfo(mcpServiceFromDb.getAuthInfo()));
+        } else if (authInfoPresent) {
+            // #1785 显式提交空鉴权 = 清空：存量确有有效鉴权时视为鉴权变更（触发重部署）。
+            // 有效鉴权判定只看结构与字段存在性，不依赖解密——#1806 已删除的动态鉴权
+            // 同名校验（validDynamicAuthHeaderConflict）是此前唯一的存量解密方，
+            // 现链路不存在原地解密，也无二次解密面（PR 2827 二轮评审口径保留）
+            isAUthInfoUpdated = mcpBase.hasEffectiveAuthInfo(mcpServiceFromDb.getAuthInfo());
         }
         // authInfo信息加密
         serviceReq.setAuthInfo(mcpBase.encryptedAuthInfo(serviceReq.getAuthInfo()));
@@ -3242,6 +3263,16 @@ public class McpServiceManager implements IMcpServiceManagerService {
 
         int count = this.serviceDao.update(modifyService);
         log.info("Service update result: {} rows affected.", count);
+
+        // #1785 显式清空鉴权：update 的 dynamic SQL 对 authInfo=null 跳过该列，
+        // 须专门置 NULL 才能把存量鉴权真正清掉。走只清 auth_info 的专用语句
+        // （PR 2827 评审：updateAuthInfo 无条件 SET fc_instance_status，若在此
+        // 借道清空，shouldTriggerAsync=false 的普通编辑会把服务永久卡在“部署中”；
+        // 部署状态由上方 shouldTriggerAsync 分支与异步任务管理）
+        if (count > 0 && authInfoPresent && serviceReq.getAuthInfo() == null) {
+            log.info("FEAT-1785: clearing auth_info for service {} on explicit empty auth", serviceReq.getId());
+            this.serviceDao.clearAuthInfo(serviceReq.getId());
+        }
 
         // 使用 shouldTriggerAsync 判断，且在异步线程中重新查询完整实体
         if (count > 0 && shouldTriggerAsync) {
@@ -3304,6 +3335,8 @@ public class McpServiceManager implements IMcpServiceManagerService {
         String fcInstanceUrl = EnumMcpStatus.CREATING_STACK.getValue();
         // 清空旧的失败原因
         String failReason = "";
+        // #1785 空鉴权对象归一化（{} → null），清空鉴权不再落空凭据
+        authInfo = mcpBase.normalizeAuthInfo(authInfo);
         mcpBase.validAuthInfo(authInfo);
         AuthInfo authInfoEncrypted = mcpBase.encryptedAuthInfo(authInfo);  // authInfo key值加密
         int count = this.serviceDao.updateAuthInfo(id, authInfoEncrypted, fcInstanceUrl, failReason);

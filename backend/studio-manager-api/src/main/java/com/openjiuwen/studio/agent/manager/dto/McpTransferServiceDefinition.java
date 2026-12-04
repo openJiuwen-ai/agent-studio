@@ -50,6 +50,15 @@ public class McpTransferServiceDefinition {
     @JsonProperty("redacted_fields")
     private List<String> redactedFields;
 
+    /**
+     * #1785 目标环境待补配路径清单（与 redacted_fields 语义分离）：
+     * redacted_fields 是安全审计清单（含工具 schema 样例清理），
+     * pending_fields 仅包含值被清空后必须由用户重新填写的连接参数路径
+     * （URL query / headers / env / args），导入侧只依据本字段写 import_config_paths。
+     */
+    @JsonProperty("pending_fields")
+    private List<String> pendingFields;
+
     public String getName() {
         return name;
     }
@@ -146,6 +155,15 @@ public class McpTransferServiceDefinition {
 
     public McpTransferServiceDefinition setRedactedFields(List<String> redactedFields) {
         this.redactedFields = redactedFields;
+        return this;
+    }
+
+    public List<String> getPendingFields() {
+        return pendingFields;
+    }
+
+    public McpTransferServiceDefinition setPendingFields(List<String> pendingFields) {
+        this.pendingFields = pendingFields;
         return this;
     }
 }

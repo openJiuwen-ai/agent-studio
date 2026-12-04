@@ -22,6 +22,22 @@ public interface IMcpBase {
 
     void validAuthInfo(AuthInfo authInfo);
 
+    /**
+     * #1785 「有效鉴权」统一判定：区分 null（无鉴权）、空对象/全字段为空
+     * （含嵌套空对象，均无鉴权）、至少一个实际鉴权字段（有鉴权）。
+     * 导出 requires_auth_configuration 推断与空对象归一化共用此口径，
+     * 不得以 `authInfo != null` 或 toString() 非空代替。
+     */
+    boolean hasEffectiveAuthInfo(AuthInfo authInfo);
+
+    /**
+     * #1785 空鉴权对象归一化：无实际鉴权内容（null 或全空对象，典型为
+     * 前端无鉴权时提交的 {}）时归一化为 null，避免空凭据落库。
+     * 修改请求不传 auth_info（null）由调用方按「保持原值」处理，
+     * 显式提交 {} 归一化为 null 后按「清空鉴权」处理。
+     */
+    AuthInfo normalizeAuthInfo(AuthInfo authInfo);
+
     AuthInfo validIsNeedToUpdateAuthInfo(AuthInfo newAuth, AuthInfo oldAuth);
 
     String parseMcpInput2ResourceParameter(McpServiceEntity mcpService);
