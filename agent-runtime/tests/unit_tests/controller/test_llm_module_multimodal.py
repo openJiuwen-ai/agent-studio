@@ -9,6 +9,8 @@ import pytest
 from jiuwen.controller.task_planner.planning_modules import llm_module as mod
 from jiuwen.controller.task_planner.planning_modules.llm_module import LLMModule
 
+_apply_multimodal_files = getattr(LLMModule, "_apply_multimodal_files")
+
 _IMAGE_FILE = {
     "type": "image_url",
     "image_url": {"url": "https://obs.example.com/a.png"},
@@ -31,7 +33,7 @@ class TestMultimodalGate:
         module = _module_with(SimpleNamespace(vl_enable=False))
         prompt = _prompt()
 
-        await module._apply_multimodal_files(prompt)
+        await _apply_multimodal_files(module, prompt)
 
         assert prompt[0]["content"] == "描述这张图"
         assert prompt[0]["files"] == [_IMAGE_FILE]
@@ -41,7 +43,7 @@ class TestMultimodalGate:
         module = _module_with(SimpleNamespace())
         prompt = _prompt()
 
-        await module._apply_multimodal_files(prompt)
+        await _apply_multimodal_files(module, prompt)
 
         assert prompt[0]["content"] == "描述这张图"
 
@@ -62,7 +64,7 @@ class TestMultimodalGate:
         module = _module_with(SimpleNamespace(vl_enable=True))
         prompt = _prompt()
 
-        await module._apply_multimodal_files(prompt)
+        await _apply_multimodal_files(module, prompt)
 
         assert prompt[0]["content"] == converted
         assert "files" not in prompt[0]
@@ -76,6 +78,6 @@ class TestMultimodalGate:
         module = _module_with(SimpleNamespace(vl_enable=True))
         prompt = [{"role": "user", "content": "hi"}]
 
-        await module._apply_multimodal_files(prompt)
+        await _apply_multimodal_files(module, prompt)
 
         assert prompt[0]["content"] == "hi"
