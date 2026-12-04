@@ -901,9 +901,7 @@ class McpServiceManagerTest {
         McpServiceEntity fromDb = sseEntityWithAuth();
         when(serviceDao.getMcpServiceById(anyString(), anyString(), any(), anyString(), anyString()))
             .thenReturn(fromDb, (McpServiceEntity) null);
-        when(encryptionAdapter.decrypt("cipher-config")).thenReturn("{}");
         when(mcpBase.normalizeAuthInfo(any())).thenReturn(null);
-        when(mcpBase.decryptedAuthInfo(any())).thenReturn(storedServiceAuth());
         when(mcpBase.hasEffectiveAuthInfo(any())).thenReturn(true);
         when(mcpBase.encryptedAuthInfo(any())).thenReturn(null);
         when(mcpBase.validIsNeedToUpdateAuthInfo(any(), any())).thenReturn(null);
@@ -926,10 +924,10 @@ class McpServiceManagerTest {
         verify(serviceDao).clearAuthInfo("svc-1785");
         verify(serviceDao, org.mockito.Mockito.never()).updateAuthInfo(anyString(), any(), anyString(),
             anyString());
-        // PR 2827 二轮评审：存量鉴权只允许解密一次（行 3242 的 effectiveAuthInfo 已
-        // 原地解密；有效鉴权判定只看结构，不得对同一对象二次解密——明文当密文会
-        // 产生解密失败日志/脏值，并使清空链路依赖异常吞没）
-        verify(mcpBase, org.mockito.Mockito.times(1)).decryptedAuthInfo(any());
+        // #1806 合入后：原仅服务于动态鉴权同名冲突校验的 effectiveAuthInfo 块已删，
+        // 清空链路不再解密存量鉴权（有效鉴权判定只看结构 hasEffectiveAuthInfo，
+        // 不依赖解密，也不存在二次解密面——PR 2827 二轮评审的单次解密护栏随之解除）
+        verify(mcpBase, org.mockito.Mockito.never()).decryptedAuthInfo(any());
     }
 
     /**
@@ -942,10 +940,8 @@ class McpServiceManagerTest {
         McpServiceEntity fromDb = sseEntityWithAuth();
         when(serviceDao.getMcpServiceById(anyString(), anyString(), any(), anyString(), anyString()))
             .thenReturn(fromDb);
-        when(encryptionAdapter.decrypt("cipher-config")).thenReturn("{}");
         // 未传 auth_info 走归一化（null → null），stub 在接线前后均合法
         lenient().when(mcpBase.normalizeAuthInfo(any())).thenReturn(null);
-        when(mcpBase.decryptedAuthInfo(any())).thenReturn(storedServiceAuth());
         when(mcpBase.encryptedAuthInfo(any())).thenReturn(null);
         when(mcpBase.validIsNeedToUpdateAuthInfo(any(), any())).thenReturn(null);
         when(serviceDao.update(any())).thenReturn(1);
@@ -1005,9 +1001,7 @@ class McpServiceManagerTest {
         fromDb.setAuthInfo(null);
         when(serviceDao.getMcpServiceById(anyString(), anyString(), any(), anyString(), anyString()))
             .thenReturn(fromDb);
-        when(encryptionAdapter.decrypt("cipher-config")).thenReturn("{}");
         when(mcpBase.normalizeAuthInfo(any())).thenReturn(null);
-        when(mcpBase.decryptedAuthInfo(any())).thenReturn(null);
         when(mcpBase.hasEffectiveAuthInfo(any())).thenReturn(false);
         when(mcpBase.encryptedAuthInfo(any())).thenReturn(null);
         when(mcpBase.validIsNeedToUpdateAuthInfo(any(), any())).thenReturn(null);

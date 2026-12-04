@@ -60,6 +60,28 @@ class TestPrepareRequestParamsRuntimeAuthHeaders:
             assert "Authorization" not in request_params.headers, cls.__name__
 
     @staticmethod
+    def test_dynamic_auth_headers_overwrite_case_variant_of_fixed_header():
+        """#1806 动态头大小写不同时也要覆盖固定头（HTTP 头名大小写不敏感）。
+
+        保存侧已允许动态鉴权头与 server_config 固定头同名（仅大小写不同视为
+        同名）；运行期若 dict.update 直接并入，大小写不同的两个键会同时
+        出站，固定 token 未被覆盖、动态凭证不生效。
+        """
+        for cls in (StreamableHttpClientNew, SSEClientNew):
+            client = _create_client(cls)
+            client._auth = {"scope": "DYNAMIC"}
+            # server_config 固定头（小写）与动态头（大写）同名不同 case
+            client._auth_headers = {"authorization": "fixed-token"}
+            request_params = client._prepare_request_params(
+                inputs={},
+                name="echo_user",
+                dynamic_auth_headers={"Authorization": "dynamic-token"},
+            )
+            auth_keys = [k for k in request_params.headers if k.lower() == "authorization"]
+            assert auth_keys == ["Authorization"], (cls.__name__, request_params.headers)
+            assert request_params.headers["Authorization"] == "dynamic-token", cls.__name__
+
+    @staticmethod
     def test_non_dict_dynamic_auth_headers_ignored():
         """dynamic_auth_headers 非 dict 时安全跳过；session 级 runtime_auth 不参与本通道。"""
         for cls in (StreamableHttpClientNew, SSEClientNew):
@@ -498,8 +520,8 @@ class TestResolveDynamicCredentialHeaders:
 
         IrAdapter 会把动态头名追加为 method=Headers 工具入参下发给 LLM，
         LLM 编造值经 RequestParamsCreator 先写入 headers——绑定值必须胜出
-        （保存侧 validDynamicAuthHeaderConflict 已拒绝 server_config 固定头
-        与动态头的同名冲突，此处的覆盖对象实际只有 LLM 编造值）。
+        （保存侧已允许 server_config 固定头与动态头同名，运行期由绑定值
+        覆盖固定值；此处的覆盖对象含 LLM 编造值与固定头值）。
         """
         for cls in (StreamableHttpClientNew, SSEClientNew):
             client = _create_client(cls)
@@ -516,6 +538,30 @@ class TestResolveDynamicCredentialHeaders:
                 restore()
             # 绑定值强制胜出
             assert request_params.headers.get("Authorization") == "bound-credential", cls.__name__
+
+    @staticmethod
+    def test_existing_header_force_overwritten_case_variant():
+        """#1806 固定头与绑定值仅大小写不同时，绑定值也必须覆盖（且不留重复键）。
+
+        HTTP 头名大小写不敏感：request_params.headers 是普通 dict，
+        直接赋值大小写不同的键会与固定头并存出站，固定 token 未被覆盖。
+        """
+        for cls in (StreamableHttpClientNew, SSEClientNew):
+            client = _create_client(cls)
+            client._auth = {"scope": "DYNAMIC"}
+            # server_config 固定头（小写）
+            client._auth_headers = {"authorization": "fixed-token"}
+            restore = TestResolveDynamicCredentialHeaders._bind(
+                {"userToken": "bound-credential"},
+                mcp_input_parameters={"test-server": {"Authorization": "{{inputs.userToken}}"}},
+            )
+            try:
+                request_params = client._prepare_request_params(inputs={}, name="t")
+            finally:
+                restore()
+            auth_keys = [k for k in request_params.headers if k.lower() == "authorization"]
+            assert auth_keys == ["Authorization"], (cls.__name__, request_params.headers)
+            assert request_params.headers["Authorization"] == "bound-credential", cls.__name__
 
     @staticmethod
     def test_missing_or_blank_value_skipped():
