@@ -24,6 +24,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -91,20 +93,36 @@ class ObsFileStoreBucketInitializationTest {
     }
 
     @Test
-    void rechecksMissingBucketOnTheNextUpload() {
+    void recoversMissingBucketDuringTheSameUpload() {
         when(client.headBucket("primary")).thenReturn(true, false);
         ObsException missingBucket = new ObsException("bucket removed");
         missingBucket.setErrorCode("NoSuchBucket");
         when(client.putObject(any(PutObjectRequest.class))).thenReturn(null)
-            .thenThrow(missingBucket).thenReturn(null);
+            .thenAnswer(call -> {
+                PutObjectRequest request = call.getArgument(0);
+                assertEquals('t', request.getInput().read());
+                throw missingBucket;
+            }).thenAnswer(call -> {
+                PutObjectRequest request = call.getArgument(0);
+                assertEquals("two", new String(request.getInput().readAllBytes(), StandardCharsets.UTF_8));
+                return null;
+            });
 
         store.write("primary/one", "one");
-        assertThrows(AgentStudioException.class, () -> store.write("primary/two", "two"));
         store.write("primary/two", "two");
 
         verify(client, times(2)).headBucket("primary");
         verify(client).createBucket(any(CreateBucketRequest.class));
         verify(client).setBucketVersioning(eq("primary"), any(BucketVersioningConfiguration.class));
         verify(client, times(3)).putObject(any(PutObjectRequest.class));
+    }
+
+    @Test
+    void streamUploadChecksTheBucketBeforeConsumingTheStream() {
+        when(client.headBucket("primary")).thenReturn(true, false);
+        store.write("primary/one", "one");
+        store.write("primary/two", new ByteArrayInputStream(new byte[] {2}), 7);
+        verify(client, times(2)).headBucket("primary");
+        verify(client).createBucket(any(CreateBucketRequest.class));
     }
 }

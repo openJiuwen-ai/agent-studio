@@ -157,10 +157,15 @@
     <select id="selectAppIdsWithMappings" resultType="string">
         select distinct app_id
         from t_mapping
-        where app_id in
-        <foreach collection="appIds" item="appId" open="(" separator="," close=")">
-            #{appId,jdbcType=VARCHAR}
-        </foreach>
+        <choose>
+            <when test="appIds != null and !appIds.isEmpty()">
+                where app_id in
+                <foreach collection="appIds" item="appId" open="(" separator="," close=")">
+                    #{appId,jdbcType=VARCHAR}
+                </foreach>
+            </when>
+            <otherwise>where 1 = 0</otherwise>
+        </choose>
     </select>
     <select id="selectByAppIdAndAppVersion" parameterType="map" resultMap="BaseResultMap">
         select

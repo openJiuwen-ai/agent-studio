@@ -11,6 +11,8 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.openjiuwen.studio.agent.common.dto.auth.AuthInfo;
+import com.openjiuwen.studio.agent.common.dto.auth.AuthKeyInfo;
 import com.openjiuwen.studio.agent.manager.dto.RequestInfo;
 import com.openjiuwen.studio.agent.manager.entity.ReleaseVersion;
 import com.openjiuwen.studio.agent.manager.entity.ToolEntity;
@@ -23,6 +25,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -45,6 +48,20 @@ class ImportPluginLookupCacheTest {
             second.getRequestInfo().getHeaders().clear();
             ToolEntity third = ImportPluginLookupCache.lookup("project", "space", "plugin", "tool", this::unexpected);
             assertEquals("original", third.getRequestInfo().getHeaders().get("X-Name"));
+        }
+    }
+
+    @Test
+    void isolatesAuthKeysOnTheFirstReadAndOnCacheHits() {
+        ToolEntity loaded = tool("tool");
+        AuthKeyInfo key = new AuthKeyInfo().setAuthKey("original");
+        loaded.setAuthInfo(new AuthInfo().setAuthKeys(List.of(key)));
+        try (ImportPluginLookupCache cache = ImportPluginLookupCache.open(true)) {
+            ToolEntity first = ImportPluginLookupCache.lookupVersion("plugin", "tool", "v1", () -> loaded);
+            first.getAuthInfo().getAuthKeys().get(0).setAuthKey("changed");
+            assertEquals("original", key.getAuthKey());
+            ToolEntity second = ImportPluginLookupCache.lookupVersion("plugin", "tool", "v1", this::unexpected);
+            assertEquals("original", second.getAuthInfo().getAuthKeys().get(0).getAuthKey());
         }
     }
 

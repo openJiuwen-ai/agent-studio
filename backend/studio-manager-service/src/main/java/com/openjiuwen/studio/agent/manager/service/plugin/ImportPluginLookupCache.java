@@ -3,8 +3,6 @@
  */
 package com.openjiuwen.studio.agent.manager.service.plugin;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.openjiuwen.studio.agent.manager.entity.ToolEntity;
 
 import lombok.extern.slf4j.Slf4j;
@@ -22,13 +20,12 @@ import java.util.function.Supplier;
 public final class ImportPluginLookupCache implements AutoCloseable {
     private static final int MAX_ENTRIES = 512;
 
-    private static final ObjectMapper SNAPSHOT_MAPPER = new ObjectMapper();
 
     private static final ThreadLocal<ImportPluginLookupCache> CURRENT = new ThreadLocal<>();
 
     private final ImportPluginLookupCache previous;
 
-    private final Map<Key, JsonNode> tools = new HashMap<>();
+    private final Map<Key, ToolEntity> tools = new HashMap<>();
 
     private final LookupStats currentTool = new LookupStats();
 
@@ -80,26 +77,18 @@ public final class ImportPluginLookupCache implements AutoCloseable {
     }
 
     private ToolEntity get(Key key, LookupStats stats, Supplier<ToolEntity> loader) {
-        JsonNode snapshot = tools.get(key);
-        if (snapshot != null) {
-            try {
-                ToolEntity copy = SNAPSHOT_MAPPER.convertValue(snapshot, ToolEntity.class);
-                stats.hits++;
-                return copy;
-            } catch (IllegalArgumentException e) {
-                tools.remove(key);
+        ToolEntity tool = tools.get(key);
+        if (tool != null) {
+            stats.hits++;
+        } else {
+            stats.loads++;
+            tool = loader.get();
+            if (tool == null || tools.size() >= MAX_ENTRIES) {
+                return tool;
             }
+            tools.put(key, tool);
         }
-        stats.loads++;
-        ToolEntity tool = loader.get();
-        if (tool != null && tools.size() < MAX_ENTRIES) {
-            try {
-                tools.put(key, SNAPSHOT_MAPPER.valueToTree(tool));
-            } catch (IllegalArgumentException e) {
-                log.debug("Plugin lookup result could not be cached");
-            }
-        }
-        return tool;
+        return ImportToolCopier.INSTANCE.copy(tool);
     }
 
     public static void invalidate(String toolId) {
