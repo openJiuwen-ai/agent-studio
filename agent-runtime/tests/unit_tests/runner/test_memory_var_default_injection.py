@@ -42,7 +42,9 @@ def test_missing_indexed_reference_defaults_input_without_writing_into_empty_arr
         resolve_global_refs(schema, inputs, state, updates)
     finally:
         _current_node_input_defs.reset(token)
-    assert inputs["count"] == TYPE_DEFAULT_VALUE_DICT[INTEGER]
+    assert INTEGER in TYPE_DEFAULT_VALUE_DICT
+    assert "count" in inputs
+    assert inputs.get("count") == TYPE_DEFAULT_VALUE_DICT.get(INTEGER)
     assert updates == {}
 
 
