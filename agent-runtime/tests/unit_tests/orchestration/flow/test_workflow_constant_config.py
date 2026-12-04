@@ -231,7 +231,7 @@ class TestTypeDefaultValueOverrides:
         try:
             module = _reload_constant(monkeypatch, env="workflow_constant_num_int.yaml")
             assert module.TYPE_DEFAULT_VALUE_DICT["number"] == 0.0
-            assert type(module.TYPE_DEFAULT_VALUE_DICT["number"]) is float
+            assert isinstance(module.TYPE_DEFAULT_VALUE_DICT["number"], float)
         finally:
             target.unlink(missing_ok=True)
 
@@ -286,7 +286,7 @@ class TestExtensionFlowInputDefaults:
             assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["string"] == "N/A"
             assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["integer"] == 0
             assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["number"] == 0.0
-            assert type(flow_input_module.TYPE_DEFAULT_VALUE_DICT["number"]) is float
+            assert isinstance(flow_input_module.TYPE_DEFAULT_VALUE_DICT["number"], float)
             assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["boolean"] is True
             assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["array"] == []
             assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["object"] == {}
