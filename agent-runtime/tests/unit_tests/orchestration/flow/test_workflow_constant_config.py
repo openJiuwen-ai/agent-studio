@@ -142,6 +142,22 @@ class TestLoadPositiveInt:
         finally:
             target.unlink(missing_ok=True)
 
+    @staticmethod
+    def test_bool_rejected_falls_back_to_builtin(monkeypatch):
+        target = _RESOURCE_DIR / "workflow_constant_bool_timeout.yaml"
+        target.write_text(
+            "task_execute_timeout: true\nwait_for_user_input_timeout: false\n",
+            encoding="utf-8",
+        )
+        try:
+            module = _reload_constant(
+                monkeypatch, env="workflow_constant_bool_timeout.yaml"
+            )
+            assert module.TASK_EXECUTE_TIMEOUT == 300
+            assert module.WAIT_FOR_USER_INPUT_TIMEOUT == 300
+        finally:
+            target.unlink(missing_ok=True)
+
 
 class TestTypeDefaultValueOverrides:
     @staticmethod
@@ -194,23 +210,87 @@ class TestTypeDefaultValueOverrides:
         finally:
             target.unlink(missing_ok=True)
 
+    @staticmethod
+    def test_default_yaml_nulls_produce_no_warnings(monkeypatch):
+        warnings = []
+        from jiuwen.common.log.base import logger as jiuwen_logger
+
+        monkeypatch.setattr(jiuwen_logger, "warning", warnings.append)
+        module = _reload_constant(monkeypatch)
+        assert warnings == []
+        assert module.TYPE_DEFAULT_VALUE_DICT["integer"] is None
+        assert module.TYPE_DEFAULT_VALUE_DICT["number"] is None
+        assert module.TYPE_DEFAULT_VALUE_DICT["boolean"] is None
+
+    @staticmethod
+    def test_number_accepts_int_and_normalizes_to_float(monkeypatch):
+        target = _RESOURCE_DIR / "workflow_constant_num_int.yaml"
+        target.write_text(
+            "type_default_value_dict:\n  number: 0\n", encoding="utf-8"
+        )
+        try:
+            module = _reload_constant(monkeypatch, env="workflow_constant_num_int.yaml")
+            assert module.TYPE_DEFAULT_VALUE_DICT["number"] == 0.0
+            assert type(module.TYPE_DEFAULT_VALUE_DICT["number"]) is float
+        finally:
+            target.unlink(missing_ok=True)
+
+    @staticmethod
+    def test_number_and_integer_reject_bool(monkeypatch):
+        target = _RESOURCE_DIR / "workflow_constant_num_bool.yaml"
+        target.write_text(
+            "type_default_value_dict:\n"
+            "  integer: true\n"
+            "  number: true\n",
+            encoding="utf-8",
+        )
+        try:
+            module = _reload_constant(monkeypatch, env="workflow_constant_num_bool.yaml")
+            assert module.TYPE_DEFAULT_VALUE_DICT["integer"] is None
+            assert module.TYPE_DEFAULT_VALUE_DICT["number"] is None
+        finally:
+            target.unlink(missing_ok=True)
+
 
 class TestExtensionFlowInputDefaults:
     @staticmethod
-    def test_extension_uses_same_defaults(monkeypatch):
-        # extension 侧 TYPE_DEFAULT_VALUE_DICT 与 orchestration 侧共享配置
-        module = _reload_constant(monkeypatch)
+    def test_extension_preserves_legacy_defaults_when_orch_is_none(monkeypatch):
+        # 默认配置为 null 时，flow_input 保留既有默认值（number=0 / boolean=False）
+        _reload_constant(monkeypatch)
         import jiuwen.extension.workflow_node.flow_input as flow_input_module
         importlib.reload(flow_input_module)
-        assert (
-            flow_input_module.TYPE_DEFAULT_VALUE_DICT["integer"]
-            == module.TYPE_DEFAULT_VALUE_DICT["integer"]
-        )
-        assert (
-            flow_input_module.TYPE_DEFAULT_VALUE_DICT["number"]
-            == module.TYPE_DEFAULT_VALUE_DICT["number"]
-        )
-        # 容器语义保留 extension 侧既有行为
+        assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["string"] == ""
+        assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["number"] == 0
+        assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["integer"] is None
+        assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["boolean"] is False
         assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["array"] == []
         assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["object"] == {}
         importlib.reload(flow_input_module)
+
+    @staticmethod
+    def test_extension_applies_non_none_overrides(monkeypatch):
+        # 自定义配置非 None 值时，flow_input 生效共享配置，容器语义保持不变
+        target = _RESOURCE_DIR / "workflow_constant_ext_override.yaml"
+        target.write_text(
+            "type_default_value_dict:\n"
+            "  string: N/A\n"
+            "  integer: 0\n"
+            "  number: 0\n"
+            "  boolean: true\n",
+            encoding="utf-8",
+        )
+        import jiuwen.extension.workflow_node.flow_input as flow_input_module
+        try:
+            _reload_constant(monkeypatch, env="workflow_constant_ext_override.yaml")
+            importlib.reload(flow_input_module)
+            assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["string"] == "N/A"
+            assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["integer"] == 0
+            assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["number"] == 0.0
+            assert type(flow_input_module.TYPE_DEFAULT_VALUE_DICT["number"]) is float
+            assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["boolean"] is True
+            assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["array"] == []
+            assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["object"] == {}
+        finally:
+            target.unlink(missing_ok=True)
+            _reload_constant(monkeypatch)
+            importlib.reload(flow_input_module)

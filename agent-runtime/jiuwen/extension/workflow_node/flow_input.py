@@ -63,13 +63,20 @@ SUB_WORKFLOW_TYPE = "jiuwen.workflowComposite"
 USER_FIELDS = "userFields"
 FLOW_INPUT_STATE_KEY = "flow_input_state"
 
-# 类型默认值：与 orchestration 侧共享 workflow_constant.yaml 的配置，
-# array/object 的容器默认值保留本节点既有语义（[]/{} 而非 None）
+
+def _resolve_flow_input_default(key: str, fallback):
+    """读取 orchestration 侧非 None 默认值，为 None 时保留本节点既有兜底。"""
+    value = _ORCH_TYPE_DEFAULTS.get(key)
+    return fallback if value is None else value
+
+
+# 类型默认值：仅在 workflow_constant.yaml 显式配置了非 None 值时覆盖，
+# 默认 null 配置下保留本节点既有语义（number=0/boolean=False/array=[]/object={}）
 TYPE_DEFAULT_VALUE_DICT = {
-    "string": _ORCH_TYPE_DEFAULTS.get("string", ""),
-    "number": _ORCH_TYPE_DEFAULTS.get("number", 0),
-    "integer": _ORCH_TYPE_DEFAULTS.get("integer", None),
-    "boolean": _ORCH_TYPE_DEFAULTS.get("boolean", False),
+    "string": _resolve_flow_input_default("string", ""),
+    "number": _resolve_flow_input_default("number", 0),
+    "integer": _resolve_flow_input_default("integer", None),
+    "boolean": _resolve_flow_input_default("boolean", False),
     "array": [],
     "object": {},
 }

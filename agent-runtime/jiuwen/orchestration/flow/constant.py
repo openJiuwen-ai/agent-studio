@@ -12,8 +12,11 @@ from jiuwen.common.log.base import logger
 
 
 def resolve_config_filename(raw: str) -> str:
-    """解析环境变量指定的配置文件名：只允许 resource 目录内的纯文件名，
-    含路径分隔符/绝对路径/空值时回落默认文件，防目录外读取。"""
+    """解析环境变量指定的配置文件名。
+
+    只允许 resource 目录内的纯文件名，含路径分隔符/绝对路径/空值时
+    回落默认文件，防目录外读取。
+    """
     if _is_unsafe_filename(raw):
         logger.warning(f"Invalid WORKFLOW_CONSTANT_YAML value: {raw!r}, fallback to default")
         return "workflow_constant.yaml"
@@ -56,8 +59,11 @@ def _load_workflow_constant():
 
 
 def _load_positive_int(key: str, default: int) -> int:
-    """读取正整数配置：容忍字符串数值，非法/非正数回落默认值并告警。"""
+    """读取正整数配置：容忍字符串数值，非法/布尔/非正数回落默认值并告警。"""
     raw = workflow_constant.get(key, default)
+    if isinstance(raw, bool):
+        logger.warning(f"workflow constant {key}={raw!r} is not an integer, fallback to {default}")
+        return default
     try:
         value = int(raw)
     except (TypeError, ValueError):
@@ -595,13 +601,13 @@ SIMPLE_TYPE_DICT = {STRING: str, INTEGER: int, NUMBER: float, BOOLEAN: bool}
 
 # 节点类型默认值：YAML 逐键覆盖，未声明的键保留内置默认，部分配置不会丢失其余默认值
 _TYPE_DEFAULT_VALUE_TYPES = {
-    STRING: str,
-    INTEGER: int,
-    NUMBER: float,
-    BOOLEAN: bool,
-    ARRAY: type(None),
-    OBJECT: type(None),
-    ERROR: type(None),
+    STRING: (str,),
+    INTEGER: (int, type(None)),
+    NUMBER: (int, float, type(None)),
+    BOOLEAN: (bool, type(None)),
+    ARRAY: (type(None),),
+    OBJECT: (type(None),),
+    ERROR: (type(None),),
 }
 TYPE_DEFAULT_VALUE_DICT = {
     STRING: "",
@@ -619,10 +625,9 @@ if isinstance(_type_overrides, dict):
             logger.warning(f"type_default_value_dict has unknown key: {_key!r}, ignored")
             continue
         _expected = _TYPE_DEFAULT_VALUE_TYPES[_key]
-        # int 是 bool 的父类，需先排除 bool 再匹配 int/float，避免 boolean: 1 被放行
-        _type_ok = (
-            isinstance(_value, _expected)
-            and not (_expected in (int, float) and isinstance(_value, bool))
+        # int 是 bool 的父类，INTEGER/NUMBER 需显式排除 bool，避免 integer: true / number: false 被放行
+        _type_ok = isinstance(_value, _expected) and not (
+            _key in (INTEGER, NUMBER) and isinstance(_value, bool)
         )
         if not _type_ok:
             logger.warning(
@@ -630,7 +635,10 @@ if isinstance(_type_overrides, dict):
                 f"{type(_value).__name__}, keep builtin default"
             )
             continue
-        TYPE_DEFAULT_VALUE_DICT[_key] = _value
+        if _key == NUMBER and _value is not None:
+            TYPE_DEFAULT_VALUE_DICT[_key] = float(_value)
+        else:
+            TYPE_DEFAULT_VALUE_DICT[_key] = _value
 
 # custom component
 BUILT_IN_COMPONENT_PREFIX = "jiuwen."
