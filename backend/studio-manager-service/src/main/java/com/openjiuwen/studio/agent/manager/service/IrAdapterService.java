@@ -3102,15 +3102,18 @@ public class IrAdapterService {
                     if (isRoot) {
                         matchedArgument.put(VISIBLE, argumentSetting.get(VISIBLE));
                     }
-                    // 参数为Object类型，叶子节点参数设置需要放在schema叶子节点配置处
+                    // 参数为Object类型，叶子节点参数设置需要放在schema叶子节点配置处。
+                    // 子级前缀须用局部值传递，不能回写形参 nestedName：否则 object 参数之后的
+                    // 同级参数引用键会被带上 "xxx." 前缀（如 params.Authorization），运行时按参数名
+                    // 匹配不到 Headers 参数，动态鉴权头无法注入（#1805）
                     if ("object".equals(type)) {
                         // 处理Object类型，schema字段
                         List<Map<String, Object>> schemaUserSetting =
                             objectMapper.convertValue(argumentSetting.get("schema"), new TypeReference<>() {});
                         List<Map<String, Object>> schemaPlugin =
                             objectMapper.convertValue(matchedArgument.get("schema"), new TypeReference<>() {});
-                        nestedName = name + ".";
-                        setArguments(schemaUserSetting, schemaPlugin, false, TOOL, refMap, nestedName);
+                        setArguments(schemaUserSetting, schemaPlugin, false, TOOL, refMap,
+                            (nestedName == null ? name : nestedName + name) + ".");
                         matchedArgument.put("schema", schemaPlugin);
                     } else {
                         // 将默认值替换为用户输入的值，若参数引用，其为引用参数的默认值
@@ -3134,8 +3137,8 @@ public class IrAdapterService {
                             objectMapper.convertValue(argumentSetting.get("schema"), new TypeReference<>() {});
                         List<Map<String, Object>> schemaPlugin =
                             objectMapper.convertValue(matchedArgument.get("schema"), new TypeReference<>() {});
-                        nestedName = name + ".";
-                        setArguments(schemaUserSetting, schemaPlugin, false, WORKFLOW, refMap, nestedName);
+                        setArguments(schemaUserSetting, schemaPlugin, false, WORKFLOW, refMap,
+                            (nestedName == null ? name : nestedName + name) + ".");
                         matchedArgument.put("schema", schemaPlugin);
                     } else {
                         // 将默认值替换为用户输入的值，若参数引用，其为引用参数的默认值
