@@ -230,6 +230,62 @@ def build_parallel_join_plan(
     return plan
 
 
+def collect_batch_lane_skip_routes(
+    connections: list[dict],
+    plan: ParallelJoinPlan,
+    node_by_id: dict[str, dict],
+    streaming_done_nodes: set[str],
+) -> list[tuple[str, str, str]]:
+    """Route a branch's ordinary entry through only the lanes it can start.
+
+    An ordinary condition can reuse one or more heads of a marked parallel
+    fork. Its reachable lanes still have to finish. Signal the existing
+    completion nodes for the other lanes so the join can release.
+    """
+    adjacency = _build_reachability_graph(connections, node_by_id)
+    routes: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
+    for edge in connections:
+        source = edge.get("source") or {}
+        branch_id = (source.get("branchId") or "").strip()
+        if branch_id and "@@" not in branch_id:
+            routes[_component_id(source)][branch_id].append(edge)
+
+    entry_nodes = {
+        node_id for node_id, node in node_by_id.items() if node.get("type") == "jiuwen.start"
+    }
+    skip_routes = []
+    for join in plan.joins.values():
+        if node_by_id.get(join.fork_source, {}).get("type") != "jiuwen.branch":
+            continue
+        if any(lane.done_node in streaming_done_nodes for lane in join.lanes):
+            continue
+
+        lane_starts = {lane.lane_start for lane in join.lanes}
+        for branch_id, edges in routes.get(join.fork_source, {}).items():
+            if any((edge.get("source") or {}).get("parallelBranchId") for edge in edges):
+                continue
+            targets = {_component_id(edge.get("target") or {}) for edge in edges}
+            if not targets or not targets < lane_starts:
+                continue
+
+            # An omitted lane may still get work from a selected head or
+            # from a path that bypasses the fork altogether.
+            stops = {join.fork_source, join.join_target}
+            origins = targets | entry_nodes
+            for lane in join.lanes:
+                if lane.lane_start in targets:
+                    continue
+                can_complete = any(
+                    _shortest_distance(adjacency, origin, terminal, stop_nodes=stops)
+                    is not None
+                    for origin in origins
+                    for terminal, _ in lane.terminals
+                )
+                if not can_complete:
+                    skip_routes.append((join.fork_source, lane.done_node, branch_id))
+    return skip_routes
+
+
 def collect_parallel_join_nodes(
     connections: list[dict],
     node_by_id: dict[str, dict] | None = None,
