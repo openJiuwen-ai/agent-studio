@@ -1645,7 +1645,34 @@ public class AgentServiceProxyService {
         if (listener.getErrorRsp() != null) {
             return listener.getErrorRsp();
         }
+        // issue 1754：上游根 Span 已建立，把真实 OTel 响应头透传到下游（提交前写入）
+        applyUpstreamOtelHeaders(listener);
         return sseEmitter;
+    }
+
+    /**
+     * issue 1754：把上游 X-OTel-Trace-Id / traceresponse 写回当前 HTTP 响应。
+     * <p>Manager 只透传不改写；上游未输出时不写，避免伪造。
+     */
+    private void applyUpstreamOtelHeaders(Object listener) {
+        java.util.Map<String, String> headers;
+        if (listener instanceof BaseEventListener) {
+            headers = ((BaseEventListener) listener).getUpstreamOtelHeaders();
+        } else if (listener instanceof ProxyEventSourceListener) {
+            headers = ((ProxyEventSourceListener) listener).getUpstreamOtelHeaders();
+        } else {
+            return;
+        }
+        if (headers == null || headers.isEmpty()) {
+            return;
+        }
+        org.springframework.web.context.request.RequestAttributes attributes =
+            org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+        if (attributes instanceof org.springframework.web.context.request.ServletRequestAttributes) {
+            com.openjiuwen.studio.agent.manager.observability.UpstreamOtelHeaders.apply(
+                ((org.springframework.web.context.request.ServletRequestAttributes) attributes)
+                    .getResponse(), headers);
+        }
     }
 
     /** 命中定制名单 manager.skip-outbound-header-list(大小写不敏感)则跳过透传;名单为空恒 false,保持旧行为。 */

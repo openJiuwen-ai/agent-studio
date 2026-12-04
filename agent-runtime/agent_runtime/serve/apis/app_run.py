@@ -626,6 +626,25 @@ async def _execute_workflow_run(
         environment_id = ctx.environment_id
         workspace_id = ctx.workspace_id
 
+    # issue 1755：把兜底后的环境作用域回填请求上下文，供 tracer 会话/根 Span 写入
+    from dataclasses import is_dataclass, replace
+
+    _base_scope = _request_ctx.get()
+    _scope_kwargs = {
+        "workspace_id": workspace_id or "",
+        "environment_id": environment_id or "",
+        "project_id": ctx.project_id or getattr(_base_scope, "project_id", ""),
+    }
+    if _base_scope is not None:
+        if is_dataclass(_base_scope):
+            _request_ctx.set(replace(_base_scope, **_scope_kwargs))
+        else:
+            for _k, _v in _scope_kwargs.items():
+                setattr(_base_scope, _k, _v)
+    # runner 可能在其他 task/线程执行，ContextVar 不可靠，同时写 request.state
+    request.state.workspace_id = workspace_id or ""
+    request.state.environment_id = environment_id or ""
+    request.state.project_id = ctx.project_id or ""
     instance_id = ctx.workflow_id
     user_id = _request_ctx.get().user_id
     version_id = resolved_version or ""
@@ -780,6 +799,24 @@ async def _execute_agent_run(
         environment_id = ctx.environment_id
         workspace_id = ctx.workspace_id
 
+    # issue 1755：把兜底后的环境作用域回填请求上下文，供 tracer 会话/根 Span 写入
+    from dataclasses import is_dataclass, replace
+
+    _base_scope = _request_ctx.get()
+    _scope_kwargs = {
+        "workspace_id": workspace_id or "",
+        "environment_id": environment_id or "",
+        "project_id": ctx.project_id or getattr(_base_scope, "project_id", ""),
+    }
+    if _base_scope is not None:
+        if is_dataclass(_base_scope):
+            _request_ctx.set(replace(_base_scope, **_scope_kwargs))
+        else:
+            for _k, _v in _scope_kwargs.items():
+                setattr(_base_scope, _k, _v)
+    request.state.workspace_id = workspace_id or ""
+    request.state.environment_id = environment_id or ""
+    request.state.project_id = ctx.project_id or ""
     instance_id = ctx.agent_id
     user_id = _request_ctx.get().user_id
     version_id = resolved_version or ""

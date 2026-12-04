@@ -107,6 +107,48 @@ _wf_accepts_trace_id = _accepts_trace_id(_wf_params)
 _agent_accepts_execution_id = callable_accepts_kwarg(_create_agent_session, "execution_id")
 _wf_accepts_execution_id = callable_accepts_kwarg(_create_workflow_session, "execution_id")
 
+# issue #1755：环境作用域（workspace/environment/project）能力探测与兜底读取
+_ENV_SCOPE_KEYS = ("workspace_id", "environment_id", "project_id")
+
+
+def _accepts_kwarg_name(sig_params, name: str) -> bool:
+    if name in sig_params:
+        return True
+    for p in sig_params.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+_wf_accepts_env_scope = {
+    key: _accepts_kwarg_name(_wf_params, key) for key in _ENV_SCOPE_KEYS
+}
+
+
+def supports_workflow_env_scope() -> bool:
+    return bool(_wf_accepts_env_scope.get("workspace_id")) and bool(
+        _wf_accepts_env_scope.get("environment_id"))
+
+
+def supports_agent_source_metadata() -> bool:
+    """当前安装的 Core 是否支持 agent 会话 source_metadata 形参。"""
+    return _accepts_kwarg_name(_agent_params, "source_metadata")
+
+
+def _request_env_scope() -> dict:
+    """请求上下文优先的环境作用域（空值不返回）。"""
+    try:
+        from agent_runtime.context.request_context import _request_ctx
+
+        ctx = _request_ctx.get()
+    except Exception:  # noqa: BLE001 - 上下文不可用时静默降级
+        ctx = None
+    return {
+        key: getattr(ctx, key, "")
+        for key in _ENV_SCOPE_KEYS
+        if ctx is not None and getattr(ctx, key, "")
+    }
+
 
 # 定义级会话"显式不绑请求 trace"的哨兵：定义级产物跨执行复用，绑定任一
 # 请求的 trace 都会把后续执行的 span 错归到该请求（区别于缺省 None =
@@ -133,6 +175,13 @@ def create_agent_session_with_trace(session_id: str = None, trace_id=None,
     user_id = source_metadata.get("user_id")
     if user_id:
         _CURRENT_USER_ID.set(str(user_id))
+        # issue #1755：已有 user 事实时补环境作用域，供 core rail 写 Span 属性
+        _env_scope = _request_env_scope()
+        if _env_scope:
+            source_metadata = dict(source_metadata)
+            for _key, _value in _env_scope.items():
+                source_metadata.setdefault(_key, _value)
+            kwargs["source_metadata"] = source_metadata
     if trace_id is None:
         trace_id = get_x_request_id()
     if trace_id is not _DEFINITION_NO_TRACE and _agent_accepts_trace_id and trace_id:
@@ -161,6 +210,10 @@ def create_workflow_session_with_trace(session_id: str = None, trace_id: str = N
         kwargs["execution_id"] = execution_id
     else:
         kwargs.pop("execution_id", None)
+    # issue #1755：环境作用域按能力探测透传（显式入参优先）
+    for _key, _value in _request_env_scope().items():
+        if _wf_accepts_env_scope.get(_key) and not kwargs.get(_key):
+            kwargs[_key] = _value
     return _create_workflow_session(session_id=session_id, **kwargs)
 
 
@@ -277,12 +330,16 @@ def _decorate_model_with_facts(decorate, model, session, identity):
     """
     user_id = "" if identity and identity.get("user_id") else (current_user_id() or "")
     display_name = _model_display_name(model)
-    if user_id or display_name:
+    # issue #1755：请求级环境作用域（缺省才补，不覆盖显式值）
+    env_scope = _request_env_scope()
+    if user_id or display_name or env_scope:
         identity = dict(identity) if identity else {}
         if user_id:
             identity["user_id"] = str(user_id)
         if display_name:
             identity["class_name"] = display_name
+        for _key, _value in env_scope.items():
+            identity.setdefault(_key, _value)
     if identity and callable_accepts_kwarg(decorate, "identity"):
         return decorate(model, session, identity=identity)
     return decorate(model, session)

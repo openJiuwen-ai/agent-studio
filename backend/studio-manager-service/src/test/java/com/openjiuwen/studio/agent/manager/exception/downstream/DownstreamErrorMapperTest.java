@@ -158,6 +158,18 @@ class DownstreamErrorMapperTest {
     }
 
     @Test
+    void map_runtime_101873_passthrough_keeps_original_code() {
+        // issue 1751：Runtime 101873 不再被 Manager 改写成 02001131
+        DownstreamFailure f = DownstreamFailure.sseEvent(
+            DownstreamService.RUNTIME, Transport.OKHTTP_SSE, "openjiuwen.101873",
+            "msg", "reason", "suggestion", null);
+        ErrorDescriptor d = mapper.map(f, REQUEST_ID);
+        assertEquals("openjiuwen.101873", d.getErrorCode());
+        assertEquals("openjiuwen.101873",
+            ErrorDescriptorDiagnostics.getDownstreamErrorCode(d));
+    }
+
+    @Test
     void map_runtime_http_phase_uses_downstream_status_and_keeps_text() {
         DownstreamFailure f = DownstreamFailure.httpResponse(
             DownstreamService.RUNTIME, Transport.OKHTTP_SSE, 403, "openjiuwen.121007",

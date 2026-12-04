@@ -144,6 +144,11 @@ public final class DownstreamErrorMappingCatalog {
         return managerCatalog.downstreamDependencyFailed();
     }
 
+    /** 下游响应格式不符合约定（02001134/502，issue #1750）。 */
+    public ErrorDefinition responseFormatInvalid() {
+        return managerCatalog.resolve(StudioError.DOWNSTREAM_RESPONSE_INVALID);
+    }
+
     /**
      * RUNTIME 透传解析(2026-10-27 修复, 2026-11-02 修订):按 runtime 原码构造 ErrorDefinition。
      * <p>
