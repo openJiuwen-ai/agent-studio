@@ -23,6 +23,7 @@ import com.openjiuwen.studio.agent.common.utils.CryptoUtils;
 import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
 import com.openjiuwen.studio.agent.common.dto.auth.AuthInfo;
 import com.openjiuwen.studio.agent.common.dto.auth.AuthKeyInfo;
+import com.openjiuwen.studio.agent.manager.constant.CommonConstant;
 import com.openjiuwen.studio.agent.manager.constant.Constants;
 import com.openjiuwen.studio.agent.manager.dto.AgentInfo;
 import com.openjiuwen.studio.agent.manager.dto.KnowledgeRepoReference;
@@ -1196,6 +1197,56 @@ class IrAdapterServiceTest extends BaseTest {
         assertNotNull(result);
         assertNull(result.get("url"));
         assertNull(result.get("method"));
+    }
+
+    @Test
+    @DisplayName("#1805 object 参数之后的同级引用键不得带对象名前缀（动态鉴权 inputParameters 键须与参数名一致）")
+    public void test_setUserConfig_ref_key_after_object_param_has_no_prefix() {
+        Map<String, Object> accountArg = new HashMap<>();
+        accountArg.put("name", "account_id");
+        accountArg.put("description", "account id");
+        Map<String, Object> argumentsArg = new HashMap<>();
+        argumentsArg.put("name", "arguments");
+        argumentsArg.put("type", "object");
+        argumentsArg.put("schema", new ArrayList<>(List.of(accountArg)));
+        Map<String, Object> nameArg = new HashMap<>();
+        nameArg.put("name", "name");
+        Map<String, Object> paramsArg = new HashMap<>();
+        paramsArg.put("name", "params");
+        paramsArg.put("type", "object");
+        paramsArg.put("schema", new ArrayList<>(List.of(nameArg, argumentsArg)));
+        Map<String, Object> authArg = new HashMap<>();
+        authArg.put("name", "Authorization");
+        Map<String, Object> sessionArg = new HashMap<>();
+        sessionArg.put("name", "mcp-session-id");
+        List<Map<String, Object>> arguments =
+            new ArrayList<>(List.of(paramsArg, authArg, sessionArg));
+        Map<String, Object> resourceConfig = new HashMap<>();
+        resourceConfig.put("arguments", arguments);
+        resourceConfig.put("inputParameters", new HashMap<String, String>());
+
+        // 用户配置：object 参数按字面量配置其子级；其后两个同级参数引用入参变量
+        String extendInfo = "[{\"name\":\"params\",\"type\":\"object\",\"value\":{\"type\":\"literal\",\"content\":\"\"},"
+            + "\"schema\":[{\"name\":\"name\",\"type\":\"string\",\"value\":{\"type\":\"literal\",\"content\":\"get_account_balance\"}}]},"
+            + "{\"name\":\"Authorization\",\"type\":\"string\",\"value\":{\"type\":\"input_ref\","
+            + "\"content\":[{\"variable_key\":\"Authorization\",\"default_value\":\"\"}]}},"
+            + "{\"name\":\"mcp-session-id\",\"type\":\"string\",\"value\":{\"type\":\"input_ref\","
+            + "\"content\":[{\"variable_key\":\"mcp-session-id\",\"default_value\":\"\"}]}}]";
+
+        Map<String, Object> result = ReflectionTestUtils.invokeMethod(irAdapterService, "setUserConfig",
+            resourceConfig, extendInfo, CommonConstant.TOOL);
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, String> inputParameters = (Map<String, String>) result.get("inputParameters");
+        assertEquals(Map.of("Authorization", "{{inputs.Authorization}}", "mcp-session-id", "{{inputs.mcp-session-id}}"),
+            inputParameters);
+        // object 子级的默认值仍正常下发
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> argumentsAfter = (List<Map<String, Object>>) result.get("arguments");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> paramsSchema = (List<Map<String, Object>>) argumentsAfter.get(0).get("schema");
+        assertEquals("get_account_balance", paramsSchema.get(0).get("default_value"));
     }
 
 }
