@@ -229,10 +229,13 @@ async def send_stream_data_by_stream_callback(
         await stream_callback.on_recv(item)
 
 
-def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, list):
+def force_convert(
+    inputs: dict, inputs_definition: Union[list, dict], *, parse_boolean_strings: bool = False
+) -> (dict, list):
     """
     Force convert the inputs to match the inputs_definition.
     Returns the converted value and convert errors.
+    Code node outputs opt into parsing boolean strings instead of testing their truthiness.
     """
 
     # 递归转换函数
@@ -429,6 +432,8 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
             return actual_value
         if actual_value is None:
             return get_type_default_value(expected_type)
+        if parse_boolean_strings and expected_type == BOOLEAN and isinstance(actual_value, str):
+            return actual_value.lower() in ("true", "1", "yes")
         convert_action = SIMPLE_TYPE_DICT.get(expected_type, str)
         res = None
         # bool类型是一种特殊的int，需要额外做判断，确保其被强转
@@ -468,7 +473,8 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
 
 
 def force_convert_component_by_schema_raise_openjiuwen_exception(
-        inputs, node_configs, node_info: WorkflowMetadata, structure_pos: str = STRUCTURE_POSITION_INPUTS):
+        inputs, node_configs, node_info: WorkflowMetadata, structure_pos: str = STRUCTURE_POSITION_INPUTS,
+        *, parse_boolean_strings: bool = False):
     """对 openjiuwen 工作流回调中的输入/输出值做类型强转，强转失败时抛出
     OpenjiuwenJiuWenBaseException（继承 ExecutionError → BaseError），
     使 openjiuwen 图引擎将其作为 BaseError 直接 re-raise。
@@ -491,6 +497,7 @@ def force_convert_component_by_schema_raise_openjiuwen_exception(
             node_configs=node_configs,
             node_info=node_info,
             structure_pos=structure_pos,
+            parse_boolean_strings=parse_boolean_strings,
         )
     except JiuWenBaseException as e:
         raise OpenjiuwenJiuWenBaseException(
@@ -513,6 +520,8 @@ def force_convert_component_by_schema_raise_exception(
     node_configs,
     node_info: WorkflowMetadata,
     structure_pos: str = STRUCTURE_POSITION_INPUTS,
+    *,
+    parse_boolean_strings: bool = False,
 ):
     """
     校验 cur_invokable_node_inputs 是否符合其类型定义
@@ -521,10 +530,12 @@ def force_convert_component_by_schema_raise_exception(
         user_converted_value, user_validation_errors = force_convert(
             inputs.get(USER_FIELDS, {}),
             node_configs.get(USER_FIELDS, {}).get(structure_pos),
+            parse_boolean_strings=parse_boolean_strings,
         )
         sys_converted_value, sys_validation_errors = force_convert(
             inputs.get(SYSTEM_FIELDS, {}),
             node_configs.get(SYSTEM_FIELDS, {}).get(structure_pos),
+            parse_boolean_strings=parse_boolean_strings,
         )
     except JiuWenBaseException as e:
         raise JiuWenBaseException(
