@@ -88,8 +88,8 @@ class TestParentBasedHonorsInjectedFlags:
         assert decision == Decision.DROP
 
 
-def test_middleware_rate_zero_injects_unsampled_parent():
-    """dispatch 内当前 span 在 OTEL_SAMPLE_RATE=0 时不得带 SAMPLED。"""
+def test_middleware_does_not_fabricate_otel_parent():
+    """issue #1754：无上游 traceparent 时不得用 request_id 虚构 OTel 父 Span。"""
     import asyncio
 
     from starlette.requests import Request
@@ -102,7 +102,7 @@ def test_middleware_rate_zero_injects_unsampled_parent():
 
     async def call_next(request):
         span = otel_trace.get_current_span()
-        captured["sampled"] = span.get_span_context().trace_flags & TraceFlags.SAMPLED
+        captured["valid"] = span.get_span_context().is_valid
         return Response("ok")
 
     async def _receive():
@@ -113,17 +113,10 @@ def test_middleware_rate_zero_injects_unsampled_parent():
             "type": "http",
             "method": "POST",
             "path": "/v1/orchestration/ir/execute",
-            "headers": [(b"x-request-id", b"obs-sample0-guard")],
+            "headers": [(b"x-request-id", b"aabbccdd11223344556677889900ff00")],
         },
         receive=_receive,
     )
 
-    async def _run():
-        with patch(
-            "agent_runtime.context.middleware.resolve_injected_trace_flags",
-            side_effect=lambda tid: resolve_injected_trace_flags(tid, sample_rate=0.0),
-        ):
-            await middleware.dispatch(request, call_next)
-
-    asyncio.run(_run())
-    assert captured.get("sampled") == 0
+    asyncio.run(middleware.dispatch(request, call_next))
+    assert captured.get("valid") is False

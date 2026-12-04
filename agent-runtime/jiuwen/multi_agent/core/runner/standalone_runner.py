@@ -11,10 +11,19 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional, Any, Type, Set
 
+try:
+    from opentelemetry import context as otel_context, trace as otel_trace
+    from opentelemetry.trace.propagation.tracecontext import (
+        TraceContextTextMapPropagator,
+    )
+except ImportError:  # pragma: no cover
+    otel_context = otel_trace = TraceContextTextMapPropagator = None
+
 from jiuwen.common.exception.base import JiuWenBaseException
 from jiuwen.common.exception.status_code import StatusCode
 from jiuwen.common.log.base import logger
 from jiuwen.multi_agent.core.common.message_type import (
+    EnvelopeMetadata,
     ResponseMessageEnvelope,
     SendMessageEnvelope,
     MessageEnvelope,
@@ -52,6 +61,69 @@ def _bind_current_user_id(user_id: Optional[str]) -> None:
         bind_current_user_id(user_id)
     except Exception:  # noqa: BLE001 - 遥测不可用不影响消息处理
         pass
+
+
+_TRACE_CONTEXT_KEY = "traceparent"
+
+
+def _current_traceparent() -> str:
+    """把发送方当前活动 span 序列化为 W3C traceparent（无有效 span 时返回空）。"""
+    if otel_trace is None:
+        return ""
+    try:
+        span_context = otel_trace.get_current_span().get_span_context()
+    except Exception as exc:
+        logger.debug("Failed to read current span context: %s", exc)
+        return ""
+    if span_context is None or not span_context.is_valid:
+        return ""
+    return (
+        f"00-{span_context.trace_id:032x}-{span_context.span_id:016x}"
+        f"-{int(span_context.trace_flags):02x}"
+    )
+
+
+def _trace_metadata():
+    """把当前活动 span 包成信封 metadata（无有效 span 时返回 None）。"""
+    traceparent = _current_traceparent()
+    if not traceparent:
+        return None
+    return EnvelopeMetadata(extra={_TRACE_CONTEXT_KEY: traceparent})
+
+
+def _attach_envelope_context(envelope: MessageEnvelope):
+    """按信封携带的 traceparent 恢复发送方上下文，返回 detach token。"""
+    if otel_context is None or otel_trace is None or envelope.metadata is None:
+        return None
+    traceparent = (envelope.metadata.extra or {}).get(_TRACE_CONTEXT_KEY)
+    if not traceparent:
+        return None
+    try:
+        ctx = TraceContextTextMapPropagator().extract(
+            {_TRACE_CONTEXT_KEY: traceparent}
+        )
+        envelope_span_context = otel_trace.get_current_span(ctx).get_span_context()
+        if not envelope_span_context.is_valid:
+            return None
+        current_span_context = otel_trace.get_current_span().get_span_context()
+        if (
+            current_span_context.is_valid
+            and current_span_context.trace_id != envelope_span_context.trace_id
+        ):
+            return None
+        return otel_context.attach(ctx)
+    except Exception as exc:
+        logger.debug("Failed to attach envelope trace context: %s", exc)
+        return None
+
+
+def _detach_context(token) -> None:
+    if token is None or otel_context is None:
+        return
+    try:
+        otel_context.detach(token)
+    except Exception as exc:
+        logger.debug("Failed to detach envelope trace context: %s", exc)
 
 
 @dataclass(kw_only=True)
@@ -164,6 +236,7 @@ class StandaloneRunner:
             stream_handler=stream_handler,
             message_id=message_id,
             user_id=_current_user_id_or_none(),
+            metadata=_trace_metadata(),
         )
         # Add message to queue
         logger.debug(
@@ -207,6 +280,15 @@ class StandaloneRunner:
         if handler in self._intervention_handlers:
             self._intervention_handlers.remove(handler)
 
+    @staticmethod
+    def _create_processing_task(envelope: MessageEnvelope, handler) -> Task:
+        """在信封携带的发送方上下文中创建处理任务（附挂成员 span 到发送方）。"""
+        token = _attach_envelope_context(envelope)
+        try:
+            return asyncio.create_task(handler(envelope))
+        finally:
+            _detach_context(token)
+
     async def _process_next(self) -> ProcessResult:
         """Process the next message in the queue."""
         # Check if stopped
@@ -229,7 +311,7 @@ class StandaloneRunner:
                     "process send message from [%s] to [%s]",
                     envelope.sender, envelope.recipient,
                 )
-                task = asyncio.create_task(self._process_send_message(envelope))
+                task = self._create_processing_task(envelope, self._process_send_message)
                 self._running_tasks.add(task)
                 task.add_done_callback(self._envelope_asynctask_callback(envelope))
             elif isinstance(envelope, ResponseMessageEnvelope):
@@ -237,7 +319,7 @@ class StandaloneRunner:
                     "process response message from [%s] to [%s]",
                     envelope.sender, envelope.recipient,
                 )
-                task = asyncio.create_task(self._process_response_message(envelope))
+                task = self._create_processing_task(envelope, self._process_response_message)
                 self._running_tasks.add(task)
                 task.add_done_callback(self._envelope_asynctask_callback(envelope))
             else:
@@ -319,6 +401,7 @@ class StandaloneRunner:
                     recipient=sender,
                     original_message_id=message_id,  # 关联到原始发送消息
                     future=envelope.future,
+                    metadata=_trace_metadata(),
                 )
             )
 

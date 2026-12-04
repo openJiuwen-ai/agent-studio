@@ -9,6 +9,8 @@ import com.openjiuwen.studio.agent.common.error.ErrorDefinition;
 import com.openjiuwen.studio.agent.common.error.ErrorDescriptor;
 import com.openjiuwen.studio.agent.common.error.PassthroughText;
 
+import feign.codec.DecodeException;
+
 /**
  * COM-04 §4.3: 唯一下游映射入口。
  * <p>
@@ -88,7 +90,12 @@ public final class DownstreamErrorMapper {
                 passthrough = new PassthroughText(message, reason, suggestion);
             }
         }
-        // 2. 未命中/无原码/未知码/transport failure → 默认 02001131 族文案。
+        // 2. 2xx 但响应格式无法解析（期望 JSON 收到 SSE，#1750）：
+        //    归 RUNTIME 的独立分类，避免与"下游依赖不可达"混淆。
+        if (chosen == null && isDecodeFailureOnSuccess(failure)) {
+            chosen = catalog.responseFormatInvalid();
+        }
+        // 3. 未命中/无原码/未知码/transport failure → 默认 02001131 族文案。
         //    评审修订（2026-11-04）：仅"无可信原码"的 HTTP_RESPONSE 形态保留原
         //    下游状态（文案仍为 02001131 族）——Feign 体不可解析/无 error_code 但
         //    下游已应答的 4xx 业务错误不再被统一成 502；可信原码路径（Builder
@@ -177,6 +184,12 @@ public final class DownstreamErrorMapper {
      * manager 自身直接访问 OBS/SQL 的失败标签见
      * {@code contract.DependencyComponentLabels}（码族精确匹配 obs/mysql）。
      */
+    private boolean isDecodeFailureOnSuccess(DownstreamFailure failure) {
+        Integer downstreamStatus = failure.getDownstreamHttpStatus();
+        return failure.getCause() instanceof DecodeException
+            && downstreamStatus != null && downstreamStatus >= 200 && downstreamStatus < 300;
+    }
+
     private static String resolveComponentLabel(DownstreamService service) {
         if (service == null) {
             return null;

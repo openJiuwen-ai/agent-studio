@@ -807,7 +807,10 @@ class WorkflowRunner:
         finally:
             # Detach OTel context token if we attached one (QA resume)
             if otel_token is not None:
-                otel_context.detach(otel_token)
+                try:
+                    otel_context.detach(otel_token)
+                except Exception as exc:
+                    workflow_logger.debug("Failed to detach OTel token: %s", exc)
 
     async def run_blocking(self, req: ExecutionRequest, execution_id: str | None = None) -> str:
         """执行 IR 工作流并返回完整结果"""

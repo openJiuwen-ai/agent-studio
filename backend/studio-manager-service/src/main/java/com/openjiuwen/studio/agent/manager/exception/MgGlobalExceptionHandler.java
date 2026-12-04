@@ -35,6 +35,9 @@ import com.openjiuwen.studio.agent.common.error.DownstreamService;
 import com.openjiuwen.studio.agent.common.error.ErrorDescriptorDiagnostics;
 
 import feign.FeignException;
+import feign.codec.DecodeException;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.web.client.UnknownContentTypeException;
 
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
@@ -294,6 +297,45 @@ public class MgGlobalExceptionHandler {
     }
 
     /**
+     * 按 Feign 请求目标判定下行服务身份：只有命中 agent_runtime_endpoint 的
+     * DecodeException 才归 RUNTIME（#1750 协议错误分类），其余归 EXTERNAL。
+     */
+    private DownstreamService resolveDownstreamService(FeignException exception) {
+        if (!(exception instanceof DecodeException)) {
+            return DownstreamService.EXTERNAL;
+        }
+        if (runtimeEndpoint == null || runtimeEndpoint.isBlank()) {
+            return DownstreamService.EXTERNAL;
+        }
+        try {
+            var request = exception.request();
+            String url = request != null ? request.url() : "";
+            String base = runtimeEndpoint.endsWith("/")
+                ? runtimeEndpoint.substring(0, runtimeEndpoint.length() - 1) : runtimeEndpoint;
+            if (!base.isEmpty() && url != null && url.startsWith(base)) {
+                return DownstreamService.RUNTIME;
+            }
+        } catch (RuntimeException ignored) {
+            // 无法取得请求目标时保守归外部
+        }
+        return DownstreamService.EXTERNAL;
+    }
+
+    private String describeContentType(Throwable exception) {
+        Throwable cause = exception;
+        while (cause != null) {
+            if (cause instanceof UnknownContentTypeException) {
+                return "content-type=" + ((UnknownContentTypeException) cause).getContentType();
+            }
+            cause = cause.getCause();
+        }
+        return "content-type=unknown";
+    }
+
+    @Value("${agent_runtime_endpoint:}")
+    private String runtimeEndpoint;
+
+    /**
      * COM-03 §7.1 第 8 点 / COM-04 §5.1：FeignException 收口。
      * <p>
      * 已登记 Runtime/Builder 客户端的非 2xx 已由各自 ErrorDecoder 转为
@@ -308,12 +350,16 @@ public class MgGlobalExceptionHandler {
     public ResponseEntity<ErrorRsp> handleFeignException(FeignException exception) {
         log.error("FeignException: {}", exception.getMessage(), exception);
         int status = exception.status();
+        DownstreamService service = resolveDownstreamService(exception);
+        if (exception instanceof DecodeException) {
+            log.error("Feign response decode failed, {}", describeContentType(exception));
+        }
         DownstreamFailure failure = status >= 0
             ? DownstreamFailure.httpResponse(
-                DownstreamService.EXTERNAL,
+                service,
                 Transport.FEIGN, status, null, exception)
             : DownstreamFailure.transportFailure(
-                DownstreamService.EXTERNAL,
+                service,
                 Transport.FEIGN, exception);
         return handleDownstreamFailure(new DownstreamFailureException(failure));
     }
