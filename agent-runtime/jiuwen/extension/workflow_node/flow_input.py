@@ -47,6 +47,7 @@ from jiuwen.extension.workflow.execution_session_ctx import (
     set_component_state,
     set_stream_final_output,
 )
+from jiuwen.orchestration.flow.constant import get_type_default_value
 
 # =============================================================================
 # 常量定义
@@ -62,10 +63,20 @@ SUB_WORKFLOW_TYPE = "jiuwen.workflowComposite"
 USER_FIELDS = "userFields"
 FLOW_INPUT_STATE_KEY = "flow_input_state"
 
+
+def _resolve_flow_input_default(key: str, fallback):
+    """读取 orchestration 侧非 None 默认值，为 None 时保留本节点既有兜底。"""
+    value = get_type_default_value(key)
+    return deepcopy(fallback) if value is None else value
+
+
+# 类型默认值：仅在 workflow_constant.yaml 显式配置了非 None 值时覆盖，
+# 默认 null 配置下保留本节点既有语义（number=0/boolean=False/array=[]/object={}）
 TYPE_DEFAULT_VALUE_DICT = {
-    "string": "",
-    "number": 0,
-    "boolean": False,
+    "string": _resolve_flow_input_default("string", ""),
+    "number": _resolve_flow_input_default("number", 0),
+    "integer": _resolve_flow_input_default("integer", None),
+    "boolean": _resolve_flow_input_default("boolean", False),
     "array": [],
     "object": {},
 }
@@ -294,7 +305,7 @@ class FlowInputUtils:
 
             input_value = values.get(input_field)
             if not required and not input_value:
-                input_value = TYPE_DEFAULT_VALUE_DICT.get(flow_type, None)
+                input_value = _resolve_flow_input_default(flow_type, TYPE_DEFAULT_VALUE_DICT.get(flow_type))
             inputs[input_field] = input_value
         return inputs
 
