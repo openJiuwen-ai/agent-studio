@@ -48,6 +48,7 @@ from agent_runtime.memory.adapter.ltm_manager import init_ltm
 from agent_runtime.memory.internal_routes import memory_internal_router
 from agent_runtime.serve.apis.orchestration import execution_app
 from agent_runtime.serve.apis.app_run import app_run_app
+from agent_runtime.serve.apis.a2a import a2a_app
 from agent_runtime.serve.apis.web_run import web_run_app
 from agent_runtime.serve.apis.user_variable_api import user_variable_router
 from agent_runtime.serve.apis.conversation_variable_api import conversation_variable_router
@@ -119,6 +120,10 @@ apps_map = [
     conversation_variable_router, memory_internal_router, inner_tools_router,
     release_api_router, openjiuwen_kb_router,
 ]
+# A2A 服务面仅在显式启用时挂载（默认不暴露执行入口到 31014）
+if os.getenv("A2A_ENABLED", "false").lower() == "true":
+    apps_map.append(a2a_app)
+    logger.info("A2A service face enabled on runtime port")
 
 
 def _load_customer_header_profile() -> None:

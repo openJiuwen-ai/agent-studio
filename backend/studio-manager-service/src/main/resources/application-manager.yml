@@ -743,6 +743,17 @@ release:
   channel:
     webpage-endpoint: ${webpage_endpoint:}
 
+# ========== RDC (A2A Registration Center) 配置（FEAT-131）==========
+rdc:
+  enabled: ${RDC_ENABLED:false}
+  base-url: ${RDC_BASE_URL:http://rdc:8092}
+  tenant-id: ${RDC_TENANT_ID:}
+  token: ${RDC_TOKEN:}
+  runtime-base-url: ${RDC_RUNTIME_BASE_URL:http://studio-runtime:31016}
+  runtime-port: ${RDC_RUNTIME_PORT:31016}
+  timeout-ms: ${RDC_TIMEOUT_MS:10000}
+  endpoint-path: ${RDC_ENDPOINT_PATH:/a2a}
+
 # ========== 前端配置 ==========
 front-page:
   # son_workflow_level_limit：子工作流是否限制嵌套；stream_interval_timeout：流式接口增量token超时设置；stream_first_chunk_timeout：首token超时设置

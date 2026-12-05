@@ -122,6 +122,7 @@ import com.openjiuwen.studio.agent.manager.obs.MgObsService;
 import com.openjiuwen.studio.agent.manager.rce.client.AgentRuntimeClient;
 import com.openjiuwen.studio.agent.manager.rce.client.JiuWenClient;
 import com.openjiuwen.studio.agent.manager.rce.models.knowledge.BoolQueryNode;
+import com.openjiuwen.studio.agent.manager.a2a.A2aRegistrationService;
 import com.openjiuwen.studio.agent.manager.service.asset.AssetFreeTrialMgmtService;
 import com.openjiuwen.studio.agent.manager.service.environment.EnvironmentServiceManagerService;
 import com.openjiuwen.studio.agent.manager.service.md.ModelServiceManager;
@@ -169,6 +170,8 @@ import org.springframework.context.MessageSource;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.util.CollectionUtils;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -529,6 +532,9 @@ public class WorkflowManagementService implements IWorkflowManagementService {
 
     @Autowired
     private AgentMemoryConfigService agentMemoryConfigService;
+
+    @Autowired
+    private A2aRegistrationService a2aRegistrationService;
 
     @Autowired
     private YamlSerializer yamlSerializer;
@@ -1223,9 +1229,22 @@ public class WorkflowManagementService implements IWorkflowManagementService {
             throw new AgentStudioException(StudioError.WORKFLOW_NOT_EXIST);
         }
 
-        // 权限校验
+        // 权限校验（必须在 A3 注销之前，避免无权限用户触发注销）
         workflowValidationService.validateModifyPrivilege(workflowEntity, projectId, workspaceId, "DELETE");
         shareResourceManagerService.checkResourceSharedOrNot(projectId, workflowId);
+
+        // FEAT-131: 权限校验通过后触发 A3 注销（失败不阻断删除，标记可重试）
+        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                try {
+                    a2aRegistrationService.deregisterOnOffline(workflowId);
+                } catch (Exception e) {
+                    log.warn("A2A deregistration hook error (non-blocking), workflowId={}", workflowId, e);
+                }
+            }
+        });
         workflowEntity.setUpdatedAt(System.currentTimeMillis());
 
         // 调用九问接口删除记忆变量
@@ -1523,6 +1542,14 @@ public class WorkflowManagementService implements IWorkflowManagementService {
             .safetyBarrier(isSafetyBarrierEnabled)
             .appType(workflow.getWorkflowType())
             .build(), Constants.TREASURE_PUBLISH_VERSION, obsService);
+
+        // FEAT-131: 发布后自动产卡 + A1 注册到 RDC（失败不阻断发布）
+        try {
+            a2aRegistrationService.registerOnPublish(workflowId, workflow.getDescription(),
+                workflow.getLastVersionId(), workflow.getWorkflowType());
+        } catch (Exception e) {
+            log.warn("A2A registration hook error (non-blocking), workflowId={}", workflowId, e);
+        }
     }
 
     /**
@@ -1686,6 +1713,24 @@ public class WorkflowManagementService implements IWorkflowManagementService {
         workflowEntity.setPublishedAt(System.currentTimeMillis());
         workflowEntity.setLastVersionId(releaseVersionIds);
         workflowMapper.updateWorkflowEntity(projectId, workflowId, workflowEntity);
+
+        // FEAT-131: 发布状态落库后自动产卡 + A1 注册到 RDC（失败不阻断发布）
+        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册
+        final String workflowDescription = workflowEntity.getDescription();
+        final String workflowType = workflowEntity.getWorkflowType();
+        final String finalReleaseVersionIds = releaseVersionIds;
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                try {
+                    a2aRegistrationService.registerOnPublish(workflowId, workflowDescription,
+                        finalReleaseVersionIds, workflowType);
+                } catch (Exception e) {
+                    log.warn("A2A registration hook error (non-blocking), workflowId={}", workflowId, e);
+                }
+            }
+        });
+
         return releaseVersionIds;
     }
 
@@ -2114,6 +2159,18 @@ public class WorkflowManagementService implements IWorkflowManagementService {
             // 引用该版本的草稿绑定记录（如agent绑定的工作流版本）同步置空版本号，跟随最新版本，避免悬空引用导致DSL下载404；
             // 已发布版本快照为不可变历史记录，不改动（与deleteAgentVersion语义一致）
             mappingMapper.updateResourceVersionIfMatch(workflowId, versionId, null);
+            // FEAT-131: 所有版本删除后触发 A3 注销（失败不阻断，标记可重试）
+            // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        a2aRegistrationService.deregisterOnOffline(workflowId);
+                    } catch (Exception e) {
+                        log.warn("A2A deregistration hook error (non-blocking), workflowId={}", workflowId, e);
+                    }
+                }
+            });
         } else {
             // 取现存最新的版本，作为最新发布版本保存
             ReleaseVersion latestReleaseVersion =
@@ -2141,6 +2198,25 @@ public class WorkflowManagementService implements IWorkflowManagementService {
                 .safetyBarrier(isSafetyBarrierEnabled)
                 .appType(workflowEntity.getWorkflowType())
                 .build(), Constants.LATEST_PUBLISH_VERSION, obsService);
+
+            // FEAT-131: 回退到其他版本时重新注册最新版本 Card
+            // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册
+            final String workflowDescription = workflowEntity.getDescription();
+            final String workflowType = workflowEntity.getWorkflowType();
+            final String latestVersionId = latestReleaseVersion.getVersionId();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        a2aRegistrationService.registerOnPublish(workflowId,
+                            workflowDescription,
+                            latestVersionId,
+                            workflowType);
+                    } catch (Exception e) {
+                        log.warn("A2A re-registration hook error (non-blocking), workflowId={}", workflowId, e);
+                    }
+                }
+            });
 
             // 若被删版本为最新版本，则将最新版本指针回退到现存最新版本（条件更新，删除中间版本时不生效）
             workflowMapper.updateLastVersionIdIfMatch(projectId, workflowId, versionId,
