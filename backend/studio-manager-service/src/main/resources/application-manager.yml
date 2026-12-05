@@ -139,6 +139,15 @@ studio:
     switch: ${studio_operationLog_switch:false}
     # 审计日志参数敏感字段名正则，命中后对字段值做掩码处理
     sensitiveFieldPattern: '${studio_operationLog_sensitiveFieldPattern:(?i)(?:.*(?:password|pwd|token|authorization|api[-_]?key|secret|credential|auth[-_]?(?:info|key|id|value|type|keys)|access[-_]?key|client[-_]?secret|iam[-_]?credentials|oauth[-_]?scope|app[-_]?code|iam[-_]?(?:ak|sk)).*|(?:ak|sk))}'
+  remote-agent:
+    rdc:
+      enabled: ${studio_remote_agent_rdc_enabled:false}
+      endpoint: ${studio_remote_agent_rdc_endpoint:}
+      tenant-id: ${studio_remote_agent_rdc_tenant_id:default}
+      credential-ref: ${studio_remote_agent_rdc_credential_ref:}
+      timeout-ms: ${studio_remote_agent_rdc_timeout_ms:5000}
+    gateway:
+      endpoint: ${studio_remote_agent_gateway_endpoint:}
 
 server:
   port: 31111
@@ -616,7 +625,7 @@ workflow:
   endpoint-template: /v1/%s/workflows/%s/conversations/:conversation_id
   max-release-version-size: ${workflow_max_release_size:100}
   max-node-num: ${workflow_max_node_num:150}
-  exception-support-nodes: ${workflow_exception_support_nodes:Workflow,LLM,Plugin,Code,IntentDetection,ParamExtraction,Mcp}
+  exception-support-nodes: ${workflow_exception_support_nodes:Workflow,LLM,Plugin,Code,IntentDetection,ParamExtraction,Mcp,RemoteAgent}
   parallel:
     interactive-node-count: ${workflow_parallel_interactive_node_count:0}
     interactive-node-type: ${workflow_parallel_interactive_node_type:Agent,Questioner,Input,ParamExtraction}

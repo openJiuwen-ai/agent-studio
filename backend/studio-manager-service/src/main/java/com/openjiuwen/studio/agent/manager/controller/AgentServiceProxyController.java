@@ -149,6 +149,12 @@ public class AgentServiceProxyController {
     @Value("${agent_runtime_endpoint:}")
     private String runtimeEndpoint;
 
+    @Value("${studio.remote-agent.gateway.endpoint:}")
+    private String remoteAgentGatewayEndpoint;
+
+    @Value("${studio.remote-agent.rdc.tenant-id:default}")
+    private String remoteAgentRdcTenantId;
+
     @Value("${conversations.abort.enable:false}")
     private boolean abortEnable;
 
@@ -353,6 +359,15 @@ public class AgentServiceProxyController {
         httpHeaders.remove(X_USER_PROFILE);
         // 仅画布 debug：动态登录用户写入 cust-userid + body.userId（#1728/#1761）
         RuntimeUserIdPropagator.applyLoginUserForCanvasTrial(httpHeaders, body::setUserId);
+
+        // RemoteAgent: inject gateway URL and tenant ID into globals for Python runtime
+        if (StringUtils.isNotBlank(remoteAgentGatewayEndpoint)) {
+            if (body.getGlobals() == null) {
+                body.setGlobals(new java.util.HashMap<>());
+            }
+            body.getGlobals().put("remote_agent_gateway_url", remoteAgentGatewayEndpoint);
+            body.getGlobals().put("rdc_tenant_id", remoteAgentRdcTenantId);
+        }
 
         if (stream == null || stream) {
             String url = "%s/v1/%s/workflows/%s/conversations/%s?workspace_id=%s";

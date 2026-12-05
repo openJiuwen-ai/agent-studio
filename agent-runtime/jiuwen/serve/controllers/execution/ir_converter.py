@@ -2974,6 +2974,10 @@ class IRConverter:
             http_config = HttpComponentConfig(request_params=http_params)
             return HttpObservedComponent(http_config), node_type, configs
 
+        if node_type == "jiuwen.remoteAgent":
+            from jiuwen.extension.workflow_node.flow_remote_agent import FlowRemoteAgent
+            return FlowRemoteAgent(configs), node_type, configs
+
         raise ValueError(
             f"unsupported workflow component type for openjiuwen workflow: {node_type}"
         )

@@ -280,7 +280,12 @@ public enum NodeType {
     /**
      * 数据查询节点，可视化查询条件构建SQL
      */
-    DATA_QUERY("DataQuery", false, "jiuwen.sql", "jiuwen.sql", "data-query");
+    DATA_QUERY("DataQuery", false, "jiuwen.sql", "jiuwen.sql", "data-query"),
+
+    /**
+     * 远程智能体节点，调用远端A2A Agent（直连或RDC选卡）
+     */
+    REMOTE_AGENT("RemoteAgent", false, "jiuwen.remoteAgent", "jiuwen.remoteAgent");
 
 
     /**
