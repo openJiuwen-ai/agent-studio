@@ -70,6 +70,12 @@
         where app_id = #{appId,jdbcType=VARCHAR} and deleted = false
         order by version_id desc
     </select>
+    <select id="existsByAppId" resultType="boolean">
+        select exists (
+            select 1 from t_release_version
+            where app_id = #{appId,jdbcType=VARCHAR} and deleted = false
+        )
+    </select>
     <select id="selectByAppIdWithLimit" resultMap="BaseResultMap">
         select
         <include refid="Base_Column_List"/>

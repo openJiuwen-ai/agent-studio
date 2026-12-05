@@ -1,10 +1,13 @@
 /* Copyright (c) Huawei Technologies Co., Ltd. 2024-2026. All rights reserved. */
 package com.openjiuwen.studio.agent.manager.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
 import com.openjiuwen.studio.agent.manager.constant.CommonConstant;
+import com.openjiuwen.studio.agent.manager.dto.WorkflowVO;
 import com.openjiuwen.studio.agent.manager.entity.Agent;
 import com.openjiuwen.studio.agent.manager.entity.AgentExportEntity;
+import com.openjiuwen.studio.agent.manager.entity.ReleaseVersion;
 import com.openjiuwen.studio.agent.manager.entity.ShareResourceEntity;
 import com.openjiuwen.studio.agent.manager.entity.ToolEntity;
 import com.openjiuwen.studio.agent.manager.entity.WorkflowEntity;
@@ -13,9 +16,11 @@ import com.openjiuwen.studio.agent.manager.entity.md.ModelServiceBase;
 import com.openjiuwen.studio.agent.manager.entity.md.ModelServiceData;
 import com.openjiuwen.studio.agent.manager.entity.plugin.PluginEntity;
 import com.openjiuwen.studio.agent.manager.mapper.AgentMapper;
+import com.openjiuwen.studio.agent.manager.mapper.ReleaseVersionMapper;
 import com.openjiuwen.studio.agent.manager.mapper.WorkflowMapper;
 import com.openjiuwen.studio.agent.manager.mapper.md.ModelServiceMapper;
 import com.openjiuwen.studio.agent.manager.mapper.plugin.PluginMapper;
+import com.openjiuwen.studio.agent.manager.obs.MgObsService;
 import com.openjiuwen.studio.agent.manager.service.md.ModelServiceMgmtService;
 import com.openjiuwen.studio.agent.manager.service.plugin.IPlugin;
 import com.openjiuwen.studio.agent.manager.service.share.ShareInnerService;
@@ -40,7 +45,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -51,6 +59,9 @@ class AgentImportExportServiceTest {
 
     @Mock
     private WorkflowMapper workflowMapper;
+
+    @Mock
+    private ReleaseVersionMapper releaseVersionMapper;
 
     @Mock
     private AgentMapper agentMapper;
@@ -74,6 +85,7 @@ class AgentImportExportServiceTest {
         agentImportExportService = new AgentImportExportService();
         ReflectionTestUtils.setField(agentImportExportService, "pluginMapper", pluginMapper);
         ReflectionTestUtils.setField(agentImportExportService, "workflowMapper", workflowMapper);
+        ReflectionTestUtils.setField(agentImportExportService, "releaseVersionMapper", releaseVersionMapper);
         ReflectionTestUtils.setField(agentImportExportService, "agentMapper", agentMapper);
         ReflectionTestUtils.setField(agentImportExportService, "modelServiceMapper", modelServiceMapper);
         ReflectionTestUtils.setField(agentImportExportService, "shareResourceManagerService", shareResourceManagerService);
@@ -83,6 +95,64 @@ class AgentImportExportServiceTest {
         ReflectionTestUtils.setField(agentImportExportService, "defaultImportModelApi", "http://default-api");
         ReflectionTestUtils.setField(agentImportExportService, "defaultImportModelIcon", "default-icon");
         ReflectionTestUtils.setField(agentImportExportService, "importModelEnable", true);
+    }
+
+    @Test
+    void importedReleaseMakesWorkflowPublishedWithoutQueryingStoredVersions() {
+        WorkflowExportEntity exported = workflowForImport();
+        exported.setReleaseVersion(new ReleaseVersion());
+
+        importWorkflowEntity(exported);
+
+        assertEquals(CommonConstant.WORKFLOW_PUBLISHED, exported.getMetadata().getStatus());
+        verifyNoInteractions(releaseVersionMapper);
+    }
+
+    @Test
+    void draftImportPreservesPublicationIfAStoredVersionExists() {
+        WorkflowExportEntity exported = workflowForImport();
+        when(releaseVersionMapper.existsByAppId("workflow-1")).thenReturn(true);
+
+        importWorkflowEntity(exported);
+
+        assertEquals(CommonConstant.WORKFLOW_PUBLISHED, exported.getMetadata().getStatus());
+        verify(releaseVersionMapper).existsByAppId("workflow-1");
+    }
+
+    @Test
+    void draftImportIsDevelopingWhenNoStoredVersionExists() {
+        WorkflowExportEntity exported = workflowForImport();
+
+        importWorkflowEntity(exported);
+
+        assertEquals(CommonConstant.WORKFLOW_DEVELOP, exported.getMetadata().getStatus());
+        verify(releaseVersionMapper).existsByAppId("workflow-1");
+    }
+
+    private WorkflowExportEntity workflowForImport() {
+        WorkflowExportEntity exported = new WorkflowExportEntity();
+        WorkflowEntity metadata = new WorkflowEntity();
+        metadata.setId("workflow-1");
+        metadata.setTraceId("workflow-1");
+        metadata.setName("workflow");
+        exported.setMetadata(metadata);
+        exported.setDsl(new WorkflowVO().setId("workflow-1").setName("workflow").setNodes(List.of()));
+        return exported;
+    }
+
+    private void importWorkflowEntity(WorkflowExportEntity exported) {
+        ReflectionTestUtils.setField(agentImportExportService, "jacksonObjectMapper", new ObjectMapper());
+        ReflectionTestUtils.setField(agentImportExportService, "mgObsService", mock(MgObsService.class));
+        ReflectionTestUtils.setField(agentImportExportService, "workflowManagementService",
+            mock(WorkflowManagementService.class));
+        ReflectionTestUtils.setField(agentImportExportService, "workflowCommonService", mock(WorkflowCommonService.class));
+        ReflectionTestUtils.setField(agentImportExportService, "irAdapterService", mock(IrAdapterService.class));
+        ReflectionTestUtils.setField(agentImportExportService, "blockNodes", "");
+        try (MockedStatic<RequestContextUtils> requestContext = mockStatic(RequestContextUtils.class)) {
+            boolean imported = ReflectionTestUtils.invokeMethod(agentImportExportService, "importWorkflowEntity",
+                "op-svc-project", "space-1", exported, exported.getMetadata());
+            assertTrue(imported);
+        }
     }
 
     @Test

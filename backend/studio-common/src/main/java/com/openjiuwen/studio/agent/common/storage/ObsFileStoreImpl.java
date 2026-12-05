@@ -34,11 +34,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 @Slf4j
 public class ObsFileStoreImpl implements FileStore {
 
     private final StorageProperties.Obs obsConfig;
+
+    private final ConcurrentMap<String, Object> initializedBuckets = new ConcurrentHashMap<>();
+
     private volatile ObsClient obsClient;
 
     public ObsFileStoreImpl(StorageProperties.Obs obsConfig) {
@@ -64,6 +69,7 @@ public class ObsFileStoreImpl implements FileStore {
             throw new AgentStudioException(StudioError.UNEXPECTED_ERROR);
         }
 
+        initializedBuckets.clear();
         if (obsConfig.isAutoCreateBucket()) {
             ensureBucket(obsConfig.getBucket());
             if (obsConfig.getStagingBucket() != null && !obsConfig.getStagingBucket().isEmpty()) {
@@ -93,11 +99,11 @@ public class ObsFileStoreImpl implements FileStore {
     @Override
     public String write(String path, String content) {
         String[] parts = splitPath(path);
-        try (ByteArrayInputStream is = new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8))) {
-            doPut(parts[0], parts[1], is, -1);
-        } catch (IOException e) {
-            log.error("write failed: {}", path, e);
-            throw new AgentStudioException(StudioError.OBS_FAILED);
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        Object state = ensureBucket(parts[0]);
+        if (!doPut(parts[0], parts[1], new ByteArrayInputStream(bytes), -1, state, true)) {
+            state = ensureBucket(parts[0]);
+            doPut(parts[0], parts[1], new ByteArrayInputStream(bytes), -1, state, false);
         }
         return path;
     }
@@ -110,12 +116,14 @@ public class ObsFileStoreImpl implements FileStore {
     @Override
     public String write(String path, InputStream inputStream, int expires) {
         String[] parts = splitPath(path);
-        doPut(parts[0], parts[1], inputStream, expires);
+        // An arbitrary stream cannot be replayed after OBS has consumed it.
+        Object state = initializedBuckets.compute(parts[0], (bucket, previous) -> initializeBucket(bucket));
+        doPut(parts[0], parts[1], inputStream, expires, state, false);
         return path;
     }
 
-    private void doPut(String bucket, String key, InputStream inputStream, int expires) {
-        ensureBucket(bucket);
+    private boolean doPut(String bucket, String key, InputStream inputStream, int expires, Object bucketState,
+        boolean retryMissingBucket) {
         try {
             ObjectMetadata metadata = new ObjectMetadata();
             metadata.setContentLength((long) inputStream.available());
@@ -129,7 +137,14 @@ public class ObsFileStoreImpl implements FileStore {
             }
             obsClient.putObject(request);
             log.info("write success: {}/{}", bucket, key);
+            return true;
         } catch (ObsException | IOException e) {
+            if (e instanceof ObsException obsError && "NoSuchBucket".equals(obsError.getErrorCode())) {
+                initializedBuckets.remove(bucket, bucketState);
+                if (retryMissingBucket) {
+                    return false;
+                }
+            }
             log.error("write failed: {}/{}", bucket, key, e);
             throw new AgentStudioException(StudioError.UPLOAD_FILE_TO_OBS_FAILED);
         }
@@ -372,7 +387,11 @@ public class ObsFileStoreImpl implements FileStore {
         return metas;
     }
 
-    private void ensureBucket(String bucketName) {
+    private Object ensureBucket(String bucketName) {
+        return initializedBuckets.computeIfAbsent(bucketName, this::initializeBucket);
+    }
+
+    private Object initializeBucket(String bucketName) {
         if (!obsClient.headBucket(bucketName)) {
             try {
                 CreateBucketRequest request = new CreateBucketRequest();
@@ -386,6 +405,7 @@ public class ObsFileStoreImpl implements FileStore {
                 throw new AgentStudioException(StudioError.OBS_FAILED);
             }
         }
+        return new Object();
     }
 
     public String getUrl() {
