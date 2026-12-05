@@ -195,10 +195,16 @@ export class StartImportJsonModalComponent implements OnInit {
       const elmTypes = [...new Set(data.map((item) => this.getType(item)))];
 
       if (elmTypes.length === 1) {
-        schema.items =
-          elmTypes[0] === 'object'
-            ? this.resObject2Schema(data[0]) // array<object>类型，递归转换JSON Schema
-            : {type: elmTypes[0]}; // 单一类型数组
+        if (elmTypes[0] === 'object') {
+          // Prefer the first element that yields a usable object schema.
+          // Using only data[0] drops later inferable samples when the first
+          // entry is {}, null, or an object whose properties are all null —
+          // items becomes undefined, JSON.stringify omits it, and
+          // startSchemaFieldReq then throws on property.items.type (#1794).
+          schema.items = this.inferObjectArrayItems(data);
+        } else {
+          schema.items = {type: elmTypes[0]}; // 单一类型数组
+        }
         if (this.isImportValue) {
           schema.default = JSON.stringify(data);
         }
@@ -246,6 +252,27 @@ export class StartImportJsonModalComponent implements OnInit {
     }
 
     return schema;
+  }
+
+  /**
+   * Infer array<object> items from the first usable sample in `data`.
+   * Falls back to an empty object schema so items is never missing.
+   */
+  private inferObjectArrayItems(data: any[]) {
+    for (const item of data) {
+      if (item == null || typeof item !== 'object' || Array.isArray(item)) {
+        continue;
+      }
+      const candidate = this.resObject2Schema(item);
+      if (
+        candidate !== null &&
+        candidate !== undefined &&
+        Object.keys(candidate).length > 0
+      ) {
+        return candidate;
+      }
+    }
+    return {type: 'object', properties: {}};
   }
 
   /** 获取入参的具体数据类型 */
