@@ -11,11 +11,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -43,6 +47,35 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 public class ZipValidationUtilsTest {
+
+    /**
+     * Unix 文件模式位：S_IFLNK（符号链接）、S_IFREG（普通文件）、S_IFDIR（目录），
+     * 位于 ZIP 中央目录条目 external attributes 的高 16 位
+     */
+    private static final int UNIX_SYMLINK_MODE = 0120000;
+
+    private static final int UNIX_REGULAR_FILE_MODE = 0100000;
+
+    private static final int UNIX_DIRECTORY_MODE = 040000;
+
+    /**
+     * ZIP 中央目录结构常量（PKWARE APPNOTE），用于在测试中直接改写条目的 external attributes
+     */
+    private static final long END_OF_CENTRAL_DIR_SIGNATURE = 0x06054b50L;
+
+    private static final long ZIP64_END_OF_CENTRAL_DIR_SIGNATURE = 0x06064b50L;
+
+    private static final long ZIP64_END_OF_CENTRAL_DIR_LOCATOR_SIGNATURE = 0x07064b50L;
+
+    private static final int END_OF_CENTRAL_DIR_MIN_LENGTH = 22;
+
+    private static final int ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH = 56;
+
+    private static final int ZIP64_END_OF_CENTRAL_DIR_LOCATOR_LENGTH = 20;
+
+    private static final int CENTRAL_DIR_HEADER_FIXED_LENGTH = 46;
+
+    private static final int CEN_OFFSET_EXTERNAL_ATTRIBUTES = 38;
 
     @TempDir
     Path tempDir;
@@ -86,7 +119,7 @@ public class ZipValidationUtilsTest {
         // 创建路径穿越文件
         pathTraversalFile = createPathTraversalFile();
 
-        // 创建符号链接文件（模拟）
+        // 创建含真实 Unix 符号链接条目的 ZIP
         symlinkFile = createSymlinkFile();
 
         // 创建深路径文件
@@ -163,7 +196,170 @@ public class ZipValidationUtilsTest {
         return traversalFile;
     }
 
-    // 创建符号链接文件（模拟）
+    /**
+     * 为 zip 中指定条目把 Unix 模式写入 external attributes 高 16 位。
+     *
+     * <p>JDK 的 {@link ZipOutputStream} / {@link ZipEntry} 不支持设置 external attributes，
+     * 因此在 zip 写完后直接改写中央目录中该条目的 4 字节 external attributes
+     * （PKWARE APPNOTE：Central Directory File Header 偏移 38），等价于 Unix 平台打包工具写入的条目属性。</p>
+     */
+    private static void setEntryUnixMode(File zipFile, String entryName, int mode) throws IOException {
+        byte[] bytes = Files.readAllBytes(zipFile.toPath());
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+
+        // 与生产代码一致：只认恰好结束于文件末尾的 EOCD（归档注释里可能嵌有伪造记录）
+        int endOfCentralDir = findEndOfCentralDirectory(bytes);
+        assertTrue(endOfCentralDir >= 0, "End of central directory record not found");
+
+        int entryCount = Short.toUnsignedInt(buffer.getShort(endOfCentralDir + 10));
+        int pos = buffer.getInt(endOfCentralDir + 16);
+        for (int i = 0; i < entryCount; i++) {
+            int nameLength = Short.toUnsignedInt(buffer.getShort(pos + 28));
+            int extraLength = Short.toUnsignedInt(buffer.getShort(pos + 30));
+            int commentLength = Short.toUnsignedInt(buffer.getShort(pos + 32));
+            String name = new String(bytes, pos + CENTRAL_DIR_HEADER_FIXED_LENGTH, nameLength, StandardCharsets.UTF_8);
+            if (name.equals(entryName)) {
+                buffer.putInt(pos + CEN_OFFSET_EXTERNAL_ATTRIBUTES, mode << 16);
+                Files.write(zipFile.toPath(), bytes);
+                return;
+            }
+            pos += CENTRAL_DIR_HEADER_FIXED_LENGTH + nameLength + extraLength + commentLength;
+        }
+        fail("Entry not found in zip: " + entryName);
+    }
+
+    /**
+     * 文件中位置最大（反向扫描最先命中）的 EOCD 签名偏移，不校验其注释长度；不存在返回 -1
+     */
+    private static int firstEocdSignatureOnBackwardScan(byte[] bytes) {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        for (int pos = bytes.length - END_OF_CENTRAL_DIR_MIN_LENGTH; pos >= 0; pos--) {
+            if (Integer.toUnsignedLong(buffer.getInt(pos)) == END_OF_CENTRAL_DIR_SIGNATURE) {
+                return pos;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 与生产代码 findEndOfCentralDirectory 相同的规则：取恰好结束于文件末尾（pos + 22 + commentLength == 文件长度）的 EOCD；不存在返回 -1
+     */
+    private static int findEndOfCentralDirectory(byte[] bytes) {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        for (int pos = bytes.length - END_OF_CENTRAL_DIR_MIN_LENGTH; pos >= 0; pos--) {
+            if (Integer.toUnsignedLong(buffer.getInt(pos)) == END_OF_CENTRAL_DIR_SIGNATURE) {
+                int commentLength = Short.toUnsignedInt(buffer.getShort(pos + 20));
+                if (pos + END_OF_CENTRAL_DIR_MIN_LENGTH + commentLength == bytes.length) {
+                    return pos;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 构造一条伪造的 EOCD 记录（22 字节，commentLength 为 0），可直接作为 ZipOutputStream.setComment 的归档注释：
+     * 每个字节都以同值的 char（均 <= 0x7F）表示，UTF-8 编码后与原字节一一对应。
+     * 伪造记录本身并不结束于文件末尾，其 commentLength 只是用来骗过"反向扫描取第一个签名"的 EOCD 定位逻辑。
+     */
+    private static String forgedEndOfCentralDirectory(int entryCount, int centralDirSize, int centralDirOffset) {
+        ByteBuffer record = ByteBuffer.allocate(END_OF_CENTRAL_DIR_MIN_LENGTH).order(ByteOrder.LITTLE_ENDIAN);
+        record.putInt((int) END_OF_CENTRAL_DIR_SIGNATURE);
+        record.putShort((short) 0);           // number of this disk
+        record.putShort((short) 0);           // disk where central directory starts
+        record.putShort((short) entryCount);  // entries on this disk
+        record.putShort((short) entryCount);  // total entries
+        record.putInt(centralDirSize);        // size of central directory
+        record.putInt(centralDirOffset);      // offset of central directory
+        record.putShort((short) 0);           // ZIP comment length
+        StringBuilder comment = new StringBuilder();
+        for (byte b : record.array()) {
+            comment.append((char) (b & 0xFF));
+        }
+        return comment.toString();
+    }
+
+    /**
+     * 拼接多段字节（用于构造"zip 前带附加数据"的文件）
+     */
+    private static byte[] concat(byte[]... parts) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (byte[] part : parts) {
+            out.write(part);
+        }
+        return out.toByteArray();
+    }
+
+    /**
+     * 把常规 zip 改写成 ZIP64：在中央目录和经典 EOCD 之间插入 56 字节 Zip64 EOCD + 20 字节 locator，
+     * 并把经典 EOCD 的条目数 / 中央目录大小 / 偏移改成 0xFFFF / 0xFFFFFFFF 占位。归档注释保持不变。
+     */
+    private static byte[] rewriteAsZip64(byte[] zip) throws IOException {
+        int eocd = findEndOfCentralDirectory(zip);
+        assertTrue(eocd >= 0, "End of central directory record not found");
+        ByteBuffer src = ByteBuffer.wrap(zip).order(ByteOrder.LITTLE_ENDIAN);
+        int entryCount = Short.toUnsignedInt(src.getShort(eocd + 10));
+        long centralDirSize = Integer.toUnsignedLong(src.getInt(eocd + 12));
+        long centralDirOffset = Integer.toUnsignedLong(src.getInt(eocd + 16));
+        int commentLength = Short.toUnsignedInt(src.getShort(eocd + 20));
+
+        ByteBuffer zip64Eocd = ByteBuffer.allocate(ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH)
+                .order(ByteOrder.LITTLE_ENDIAN);
+        zip64Eocd.putInt((int) ZIP64_END_OF_CENTRAL_DIR_SIGNATURE);
+        zip64Eocd.putLong(ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH - 12);
+        zip64Eocd.putShort((short) 45);
+        zip64Eocd.putShort((short) 45);
+        zip64Eocd.putInt(0);
+        zip64Eocd.putInt(0);
+        zip64Eocd.putLong(entryCount);
+        zip64Eocd.putLong(entryCount);
+        zip64Eocd.putLong(centralDirSize);
+        zip64Eocd.putLong(centralDirOffset);
+
+        ByteBuffer locator = ByteBuffer.allocate(ZIP64_END_OF_CENTRAL_DIR_LOCATOR_LENGTH)
+                .order(ByteOrder.LITTLE_ENDIAN);
+        locator.putInt((int) ZIP64_END_OF_CENTRAL_DIR_LOCATOR_SIGNATURE);
+        locator.putInt(0);
+        locator.putLong(eocd);
+        locator.putInt(1);
+
+        ByteBuffer classic = ByteBuffer.allocate(END_OF_CENTRAL_DIR_MIN_LENGTH).order(ByteOrder.LITTLE_ENDIAN);
+        classic.putInt((int) END_OF_CENTRAL_DIR_SIGNATURE);
+        classic.putShort((short) 0xFFFF);
+        classic.putShort((short) 0xFFFF);
+        classic.putShort((short) 0xFFFF);
+        classic.putShort((short) 0xFFFF);
+        classic.putInt(0xFFFFFFFF);
+        classic.putInt(0xFFFFFFFF);
+        classic.putShort((short) commentLength);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(zip, 0, eocd);
+        out.write(zip64Eocd.array());
+        out.write(locator.array());
+        out.write(classic.array());
+        out.write(zip, eocd + END_OF_CENTRAL_DIR_MIN_LENGTH, commentLength);
+        return out.toByteArray();
+    }
+
+    /**
+     * 断言样本已进入 ZIP64 路径：经典 EOCD 使用占位值，且其前方是 Zip64 EOCD。
+     */
+    private static void assertZip64Layout(byte[] zip) {
+        int eocd = findEndOfCentralDirectory(zip);
+        assertTrue(eocd >= 0, "End of central directory record not found");
+        ByteBuffer buffer = ByteBuffer.wrap(zip).order(ByteOrder.LITTLE_ENDIAN);
+        int entryCount = Short.toUnsignedInt(buffer.getShort(eocd + 10));
+        long centralDirSize = Integer.toUnsignedLong(buffer.getInt(eocd + 12));
+        long centralDirOffset = Integer.toUnsignedLong(buffer.getInt(eocd + 16));
+        assertTrue(entryCount == 0xFFFF || centralDirSize == 0xFFFFFFFFL || centralDirOffset == 0xFFFFFFFFL,
+                "classic EOCD should use ZIP64 placeholders");
+        int zip64End = eocd - ZIP64_END_OF_CENTRAL_DIR_LOCATOR_LENGTH - ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH;
+        assertTrue(zip64End >= 0, "Zip64 EOCD should precede classic EOCD");
+        assertEquals(ZIP64_END_OF_CENTRAL_DIR_SIGNATURE, Integer.toUnsignedLong(buffer.getInt(zip64End)));
+    }
+
+    // 创建含真实 Unix 符号链接条目的 ZIP（条目内容为链接目标路径，external attributes 高 16 位为 S_IFLNK）
     private File createSymlinkFile() throws IOException {
         File symlinkZip = tempDir.resolve("symlink.zip").toFile();
         try (FileOutputStream fos = new FileOutputStream(symlinkZip);
@@ -174,11 +370,13 @@ public class ZipValidationUtilsTest {
             zos.write("normal content".getBytes(StandardCharsets.UTF_8));
             zos.closeEntry();
 
-            ZipEntry entry2 = new ZipEntry("shortcut.lnk");
+            ZipEntry entry2 = new ZipEntry("normal/shortcut.lnk");
             zos.putNextEntry(entry2);
-            zos.write("shortcut content".getBytes(StandardCharsets.UTF_8));
+            zos.write("../../../etc/passwd".getBytes(StandardCharsets.UTF_8));
             zos.closeEntry();
         }
+        setEntryUnixMode(symlinkZip, "normal/file.txt", UNIX_REGULAR_FILE_MODE | 0644);
+        setEntryUnixMode(symlinkZip, "normal/shortcut.lnk", UNIX_SYMLINK_MODE | 0777);
         return symlinkZip;
     }
 
@@ -350,7 +548,7 @@ public class ZipValidationUtilsTest {
     }
 
     /**
-     * 测试符号链接
+     * 测试符号链接：条目 external attributes 高 16 位带 S_IFLNK → 拒绝（与文件名无关）
      */
     @Test
     public void testValidateZipFile_Symlink() {
@@ -358,6 +556,284 @@ public class ZipValidationUtilsTest {
             ZipValidationUtils.validateZipFile(symlinkFile);
         });
         assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+    }
+
+    /**
+     * 负向：仅文件类型位为 S_IFLNK（不带权限位）的条目同样识别为符号链接
+     */
+    @Test
+    public void testValidateZipFile_SymlinkWithoutPermissionBits() throws IOException {
+        File zip = tempDir.resolve("symlink-bare-mode.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: link\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        setEntryUnixMode(zip, "my-skill/SKILL.md", UNIX_SYMLINK_MODE);
+
+        AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
+                ZipValidationUtils.validateZipFile(zip));
+        assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+    }
+
+    /**
+     * 负向：包内同时含合法 SKILL.md 与真实符号链接条目 → 仍按 UNSAFE_PATH 拒绝
+     */
+    @Test
+    public void testValidateZipFile_SymlinkInsideValidSkillPackage() throws IOException {
+        File zip = tempDir.resolve("symlink-valid-skill.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry skillMd = new ZipEntry("my-skill/SKILL.md");
+            zos.putNextEntry(skillMd);
+            zos.write("---\nname: my-skill\ndescription: has symlink\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("my-skill/evil-link"));
+            zos.write("/etc/passwd".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        setEntryUnixMode(zip, "my-skill/evil-link", UNIX_SYMLINK_MODE | 0777);
+
+        AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
+                ZipValidationUtils.validateZipFile(zip));
+        assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+    }
+
+    /**
+     * 带归档注释的 zip：中央目录定位不受 EOCD 注释影响，无符号链接时正常导入，含符号链接条目（即使排在首位）仍被拒绝
+     */
+    @Test
+    public void testValidateZipFile_ZipWithArchiveComment() throws IOException {
+        File validZip = tempDir.resolve("comment-valid.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(validZip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.setComment("archive comment");
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: commented\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(validZip));
+        assertEquals("my-skill", frontmatter.get("name"));
+
+        File symlinkZip = tempDir.resolve("comment-symlink.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(symlinkZip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.setComment("archive comment");
+            zos.putNextEntry(new ZipEntry("my-skill/link"));
+            zos.write("/etc/passwd".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: commented\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        setEntryUnixMode(symlinkZip, "my-skill/link", UNIX_SYMLINK_MODE | 0777);
+
+        AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
+                ZipValidationUtils.validateZipFile(symlinkZip));
+        assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+    }
+
+    /**
+     * 负向：真实 EOCD 的归档注释里嵌入伪造的 EOCD（PK\x05\x06 签名 + 较小的 commentLength = 0，条目数 0），
+     * 且伪造记录是文件中最后一个签名：反向扫描会先命中它，并按其指向的（攻击者控制的）中央目录解析，
+     * 从而漏掉真实符号链接条目（JDK ZipFile 仍按真实 EOCD 解压，符号链接条目会随包入库）。
+     * 合法 EOCD 必须恰好结束于文件末尾，伪造记录不满足该条件被跳过 → 真实符号链接仍被拦截。
+     */
+    @Test
+    public void testValidateZipFile_ForgedEocdInArchiveComment_SymlinkStillRejected() throws IOException {
+        File zip = tempDir.resolve("forged-eocd-symlink.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: forged eocd\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("my-skill/evil-link"));
+            zos.write("/etc/passwd".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            // 注释 = 伪造 EOCD（commentLength = 0）+ 填充字节：伪造记录本身并不结束于文件末尾
+            zos.setComment(forgedEndOfCentralDirectory(0, 0, 0) + "forged-eocd-padding");
+        }
+        setEntryUnixMode(zip, "my-skill/evil-link", UNIX_SYMLINK_MODE | 0777);
+
+        // 攻击几何：反向扫描最先命中的签名是伪造记录（位于真实 EOCD 之后），且它不结束于文件末尾
+        byte[] bytes = Files.readAllBytes(zip.toPath());
+        int forgedPos = firstEocdSignatureOnBackwardScan(bytes);
+        int realPos = findEndOfCentralDirectory(bytes);
+        assertTrue(forgedPos > realPos, "forged EOCD should be hit first by a backward scan");
+        assertTrue(forgedPos + END_OF_CENTRAL_DIR_MIN_LENGTH < bytes.length, "forged EOCD must not end at EOF");
+
+        AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
+                ZipValidationUtils.validateZipFile(zip));
+        assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+    }
+
+    /**
+     * 正向：同样的伪造 EOCD 注释但包内无符号链接 → 仍按真实 EOCD 定位中央目录，正常导入（不因修复误拒）
+     */
+    @Test
+    public void testValidateZipFile_ForgedEocdInArchiveComment_NoSymlinkStillImports() throws IOException {
+        File zip = tempDir.resolve("forged-eocd-valid.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: forged eocd but harmless\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.setComment(forgedEndOfCentralDirectory(0, 0, 0) + "forged-eocd-padding");
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertEquals("my-skill", frontmatter.get("name"));
+        assertEquals("forged eocd but harmless", frontmatter.get("description"));
+    }
+
+    /**
+     * 回归：zip 前带附加数据（如自解压头，文件首 4 字节仍是 PK\x03\x04）时，EOCD 记录的中央目录偏移与实际位置不符，
+     * validateNoSymbolicLink 按 EOCD 位置回退定位真实中央目录：含符号链接 → 拒绝；不含 → 正常导入。
+     * EOCD 改为"必须恰好结束于文件末尾"后，该回退逻辑保持不变。
+     */
+    @Test
+    public void testValidateZipFile_PrependedDataBeforeZip() throws IOException {
+        File stub = tempDir.resolve("stub.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(stub);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("stub/readme.txt"));
+            zos.write("prepended data".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        byte[] stubBytes = Files.readAllBytes(stub.toPath());
+
+        File symlinkZip = tempDir.resolve("prepended-symlink.zip").toFile();
+        Files.write(symlinkZip.toPath(), concat(stubBytes, Files.readAllBytes(symlinkFile.toPath())));
+        AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
+                ZipValidationUtils.validateZipFile(symlinkZip));
+        assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+
+        File validZip = tempDir.resolve("prepended-valid.zip").toFile();
+        Files.write(validZip.toPath(), concat(stubBytes, Files.readAllBytes(validZipFile.toPath())));
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(validZip));
+        assertEquals("valid", frontmatter.get("name"));
+    }
+
+    /**
+     * 正向：合法 ZIP64 skill 包（中央目录之后还有 Zip64 EOCD + locator 才到经典 EOCD）应能导入，
+     * 不能按经典 EOCD 回退把 pos 落到 Zip64 EOCD 上误拒为 ILLEGAL_FILE。
+     */
+    @Test
+    public void testValidateZipFile_Zip64ValidSkillImports() throws IOException {
+        File zip = tempDir.resolve("zip64-valid.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: zip64 skill\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        byte[] zip64 = rewriteAsZip64(Files.readAllBytes(zip.toPath()));
+        assertZip64Layout(zip64);
+        Files.write(zip.toPath(), zip64);
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertEquals("my-skill", frontmatter.get("name"));
+        assertEquals("zip64 skill", frontmatter.get("description"));
+    }
+
+    /**
+     * 负向：ZIP64 包的归档注释里嵌入伪造 EOCD，且含真实符号链接。
+     * 合法 EOCD 仍须恰好结束于文件末尾，伪造记录被跳过，按 Zip64 EOCD 定位中央目录后拦截符号链接。
+     */
+    @Test
+    public void testValidateZipFile_Zip64ForgedEocdInArchiveComment_SymlinkStillRejected() throws IOException {
+        File zip = tempDir.resolve("zip64-forged-eocd-symlink.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: zip64 forged eocd\n---".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("my-skill/evil-link"));
+            zos.write("/etc/passwd".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.setComment(forgedEndOfCentralDirectory(0, 0, 0) + "forged-eocd-padding");
+        }
+        setEntryUnixMode(zip, "my-skill/evil-link", UNIX_SYMLINK_MODE | 0777);
+        byte[] zip64 = rewriteAsZip64(Files.readAllBytes(zip.toPath()));
+        assertZip64Layout(zip64);
+        Files.write(zip.toPath(), zip64);
+
+        byte[] bytes = Files.readAllBytes(zip.toPath());
+        int forgedPos = firstEocdSignatureOnBackwardScan(bytes);
+        int realPos = findEndOfCentralDirectory(bytes);
+        assertTrue(forgedPos > realPos, "forged EOCD should be hit first by a backward scan");
+        assertTrue(forgedPos + END_OF_CENTRAL_DIR_MIN_LENGTH < bytes.length, "forged EOCD must not end at EOF");
+
+        AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
+                ZipValidationUtils.validateZipFile(zip));
+        assertEquals(StudioError.UNSAFE_PATH, exception.getErrorCode());
+    }
+
+    /**
+     * 正向：同样的 ZIP64 + 伪造 EOCD 注释但包内无符号链接 → 仍按真实 Zip64 EOCD 定位中央目录，正常导入。
+     */
+    @Test
+    public void testValidateZipFile_Zip64ForgedEocdInArchiveComment_NoSymlinkStillImports() throws IOException {
+        File zip = tempDir.resolve("zip64-forged-eocd-valid.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            zos.putNextEntry(new ZipEntry("my-skill/SKILL.md"));
+            zos.write("---\nname: my-skill\ndescription: zip64 forged eocd but harmless\n---"
+                    .getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.setComment(forgedEndOfCentralDirectory(0, 0, 0) + "forged-eocd-padding");
+        }
+        byte[] zip64 = rewriteAsZip64(Files.readAllBytes(zip.toPath()));
+        assertZip64Layout(zip64);
+        Files.write(zip.toPath(), zip64);
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertEquals("my-skill", frontmatter.get("name"));
+        assertEquals("zip64 forged eocd but harmless", frontmatter.get("description"));
+    }
+
+    /**
+     * 正向：Windows 快捷方式等文件名（.lnk / .url / desktop.ini）不再被当作符号链接，
+     * 带普通 Unix 模式（S_IFREG）的条目也不会误判 → 导入成功
+     */
+    @Test
+    public void testValidateZipFile_ShortcutFileNamesNotTreatedAsSymlink() throws IOException {
+        File zip = tempDir.resolve("shortcut-names.zip").toFile();
+        // 一部分按 Windows 风格（external attributes 为 0），一部分带普通文件 Unix 模式
+        String[] windowsStyleNames = {"shortcut.lnk", "link.url", "desktop.ini"};
+        String[] unixStyleNames = {"my-skill/helper.link", "my-skill/tool.symlink"};
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            for (String name : windowsStyleNames) {
+                zos.putNextEntry(new ZipEntry(name));
+                zos.write(("content of " + name).getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+            }
+            for (String name : unixStyleNames) {
+                zos.putNextEntry(new ZipEntry(name));
+                zos.write(("content of " + name).getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+            }
+
+            ZipEntry skillMd = new ZipEntry("my-skill/SKILL.md");
+            zos.putNextEntry(skillMd);
+            zos.write("---\nname: my-skill\ndescription: shortcut names\n---\n# Shortcut".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        for (String name : unixStyleNames) {
+            setEntryUnixMode(zip, name, UNIX_REGULAR_FILE_MODE | 0644);
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("my-skill", frontmatter.get("name"));
     }
 
     /**
@@ -1030,10 +1506,9 @@ public class ZipValidationUtilsTest {
     }
 
     /**
-     * 负向：单文件夹结构但根级有额外非空目录（assets/ + my-skill/SKILL.md）
-     * → 抛 FILES_NUMBER_DOES_NOT_MATCH。
-     * 覆盖意见 Medium Priority #415：避免详情页 sortTree 按字母序取 innerData[0]=assets/，
-     * openSkillMd 在 assets/SKILL.md 找不到文件而无法自动打开 SKILL.md。
+     * 正向：单文件夹结构 + 根级额外非空目录（assets/ + my-skill/SKILL.md）→ 校验通过，原样入库。
+     * 旧规则因详情页 openSkillMd 假定 innerData[0] 为 skill 目录而拒绝；
+     * 详情页已改为递归查找 SKILL.md，此处不再限制根级额外目录。
      */
     @Test
     public void testValidateZipFile_SingleFolderWithExtraRootDir() throws IOException {
@@ -1046,6 +1521,12 @@ public class ZipValidationUtilsTest {
             zos.write("body{}".getBytes(StandardCharsets.UTF_8));
             zos.closeEntry();
 
+            // 根级额外文件
+            ZipEntry readme = new ZipEntry("README.md");
+            zos.putNextEntry(readme);
+            zos.write("# Readme".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
             // 含 SKILL.md 的目录
             ZipEntry skillMd = new ZipEntry("my-skill/SKILL.md");
             zos.putNextEntry(skillMd);
@@ -1053,16 +1534,15 @@ public class ZipValidationUtilsTest {
             zos.closeEntry();
         }
 
-        AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
-                ZipValidationUtils.validateZipFile(zip));
-        assertEquals(StudioError.FILES_NUMBER_DOES_NOT_MATCH, exception.getErrorCode());
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("my-skill", frontmatter.get("name"));
+        assertEquals("extra", frontmatter.get("description"));
     }
 
     /**
-     * 负向：单文件夹包中 SKILL.md 位于深层子目录 a/b/SKILL.md
-     * → 结构校验阶段拦截：SKILL.md 所在目录不是 baseDir 的直接子目录
-     * （rel.getNameCount() != 1），抛 FILES_NUMBER_DOES_NOT_MATCH。
-     * 覆盖意见 G：禁止 a/b/SKILL.md 通过，避免生成不符合 {name}/SKILL.md 规范的制品。
+     * 正向：SKILL.md 位于深层子目录 a/b/SKILL.md，且目录名与 name 不一致 → 校验通过，name 取 frontmatter。
+     * 旧规则要求 SKILL.md 必须是 baseDir 直接子目录且目录名等于 name，现已放宽。
      */
     @Test
     public void testValidateZipFile_DeepSkillMd_NameMismatch() throws IOException {
@@ -1073,11 +1553,357 @@ public class ZipValidationUtilsTest {
             zos.putNextEntry(deep);
             zos.write("---\nname: my-skill\ndescription: deep\n---\n# Deep".getBytes(StandardCharsets.UTF_8));
             zos.closeEntry();
+
+            ZipEntry script = new ZipEntry("a/b/scripts/run.py");
+            zos.putNextEntry(script);
+            zos.write("print('deep')".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("my-skill", frontmatter.get("name"));
+        assertEquals("deep", frontmatter.get("description"));
+    }
+
+    /**
+     * 正向：单文件夹结构目录名与 name 不一致（my-skill/SKILL.md，name=other-name）→ 校验通过，
+     * 不再抛 NAME_FORMAT_MISMATCH
+     */
+    @Test
+    public void testValidateZipFile_DirectoryNameMismatch() throws IOException {
+        File zip = tempDir.resolve("dir-name-mismatch.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry skillMd = new ZipEntry("my-skill/SKILL.md");
+            zos.putNextEntry(skillMd);
+            zos.write("---\nname: other-name\ndescription: dir name mismatch\n---\n# Mismatch".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("other-name", frontmatter.get("name"));
+    }
+
+    /**
+     * 正向：frontmatter 含 YAML 列表与嵌套对象（列表项带行内冒号）→ 校验通过，name/description 正确。
+     * 旧的手写解析会把未缩进的 {@code - https://...} 当成字段名 "- https"，SnakeYAML 解析后不再有该问题。
+     */
+    @Test
+    public void testValidateZipFile_FrontmatterWithYamlListAndNesting() throws IOException {
+        File zip = tempDir.resolve("yaml-list.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry skillMd = new ZipEntry("list-skill/SKILL.md");
+            zos.putNextEntry(skillMd);
+            String content = "---\n"
+                    + "name: list-skill\n"
+                    + "description: has list\n"
+                    + "allowed-tools:\n"
+                    + "  - https://example.com/tool\n"
+                    + "metadata:\n"
+                    + "  author: demo\n"
+                    + "---\n"
+                    + "# List";
+            zos.write(content.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("list-skill", frontmatter.get("name"));
+        assertEquals("has list", frontmatter.get("description"));
+        // 列表与嵌套对象按结构解析，而不是被截断成字符串
+        assertEquals(List.of("https://example.com/tool"), frontmatter.get("allowed-tools"));
+        assertEquals(Map.of("author", "demo"), frontmatter.get("metadata"));
+    }
+
+    /**
+     * 正向：未缩进的顶层列表项（- https://...）不再被当成字段名；引号包裹的 name/description 去掉引号
+     */
+    @Test
+    public void testValidateZipFile_FrontmatterWithTopLevelListAndQuotedValues() throws IOException {
+        File zip = tempDir.resolve("yaml-quoted.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry skillMd = new ZipEntry("quoted-skill/SKILL.md");
+            zos.putNextEntry(skillMd);
+            String content = "---\n"
+                    + "name: \"quoted-skill\"\n"
+                    + "description: 'Single quoted: description'\n"
+                    + "keywords:\n"
+                    + "- alpha\n"
+                    + "- beta\n"
+                    + "---\n"
+                    + "# Quoted";
+            zos.write(content.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("quoted-skill", frontmatter.get("name"));
+        assertEquals("Single quoted: description", frontmatter.get("description"));
+        assertEquals(List.of("alpha", "beta"), frontmatter.get("keywords"));
+    }
+
+    /**
+     * 正向：frontmatter 不是严格合法的 YAML（未加引号的 description 含 ": "）→ 回退逐行解析，
+     * 仍能取到 name/description，不因更换解析器而新增拒绝
+     */
+    @Test
+    public void testValidateZipFile_FrontmatterNotStrictYaml_FallbackToLineParsing() throws IOException {
+        File zip = tempDir.resolve("yaml-lenient.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry skillMd = new ZipEntry("lenient-skill/SKILL.md");
+            zos.putNextEntry(skillMd);
+            String content = "---\nname: lenient-skill\ndescription: Use when: the frontmatter is not strict YAML\nlicense: MIT\n---\n# Lenient";
+            zos.write(content.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("lenient-skill", frontmatter.get("name"));
+        assertEquals("Use when: the frontmatter is not strict YAML", frontmatter.get("description"));
+        assertEquals("MIT", frontmatter.get("license"));
+    }
+
+    /**
+     * 正向：frontmatter 含危险 tag（!!javax.script.ScriptEngineManager）→ SafeConstructor 拒绝反序列化，
+     * 回退逐行解析后 name/description 仍可用，且不会实例化任意对象
+     */
+    @Test
+    public void testValidateZipFile_FrontmatterWithDangerousTag_NotDeserialized() throws IOException {
+        File zip = tempDir.resolve("yaml-danger-tag.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry skillMd = new ZipEntry("tagged-skill/SKILL.md");
+            zos.putNextEntry(skillMd);
+            String content = "---\nname: tagged-skill\ndescription: has dangerous tag\npayload: !!javax.script.ScriptEngineManager [!!java.net.URLClassLoader [[]]]\n---\n# Tagged";
+            zos.write(content.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("tagged-skill", frontmatter.get("name"));
+        assertEquals("has dangerous tag", frontmatter.get("description"));
+        // 未发生任意对象反序列化：payload 只是回退逐行解析得到的字符串
+        Object payload = frontmatter.get("payload");
+        assertNotNull(payload);
+        assertTrue(payload instanceof String);
+        assertTrue(payload.toString().startsWith("!!javax.script.ScriptEngineManager"));
+    }
+
+    /**
+     * 正向：多份带 frontmatter 的 SKILL.md 分布在不同深度（a/SKILL.md 与 a/b/SKILL.md）→ 取路径最浅的一份
+     */
+    @Test
+    public void testValidateZipFile_MultipleSkillMdAtDifferentDepth_PicksShallowest() throws IOException {
+        File zip = tempDir.resolve("multi-depth.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry shallow = new ZipEntry("a/SKILL.md");
+            zos.putNextEntry(shallow);
+            zos.write("---\nname: shallow-skill\ndescription: shallow\n---\n# Shallow".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            ZipEntry deep = new ZipEntry("a/b/SKILL.md");
+            zos.putNextEntry(deep);
+            zos.write("---\nname: deep-skill\ndescription: deep\n---\n# Deep".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("shallow-skill", frontmatter.get("name"));
+    }
+
+    /**
+     * 负向：多个相同最短深度、且都带 frontmatter 的 SKILL.md（x/a/SKILL.md 与 x/b/SKILL.md）→ 歧义，拒绝
+     */
+    @Test
+    public void testValidateZipFile_MultipleSkillMdAtSameDepth_Ambiguous() throws IOException {
+        File zip = tempDir.resolve("same-depth.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry s1 = new ZipEntry("x/a/SKILL.md");
+            zos.putNextEntry(s1);
+            zos.write("---\nname: skill-a\ndescription: a\n---\n# a".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            ZipEntry s2 = new ZipEntry("x/b/SKILL.md");
+            zos.putNextEntry(s2);
+            zos.write("---\nname: skill-b\ndescription: b\n---\n# b".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
         }
 
         AgentStudioException exception = assertThrows(AgentStudioException.class, () ->
                 ZipValidationUtils.validateZipFile(zip));
         assertEquals(StudioError.FILES_NUMBER_DOES_NOT_MATCH, exception.getErrorCode());
+    }
+
+    /**
+     * 正向：根级 SKILL.md 不带 frontmatter、子目录带 frontmatter → 回落选用子目录那份，
+     * 且 repackIfFlat 不按平铺包重打包（返回原 zip）
+     */
+    @Test
+    public void testValidateZipFile_RootPlainSkillMdWithChildFrontmatter_FallsBackToChild() throws IOException {
+        File zip = tempDir.resolve("root-plain.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry rootSkillMd = new ZipEntry("SKILL.md");
+            zos.putNextEntry(rootSkillMd);
+            zos.write("# Aggregated skills\nSee sub/SKILL.md.".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            ZipEntry childSkillMd = new ZipEntry("sub/SKILL.md");
+            zos.putNextEntry(childSkillMd);
+            zos.write("---\nname: sub-skill\ndescription: child\n---\n# Sub".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("sub-skill", frontmatter.get("name"));
+        assertEquals("child", frontmatter.get("description"));
+
+        assertSame(zip, ZipValidationUtils.repackIfFlat(zip, "sub-skill"));
+    }
+
+    /**
+     * 正向：macOS 打包元数据（__MACOSX/、._*、.DS_Store）跳过结构判定，也不当作符号链接 → 导入成功
+     */
+    @Test
+    public void testValidateZipFile_MacOsMetadataIgnored() throws IOException {
+        File zip = tempDir.resolve("macos-metadata.zip").toFile();
+        // Finder 归档压缩时常见的元数据条目（目录条目 + AppleDouble 资源分叉）
+        String[] macOsMetadataEntries = {
+            "__MACOSX/",
+            "__MACOSX/._my-skill",
+            "__MACOSX/my-skill/",
+            "__MACOSX/my-skill/._SKILL.md",
+            "__MACOSX/my-skill/._helper.py",
+            ".DS_Store",
+            "my-skill/",
+            "my-skill/.DS_Store",
+            "my-skill/._SKILL.md",
+            "my-skill/._helper.py",
+        };
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            for (String name : macOsMetadataEntries) {
+                zos.putNextEntry(new ZipEntry(name));
+                if (!name.endsWith("/")) {
+                    zos.write("\u0000\u0005\u0016\u0007AppleDouble".getBytes(StandardCharsets.UTF_8));
+                }
+                zos.closeEntry();
+            }
+
+            ZipEntry skillMd = new ZipEntry("my-skill/SKILL.md");
+            zos.putNextEntry(skillMd);
+            zos.write("---\nname: my-skill\ndescription: mac\n---\n# Mac".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        // macOS 生成的条目带 Unix 模式（普通文件 0100644 / 目录 040755），均非符号链接
+        for (String name : macOsMetadataEntries) {
+            setEntryUnixMode(zip, name, name.endsWith("/") ? UNIX_DIRECTORY_MODE | 0755 : UNIX_REGULAR_FILE_MODE | 0644);
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("my-skill", frontmatter.get("name"));
+        assertEquals("mac", frontmatter.get("description"));
+    }
+
+    /**
+     * 正向：__MACOSX/ 下即使存在带 frontmatter 的 SKILL.md（name 不同），也不参与歧义判定 → 导入成功
+     */
+    @Test
+    public void testValidateZipFile_MacOsMetadataSkillMdNotTreatedAsCandidate() throws IOException {
+        File zip = tempDir.resolve("macos-decoy.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry decoy = new ZipEntry("__MACOSX/SKILL.md");
+            zos.putNextEntry(decoy);
+            zos.write("---\nname: decoy-skill\ndescription: decoy\n---\n# Decoy".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            ZipEntry skillMd = new ZipEntry("my-skill/SKILL.md");
+            zos.putNextEntry(skillMd);
+            zos.write("---\nname: my-skill\ndescription: real\n---\n# Real".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertNotNull(frontmatter);
+        assertEquals("my-skill", frontmatter.get("name"));
+    }
+
+    /**
+     * 正向：平铺根级 SKILL.md + macOS 元数据 → 校验通过并重打包为 {name}/ 结构（元数据原样保留）
+     */
+    @Test
+    public void testValidateZipFile_FlatLayout_WithMacOsMetadata() throws IOException {
+        File zip = tempDir.resolve("flat-mac.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(zip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry skillMd = new ZipEntry("SKILL.md");
+            zos.putNextEntry(skillMd);
+            zos.write("---\nname: flat-mac\ndescription: flat with mac metadata\n---\n# Flat Mac".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("._SKILL.md"));
+            zos.write("AppleDouble".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry("__MACOSX/._SKILL.md"));
+            zos.write("AppleDouble".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        setEntryUnixMode(zip, "._SKILL.md", UNIX_REGULAR_FILE_MODE | 0644);
+        setEntryUnixMode(zip, "__MACOSX/._SKILL.md", UNIX_REGULAR_FILE_MODE | 0644);
+
+        Map<String, Object> frontmatter = assertDoesNotThrow(() -> ZipValidationUtils.validateZipFile(zip));
+        assertEquals("flat-mac", frontmatter.get("name"));
+    }
+
+    /**
+     * repackIfFlat 只处理真正的平铺根级 SKILL.md：
+     * assets/ + my-skill/SKILL.md、a/b/SKILL.md 等非平铺结构返回原 zip（引用相等），不破坏原结构
+     */
+    @Test
+    public void testRepackIfFlat_ExtraRootDirOrDeepSkillMd_ReturnsOriginal() throws IOException {
+        File extraRootDirZip = tempDir.resolve("repack-extra-root.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(extraRootDirZip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry asset = new ZipEntry("assets/style.css");
+            zos.putNextEntry(asset);
+            zos.write("body{}".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            ZipEntry skillMd = new ZipEntry("my-skill/SKILL.md");
+            zos.putNextEntry(skillMd);
+            zos.write("---\nname: my-skill\ndescription: extra\n---\n# Extra".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        File deepZip = tempDir.resolve("repack-deep.zip").toFile();
+        try (FileOutputStream fos = new FileOutputStream(deepZip);
+             ZipOutputStream zos = new ZipOutputStream(fos)) {
+            ZipEntry deep = new ZipEntry("a/b/SKILL.md");
+            zos.putNextEntry(deep);
+            zos.write("---\nname: my-skill\ndescription: deep\n---\n# Deep".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        assertSame(extraRootDirZip, ZipValidationUtils.repackIfFlat(extraRootDirZip, "my-skill"));
+        assertSame(deepZip, ZipValidationUtils.repackIfFlat(deepZip, "my-skill"));
+        assertEquals(List.of("assets/style.css", "my-skill/SKILL.md"), listZipEntries(extraRootDirZip));
+        assertEquals(List.of("a/b/SKILL.md"), listZipEntries(deepZip));
     }
 
     /**
