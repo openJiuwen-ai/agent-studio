@@ -55,6 +55,7 @@ async def test_fallbacks_to_official_handler_when_studio_unavailable(monkeypatch
     otel_handler, original_parent = _snapshot_explicit_parent()
     try:
         TracerHandlerRegistry.clear()
+        monkeypatch.setattr(tracer_otel_mod, "_otel_tracer", None, raising=False)
         tracer_otel_mod.setup_otel_tracer()
         handlers = TracerHandlerRegistry.get_workflow_handlers()
         assert isinstance(handlers.get("otel_workflow"), OtelWorkflowHandler)

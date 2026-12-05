@@ -21,7 +21,7 @@
       },
       {
         "name": "trace", "label": "Trace ID", "type": "textbox",
-        "query": "请输入trace_id", "current": {"text": "请输入trace_id", "value": "请输入trace_id"}
+        "query": "请输入 trace_id / 会话号 / 请求号", "current": {"text": "请输入 trace_id / 会话号 / 请求号", "value": "请输入 trace_id / 会话号 / 请求号"}
       }
     ]
   },
@@ -79,9 +79,9 @@
     },
     {
       "id": 7, "type": "logs", "title": "Trace 精确查询",
-      "description": "在顶部 Trace ID 输入框粘贴完整 trace_id。",
+      "description": "粘贴完整 trace_id / 会话号 / 请求号（三字段任一匹配）。",
       "datasource": {"type": "victoriametrics-logs-datasource", "uid": "victorialogs"},
-      "targets": [{"refId": "A", "queryType": "instant", "expr": "_stream:{service=~\"$service\",host=~\"$host\"} trace_id:=\"$trace\""}],
+      "targets": [{"refId": "A", "queryType": "instant", "expr": "_stream:{service=~\"$service\",host=~\"$host\"} (conversation_id:=\"$trace\" OR request_id:=\"$trace\" OR trace_id:=\"$trace\")"}],
       "gridPos": {"x": 0, "y": 36, "w": 24, "h": 8},
       "options": {"showTime": true, "wrapLogMessage": true}
     }

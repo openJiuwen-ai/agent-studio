@@ -116,7 +116,7 @@ Grafana → Explore → VictoriaLogs datasource：
 _stream:{service="manager"}        # 按 service 过滤（LogsQL stream filter）
 _stream:{service="runtime"} WARN   # runtime 的 WARN 日志（全文搜索）
 _stream:{service="mysql"}          # MySQL 容器标准输出
-trace_id:="<完整 trace_id>"         # 按 trace 精确查询
+(conversation_id:="<会话号>" OR request_id:="<请求号>" OR trace_id:="<trace_id>")  # 按会话/请求/trace 精确查询
 WARN                                # 所有服务的 WARN
 ```
 

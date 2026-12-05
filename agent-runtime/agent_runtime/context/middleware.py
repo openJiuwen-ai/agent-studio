@@ -16,12 +16,11 @@ COM-05：conversation_id 按声明式路由来源矩阵解析（路径段 / 直�
 关联字段由当前 ContextVar 注入），不再依赖外层 ServerErrorMiddleware。
 
 SYNC-01 P3.2 adapt（2026-09-19）：
-- 保留新分支 sync_01 独有能力：OTel span 注入（_to_otel_trace_id + NonRecordingSpan
-  + otel_context.attach）、jiuwen request_ctx（set_x_request_id/execution_id）、
+- 保留新分支 sync_01 独有能力：OTel 上下文传播、jiuwen request_ctx（set_x_request_id/execution_id）、
   IR 加载缓存（ir_load_cache）、客户 header 分仓（customer_headers）、env_variables
   占位、effective userId 配置覆盖。
-- OTel trace_id 继续从 request_id 派生（D-A 决策 a：保留新 OTel 行为，业务
-  trace_id 独立选值；两者映射可核查，不假定字面同）。
+- OTel Trace ID 由真实上游或 SDK 创建；request_id 是独立业务关联 ID，
+  不再为指定 Trace ID 构造无法导出的父 Span。
 - error 收口（build_unhandled_error_response / _conflict_response）P5-R3
   （2026-09-21）已落地 COM-03 error_factory：build_unhandled_error_response
   → from_internal/build_json_response（openjiuwen.12100004 INTERNAL_ERROR 500），
@@ -58,10 +57,8 @@ except ImportError:
     # set_session_id 旧版不返回 token → trace_token=None → reset 跳过（middleware 已检查 None）
     def reset_session_id(_token):
         pass
-from agent_runtime.observability.otel_parent_flags import resolve_injected_trace_flags
-from opentelemetry import context as otel_context, trace as otel_trace
-from opentelemetry.trace import SpanContext, TraceState
-from opentelemetry.trace.span import NonRecordingSpan
+from opentelemetry import context as otel_context
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -143,6 +140,15 @@ def _body_conversation_id(body_json: dict) -> str:
     return ""
 
 
+def _request_conversation_id(request: Request) -> str:
+    """读取 dispatch 阶段解析出的会话 ID（issue 1754 关联 OTel 登记表）。
+
+    异常早退（未走到解析分支）时为空串，下游按“无会话”保守跳过。
+    """
+    value = getattr(request.state, "conversation_id", "")
+    return value if isinstance(value, str) else ""
+
+
 def _conflict_response(request_id: str, language: str = "zh-cn") -> JSONResponse:
     """路径与请求体会话冲突的集中拒绝出口（400，不回显任何原值）。
 
@@ -198,7 +204,10 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         else:
             request_id, illegal_req = uuid.uuid4().hex, bool(raw_req)
 
-        raw_trace = request.headers.get(TRACE_ID_HEADER)
+        # issue 1754 复审：入站优先规范名 X-Correlation-Id，TraceID 过渡期兼容
+        raw_trace = request.headers.get("X-Correlation-Id")
+        if not _valid_header(raw_trace):
+            raw_trace = request.headers.get(TRACE_ID_HEADER)
         if _valid_header(raw_trace):
             trace_id, illegal_trace = raw_trace, False
         else:
@@ -223,26 +232,31 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         _otel_token = None
         request_token = None
         trace_token = None
+        _business_token = None
         try:
             _jiuwen_ctx_token = _jiuwen_request_ctx.set({})
             set_x_request_id(request_id)
             set_x_execution_id(execution_id)
-            # 注入 OTel 上下文，使 openjiuwen 创建的 span 继承业务关联 trace_id
-            # （D-A：OTel trace 从 request_id 派生，业务 trace_id 独立选值）
-            # TraceFlags 必须按 OTEL_SAMPLE_RATE 决策：硬编码 SAMPLED 会让
-            # ParentBased 采样器跟随父决策，导致采样率 0 被静默绕过（#1644/#1713）。
-            _otel_trace_id = _to_otel_trace_id(request_id)
-            _otel_span_ctx = SpanContext(
-                trace_id=_otel_trace_id,
-                span_id=int(uuid.uuid4().hex[:16], 16),
-                is_remote=False,
-                trace_flags=resolve_injected_trace_flags(_otel_trace_id),
-                trace_state=TraceState(),
+            # Preserve a real upstream parent, if present. Without one, the SDK
+            # starts an actual root span. A random NonRecordingSpan would never
+            # be exported and makes every local trace appear to have no root.
+            _otel_token = otel_context.attach(
+                TraceContextTextMapPropagator().extract(
+                    carrier=request.headers, context=otel_context.get_current()
+                )
             )
-            _otel_span = NonRecordingSpan(_otel_span_ctx)
-            _otel_token = otel_context.attach(otel_trace.set_span_in_context(_otel_span))
             request_token = _request_ctx.set(ctx)
             trace_token = set_session_id(trace_id)
+            # 业务关联 ID（TraceID 头）：供根 Span 写 openjiuwen.correlation.id。
+            # 仅入站显式携带合法 TraceID 时写入；缺省回退的 request_id 不得冒充
+            # 调用方关联 ID（否则 correlation.id 与 X-Request-Id 语义混淆）。
+            from agent_runtime.common.otel_trace_context import (
+                reset_business_trace_id,
+                set_business_trace_id,
+            )
+
+            if _valid_header(raw_trace):
+                _business_token = set_business_trace_id(trace_id)
 
             # 非法 Header 告警（含替代 ID，不含非法原值）
             if illegal_exec:
@@ -351,6 +365,15 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             response = await call_next(request)
             # COM-05: 响应回写本次 X-Request-Id（成功/404/校验/业务响应统一）
             response.headers[X_REQUEST_ID] = request_id
+            # issue 1754：根 Span 已建立（预取早于根 Span），body 尚未发送，
+            # 按 conversation_id 从请求级登记读取真实 OTel trace_id 并补头
+            from agent_runtime.common.otel_trace_context import build_otel_trace_headers_for
+
+            for _otel_key, _otel_value in build_otel_trace_headers_for(
+                _request_conversation_id(request),
+                getattr(request.state, "execution_id", ""),
+            ).items():
+                response.headers[_otel_key] = _otel_value
             return response
         except JiuWenBaseException:
             # 框架业务异常透传至 server.py 的 i18n handler（保 error_code），
@@ -362,6 +385,13 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # ContextVar 注入（而非仅拼进 message）；finally 仍逆序 reset
             err_response = build_unhandled_error_response(request, exc)
             err_response.headers[X_REQUEST_ID] = request_id
+            from agent_runtime.common.otel_trace_context import build_otel_trace_headers_for
+
+            for _otel_key, _otel_value in build_otel_trace_headers_for(
+                _request_conversation_id(request),
+                getattr(request.state, "execution_id", ""),
+            ).items():
+                err_response.headers[_otel_key] = _otel_value
             return err_response
         finally:
             # LIFO 逆序、条件 reset：建立期任一 set 抛错时，已得 token 仍尝试恢复
@@ -376,8 +406,12 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                         _request_ctx.reset(request_token)
                 finally:
                     try:
-                        if _otel_token is not None:
-                            otel_context.detach(_otel_token)
+                        if _business_token is not None:
+                            reset_business_trace_id(_business_token)
                     finally:
-                        if _jiuwen_ctx_token is not None:
-                            _jiuwen_request_ctx.reset(_jiuwen_ctx_token)
+                        try:
+                            if _otel_token is not None:
+                                otel_context.detach(_otel_token)
+                        finally:
+                            if _jiuwen_ctx_token is not None:
+                                _jiuwen_request_ctx.reset(_jiuwen_ctx_token)

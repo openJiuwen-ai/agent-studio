@@ -28,19 +28,24 @@ test_tracer_otel_studio.py 全量回归兜底；符号缺失时 tracer_otel.setu
 """
 
 import json
+import re
 
 from opentelemetry.trace import Status, StatusCode
 
 from openjiuwen.core.common.logging import session_logger
+from openjiuwen.core.graph.pregel import GraphInterrupt
 from openjiuwen.core.session.tracer.data import NodeStatus
 from openjiuwen.extensions.tracer_otel.handler import (
     OtelWorkflowHandler,
+    _build_error_summary,
     _extract_retrieval_documents,
     _is_retrieval_component_span,
 )
 from openjiuwen.extensions.tracer_otel.redaction import redact
 from openjiuwen.extensions.tracer_otel.semconv import (
+    GEN_AI_OPERATION_NAME,
     GEN_AI_RETRIEVAL_DOCUMENTS,
+    OJ_PARENT_NODE_ID,
     OJ_STATUS,
     OJ_WORKFLOW_ERROR_MESSAGE,
     OJ_WORKFLOW_OUTPUTS,
@@ -50,8 +55,78 @@ from openjiuwen.extensions.tracer_otel.semconv import (
 OJ_BUSINESS_ERROR = "openjiuwen.workflow.business_error"
 
 
+# 工作流插件 / MCP：component_type 为类名，上游仅按 "Tool" 子串打 execute_tool
+_WORKFLOW_TOOL_COMPONENT_TYPES = frozenset({"FlowApi", "FlowMcp"})
+_OPERATION_NAME_EXECUTE_TOOL = "execute_tool"
+
+
+# 结构化错误字段（OTel 语义约定，供下游按状态码筛选/聚合；不含业务内容）
+HTTP_RESPONSE_STATUS_CODE = "http.response.status_code"
+OJ_ERROR_TYPE = "error.type"
+
+# status.description 不参与内容脱敏，摘要必须白名单拼装并限长
+_SUMMARY_MAX_LEN = 256
+_SAFE_CODE_PATTERN = re.compile(r"[A-Za-z0-9_.\-]{1,32}")
+_SAFE_REASON_PATTERN = re.compile(r"[A-Za-z0-9 ._\-]{1,64}")
+
+
 class StudioOtelWorkflowHandler(OtelWorkflowHandler):
     """在官方 OtelWorkflowHandler 基础上支持 business_error 业务失败标红。"""
+
+    async def on_call_start(
+        self,
+        invoke_id: str,
+        metadata: dict = None,
+        inputs=None,
+        parent_node_id: str = "",
+        **kwargs,
+    ):
+        """层根 Span 建立后暴露真实 OTel trace_id/span_id（issue 1754）。"""
+        await super().on_call_start(
+            invoke_id,
+            metadata=metadata,
+            inputs=inputs,
+            parent_node_id=parent_node_id,
+            **kwargs,
+        )
+        state = self._span_manager.get(invoke_id)
+        if state is None:
+            return
+
+        # 插件/MCP 工作流节点：补齐 execute_tool（不改上游受保护白名单）
+        component_type = (metadata or {}).get("component_type", "")
+        if (
+            component_type in _WORKFLOW_TOOL_COMPONENT_TYPES
+            and state.span.is_recording()
+        ):
+            state.span.set_attribute(
+                GEN_AI_OPERATION_NAME, _OPERATION_NAME_EXECUTE_TOOL
+            )
+
+        if self._layer_root_spans.get(invoke_id) is not state:
+            return
+        span_ctx = state.span.get_span_context()
+        if span_ctx is None or not span_ctx.is_valid:
+            return
+        from agent_runtime.common.otel_trace_context import (
+            get_business_trace_id,
+            register_session_trace,
+            set_otel_trace_context,
+        )
+
+        correlation_id = get_business_trace_id()
+        trace_hex = format(span_ctx.trace_id, "032x")
+        span_hex = format(span_ctx.span_id, "016x")
+        set_otel_trace_context(trace_hex, span_hex, correlation_id)
+        register_session_trace(
+            str(kwargs.get("session_id") or ""),
+            trace_hex,
+            span_hex,
+            correlation_id,
+            str((metadata or {}).get("execution_id") or ""),
+        )
+        if correlation_id:
+            state.span.set_attribute("openjiuwen.correlation.id", str(correlation_id))
 
     async def on_invoke(
         self,
@@ -60,6 +135,18 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
         exception: Exception = None,
         **kwargs,
     ):
+        if exception is not None and not isinstance(exception, GraphInterrupt):
+            # 只记录组件异常：层根 Span 自身异常会被 Core 在异常分支提前收尾，
+            # 收尾时无法按正常路径清理，若记录会跨轮残留并污染下一轮根 Span。
+            state = self._span_manager.get(invoke_id)
+            if state is not None and self._component_spans.get(invoke_id) is state:
+                scope = self._unhandled_error_scope(invoke_id)
+                pending = getattr(self, "_unhandled_errors", None)
+                if pending is None:
+                    pending = self._unhandled_errors = {}
+                pending.setdefault(scope, {})[invoke_id] = _build_error_summary(
+                    exception
+                )
         await super().on_invoke(
             invoke_id,
             on_invoke_data=on_invoke_data,
@@ -73,6 +160,12 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
         ):
             self._mark_business_error(invoke_id, on_invoke_data["business_error"])
 
+    async def on_post_invoke(self, invoke_id: str, outputs=None, inputs=None, **kwargs):
+        # 组件在异常被处理后继续正常返回（defaultOutputs / errorBranch /
+        # 重试成功）：清除该组件在各层的未处理异常标记，避免根 Span 被误标。
+        self._clear_unhandled_error(invoke_id)
+        await super().on_post_invoke(invoke_id, outputs, inputs=inputs, **kwargs)
+
     async def on_call_done(self, invoke_id: str, outputs=None, **kwargs):
         try:
             state = self._span_manager.get(invoke_id)
@@ -82,7 +175,19 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
 
             state = self._span_manager.pop(invoke_id)
             if state is None:
+                # Span 已被异常分支提前收尾：清理残留标记，避免下一轮被旧异常误标。
+                self._clear_unhandled_error(invoke_id)
                 return
+
+            is_layer_root = self._layer_root_spans.get(invoke_id) is state
+            pending = {}
+            if is_layer_root:
+                pending = (getattr(self, "_unhandled_errors", None) or {}).pop(
+                    invoke_id, {}
+                )
+            terminal_summary = (
+                next(iter(pending.values())) if outputs is None and pending else None
+            )
 
             if state.recorded:
                 if outputs is not None:
@@ -98,12 +203,17 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
                             )
 
                 self._set_workflow_end_attrs(state)
-                state.span.set_attribute(OJ_STATUS, NodeStatus.FINISH.value)
-                # 故障事实轴：span 已处于 ERROR（business_error 标记或 trace_error
-                # 异常路径）时保留标红，不覆盖；仅在正常完成（UNSET）时置 OK。
-                # 业务状态属性仍为 finish（业务结果轴），两轴并存互不覆盖。
-                if state.span.status.status_code != StatusCode.ERROR:
-                    state.span.set_status(Status(StatusCode.OK))
+                if terminal_summary is not None:
+                    # 组件异常导致本层工作流终止（issue #1749）：故障事实轴与
+                    # 业务终态轴同为 error，避免前端失败而 Trace 成功。
+                    state.span.set_status(
+                        Status(StatusCode.ERROR, description=terminal_summary)
+                    )
+                    state.span.set_attribute(OJ_STATUS, NodeStatus.ERROR.value)
+                else:
+                    state.span.set_attribute(OJ_STATUS, NodeStatus.FINISH.value)
+                    if state.span.status.status_code != StatusCode.ERROR:
+                        state.span.set_status(Status(StatusCode.OK))
             state.span.end()
             self._detach_state(state)
 
@@ -116,6 +226,32 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
         except Exception as exc:
             session_logger.warning("otel workflow handler: on_call_done failed: %s", exc)
 
+    def _unhandled_error_scope(self, invoke_id: str) -> str:
+        """未处理异常归属的 layer root invoke_id（按层作用域隔离）。"""
+        state = self._span_manager.get(invoke_id)
+        if state is not None:
+            attrs = getattr(state.span, "attributes", None) or {}
+            parent_node_id = attrs.get(OJ_PARENT_NODE_ID)
+            if parent_node_id:
+                return parent_node_id
+            parent = getattr(state.span, "parent", None)
+            if parent is not None:
+                for root_state in list(self._layer_root_spans.values()):
+                    root_ctx = root_state.span.get_span_context()
+                    if root_ctx is not None and root_ctx.span_id == parent.span_id:
+                        return root_state.invoke_id
+        return invoke_id
+
+    def _clear_unhandled_error(self, invoke_id: str) -> None:
+        """清除指定组件在所有层作用域中的待定异常（invoke_id 全局唯一）。"""
+        pending = getattr(self, "_unhandled_errors", None)
+        if not pending:
+            return
+        for scope in list(pending.keys()):
+            pending[scope].pop(invoke_id, None)
+            if not pending[scope]:
+                pending.pop(scope, None)
+
     def _mark_business_error(self, invoke_id: str, business_error: dict) -> None:
         """组件正常返回但该次调用失败（如 HTTP 4xx/5xx）：span 标红并保留错误信息。
 
@@ -125,11 +261,36 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
         state = self._span_manager.get(invoke_id)
         if state is None or not state.recorded:
             return
-        message = str(business_error)
+
+        code = None
+        reason = None
+        body = None
         if isinstance(business_error, dict):
             code = business_error.get("status_code") or business_error.get("error_code")
             reason = business_error.get("reason")
             body = business_error.get("body")
+
+        safe_code = self._safe_code(code)
+        safe_reason = self._safe_reason(reason)
+
+        # description 只能用白名单字段拼装，不得复用含 body 的 message
+        summary = "HTTP request failed"
+        if safe_code is not None:
+            summary = f"{summary}: status code {safe_code}"
+        if safe_reason is not None:
+            summary = f"{summary}, {safe_reason}"
+        state.span.set_status(
+            Status(StatusCode.ERROR, description=summary[:_SUMMARY_MAX_LEN])
+        )
+
+        # 结构化字段：状态码保持整数类型，下游可直接筛选
+        if isinstance(code, int) and not isinstance(code, bool):
+            state.span.set_attribute(HTTP_RESPONSE_STATUS_CODE, code)
+        if safe_code is not None:
+            state.span.set_attribute(OJ_ERROR_TYPE, safe_code)
+
+        message = str(business_error)
+        if isinstance(business_error, dict):
             parts = []
             if code is not None:
                 parts.append(f"status code {code}")
@@ -139,16 +300,30 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
                 parts.append(str(body)[:300])
             if parts:
                 message = "HTTP request failed: " + ", ".join(parts)
-        state.span.set_status(Status(StatusCode.ERROR))
-        # 与 on_call_done 对 outputs 的处理对齐：经 redact 脱敏（开启时哈希）并
-        # 受 max_attr_length 限制，避免 body/url 等敏感信息明文落库。
+        # 与 on_call_done 对 outputs 的处理对齐：经 redact 脱敏并受 max_attr_length 限制
         state.span.set_attribute(OJ_WORKFLOW_ERROR_MESSAGE, redact(message, self._config))
         try:
             safe_business_error = json.dumps(business_error, ensure_ascii=False)
         except (TypeError, ValueError):
-            # 非 JSON 可序列化内容（bytes/异常对象等）兜底为字符串，避免观测链路抛错
+            # 非 JSON 可序列化内容（bytes/异常对象等）兜底为字符串
             safe_business_error = str(business_error)
         state.span.set_attribute(
             OJ_BUSINESS_ERROR,
             redact(safe_business_error, self._config),
         )
+
+    @staticmethod
+    def _safe_code(code) -> str | None:
+        """把状态码/错误码收敛成白名单短字符串；不合法一律丢弃。"""
+        if code is None or isinstance(code, bool):
+            return None
+        text = str(code)
+        return text if _SAFE_CODE_PATTERN.fullmatch(text) else None
+
+    @staticmethod
+    def _safe_reason(reason) -> str | None:
+        """reason 由对端控制，只接受短英文短语，防止内容注入不脱敏的 description。"""
+        if not isinstance(reason, str):
+            return None
+        text = reason.strip()
+        return text if _SAFE_REASON_PATTERN.fullmatch(text) else None

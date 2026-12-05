@@ -8,6 +8,7 @@ Key adaptations for open-source:
 """
 
 import json
+import re
 import time
 import traceback
 from typing import Dict, Type, AsyncGenerator, Any, Optional
@@ -33,6 +34,30 @@ from agent_runtime.event_handler.base.enums import EventMapping
 from agent_runtime.event_handler.base.field_processor import FieldDataProcessor
 from agent_runtime.event_handler.base.conversation import ConversationManager
 from agent_runtime.serve.execution_events import ExecutionEventStream
+
+_OTEL_TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_OTEL_TRACE_RESPONSE_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$")
+
+
+def _header_value(headers: Optional[dict], name: str) -> str:
+    if not headers:
+        return ""
+    for key, value in headers.items():
+        if str(key).lower() == name:
+            return str(value)
+    return ""
+
+
+def _attach_otel_fields(content: dict, headers: Optional[dict]) -> None:
+    """把已校验的 OTel 响应头写入非流式 JSON（与响应头同源，缺失/非法不补）。"""
+    trace_id = _header_value(headers, "x-otel-trace-id")
+    if not _OTEL_TRACE_ID_RE.match(trace_id):
+        return
+    content.setdefault("otel_trace_id", trace_id)
+    matcher = _OTEL_TRACE_RESPONSE_RE.match(_header_value(headers, "traceresponse"))
+    if matcher is not None and matcher.group(1) == trace_id:
+        content.setdefault("otel_span_id", matcher.group(2))
+
 
 # workflow 流式模式的终态帧原始事件名：workflow_end 由引擎发出（process_workflow_end
 # 置位 dialogue_end/end_time），done 由 stream_response R-20 保证唯一且末尾。
@@ -321,7 +346,8 @@ class EventHandler:
         )
         return StreamingResponse(content=transformed_iterator, media_type="text/event-stream")
 
-    async def get_non_stream_result(self, handler_type: str, body_iterator: AsyncGenerator) -> Any:
+    async def get_non_stream_result(self, handler_type: str, body_iterator: AsyncGenerator,
+                                    headers: Optional[dict] = None) -> Any:
         """Consume stream fully, aggregate into NonStreamingResponse."""
         try:
             event_handler = self.get_event_handler(handler_type, self.trace)
@@ -354,7 +380,17 @@ class EventHandler:
         non_stream_output.setdefault("node_info", [])
         non_stream_output.setdefault("events", [])
         response = NonStreamingResponse.model_construct(**non_stream_output)
-        return JSONResponse(content=response.model_dump(exclude_none=True, by_alias=True))
+        content = response.model_dump(exclude_none=True, by_alias=True)
+        # issue 1754：非流式 JSON 与响应头同源携带真实 trace（缺失/非法不补）
+        _attach_otel_fields(content, headers)
+        # 只透传 OTel 白名单：内层是 SSE StreamingResponse，整份转发会把
+        # content-type: text/event-stream 带到 JSON 体上（#1750 DecodeException）
+        relay_headers = {
+            k: v
+            for k, v in (headers or {}).items()
+            if str(k).lower() in ("x-otel-trace-id", "traceresponse")
+        }
+        return JSONResponse(content=content, headers=relay_headers or None)
 
     @classmethod
     async def encapsulate_stream_response(
@@ -398,4 +434,5 @@ class EventHandler:
         return await handler.get_non_stream_result(
             handler_type=handler_type,
             body_iterator=response.body_iterator,
+            headers=dict(getattr(response, "headers", None) or {}) or None,
         )
