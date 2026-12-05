@@ -1,0 +1,214 @@
+# -*- coding: UTF-8 -*-
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+"""Tests for jiuwen.common.vision_utils."""
+
+import httpx
+import pytest
+
+from jiuwen.common import vision_utils
+
+_configured_allowed_origins = getattr(
+    vision_utils, "_configured_allowed_origins"
+)
+
+
+class _FakeStreamResponse:
+    def __init__(self, content_type="image/png; charset=utf-8", chunks=(b"fake-image",)):
+        self.headers = {"content-type": content_type}
+        self._chunks = chunks
+
+    @staticmethod
+    def raise_for_status():
+        return None
+
+    async def aiter_bytes(self):
+        for chunk in self._chunks:
+            yield chunk
+
+
+class _FakeStreamContext:
+    def __init__(self, response):
+        self._response = response
+
+    async def __aenter__(self):
+        return self._response
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class _FakeClient:
+    response_factory = staticmethod(lambda: _FakeStreamResponse())
+    last_kwargs = None
+
+    def __init__(self, *args, **kwargs):
+        type(self).last_kwargs = kwargs
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def stream(self, method, url):
+        return _FakeStreamContext(self.response_factory())
+
+
+@pytest.fixture(autouse=True)
+def _isolate_network(monkeypatch):
+    """隔离存储配置与 DNS：默认 host 解析为公网地址。"""
+
+    async def _public_ips(host):
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(
+        vision_utils, "_configured_allowed_origins", lambda: set()
+    )
+    monkeypatch.setattr(vision_utils, "_resolve_host_ips", _public_ips)
+    monkeypatch.delenv("JIUWEN_VISION_URL_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("JIUWEN_VISION_HTTP_VERIFY", raising=False)
+
+
+@pytest.mark.asyncio
+async def test_data_uri_passthrough():
+    url = "data:image/png;base64,AAAA"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_download_image_to_data_uri(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    result = await vision_utils.resolve_image_url_to_data_uri(
+        "http://minio.example/file/a.png?sign=x"
+    )
+    assert result == "data:image/png;base64,ZmFrZS1pbWFnZQ=="
+
+
+@pytest.mark.asyncio
+async def test_tls_verification_enabled_by_default(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    await vision_utils.resolve_image_url_to_data_uri(
+        "http://minio.example/file/a.png"
+    )
+    assert _FakeClient.last_kwargs.get("verify") is True
+
+
+@pytest.mark.asyncio
+async def test_download_failure_returns_original_url(monkeypatch):
+    class _FailingClient(_FakeClient):
+        def stream(self, method, url):
+            raise RuntimeError("network down")
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FailingClient)
+    url = "http://minio.example/file/a.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_rejects_non_http_scheme(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    url = "file:///etc/passwd"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_rejects_loopback_literal(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    url = "http://127.0.0.1:9000/internal.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_rejects_hostname_resolving_to_private_ip(monkeypatch):
+    async def _private_ips(host):
+        return ["10.0.0.5"]
+
+    monkeypatch.setattr(vision_utils, "_resolve_host_ips", _private_ips)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    url = "http://internal.example/admin.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_allowlisted_origin_bypasses_private_resolution(monkeypatch):
+    async def _private_ips(host):
+        return ["10.0.0.5"]
+
+    monkeypatch.setattr(
+        vision_utils,
+        "_configured_allowed_origins",
+        lambda: {("", "storage.example", 80)},
+    )
+    monkeypatch.setattr(vision_utils, "_resolve_host_ips", _private_ips)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    result = await vision_utils.resolve_image_url_to_data_uri(
+        "http://storage.example/bucket/a.png"
+    )
+    assert result == "data:image/png;base64,ZmFrZS1pbWFnZQ=="
+
+
+@pytest.mark.asyncio
+async def test_skips_non_image_content_type(monkeypatch):
+    class _HtmlClient(_FakeClient):
+        response_factory = staticmethod(
+            lambda: _FakeStreamResponse(
+                content_type="text/html", chunks=(b"<html></html>",)
+            )
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _HtmlClient)
+    url = "http://minio.example/file/a.html"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+def test_parse_allowed_origins_requires_explicit_non_default_port(monkeypatch):
+    monkeypatch.setenv(
+        "JIUWEN_VISION_URL_ALLOWED_HOSTS",
+        "http://127.0.0.1:9000, files.example:8443, cdn.example",
+    )
+    origins = _configured_allowed_origins()
+    assert ("http", "127.0.0.1", 9000) in origins
+    assert ("", "files.example", 8443) in origins
+    assert ("", "cdn.example", 80) in origins
+    assert ("", "cdn.example", 443) in origins
+
+
+@pytest.mark.asyncio
+async def test_allowlisted_origin_restricts_port_and_scheme(monkeypatch):
+    """本地部署对象存储监听 127.0.0.1:9000 时，其它端口/协议不得放行。"""
+    monkeypatch.setattr(
+        vision_utils,
+        "_configured_allowed_origins",
+        lambda: {("http", "127.0.0.1", 9000)},
+    )
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+
+    allowed = "http://127.0.0.1:9000/bucket/a.png"
+    assert (
+        await vision_utils.resolve_image_url_to_data_uri(allowed)
+        == "data:image/png;base64,ZmFrZS1pbWFnZQ=="
+    )
+
+    other_port = "http://127.0.0.1:8080/admin.png"
+    assert (
+        await vision_utils.resolve_image_url_to_data_uri(other_port)
+        == other_port
+    )
+    other_scheme = "https://127.0.0.1:9000/admin.png"
+    assert (
+        await vision_utils.resolve_image_url_to_data_uri(other_scheme)
+        == other_scheme
+    )
+
+
+@pytest.mark.asyncio
+async def test_rejects_oversized_image(monkeypatch):
+    class _BigClient(_FakeClient):
+        response_factory = staticmethod(
+            lambda: _FakeStreamResponse(chunks=(b"a" * 8, b"b" * 8))
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _BigClient)
+    monkeypatch.setattr(vision_utils, "_MAX_IMAGE_BYTES", 10)
+    url = "http://minio.example/file/big.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
