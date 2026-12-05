@@ -39,6 +39,12 @@ public interface McpServiceMapper {
     List<McpServiceEntity> selectListByTenant(@Param("tenantId") String tenantId, @Param("deptCode") String deptCode,
         @Param("workspaceId") String workspaceId);
 
+    /**
+     * FEAT-134 导出专用：强制 tenant/project/workspace 过滤（selectList 缺租户条件，导出不得复用）。
+     */
+    List<McpServiceEntity> selectListForExport(@Param("ids") List<String> ids, @Param("tenantId") String tenantId,
+        @Param("projectId") String projectId, @Param("workspaceId") String workspaceId);
+
     Long selectCount(@Param("tenantId") String tenantId, @Param("deptCode") String deptCode);
 
     int insert(McpServiceEntity serviceEntity);
@@ -58,6 +64,13 @@ public interface McpServiceMapper {
     int updateFcInstanceInfo(Map<String, Object> params);
 
     int updateAuthInfo(Map<String, Object> params);
+
+    /**
+     * #1785 显式清空鉴权：仅置 auth_info = NULL（不触碰 fc_instance_status，
+     * 与部署状态解耦——清空凭据不等于重置部署，状态由 shouldTriggerAsync
+     * 分支的 update 与异步任务管理）。
+     */
+    int clearAuthInfo(Map<String, Object> params);
 
     int markAsDeleted(Map<String, Object> params);
 
@@ -126,4 +139,25 @@ public interface McpServiceMapper {
     List<McpServiceEntity> listMcpServiceByIdAndProjectId(@Param("ids") List<String> mcpIds, @Param("projectId") String projectId);
 
     List<McpServiceEntity> listMcpServiceByShareResourceEntity(List<ShareResourceEntity> shareResourceEntities);
+
+    /**
+     * FEAT-134：重载原子提交——带归属、活动操作与修订号条件；影响行数必须为 1。
+     */
+    int commitToolSnapshot(@Param("serviceId") String serviceId, @Param("tenantId") String tenantId,
+        @Param("projectId") String projectId, @Param("workspaceId") String workspaceId,
+        @Param("operationId") String operationId, @Param("expectedRevision") long expectedRevision,
+        @Param("tools") String tools);
+
+    /**
+     * FEAT-134：导入待补配标记清除（modify 确认后）。
+     */
+    int markImportConfigured(@Param("serviceId") String serviceId, @Param("tenantId") String tenantId,
+        @Param("workspaceId") String workspaceId);
+
+    /**
+     * FEAT-134：导入待补配标记写入。
+     */
+    int markImportPending(@Param("serviceId") String serviceId, @Param("tenantId") String tenantId,
+        @Param("workspaceId") String workspaceId, @Param("pending") boolean pending,
+        @Param("paths") String paths);
 }

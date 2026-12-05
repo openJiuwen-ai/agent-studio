@@ -28,9 +28,11 @@ from jiuwen.common.configs.env_constants import (
     EXECUTION_NODE_TIMEOUT_KEY,
     JIUWEN_PROXY_ENABLE_KEY,
     PLUGIN_REQUEST_TIMEOUT_KEY,
+    PLUGIN_SSL_ALLOW_LEGACY_RENEGOTIATION_KEY,
 )
 from jiuwen.common.exception.status_code import StatusCode
 from jiuwen.common.log.base import logger
+from jiuwen.extension.wrapper.outbound_header_guard import is_valid_outbound_header_value
 from jiuwen.common.net import Connector
 from jiuwen.common.utils.utils import (
     format_exception_reason,
@@ -38,7 +40,10 @@ from jiuwen.common.utils.utils import (
     url_to_ip_with_protocol_and_port,
 )
 from jiuwen.insight.manager import TraceManager
-from jiuwen.insight.utils import get_instance_info
+from jiuwen.insight.utils import (
+    extract_tool_trace_info,
+    get_instance_info,
+)
 from jiuwen.orchestration.flow.stream.base import SseStreamData
 from jiuwen.orchestration.flow.string_utils import is_boolean_string, string_to_bool
 from jiuwen.plugin.common import constant, exception
@@ -69,6 +74,47 @@ _ssl_context.set_ciphers(
     "ECDHE-RSA-AES128-GCM-SHA256"
 )
 _is_cert_loaded = False
+
+# 是否允许 unsafe legacy renegotiation（对接老 TLS 服务器时开启）
+_allow_legacy_renegotiation = os.environ.get(
+    PLUGIN_SSL_ALLOW_LEGACY_RENEGOTIATION_KEY, "false"
+).lower() == "true"
+
+# 允许 legacy renegotiation 时使用的 SSLContext（不复用 _ssl_context，因为它带了 OP_NO_RENEGOTIATION）
+_legacy_ssl_context: Optional[ssl.SSLContext] = None
+_legacy_ssl_context_no_verify: Optional[ssl.SSLContext] = None
+_legacy_ssl_context_cert_loaded = False
+
+
+def _build_legacy_ssl_context() -> ssl.SSLContext:
+    """构建允许 unsafe legacy renegotiation 的 SSLContext。
+
+    使用 create_default_context 保留默认信任库与校验默认值，
+    再叠加 OP_LEGACY_SERVER_CONNECT。
+    """
+    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+    return ctx
+
+
+def _get_legacy_ssl_context() -> ssl.SSLContext:
+    """获取允许 legacy renegotiation 的 SSLContext（单例，校验开启）。"""
+    global _legacy_ssl_context
+    if _legacy_ssl_context is None:
+        _legacy_ssl_context = _build_legacy_ssl_context()
+    return _legacy_ssl_context
+
+
+def _get_legacy_ssl_context_no_verify() -> ssl.SSLContext:
+    """获取允许 legacy renegotiation 且不校验证书的 SSLContext（单例）。"""
+    global _legacy_ssl_context_no_verify
+    if _legacy_ssl_context_no_verify is None:
+        ctx = _build_legacy_ssl_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        _legacy_ssl_context_no_verify = ctx
+    return _legacy_ssl_context_no_verify
+
 
 DEFAULT_STREAM_PLUGIN_BUFSIZE = 64 * 1024
 
@@ -321,6 +367,14 @@ class RestfulApiToolNew(Tool):
         对于 ``{{_env.plugin_url_params.VAR}}`` 类型的引用，强制用环境变量
         实际值覆盖 inputs 中的值（LLM 可能生成推测值，必须被覆盖）。
         """
+        # FEAT-093 插件动态鉴权：{{inputs.*}}/{{memory.*}} 绑定解析——
+        # 值源=请求上下文（react 执行器写入，工作流链路不写互不重叠）；
+        # 模板优先请求级（插件工具实例进程级共享，card 配置可能来自首个
+        # 注册者，同 MCP 通道防跨 agent 污染）。解析出的值并入 inputs，
+        # Headers 位置参数经 RequestParamsCreator 既有路由注入出站请求头。
+        # 先于环境变量通道的早退——card input_parameters 为空时请求级
+        # 模板仍需解析
+        self._merge_dynamic_credential_parameters(inputs)
         if not self._input_parameters or not isinstance(inputs, dict):
             return inputs
         for param_name, template in self._input_parameters.items():
@@ -336,6 +390,73 @@ class RestfulApiToolNew(Tool):
                         inputs[param_name] = value
         return inputs
 
+    def _merge_dynamic_credential_parameters(self, inputs: dict) -> None:
+        """{{inputs.*}}/{{memory.*}} 绑定模板解析并入参（值经 Latin-1 校验）。"""
+        if not isinstance(inputs, dict):
+            return
+        from agent_runtime.context.request_context import (
+            get_request_global_variables,
+            get_request_mcp_input_parameters,
+            get_request_memory_variables,
+        )
+        sources = {}
+        global_variables = get_request_global_variables()
+        if global_variables:
+            sources["inputs"] = global_variables
+        memory_variables = get_request_memory_variables()
+        if memory_variables:
+            sources["memory"] = memory_variables
+        if not sources:
+            return
+        # sources 非空 ⟹ react 链路（工作流链路不写请求级变量，上方已早退）：
+        # 只认请求级映射（react 执行器按本次运行 agent 的 IR 写入，按插件
+        # id/name 双形态键控）——本插件无条目即无模板，不回退 card 自身
+        # input_parameters（插件工具实例进程级共享，card 配置可能来自首个
+        # 注册者即别的 agent，回退=跨 agent 动态凭证污染）
+        request_level = get_request_mcp_input_parameters()
+        templates = request_level.get(self._id) or request_level.get(self._name)
+        if not isinstance(templates, dict) or not templates:
+            return
+        for param_name, template in templates.items():
+            if not isinstance(param_name, str) or not param_name or not isinstance(template, str):
+                continue
+            template = template.strip()
+            if not (template.startswith("{{") and template.endswith("}}")):
+                continue
+            inner = template[2:-2].strip()
+            for namespace, variables in sources.items():
+                prefix = namespace + "."
+                if not (inner.startswith(prefix) and len(inner) > len(prefix)):
+                    continue
+                value = variables
+                for key in inner[len(prefix):].split("."):
+                    if isinstance(value, dict) and key in value:
+                        value = value[key]
+                    else:
+                        value = None
+                        break
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    break
+                value_str = str(value)
+                if not is_valid_outbound_header_value(value_str):
+                    logger.warning(
+                        "plugin dynamic credential param '%s' rejected: value contains characters "
+                        "not allowed in an HTTP header, plugin is %s", param_name, self._name,
+                    )
+                    break
+                # 仅并入 Headers 位置参数的值（语义=出站请求头；其他位置的
+                # {{inputs.*}} 引用维持既有环境变量通道语义，不在此覆盖）。
+                # 覆盖语义（不判 inputs 已有值）：inputs 里的同名值来自 LLM
+                # 工具调用参数——Java 侧 IrAdapter 把动态头 target_name 下发
+                # 进工具 schema，LLM 可能编造推测值，必须被绑定值覆盖
+                # （与环境变量通道同语义；工作流链路在上方 sources 空处早退，
+                # 字面值优先语义不经此路径）
+                for param in self._params:
+                    if param.name == param_name and str(getattr(param, "method", "Body")) == "Headers":
+                        inputs[param_name] = value_str
+                        break
+                break
+
     async def invoke(self, inputs: Input, **kwargs) -> Output:
         """
         异步调用（Tool 接口）
@@ -347,7 +468,14 @@ class RestfulApiToolNew(Tool):
         异步调用（与 RestFulAPI.ainvoke 完全一致）
         """
         inputs = self._merge_input_parameters(inputs)
-        trace_manager = self._create_tracer_manager(**kwargs)
+        # 弹出须发生在调用方作用域（helper **kwargs 形参是副本），否则
+        # 遥测键与 trace_handlers（不可序列化的 TraceManager）随
+        # create(**kwargs) 泄入发往第三方接口的请求参数
+        tool_trace_info = extract_tool_trace_info(kwargs)
+        trace_handlers = kwargs.pop("trace_handlers", None)
+        trace_manager = self._create_tracer_manager(
+            tool_trace_info, trace_handlers=trace_handlers, **kwargs
+        )
         try:
             await trace_manager.on_plugin_start(inputs)
             request_params = self._request_params_creator.create(
@@ -385,11 +513,19 @@ class RestfulApiToolNew(Tool):
         异步流式输出接口（与 RestFulAPI.astream 完全一致）
         """
         inputs = self._merge_input_parameters(inputs)
-        trace_manager = self._create_tracer_manager(**kwargs)
+        # 弹出须发生在调用方作用域（helper **kwargs 形参是副本），否则
+        # 遥测键与 trace_handlers（不可序列化的 TraceManager）随
+        # create(**kwargs) 泄入发往第三方接口的请求参数
+        tool_trace_info = extract_tool_trace_info(kwargs)
+        trace_handlers = kwargs.pop("trace_handlers", None)
+        trace_manager = self._create_tracer_manager(
+            tool_trace_info, trace_handlers=trace_handlers, **kwargs
+        )
         try:
             await trace_manager.on_plugin_start(inputs)
             request_params = self._request_params_creator.create(inputs, **kwargs)
             self._validate_request_params(request_params)
+            self._load_cert(request_params)
 
             request = self._create_post_request(request_params)
             connector = Connector().get_tcp_connector()
@@ -433,6 +569,11 @@ class RestfulApiToolNew(Tool):
             params=request_params.query_params_in_inputs,
             **request_params.request_arg,
         )
+        # 仅在 api_cert 为 SSLContext 或 legacy renegotiation 开启时传 ssl，
+        # 否则让 connector 的 ssl 配置生效（保持原有行为）
+        ssl_param = self._get_aiohttp_ssl(request_params.api_cert)
+        if isinstance(ssl_param, ssl.SSLContext):
+            request["ssl"] = ssl_param
 
         if request_params.file_params:
             form_data = aiohttp.FormData()
@@ -449,12 +590,18 @@ class RestfulApiToolNew(Tool):
             request["headers"] = request_params.headers
         return request
 
-    def _create_tracer_manager(self, **kwargs) -> TraceManager:
+    def _create_tracer_manager(
+        self, tool_trace_info=None, trace_handlers=None, **kwargs
+    ) -> TraceManager:
         """创建追踪管理器"""
-        return TraceManager.generate_manager(
-            kwargs.pop("trace_handlers", None),
-            get_instance_info(self, blacklist=["auth", "headers"]),
-        )
+        instance_info = get_instance_info(self, blacklist=["auth", "headers"])
+        # 工具标识与 handlers 均由调用方从自身 kwargs 摘出后显式传入：
+        # 工具标识入扁平键供 core handler 盖 gen_ai.tool.call.id /
+        # gen_ai.tool.type；handlers 形参化后不再从副本 kwargs 里 pop
+        # （副本内 pop 不影响调用方，形参化后调用方无从漏传）
+        if tool_trace_info:
+            instance_info.update(tool_trace_info)
+        return TraceManager.generate_manager(trace_handlers, instance_info)
 
     def _create_error_invoke_response(self, error: Exception) -> dict:
         """生成 invoke error response"""
@@ -576,7 +723,7 @@ class RestfulApiToolNew(Tool):
             ) as session:
                 request = dict(
                     url=request_params.ip_address_url,
-                    ssl=request_params.api_cert,
+                    ssl=self._get_aiohttp_ssl(request_params.api_cert),
                     allow_redirects=False,
                     timeout=timeout,
                 )
@@ -604,7 +751,7 @@ class RestfulApiToolNew(Tool):
 
                 check_request = dict(
                     url=status_get_url,
-                    ssl=request_params.api_cert,
+                    ssl=self._get_aiohttp_ssl(request_params.api_cert),
                     timeout=timeout,
                     allow_redirects=False,
                 )
@@ -675,7 +822,7 @@ class RestfulApiToolNew(Tool):
             request = dict(
                 method=self._method,
                 url=request_params.ip_address_url,
-                ssl=request_params.api_cert,
+                ssl=self._get_aiohttp_ssl(request_params.api_cert),
                 allow_redirects=False,
                 timeout=_time_out_aiohttp,
                 params=request_params.query_params_in_inputs,
@@ -880,13 +1027,55 @@ class RestfulApiToolNew(Tool):
         return merged_data
 
     def _load_cert(self, request_params: RequestParams):
-        """加载证书"""
-        global _is_cert_loaded
+        """加载证书。
+
+        仅将证书链加载到对应的 SSLContext 单例中，不修改 api_cert 原值，
+        避免 SSLContext 被传入 requests 的 verify 参数导致 TypeError。
+
+        - api_cert 为字符串（证书路径）：加载到 SSLContext
+        - api_cert 为 False（不校验证书）：使用默认行为
+        - 开启 PLUGIN_SSL_ALLOW_LEGACY_RENEGOTIATION 时：
+          仅对字符串证书路径加载到 legacy SSLContext；
+          bool 类型保持不变，由 aiohttp 请求层按需附加 legacy SSLContext
+        """
+        global _is_cert_loaded, _legacy_ssl_context_cert_loaded
+
+        # 开启 legacy renegotiation 时，仅处理字符串证书路径
+        if _allow_legacy_renegotiation:
+            if isinstance(request_params.api_cert, str):
+                # 有客户端证书，加载到 legacy SSLContext
+                legacy_ctx = _get_legacy_ssl_context()
+                if not _legacy_ssl_context_cert_loaded:
+                    legacy_ctx.load_cert_chain(certfile=request_params.api_cert)
+                    _legacy_ssl_context_cert_loaded = True
+            # 不修改 api_cert 原值，由 _get_aiohttp_ssl 按需返回 SSLContext
+            return
+
+        # 原有逻辑：加载证书链但不替换原值
         if isinstance(request_params.api_cert, str):
             if not _is_cert_loaded:
                 _ssl_context.load_cert_chain(certfile=request_params.api_cert)
                 _is_cert_loaded = True
-            request_params.api_cert = _ssl_context
+
+    def _get_aiohttp_ssl(self, api_cert):
+        """获取 aiohttp 请求的 ssl 参数。
+
+        legacy renegotiation 模式下使用缓存单例，避免每次请求重复构建
+        SSLContext（ssl.create_default_context 会重新读取系统 CA 信任库）。
+        字符串证书路径返回已加载证书链的 SSLContext（由 _load_cert 预加载）。
+        """
+        if isinstance(api_cert, ssl.SSLContext):
+            return api_cert
+        if _allow_legacy_renegotiation:
+            if isinstance(api_cert, str):
+                return _get_legacy_ssl_context()
+            if isinstance(api_cert, bool):
+                if api_cert is False:
+                    return _get_legacy_ssl_context_no_verify()
+                return _get_legacy_ssl_context()
+        if isinstance(api_cert, str):
+            return _ssl_context
+        return api_cert
 
     def _check_url_validate(self, url: str):
         """检查 URL 验证"""

@@ -18,6 +18,7 @@ import com.openjiuwen.studio.agent.manager.entity.McpServiceEntity;
 import com.openjiuwen.studio.agent.manager.mapper.MappingMapper;
 import com.openjiuwen.studio.agent.manager.service.mcp.model.dao.McpServiceDao;
 import com.openjiuwen.studio.agent.manager.utils.CommonUtil;
+import com.openjiuwen.studio.agent.manager.utils.McpJsonUtils;
 import com.openjiuwen.studio.common.service.service.EncryptionAdapter;
 
 import jakarta.annotation.Resource;
@@ -209,6 +210,96 @@ public class McpBaseImpl implements IMcpBase {
     }
 
     /**
+     * #1785 「有效鉴权」判定：null 与全空对象（含嵌套空对象、空 map、空列表）
+     * 均为无鉴权；scope、auth_keys、iam_credentials 或任一嵌套鉴权对象含
+     * 实际字段则为有鉴权。判定用 JSON 投影逐字段检查，不依赖 toString()。
+     *
+     * @param authInfo 鉴权信息
+     * @return true 表示存在实际鉴权内容
+     */
+    @Override
+    public boolean hasEffectiveAuthInfo(AuthInfo authInfo) {
+        if (authInfo == null) {
+            return false;
+        }
+        // 业务约定：配置鉴权必带 scope（前端 selectedAuthType → auth_info.scope）
+        if (authInfo.getScope() != null) {
+            return true;
+        }
+        if (!CollectionUtils.isEmpty(authInfo.getAuthKeys())) {
+            return true;
+        }
+        // PR 2827 评审：与其他嵌套鉴权对象同口径——键存在但值全空白
+        // 的 iam_credentials 仍是无鉴权（防空白凭据落库与误判 requires_auth）
+        if (hasAnyEffectiveEntry(authInfo.getIamCredentials())) {
+            return true;
+        }
+        return hasAnyEffectiveField(authInfo.getHisIamInfo())
+            || hasAnyEffectiveField(authInfo.getHisSgov())
+            || hasAnyEffectiveField(authInfo.getCustomIamCredentials())
+            || hasAnyEffectiveField(authInfo.getCustomOauth());
+    }
+
+    /**
+     * #1785 空鉴权对象归一化：无实际鉴权内容（典型为前端无鉴权时提交的 {}）
+     * 归一化为 null，避免空凭据落库。
+     *
+     * @param authInfo 鉴权信息
+     * @return 有效鉴权原样返回；null/空对象返回 null
+     */
+    @Override
+    public AuthInfo normalizeAuthInfo(AuthInfo authInfo) {
+        return hasEffectiveAuthInfo(authInfo) ? authInfo : null;
+    }
+
+    /**
+     * 嵌套鉴权对象的「实际内容」检查：仅判非 null 不够（{"custom_oauth":{}}
+     * 仍是空鉴权），用 JSON 投影逐字段检查，null/空容器/空白字符串均视为空。
+     */
+    private static boolean hasAnyEffectiveField(Object obj) {
+        if (obj == null) {
+            return false;
+        }
+        com.fasterxml.jackson.databind.JsonNode node =
+            McpJsonUtils.strToJson(McpJsonUtils.toJson(obj));
+        if (node == null || !node.isObject() || node.isEmpty()) {
+            return false;
+        }
+        for (com.fasterxml.jackson.databind.JsonNode field : node) {
+            if (!isEffectivelyEmpty(field)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isEffectivelyEmpty(com.fasterxml.jackson.databind.JsonNode value) {
+        if (value.isNull()) {
+            return true;
+        }
+        if (value.isObject() || value.isArray()) {
+            return value.isEmpty();
+        }
+        return value.isTextual() && StringUtils.isBlank(value.asText());
+    }
+
+    /**
+     * iam_credentials map 的「实际内容」检查：任一 value 非空白即有效，
+     * 空 map 与全空白值 map 均视为无鉴权（与其他嵌套对象口径一致）。
+     */
+    private static boolean hasAnyEffectiveEntry(Map<String, String> credentials) {
+        if (credentials == null || credentials.isEmpty()) {
+            return false;
+        }
+        for (String value : credentials.values()) {
+            if (StringUtils.isNotBlank(value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * 校验鉴权
      * @param authInfo 鉴权信息
      */
@@ -230,6 +321,12 @@ public class McpBaseImpl implements IMcpBase {
             }
         }
 
+        // FEAT-093 动态鉴权：只配置出站头名（target_name），凭证值由工作流编排期绑定，禁止入库
+        if (!Objects.isNull(authInfo) && AuthInfo.ScopeEnum.DYNAMIC.equals(authInfo.getScope())) {
+            validDynamicAuthInfo(authInfo);
+            return;
+        }
+
         // apikey 鉴权解密
         if (!Objects.isNull(authInfo) && !CollectionUtils.isEmpty(authInfo.getAuthKeys())) {
             for (AuthKeyInfo authKeyInfo : authInfo.getAuthKeys()) {
@@ -245,6 +342,87 @@ public class McpBaseImpl implements IMcpBase {
         }
     }
 
+    /**
+     * D-02/B07 平台保留关联头（与 Python 侧 strip_correlation_headers 的
+     * _RESERVED_CORRELATION_HEADERS 同一份名单，统一小写比较）。
+     * 这些头由平台链路追踪/租户关联独占，禁止登记为 DYNAMIC auth_keys 的
+     * target_name，调测 debug_headers 亦不接受（防伪造关联头绕过出站剥离边界）。
+     */
+    public static final Set<String> RESERVED_CORRELATION_HEADERS =
+        Set.of("x-request-id", "x-execution-id", "traceparent");
+
+    /**
+     * RFC 7230 token 字符集（HTTP 头名合法字符）：防 CR/LF/冒号/空格/控制字符
+     * 注入（请求头注入/请求走私）。调测 debug_headers 键名同受此约束。
+     */
+    public static final Pattern VALID_HEADER_NAME_PATTERN =
+        Pattern.compile("^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$");
+
+    /**
+     * 框架/逐跳（hop-by-hop）敏感头（小写）：不可作为 DYNAMIC target_name，
+     * 防调测或运行期头名覆盖帧控/路由语义。
+     */
+    public static final Set<String> FORBIDDEN_HEADER_NAMES = Set.of(
+        "host", "content-length", "transfer-encoding", "connection",
+        "keep-alive", "te", "trailer", "upgrade",
+        "proxy-authenticate", "proxy-authorization");
+
+    /** DYNAMIC auth_keys 条数上限（与 AuthInfo.auth_keys 的 @Size(max=5) 一致）。 */
+    public static final int MAX_DYNAMIC_AUTH_KEYS = 5;
+
+    /**
+     * FEAT-093 动态鉴权配置校验：
+     * - domain 仅支持 HEADERS（值注入仅在出站请求头层）
+     * - auth_keys 1~{@value #MAX_DYNAMIC_AUTH_KEYS} 条，target_name 必填、长度 1~64、
+     *   合法 HTTP 头名字符、非保留关联头/逐跳敏感头、不重复
+     * - auth_key 必须为空（平台不存储凭证值）
+     *
+     * @param authInfo 鉴权信息
+     */
+    private void validDynamicAuthInfo(AuthInfo authInfo) {
+        if (!AuthInfo.DomainEnum.HEADERS.equals(authInfo.getDomain())) {
+            throw new AgentStudioException(StudioError.MCP_AUTH_DATA_INVALID,
+                "dynamic auth only supports HEADERS domain");
+        }
+        if (CollectionUtils.isEmpty(authInfo.getAuthKeys())) {
+            throw new AgentStudioException(StudioError.MCP_AUTH_DATA_INVALID,
+                "dynamic auth requires at least one auth key entry");
+        }
+        if (authInfo.getAuthKeys().size() > MAX_DYNAMIC_AUTH_KEYS) {
+            throw new AgentStudioException(StudioError.MCP_AUTH_DATA_INVALID,
+                "dynamic auth supports at most " + MAX_DYNAMIC_AUTH_KEYS + " auth key entries");
+        }
+        Set<String> targetNames = new HashSet<>();
+        for (AuthKeyInfo authKeyInfo : authInfo.getAuthKeys()) {
+            if (Objects.isNull(authKeyInfo)) {
+                throw new AgentStudioException(StudioError.MCP_AUTH_DATA_INVALID,
+                    "dynamic auth auth_keys contains null element");
+            }
+            String targetName = authKeyInfo.getTargetName();
+            if (StringUtils.isBlank(targetName) || targetName.length() > 64) {
+                throw new AgentStudioException(StudioError.MCP_AUTH_DATA_INVALID,
+                    "dynamic auth target_name is required and its length must be 1-64");
+            }
+            if (RESERVED_CORRELATION_HEADERS.contains(targetName.toLowerCase(Locale.ROOT))) {
+                throw new AgentStudioException(StudioError.MCP_AUTH_DATA_INVALID,
+                    "dynamic auth target_name must not be a reserved correlation header: " + targetName);
+            }
+            if (!VALID_HEADER_NAME_PATTERN.matcher(targetName).matches()
+                || FORBIDDEN_HEADER_NAMES.contains(targetName.toLowerCase(Locale.ROOT))) {
+                throw new AgentStudioException(StudioError.MCP_AUTH_DATA_INVALID,
+                    "dynamic auth target_name is not a valid http header name: " + targetName);
+            }
+            if (StringUtils.isNotBlank(authKeyInfo.getAuthKey())) {
+                throw new AgentStudioException(StudioError.MCP_AUTH_DATA_INVALID,
+                    "dynamic auth must not persist credential value");
+            }
+            if (!targetNames.add(targetName.toLowerCase(Locale.ROOT))) {
+                throw new AgentStudioException(StudioError.MCP_AUTH_DATA_INVALID,
+                    "dynamic auth target_name is duplicated: " + targetName);
+            }
+        }
+    }
+
     @Override
     public AuthInfo validIsNeedToUpdateAuthInfo(AuthInfo newAuth, AuthInfo oldAuth) {
         log.info("Start to valid is need to update auth info!");
@@ -256,6 +434,11 @@ public class McpBaseImpl implements IMcpBase {
             if (SECRET_IS_NEED_SKIP.matcher(clientSecret).matches()) {
                 return null;
             }
+        }
+
+        // FEAT-093 动态鉴权：auth_key 恒为空，无需解密比对，始终按新配置更新
+        if (!Objects.isNull(newAuth) && AuthInfo.ScopeEnum.DYNAMIC.equals(newAuth.getScope())) {
+            return newAuth;
         }
 
         // apikey 鉴权解密
@@ -304,7 +487,60 @@ public class McpBaseImpl implements IMcpBase {
             });
         }
 
+        // FEAT-093 动态鉴权：auth_keys[].target_name 追加为参数条目（值不落库，
+        // 由智能体 MCP 参数配置绑定 literal/ref——记忆变量/入参引用），与
+        // IrAdapterService.appendDynamicAuthParams 的 IR 通道同源；否则单智能体
+        // 详情的参数快照不含动态凭证参数，前端「MCP参数配置」入参为空、无从绑定
+        appendDynamicAuthParamsToResourceParam(mcpService, mcpParams);
+
         return JSON.toJSONString(mcpParams);
+    }
+
+    /**
+     * FEAT-093 动态鉴权参数追加（单智能体参数快照通道）：
+     * scope=DYNAMIC 时把 auth_keys 的 target_name 追加为 ResourceParam 条目
+     * （与 server_config headers 按名匹配、大小写不敏感）。defaultValue/value
+     * 恒空——凭证值不落库，绑定关系由前端保存进 extend_info。
+     *
+     * <p>#1806 同名时动态参数替换 server_config 固定头条目：运行期固定头先
+     * 注入、动态凭证绑定值随后覆盖同名头（wrapper 合并语义），参数面若保留
+     * 固定条目则编排侧永远绑不动态值、运行期始终发固定值。
+     *
+     * @param mcpService mcp服务实体
+     * @param mcpParams 待追加的参数列表
+     */
+    private void appendDynamicAuthParamsToResourceParam(McpServiceEntity mcpService,
+        List<ResourceParam> mcpParams) {
+        AuthInfo authInfo = mcpService.getAuthInfo();
+        if (Objects.isNull(authInfo) || Objects.isNull(authInfo.getScope())
+                || !AuthInfo.ScopeEnum.DYNAMIC.equals(authInfo.getScope())
+                || CollectionUtils.isEmpty(authInfo.getAuthKeys())) {
+            return;
+        }
+        for (AuthKeyInfo authKeyInfo : authInfo.getAuthKeys()) {
+            if (Objects.isNull(authKeyInfo)) {
+                continue;
+            }
+            String targetName = authKeyInfo.getTargetName();
+            if (StringUtils.isBlank(targetName)) {
+                continue;
+            }
+            // HTTP 头名大小写不敏感：同名固定头参数先移除，再由动态条目替换
+            mcpParams.removeIf(param -> param != null && param.getName() != null
+                    && targetName.equalsIgnoreCase(param.getName()));
+            mcpParams.add(ResourceParam.builder()
+                    .defaultValue(null)
+                    .name(targetName)
+                    .type("string")
+                    .description("")
+                    .value(ResourceParam.ValueDTO.builder()
+                            .type("literal")
+                            .content("")
+                            .build())
+                    .visibility(true)
+                    .required(false)
+                    .build());
+        }
     }
 
     /**
@@ -319,16 +555,50 @@ public class McpBaseImpl implements IMcpBase {
             return;
         }
 
-        if (StringUtils.isNotBlank(agentMcp.getExtendInfo())) {
+        // FEAT-093：历史快照为空列表（"[]"，动态凭证参数补齐前落库）时同样允许回填，
+        // 否则纯动态鉴权服务的参数快照永远停在空列表，前端入参为空且无从绑定；
+        // 非空列表（用户已配置）仍尊重现状不覆盖
+        if (StringUtils.isNotBlank(agentMcp.getExtendInfo())
+                && !isEmptyResourceParamList(agentMcp.getExtendInfo())) {
             return;
         }
 
         String mcpId = agentMcp.getResourceId();
         McpServiceEntity mcpService = serviceDao.selectById(mcpId, CommonUtil.getTenantId(), CommonUtil.getDeptCode(), null);
+        // FEAT-093 回填判空：映射仍 valid 但底层 MCP 服务已删除/不可见时
+        // selectById 返回 null——历史"[]"形态此场景会提前返回（非空列表
+        // 挡在上方），空列表回填放行后此处若不判空，parseMcpInput2ResourceParameter
+        // 直接 NPE 使详情加载整体失败。保持"查不到即不回填"的既有语义
+        if (Objects.isNull(mcpService)) {
+            log.warn("Skip extend info fill: mcp service {} not found (deleted or invisible)", mcpId);
+            return;
+        }
         String parameter = parseMcpInput2ResourceParameter(mcpService);
+        // 新生成仍为空列表时不回写，避免每次详情加载都触发无意义落库
+        if (isEmptyResourceParamList(parameter)) {
+            return;
+        }
         agentMcp.setExtendInfo(parameter);
 
         mappingMapper.updateResourceParameterByAppIDAndResourceId(agentMcp);
+    }
+
+    /**
+     * 判断 extend_info 的 ResourceParam JSON 是否为空列表
+     * （空/“[]”/解析为空列表 → true；解析失败按非空处理，保守不动既有数据）。
+     *
+     * @param extendInfo 映射存储的参数 JSON
+     * @return 是否为空参数列表
+     */
+    private boolean isEmptyResourceParamList(String extendInfo) {
+        if (StringUtils.isBlank(extendInfo)) {
+            return true;
+        }
+        try {
+            return JSON.parseArray(extendInfo).isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**

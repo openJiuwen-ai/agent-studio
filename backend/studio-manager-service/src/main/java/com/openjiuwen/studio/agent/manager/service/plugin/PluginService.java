@@ -46,8 +46,12 @@ import com.openjiuwen.studio.agent.manager.dto.PluginAuthUpdateReq;
 import com.openjiuwen.studio.agent.manager.dto.PluginAuthUpdateRsp;
 import com.openjiuwen.studio.agent.common.dto.auth.PluginIAMAuthInfo;
 import com.openjiuwen.studio.agent.manager.dto.PluginListRsp;
+import com.openjiuwen.studio.agent.manager.dto.PluginShelfReq;
 import com.openjiuwen.studio.agent.manager.dto.RequestInfo;
 import com.openjiuwen.studio.agent.manager.dto.SearchCriteria;
+import com.openjiuwen.studio.agent.manager.service.IrAdapterService;
+import com.openjiuwen.studio.agent.manager.service.mcp.auth.McpBaseImpl;
+import com.openjiuwen.studio.agent.manager.workflow.jiuwen.models.SchemaConfig;
 import com.openjiuwen.studio.agent.manager.dto.VersionInfo;
 import com.openjiuwen.studio.agent.manager.dto.VersionListRsp;
 import com.openjiuwen.studio.agent.manager.dto.plugin.BasicInfo;
@@ -82,6 +86,8 @@ import com.openjiuwen.studio.agent.manager.mapper.ToolMapper;
 import com.openjiuwen.studio.agent.manager.mapper.plugin.PluginMapper;
 import com.openjiuwen.studio.agent.manager.obs.MgObsService;
 import com.openjiuwen.studio.agent.manager.service.AgentCommonService;
+import com.openjiuwen.studio.agent.manager.service.AssetShelfPermissionValidator;
+import com.openjiuwen.studio.agent.manager.service.AssetCategoryValidator;
 import com.openjiuwen.studio.agent.manager.service.IPluginService;
 import com.openjiuwen.studio.agent.manager.service.ToolManagementService;
 import com.openjiuwen.studio.agent.manager.service.plugin.impl.PluginAdapterImpl;
@@ -138,13 +144,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.HashMap;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 @Slf4j
@@ -211,6 +217,12 @@ public class PluginService implements IPluginService {
 
     @Autowired
     private PluginMapper pluginMapper;
+
+    @Autowired
+    private AssetShelfPermissionValidator shelfPermissionValidator;
+
+    @Autowired
+    private AssetCategoryValidator assetCategoryValidator;
 
     @Autowired
     private ToolMapper toolMapper;
@@ -309,6 +321,9 @@ public class PluginService implements IPluginService {
         log.info("operation log {}: start to create plugin", projectId);
         PluginDTO pluginDTO = buildPluginEntity(projectId, workspaceId, body);
 
+        // FEAT-093 插件动态鉴权：登记侧校验 + 工具请求头同名拒绝
+        pluginBase.validPluginDynamicAuthInfo(body.getAuthInfo(), body.getRequestInfo(), body.getInputSchema());
+
         log.info("Checking for duplicate display name - DisplayName: {}, WorkspaceId: {}",
             pluginDTO.getPluginDisplayName(), workspaceId);
         int existDisplayName = pluginMapper.selectByDisplayNameAndWorkspaceId(pluginDTO.getPluginDisplayName(),
@@ -351,6 +366,12 @@ public class PluginService implements IPluginService {
         }
         PluginDTO pluginDTO = pluginBase.transformEntityToDTO(pluginEntity);
 
+        // FEAT-093 插件动态鉴权：父插件动态头 vs 新建工具的固定 headers/Headers 参数同名拒绝
+        pluginBase.validPluginDynamicAuthInfo(pluginEntity.getAuthInfo(), body.getRequestInfo(), body.getInputSchema());
+        // 列表接口追加的动态头回环条目不持久化进工具 schema（单一事实源=auth_info）
+        body.setInputSchema(pluginBase.stripDynamicAuthRoundtripParams(
+            pluginEntity.getAuthInfo(), body.getInputSchema()));
+
         String toolId = addTool(body, pluginDTO);
 
         return new CreatePluginToolRsp().setToolId(toolId);
@@ -390,6 +411,11 @@ public class PluginService implements IPluginService {
         }
 
         shareInnerService.cancelPluginShared(projectId, workspaceId, pluginId);
+        // 已上架校验（对标团队共享删除校验）：先下架才能删除
+        if (pluginEntity.getPlatformPublished() != null && pluginEntity.getPlatformPublished() == 1) {
+            log.error("Plugin published to plaza cannot be deleted, pluginId: {}", pluginId);
+            throw new AgentStudioException(StudioError.RESOURCE_PUBLISHED_CANNOT_BE_DELETE);
+        }
         // 设置关联的资源为已失效
         mappingMapper.updateValidByResourceId(pluginId);
         pluginMapper.updatePluginShareStatus(pluginId, 0);
@@ -434,6 +460,13 @@ public class PluginService implements IPluginService {
             throw new AgentStudioException(StudioError.NO_PERMISSION_DELETE_TOOL);
         }
         shareInnerService.cancelPluginVersionShared(projectId, workspaceId, pluginId, versionId);
+        // 锚定版本保护（review #1735 六轮）：删除广场上架锚定版本会产生悬空锚定，导致消费方详情抛
+        // TOOL_VERSION_NOT_EXIST、仍上架插件对消费方完全不可见。阻止删除锚定版本，提示先重新上架换锚定。
+        if (pluginEntity.getPlatformPublished() != null && pluginEntity.getPlatformPublished() == 1
+            && StringUtils.equals(versionId, pluginEntity.getPlazaVersionId())) {
+            log.error("Cannot delete plaza anchor version, pluginId={}, plazaVersionId={}", pluginId, versionId);
+            throw new AgentStudioException(StudioError.RESOURCE_PUBLISHED_CANNOT_BE_DELETE);
+        }
         // 删除OBS资源
         ReleaseVersion releaseVersion = releaseVersionMapper.selectByAppIdAndVersionId(pluginId, versionId);
         mgObsService.deleteObsFile(releaseVersion.getDslPath());
@@ -587,26 +620,39 @@ public class PluginService implements IPluginService {
         PluginDTO pluginDTO = pluginBase.transformEntityToDTO(pluginEntity);
         if (!Strings.CS.equals(pluginDTO.getType(), ToolType.INNER.type) && !Strings.CS.equals(
             pluginEntity.getWorkspaceId(), getPluginVersionQo.getWorkspaceId())) {
-            // 判断是否共享资源，共享资源也可查询
-            ShareScopeEntity shareScopeEntity = shareScopeMapper.selectShareScopesByResourceIdAndWorkspaceId(pluginId,
-                ThreadLocalUtils.getWorkspaceId());
-            // 非空表示跨空间引用查询，检查版本号是否被共享
-            if (Objects.nonNull(shareScopeEntity)) {
-                // 检查工作流是否被授权
-                ShareResourceEntity shareResourceEntity = shareResourceMapper.selectShareResourceEntityByResourceId(
-                    pluginId);
-                if (!shareResourceEntity.containsVersion(versionId)) {
+            // 上架标记是实时状态（上架/下架随时变更），OBS 版本快照里的 platform_published 是发版本时的快照值，
+            // 可能已过期（例如发版本后又被下架再重新上架），跨空间可见性必须以数据库最新值为准，
+            // 故无条件回查 DB 覆盖快照值（FRS-091）。
+            PluginEntity dbPlugin = pluginMapper.selectByPrimaryKey(pluginId, null);
+            if (dbPlugin != null) {
+                pluginEntity.setPlatformPublished(dbPlugin.getPlatformPublished());
+            }
+            // 资产广场已上架插件（platform_published=1）支持跨工作空间查看版本（FRS-091）
+            boolean plazaPublished = pluginEntity.getPlatformPublished() != null
+                && pluginEntity.getPlatformPublished() == 1;
+            if (!plazaPublished) {
+                // 判断是否共享资源，共享资源也可查询
+                ShareScopeEntity shareScopeEntity = shareScopeMapper.selectShareScopesByResourceIdAndWorkspaceId(pluginId,
+                    ThreadLocalUtils.getWorkspaceId());
+                // 非空表示跨空间引用查询，检查版本号是否被共享
+                if (Objects.nonNull(shareScopeEntity)) {
+                    // 检查工作流是否被授权
+                    ShareResourceEntity shareResourceEntity = shareResourceMapper.selectShareResourceEntityByResourceId(
+                        pluginId);
+                    if (!shareResourceEntity.containsVersion(versionId)) {
+                        log.error(
+                            "getToolVersion, request project id: {} workspace id: {}, tool project id {} workspace id {}",
+                            projectId, getPluginVersionQo.getWorkspaceId(), pluginEntity.getProjectId(),
+                            pluginEntity.getWorkspaceId());
+                        throw new AgentStudioException(StudioError.PLUGIN_PRIVILEGE_ERROR, pluginEntity.getProjectId());
+                    }
+                } else {
                     log.error(
                         "getToolVersion, request project id: {} workspace id: {}, tool project id {} workspace id {}",
                         projectId, getPluginVersionQo.getWorkspaceId(), pluginEntity.getProjectId(),
                         pluginEntity.getWorkspaceId());
                     throw new AgentStudioException(StudioError.PLUGIN_PRIVILEGE_ERROR, pluginEntity.getProjectId());
                 }
-            } else {
-                log.error("getToolVersion, request project id: {} workspace id: {}, tool project id {} workspace id {}",
-                    projectId, getPluginVersionQo.getWorkspaceId(), pluginEntity.getProjectId(),
-                    pluginEntity.getWorkspaceId());
-                throw new AgentStudioException(StudioError.PLUGIN_PRIVILEGE_ERROR, pluginEntity.getProjectId());
             }
         }
         return new BaseResp().setCode(200).setMessage("success").setData(pluginDTO);
@@ -837,8 +883,13 @@ public class PluginService implements IPluginService {
     public void checkPluginPermission(String projectId, String workspaceId, String pluginId) {
         PluginEntity pluginEntity = pluginMapper.selectByPrimaryKeyAndWorkspace(pluginId, projectId, workspaceId);
         if (Objects.isNull(pluginEntity)) {
-            log.error("Plugin {} projectId {} workspaceId {} does not exist.", pluginId, projectId, workspaceId);
-            throw new AgentStudioException(StudioError.TOOL_PROJECT_DONE_NOT_EXIST, pluginId, projectId, workspaceId);
+            // 资产广场已上架插件（platform_published=1）支持跨租户可见（FRS-091）
+            PluginEntity plazaPublished = pluginMapper.selectByPrimaryKey(pluginId, null);
+            if (plazaPublished == null || plazaPublished.getPlatformPublished() == null
+                || plazaPublished.getPlatformPublished() != 1) {
+                log.error("Plugin {} projectId {} workspaceId {} does not exist.", pluginId, projectId, workspaceId);
+                throw new AgentStudioException(StudioError.TOOL_PROJECT_DONE_NOT_EXIST, pluginId, projectId, workspaceId);
+            }
         }
     }
 
@@ -1066,8 +1117,12 @@ public class PluginService implements IPluginService {
                 throw new AgentStudioException(StudioError.TOOL_NOT_EXIST, "can not find any plugins");
             }
             PluginDTO pluginDTO = pluginBase.transformEntityToDTO(pluginEntity);
+            // 资产广场已上架插件（platform_published=1 且 published=1 双判，与运行时锚定口径一致）
+            // 跨空间可见，不走 user 可见性剔除（FRS-091）；上架标记残留但版本已下架时不豁免。
             if (CommonConstant.USER.equals(pluginDTO.getVisibility()) && !pluginDTO.getCreatorId()
-                .equals(RequestContextUtils.getRequestUserId())) {
+                .equals(RequestContextUtils.getRequestUserId())
+                && !(Integer.valueOf(1).equals(pluginDTO.getPlatformPublished())
+                    && Integer.valueOf(1).equals(pluginDTO.getPublished()))) {
                 return;
             }
             // 内置免费额度插件
@@ -1107,13 +1162,24 @@ public class PluginService implements IPluginService {
                     messageSource.getMessage("tool.creator.official", null, CommonConstant.DEFAULT_USERNAME, locale));
             }
             tool.setAuthInfo(anonymizeAuthInfo(tool.getAuthInfo()));
+            // 属主标识：当前用户是否为插件创建者（前端据此显示下架按钮，FRS-091）
+            tool.setIsOwner(Objects.equals(RequestContextUtils.getRequestUserId(), tool.getCreatorId()));
             if (Strings.CI.equals(ToolType.INNER.type, tool.getType())) {
                 tool.getToolRequestInfo().getBasicInfo().setHost(null);
             }
         });
-        pluginListRsp.setPluginList(plugins.subList(listPluginsQo.getOffset(),
-            Math.min(listPluginsQo.getLimit() + listPluginsQo.getOffset(), plugins.size())));
+        List<PluginDTO> pagedPlugins = plugins.subList(listPluginsQo.getOffset(),
+            Math.min(listPluginsQo.getLimit() + listPluginsQo.getOffset(), plugins.size()));
+        pluginListRsp.setPluginList(pagedPlugins);
         pluginListRsp.setCount((long) plugins.size());
+
+        // 批量带出各插件最新发布版本，供前端"有新版可更新上架"判断（FRS-091 增强）
+        if (!pagedPlugins.isEmpty()) {
+            Set<String> appIds = plugins.stream().map(PluginDTO::getPluginId).collect(Collectors.toSet());
+            Map<String, String> latestVersionMap = releaseVersionMapper.queryLastVersionByAppIds(appIds).stream()
+                .collect(Collectors.toMap(ReleaseVersion::getAppId, ReleaseVersion::getVersionId, (a, b) -> a));
+            pagedPlugins.forEach(tool -> tool.setLatestReleaseVersionId(latestVersionMap.get(tool.getPluginId())));
+        }
         return pluginListRsp;
     }
 
@@ -1251,6 +1317,17 @@ public class PluginService implements IPluginService {
             log.error("callMode can not modify, pluginId:{}", pluginId);
             throw new AgentStudioException(StudioError.PLUGIN_CALL_MODE_CANNOT_MODIFFY);
         }
+        // FEAT-093 插件动态鉴权：登记侧校验 + 工具请求头同名拒绝。
+        // body 的 requestInfo 仅承载 basicInfo/url（ConvertPluginFromModifyBody
+        // 不落库其 headers）；存量固定头与 Headers 参数冲突面在 oldPlugin 行
+        // 数据——Convert 从 oldPlugin 出发重建，tool_info[*].headers 与
+        // inputSchema 原样持续到新实体，须按存量双形态（新版多工具
+        // requestInfo=ToolRequestInfo、inputSchema=数组）校验，复用
+        // updatePluginAuthInfo 的同一套解析
+        pluginBase.validPluginDynamicAuthInfo(body.getAuthInfo(), body.getRequestInfo(), null);
+        pluginBase.validPluginDynamicAuthInfo(body.getAuthInfo(),
+            parseEntityRequestInfoForValidation(oldPlugin.getRequestInfo()),
+            oldPlugin.getInputSchema());
         if (Strings.CS.equals(body.getCallMode(), PluginCallModeEnum.API.getCode())) {
             // 预置插件支持修改auth描述
             if (ToolType.INNER.type.equals(oldPlugin.getType()) && Boolean.TRUE.equals(oldPlugin.getAuthRequired())) {
@@ -1334,6 +1411,14 @@ public class PluginService implements IPluginService {
             log.error("Fail to modify tool for plugin [{}] not exist under tenant [{}]", body.getPluginId(), projectId);
             throw new AgentStudioException(StudioError.TOOL_NOT_EXIST);
         }
+
+        // FEAT-093 插件动态鉴权：父插件动态头 vs 工具固定 headers/Headers 参数
+        // 同名拒绝 + 回环条目剥离（与 createPluginTool 路径对齐——modifyTool
+        // 直改工具同样会保存 body 的 requestInfo/inputSchema，漏校验即后端
+        // 可被绕过保存冲突配置并持久化回显条目）
+        pluginBase.validPluginDynamicAuthInfo(pluginEntity.getAuthInfo(), body.getRequestInfo(), body.getInputSchema());
+        body.setInputSchema(pluginBase.stripDynamicAuthRoundtripParams(
+            pluginEntity.getAuthInfo(), body.getInputSchema()));
 
         PluginDTO pluginDTO = pluginBase.transformEntityToDTO(pluginEntity);
 
@@ -1433,12 +1518,97 @@ public class PluginService implements IPluginService {
         }
         if (ToolType.CUSTOM.type.equals(pluginEntity.getType()) && !Strings.CS.equals(workspaceId,
             pluginEntity.getWorkspaceId())) {
-            throw new AgentStudioException(StudioError.TOOLS_NOT_EXIST_OR_NO_PERMISSION,
-                String.format("%s.", pluginId));
+            // 已上架到资产广场的自定义插件跨工作空间可见（口径与列表接口 platform_published=1 and published=1 一致）
+            boolean publishedToPlaza = pluginEntity.getPlatformPublished() != null
+                && pluginEntity.getPlatformPublished() == 1
+                && pluginEntity.getPublished() != null
+                && pluginEntity.getPublished() == 1;
+            if (!publishedToPlaza) {
+                throw new AgentStudioException(StudioError.TOOLS_NOT_EXIST_OR_NO_PERMISSION,
+                    String.format("%s.", pluginId));
+            }
+        }
+        // 资产广场上架插件内容锚定（#1735 复审）：插件内容（request_info/input_schema/output_schema 等）
+        // 必须按 plaza_version_id 从 OBS 取锚定版快照，而非读 t_tool 当前行（=最新发布版），
+        // 否则"上架锚定 v2、发 v100 后详情页内容展示 v100"——版本号文本锚定了、内容却漂移到最新版。
+        // 仅消费方视角（跨工作空间，workspaceId != 属主 workspaceId）锚定：属主在自己空间查看详情应显示
+        // 最新发布版（与 listPlugins 属主视角口径一致，review #1735 问题4）。权限/上架状态判断仍基于 t_tool 当前行。
+        // 不整体替换 pluginEntity（review #1735 问题2/3）：整体替换会用 OBS 快照的 credentials/credential_status
+        // 覆盖调用方工作空间 JOIN 得到的凭证状态——既丢失消费方已绑定的鉴权开通状态，又可能泄露属主发布时
+        // 绑定的鉴权凭证密文。改为只覆盖内容字段（transformEntityToDTO 读的 request_info/input_schema/
+        // output_schema/intf_type/test_status/is_input_list/is_output_list/call_mode 等），状态字段
+        // （credentials/credential_status/workspace_id/type/project_id/creator_id/platform_published 等）保留 t_tool 当前行。
+        // adapterOldPlugin 兜底旧格式快照缺 workspaceId/type（review #1735 问题1/5，与 getPluginVersion 口径一致）。
+        // 悬空锚定（plaza_version_id 指向已删版本/OBS 读取失败）fail-closed 上抛，不降级到最新版——
+        // 降级会复现本 PR 要修复的版本漂移，与 getToolEntity chokepoint 口径一致。
+        boolean crossWorkspace = !Strings.CS.equals(workspaceId, pluginEntity.getWorkspaceId());
+        if (crossWorkspace && Integer.valueOf(1).equals(pluginEntity.getPlatformPublished())
+            && StringUtils.isNotBlank(pluginEntity.getPlazaVersionId())) {
+            PluginEntity anchoredEntity = pluginBase.getPluginEntityByVersion(pluginId,
+                pluginEntity.getPlazaVersionId());
+            // 只覆盖内容字段（transformEntityToDTO 读的字段），状态字段保留 t_tool 当前行（含调用方凭证）
+            // 注：不调用 adapterOldPlugin（review #1735 二轮）：anchoredEntity 的 workspaceId/type 不复制回
+            // pluginEntity，调它只多一次 selectInfo 查询且内部 selectInfo 返回值未判空会 NPE。
+            // 若旧格式快照缺 type，t_tool 当前行的 type 已保留（type 不在覆盖列表），不影响 transformEntityToDTO 分支判断。
+            pluginEntity.setRequestInfo(anchoredEntity.getRequestInfo());
+            pluginEntity.setInputSchema(anchoredEntity.getInputSchema());
+            pluginEntity.setOutputSchema(anchoredEntity.getOutputSchema());
+            pluginEntity.setIntfType(anchoredEntity.getIntfType());
+            pluginEntity.setTestStatus(anchoredEntity.getTestStatus());
+            pluginEntity.setIsInputList(anchoredEntity.getIsInputList());
+            pluginEntity.setIsOutputList(anchoredEntity.getIsOutputList());
+            pluginEntity.setCallMode(anchoredEntity.getCallMode());
+            pluginEntity.setMetadata(anchoredEntity.getMetadata());
+            // 鉴权字段不覆盖（review #1735 六轮）：authInfo/authRequired 保留 t_tool 当前行，与
+            // credentialStatus/credentials 同源（调用方工作空间 JOIN 结果），避免锚定版鉴权定义与最新版
+            // 绑定状态不一致导致前端鉴权提示与内容错配。
+            pluginEntity.setPluginDesc(anchoredEntity.getPluginDesc());
+            pluginEntity.setPluginDescEn(anchoredEntity.getPluginDescEn());
+            pluginEntity.setPluginDisplayName(anchoredEntity.getPluginDisplayName());
+            pluginEntity.setPluginChineseName(anchoredEntity.getPluginChineseName());
+            pluginEntity.setIcon(anchoredEntity.getIcon());
+            pluginEntity.setIconName(anchoredEntity.getIconName());
+            pluginEntity.setCustomizeNode(anchoredEntity.getCustomizeNode());
         }
         PluginDTO pluginDTO = pluginBase.transformEntityToDTO(pluginEntity);
         pluginDTO.setAuthInfo(anonymizeAuthInfo(pluginDTO.getAuthInfo()));
         pluginDTO.setToolDependencyList(new ArrayList<>());
+
+        // 回填资产广场上架锚定版本名（FRS-091 + #1735 复审）：详情页"版本号"展示。
+        // 由后端按 plaza_version_id 直接查 t_release_version 取 version_name，属主与消费方视角均一致
+        //（FRS-091 既有口径：plazaVersionName 字段语义=锚定版名，属主与他人看到同一锚定版本号）。
+        // 属主视角内容显示最新发布版（t_tool 当前行）、版本号显示锚定版名——属主可自行重新上架刷新锚定；
+        // 消费方视角内容与版本号都锚定 plaza_version_id（review #1735 三轮曾改属主显示最新版名，四轮回滚：
+        // 破坏 FRS-091「属主与他人视角均一致」+ plazaVersionName 语义不符 + 草稿场景版本号/内容不一致）。
+        if (Integer.valueOf(1).equals(pluginEntity.getPlatformPublished())
+            && StringUtils.isNotBlank(pluginEntity.getPlazaVersionId())) {
+            try {
+                ReleaseVersion anchorVersion = releaseVersionMapper.selectByAppIdAndVersionId(
+                    pluginEntity.getPluginId(), pluginEntity.getPlazaVersionId());
+                if (anchorVersion == null) {
+                    // 悬空锚定（t_release_version 查不到锚定版本记录）fail-closed：与 OBS 读取失败一致上抛，
+                    // 不降级到最新版（降级复现版本漂移，#1735）。getPluginEntityByVersion 已对 OBS 解析失败上抛，
+                    // 此处补 t_release_version 记录缺失的兜底。fail-closed 仅对消费方视角（跨空间，已走内容锚定）：
+                    // 属主在自己空间查详情不锚定内容，锚定记录缺失不应阻断属主查看自己的插件详情。
+                    if (crossWorkspace) {
+                        log.error("Plaza anchor version record not found, fail-closed. pluginId={}, plazaVersionId={}",
+                            pluginId, pluginEntity.getPlazaVersionId());
+                        throw new AgentStudioException(StudioError.TOOL_VERSION_NOT_EXIST, pluginId,
+                            pluginEntity.getPlazaVersionId());
+                    }
+                    log.warn("Plaza anchor version record not found, owner view skip anchor name. pluginId={}",
+                        pluginId);
+                } else {
+                    pluginDTO.setPlazaVersionName(anchorVersion.getVersionName());
+                }
+            } catch (AgentStudioException e) {
+                throw e; // fail-closed 版本缺失异常透传（消费方视角）
+            } catch (Exception e) {
+                // DB 异常等非缺失类异常降级：版本名缺失仅影响"版本号"展示（留空），不阻断详情查看
+                log.warn("Failed to resolve plaza anchor version name, pluginId={}, plazaVersionId={}",
+                    pluginId, pluginEntity.getPlazaVersionId(), e);
+            }
+        }
 
         // 构建tool_dependency_list字段
         // 统计口径与引用插件列表(listResourceRelations)保持完全一致，仅维度不同：
@@ -1609,6 +1779,9 @@ public class PluginService implements IPluginService {
 
     private String addTool(CreatePluginToolReq createPluginToolReq, PluginDTO pluginDTO) {
         checkToolNum(pluginDTO);
+        // 与 v1 独立工具对齐：校验 input/output schema（含参数 description/location 等）
+        validatePluginToolSchemas(createPluginToolReq);
+        toolManagementService.requireHttpRequestInfo(createPluginToolReq.getRequestInfo());
 
         // 名字校验
         Set<String> englisNameSet = pluginDTO.getToolRequestInfo()
@@ -1693,6 +1866,9 @@ public class PluginService implements IPluginService {
     }
 
     private void updateTool(CreatePluginToolReq createPluginToolReq, PluginDTO pluginDTO, String toolId) {
+        // 与 v1 独立工具对齐：修改工具时同样校验 schema
+        validatePluginToolSchemas(createPluginToolReq);
+        toolManagementService.requireHttpRequestInfo(createPluginToolReq.getRequestInfo());
 
         if (pluginDTO.getToolRequestInfo().getToolsInfoList() == null) {
             pluginDTO.getToolRequestInfo().setToolsInfoList(new ArrayList<>());
@@ -1973,7 +2149,10 @@ public class PluginService implements IPluginService {
                 .put(CommonConstant.DOMAIN_ID, RequestContextUtils.getRequestUserDomainId());
         }
         pluginEntity.setAuthInfo(body.getAuthInfo());
-        pluginEntity.setVisibility(body.getVisibility());
+        // 与库表 NOT NULL DEFAULT 'project'、v1 buildToolEntity 对齐：不传时显式落默认，
+        // 避免 PluginMapper.insert 显式写入 null 触发 SQL 异常（同 #1665）
+        pluginEntity.setVisibility(
+            StringUtils.isEmpty(body.getVisibility()) ? VisibilityEnum.PROJECT.getValue() : body.getVisibility());
         pluginEntity.setType(pluginEntity.getType() != null ? pluginEntity.getType() : getPluginType(projectId));
 
         pluginEntity.setCreator(
@@ -2073,6 +2252,14 @@ public class PluginService implements IPluginService {
         }
     }
 
+    /**
+     * 插件下创建/修改工具时复用 v1 的 schema 校验（02401002/02401003，含字段级 description 等）。
+     */
+    private void validatePluginToolSchemas(CreatePluginToolReq req) {
+        toolManagementService.checkToolInfo(req.getToolDisplayName(), req.getInputSchema(), req.getOutputSchema(),
+            null, req.getIntfType());
+    }
+
     private String getPluginType(String projectId) {
         return isOpTenant(projectId) ? ToolType.INNER.type : ToolType.CUSTOM.type;
     }
@@ -2158,6 +2345,7 @@ public class PluginService implements IPluginService {
         urlCheckUtils.checkUrl(projectId, requestInfo.getUrl());
     }
 
+
     /**
      * 生成16位唯一ID（基于UUID截取）
      *
@@ -2196,8 +2384,11 @@ public class PluginService implements IPluginService {
         for (String pluginId : pluginIds) {
             PluginEntity pluginEntity = pluginMapper.selectByPrimaryKey(pluginId, null);
 
-            if ((ToolType.CUSTOM.type.equals(pluginEntity.getType()) && !Strings.CS.equals(workspaceId,
-                pluginEntity.getWorkspaceId()))) {
+            // 资产广场已上架插件（platform_published=1）支持跨工作空间引用（FRS-091）
+            boolean plazaPublished = pluginEntity != null && pluginEntity.getPlatformPublished() != null
+                && pluginEntity.getPlatformPublished() == 1;
+            if (pluginEntity != null && ToolType.CUSTOM.type.equals(pluginEntity.getType())
+                && !Strings.CS.equals(workspaceId, pluginEntity.getWorkspaceId()) && !plazaPublished) {
                 throw new AgentStudioException(StudioError.TOOLS_NOT_EXIST_OR_NO_PERMISSION,
                     String.format("%s.", pluginId));
             }
@@ -2230,6 +2421,12 @@ public class PluginService implements IPluginService {
         if (authInfoReq.getAuthKeys() != null && (authInfoReq.getDomain() == null || authInfoReq.getScope() == null)) {
             throw new AgentStudioException(StudioError.PLUGIN_AUTH_KEY_DOMAIN_NOT_NULL);
         }
+
+        // FEAT-093 插件动态鉴权：登记侧校验 + 存量工具请求头（插件行上的
+        // requestInfo/inputSchema JSON 串）同名拒绝
+        pluginBase.validPluginDynamicAuthInfo(authInfoReq,
+            parseEntityRequestInfoForValidation(pluginEntity.getRequestInfo()),
+            pluginEntity.getInputSchema());
 
         // 2. 复用现有的加密逻辑，对最新的鉴权信息进行加密
         AuthInfo encryptedAuth = encryptedAuthInfo(authInfoReq);
@@ -2266,6 +2463,44 @@ public class PluginService implements IPluginService {
         return response;
     }
 
+    /**
+     * 插件实体行 requestInfo 双形态解析（updatePluginAuthInfo 校验用）：
+     * 旧版单工具=RequestInfo（顶层 headers 即固定头）；新版多工具=
+     * ToolRequestInfo（basic_info + tool_info[*].headers）——同名拒绝校验
+     * 须取全部工具的 headers 并集，按旧形态解析会漏检新结构的工具头。
+     * 两种形态均解析失败时返回 null（不阻断，豁免面随行缩小并告警）。
+     */
+    private RequestInfo parseEntityRequestInfoForValidation(String requestInfoStr) {
+        if (StringUtils.isBlank(requestInfoStr)) {
+            return null;
+        }
+        try {
+            ToolRequestInfo toolRequestInfo = JSON.parseObject(requestInfoStr, ToolRequestInfo.class);
+            if (Objects.nonNull(toolRequestInfo)
+                    && CollectionUtils.isNotEmpty(toolRequestInfo.getToolsInfoList())) {
+                Map<String, String> mergedHeaders = new HashMap<>();
+                for (ToolInfo tool : toolRequestInfo.getToolsInfoList()) {
+                    if (Objects.nonNull(tool) && MapUtils.isNotEmpty(tool.getHeaders())) {
+                        mergedHeaders.putAll(tool.getHeaders());
+                    }
+                }
+                RequestInfo merged = new RequestInfo();
+                merged.setHeaders(mergedHeaders);
+                return merged;
+            }
+        } catch (Exception e) {
+            log.warn("Parse plugin requestInfo as ToolRequestInfo failed, fallback to RequestInfo: {}",
+                e.getMessage());
+        }
+        try {
+            return JSON.parseObject(requestInfoStr, RequestInfo.class);
+        } catch (Exception e) {
+            log.warn("Parse plugin requestInfo as RequestInfo failed, skip header conflict check: {}",
+                e.getMessage());
+            return null;
+        }
+    }
+
     @Override
     @Transactional
     @OperationLog(
@@ -2282,6 +2517,117 @@ public class PluginService implements IPluginService {
         PluginDTO pluginDTO = pluginBase.transformEntityToDTO(pluginEntityByVersion);
         pluginMapper.updateByPrimaryKeySelective(pluginEntityByVersion);
         return new BaseResp().setCode(200).setMessage("success").setData(pluginDTO);
+    }
+
+    @Override
+    @Transactional
+    @OperationLog(
+        operationType = OperationType.UPDATE,
+        resourceType = "Plugin",
+        description = "上架插件到资产广场",
+        resourceId = "pluginId",
+        resourceName = ""
+    )
+    public String publishPlugin(String projectId, String workspaceId, String pluginId, PluginShelfReq body) {
+        log.info("operation log {}: start to publish plugin to asset plaza, pluginId: {}", projectId, pluginId);
+        shelfPermissionValidator.checkOwnerOrAdmin(projectId, workspaceId);
+        PluginEntity plugin = checkPluginOwnership(pluginId, projectId, workspaceId);
+        // 官方预置插件本已平台精选，不允许普通租户重复上架（运营租户兜底放行）
+        if (ToolType.INNER.type.equals(plugin.getType()) && !shelfPermissionValidator.isOpTenant(projectId)) {
+            log.error("Inner preset plugin cannot be published again, pluginId: {}", pluginId);
+            throw new AgentStudioException(StudioError.USER_NO_PERMISSION_DO_THIS);
+        }
+        // 上架门槛：仅已发布（published=1）插件可上架，保证上架成功 ⇔ 广场（published=1 过滤）可见一致
+        if (plugin.getPublished() == null || plugin.getPublished() == 0) {
+            log.error("Plugin is not published, pluginId: {}", pluginId);
+            throw new AgentStudioException(StudioError.ASSET_NOT_PUBLISHABLE);
+        }
+        // 锚定版本解析：指定版本校验存在；缺省实时取当前最新发布版本（决策：last_version_id 仅作线索）
+        String anchorVersionId = resolveAnchorVersion(pluginId, body == null ? null : body.getVersionId());
+        // 行业分类：上架时可补充目录展示需用的行业标签（广场 getCategoryLabel 展示）
+        // FR-03：分类须校验存在于 t_pe_industry（library_type='plugin'），非法值 fail-closed 拒绝，不留半成品
+        String category = body == null ? null : body.getCategory();
+        assetCategoryValidator.validateCategoryExists(category, AssetCategoryValidator.LIBRARY_TYPE_PLUGIN);
+        if (StringUtils.isNotBlank(category) && !category.equals(plugin.getCategory())) {
+            pluginMapper.updateCategoryById(pluginId, projectId, category);
+        }
+        pluginMapper.updatePlazaShelf(pluginId, 1, anchorVersionId);
+        return anchorVersionId;
+    }
+
+    @Override
+    @Transactional
+    @OperationLog(
+        operationType = OperationType.UPDATE,
+        resourceType = "Plugin",
+        description = "下架插件",
+        resourceId = "pluginId",
+        resourceName = ""
+    )
+    public String unpublishPlugin(String projectId, String workspaceId, String pluginId) {
+        log.info("operation log {}: start to unpublish plugin, pluginId: {}", projectId, pluginId);
+        shelfPermissionValidator.checkOwnerOrAdmin(projectId, workspaceId);
+        // 下架不需限制在请求空间内查询：上架资产全租户可见，非属主也需能被识别后拒绝（而非报插件不存在）
+        PluginEntity plugin = pluginMapper.selectByPrimaryKey(pluginId, null);
+        if (plugin == null) {
+            log.error("Plugin not exists, pluginId: {}", pluginId);
+            throw new AgentStudioException(StudioError.TOOL_NOT_EXIST, String.format("plugin id %s not exist", pluginId));
+        }
+        // 幂等：未上架直接返回成功
+        if (!Integer.valueOf(1).equals(plugin.getPlatformPublished())) {
+            log.info("Plugin already off shelf, pluginId: {}", pluginId);
+            return pluginId;
+        }
+        // 官方预置插件不允许普通租户下架（运营租户兜底放行，DEC-10）
+        if (ToolType.INNER.type.equals(plugin.getType()) && !shelfPermissionValidator.isOpTenant(projectId)) {
+            log.error("Inner preset plugin cannot be un-shelved by normal tenant, pluginId: {}", pluginId);
+            throw new AgentStudioException(StudioError.USER_NO_PERMISSION_DO_THIS);
+        }
+        // 归属校验：仅上架属主用户（创建者）或运营租户可下架（FRS-091：跨用户不可下架他人上架资产）
+        if (!RequestContextUtils.getRequestUserId().equals(plugin.getCreatorId())
+            && !shelfPermissionValidator.isOpTenant(projectId)) {
+            log.error("No permission to unpublish plugin, pluginId: {}, creatorId: {}", pluginId,
+                plugin.getCreatorId());
+            throw new AgentStudioException(StudioError.USER_NO_PERMISSION_DO_THIS);
+        }
+        pluginMapper.updatePlazaShelf(pluginId, 0, null);
+        return pluginId;
+    }
+
+    /**
+     * 校验插件归属当前项目与空间。
+     */
+    private PluginEntity checkPluginOwnership(String pluginId, String projectId, String workspaceId) {
+        PluginEntity plugin = pluginMapper.selectByPrimaryKeyAndWorkspace(pluginId, projectId, workspaceId);
+        if (plugin == null) {
+            log.error("Plugin not exists or not in workspace, pluginId: {}, workspaceId: {}", pluginId, workspaceId);
+            throw new AgentStudioException(StudioError.TOOL_NOT_EXIST);
+        }
+        return plugin;
+    }
+
+    /**
+     * 解析插件上架锚定版本：
+     * <ul>
+     *   <li>指定 version_id：校验 t_release_version 存在；</li>
+     *   <li>缺省：实时查最新发布版本（selectByAppIdWithLimit，按 version_id desc）。</li>
+     * </ul>
+     */
+    private String resolveAnchorVersion(String pluginId, String versionId) {
+        if (StringUtils.isBlank(versionId)) {
+            List<ReleaseVersion> latestVersions = releaseVersionMapper.selectByAppIdWithLimit(pluginId, 1);
+            if (CollectionUtils.isEmpty(latestVersions)) {
+                log.error("Plugin has no release version, pluginId: {}", pluginId);
+                throw new AgentStudioException(StudioError.ASSET_NOT_PUBLISHABLE);
+            }
+            return latestVersions.get(0).getVersionId();
+        }
+        ReleaseVersion existVersion = releaseVersionMapper.selectByAppIdAndVersionId(pluginId, versionId);
+        if (existVersion == null) {
+            log.error("Plugin release version not exists, pluginId: {}, versionId: {}", pluginId, versionId);
+            throw new AgentStudioException(StudioError.TOOL_VERSION_NOT_EXIST);
+        }
+        return versionId;
     }
 
     /**

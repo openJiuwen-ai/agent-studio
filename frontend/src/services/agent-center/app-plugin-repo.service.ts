@@ -82,6 +82,30 @@ export class AppPluginRepoService {
     });
   }
 
+  /**
+   * 将插件上架到资产广场（FRS-091，锚定发布版本，version_id 可选）
+   */
+  public publishPlugin(pluginId: string, versionId?: string, category?: string): Promise<any> {
+    return this.http.postAsync({
+      url: `${this.prefix}/${pluginId}/on-shelf`,
+      params: {
+        ...(versionId ? { version_id: versionId } : {}),
+        ...(category ? { category } : {}),
+      },
+    });
+  }
+
+  /**
+   * 将插件从资产广场下架（FRS-091）
+   * cancelGlobalError: 下架失败时不弹框架默认全局 toast（由调用方弹自定义提示，避免双重提示）
+   */
+  public unpublishPlugin(pluginId: string, cancelGlobalError = false): Promise<any> {
+    return this.http.postAsync({
+      url: `${this.prefix}/${pluginId}/off-shelf`,
+      cancelGlobalError,
+    });
+  }
+
   public getPluginById(id: string): Promise<any> {
     return this.http.getAsync({
       url: `${this.prefix}/${id}`,

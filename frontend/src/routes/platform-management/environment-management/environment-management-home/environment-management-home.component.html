@@ -1,9 +1,9 @@
 <div id="env-management-home" class="h-full">
   <nz-tabset [(nzSelectedIndex)]="selectedTabIndex" (nzSelectedIndexChange)="onTabChange($event)">
-    <nz-tab nzTitle="环境管理">
+    <nz-tab [nzTitle]="'environment_management' | i18nextEager">
       <env-management-list></env-management-list>
     </nz-tab>
-    <nz-tab nzTitle="环境变量管理">
+    <nz-tab [nzTitle]="'managing_environment_variables' | i18nextEager">
       <env-management-variables-list></env-management-variables-list>
     </nz-tab>
   </nz-tabset>

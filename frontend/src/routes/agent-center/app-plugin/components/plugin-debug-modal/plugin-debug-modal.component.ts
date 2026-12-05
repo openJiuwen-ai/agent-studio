@@ -112,6 +112,14 @@ export class PluginDebugModalComponent {
 
   /** 环境变量加载是否失败（接口异常）：用于提示，并保证强转默认值不被误当作手填值提交 */
   public envVarLoadFailed = false;
+
+  /**
+   * FEAT-093 动态鉴权调测调试值：插件 auth_info.scope=DYNAMIC 时的
+   * auth_keys[].target_name 列表（值随调测请求即发即弃，不落库——与
+   * MCP 调测侧 debug_headers 同语义）。值并入调测入参 JSON，由后端
+   * runTool 的 injectDynamicAuthDebugHeaders 注入出站请求头。
+   */
+  public dynamicAuthHeaders: { name: string; value: string }[] = [];
   constructor(
     private i18n: I18NextEagerPipe,
     private commonLogic: agentCommonLogic,
@@ -124,12 +132,22 @@ export class PluginDebugModalComponent {
   ) {}
 
   ngOnInit() {
+    // FEAT-093 动态鉴权调测：登记动态头名列表（调试值输入区渲染源）
+    const debugAuthInfo = this.pluginBodyParams?.auth_info;
+    if (debugAuthInfo?.scope === 'DYNAMIC' && Array.isArray(debugAuthInfo.auth_keys)) {
+      this.dynamicAuthHeaders = debugAuthInfo.auth_keys
+        .map((key: any) => ({ name: (key?.target_name ?? '').trim() }))
+        .filter((h: any) => h.name);
+    }
     //插件路径参数
     let pluginPathArgs = pluginSchemaStr2Path(this.pluginBodyParams?.request_info?.basic_info?.input_schema)
     pluginPathArgs = pluginPathArgs.map((item) => initializeReqItem(item))
+    // FEAT-093 动态鉴权：剔除后端追加进 input_schema 的动态鉴权头回环条目，
+    // 避免其与上方 dynamicAuthHeaders 调试值输入区同名重复渲染（单一渲染入口）
+    const filteredRequestArgs = this.filterDynamicAuthRoundtripArgs(this.requestArgs || []);
     // requestArgs 为 @Input（与父组件共享引用）：浅拷贝每项并单独复制 value，回填环境变量时
     // 不会污染父组件状态（避免影响父组件展示、保存或再次打开弹窗的初始值）
-    const requestArgToDynamicForm = [...this.requestArgs, ...pluginPathArgs].map((item) => ({
+    const requestArgToDynamicForm = [...filteredRequestArgs, ...pluginPathArgs].map((item) => ({
       ...item,
       value: { ...(item?.value || {}) },
     }));
@@ -139,6 +157,33 @@ export class PluginDebugModalComponent {
       // 参数就绪后才允许调测，避免异步回填完成前提交空参数/未回填参数
       this.isParamsReady = true;
       this.registerJSONValidationSchema();
+    });
+  }
+
+  /**
+   * FEAT-093：剔除后端追加进 tool input_schema 的动态鉴权头回环条目。
+   * 动态鉴权头在调试弹窗中由 dynamicAuthHeaders 区块作为唯一渲染与提交入口，
+   * 若继续保留 schema 中的同名 Headers 条目会导致参数重复显示。
+   * 仅过滤 Headers 位置且命中 auth_info DYNAMIC 的 target_name（并带后端专属描述标记）
+   * 的条目，避免误伤用户自定义的同名 Headers 参数。
+   */
+  private filterDynamicAuthRoundtripArgs(args: any[]): any[] {
+    if (!Array.isArray(args) || !this.dynamicAuthHeaders.length) {
+      return args || [];
+    }
+    const marker = 'dynamic auth credential, bind value in workflow';
+    const dynamicNames = new Set(
+      this.dynamicAuthHeaders.map((header) => header.name.toLowerCase()),
+    );
+    return args.filter((arg) => {
+      if (arg?.location !== 'Headers') {
+        return true;
+      }
+      const name = (arg?.name ?? '').trim().toLowerCase();
+      if (!name || !dynamicNames.has(name)) {
+        return true;
+      }
+      return !(arg?.description === marker || arg?.value?.content === marker);
     });
   }
 
@@ -400,6 +445,14 @@ export class PluginDebugModalComponent {
   /** 点击【开始调测】，获取表单key-value，作为插件调测接口的入参 */
   private getDebugBodyParams() {
     const params = this.dynamicFormIns?.getDynamicParams() || {};
+    // FEAT-093 动态鉴权调测：调试值并入调测入参（后端按 auth_keys 头名提取
+    // 注入出站 headers）；空值不提交（动态头不填不注入，不产生空头）
+    for (const header of this.dynamicAuthHeaders) {
+      const value = (header.value ?? '').trim();
+      if (value) {
+        params[header.name] = value;
+      }
+    }
     // 加密环境变量字段保留 ****** 展示（通过必填校验），提交时替换为运行时占位符，
     // 由后端按默认环境解密解析；用户手填的值原样提交。
     this.requestArgToDynamicForm.forEach((item: any) => {

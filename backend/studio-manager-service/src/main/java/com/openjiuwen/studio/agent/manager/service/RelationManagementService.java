@@ -45,7 +45,9 @@ import com.openjiuwen.studio.agent.manager.dto.ToolReference;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowFieldVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowNodeVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowVO;
+import com.openjiuwen.studio.agent.common.dto.auth.AuthInfo;
 import com.openjiuwen.studio.agent.manager.dto.plugin.ResourceParam;
+import com.openjiuwen.studio.agent.manager.service.IrAdapterService;
 import com.openjiuwen.studio.agent.manager.dto.plugin.ToolInfo;
 import com.openjiuwen.studio.agent.manager.dto.plugin.ToolInputSchema;
 import com.openjiuwen.studio.agent.manager.entity.Agent;
@@ -228,6 +230,66 @@ public class RelationManagementService implements IRelationManagementService {
         return entity.getAppId() + "|" + (entity.getAppVersion() == null ? "" : entity.getAppVersion())
                 + "|" + entity.getResourceId() + "|"
                 + (entity.getResourceVersion() == null ? "" : entity.getResourceVersion());
+    }
+
+    /**
+     * 解析资源的真实属主空间。mapping 落库时 resource_workspace_id 记的是保存方空间，
+     * 跨空间判定必须回资源表查询。目前 tool（插件）与 skill 类型需要该口径（资产广场下架前统计），
+     * 其余类型返回 null，调用方回退到 mapping 行内字段比较。
+     * 资源不存在返回 null（调用方按"宁多报"保守口径放行）；查询异常直接上抛，
+     * 与 resolveShareScopeWorkspaces 的失败方向保持一致——宁可接口报错，
+     * 也不按"属主未知"全量放行产生误导性的下架确认列表。
+     *
+     * @param resourceId   资源 id（插件场景可能带 #toolId 后缀）
+     * @param resourceType 资源类型
+     * @param projectId    项目 id
+     * @return 资源真实属主空间 id，资源不存在或不支持的类型返回 null
+     */
+    private String resolveRealResourceWorkspaceId(String resourceId, String resourceType, String projectId) {
+        if (ResourceTypeEnum.TOOL.name().equalsIgnoreCase(resourceType)) {
+            String pluginId = StringUtils.substringBefore(resourceId, "#");
+            // 按 pluginId 全局查询（projectId 传 null，与 PluginAdapterImpl/unpublishPlugin
+            // 口径一致）：广场资产真实属主可能不在当前 project，按 projectId 限定会查成 null，
+            // 导致跨空间判定走"无法解析不过滤"而把同空间/共享覆盖引用多计进下架确认。
+            PluginEntity pluginEntity = pluginMapper.selectByPrimaryKey(pluginId, null);
+            return pluginEntity == null ? null : pluginEntity.getWorkspaceId();
+        }
+        if (ResourceTypeEnum.SKILL.name().equalsIgnoreCase(resourceType)) {
+            SkillDetails skillDetails = skillMapper.searchBySkillId(resourceId);
+            return skillDetails == null ? null : skillDetails.getWorkspaceId();
+        }
+        return null;
+    }
+
+    /**
+     * 解析资源当前的共享范围（t_share_scope），返回被共享到的空间 id 集合，
+     * 包含 'all' 时表示全员共享。资源 id 可能带 #toolId 后缀，共享范围按资源主 id 查询。
+     * 查询失败直接上抛（由外层统一转为错误响应）：两个统计口径的失败方向必须一致——
+     * 吞掉异常会让 cross_space_only 按无共享多报、reference_type=share 漏报为 0，
+     * 均为误导性统计，宁可接口报错也不返回错误口径的数字。
+     *
+     * @param resourceId 资源 id
+     * @return 共享范围覆盖的空间 id 集合
+     */
+    private Set<String> resolveShareScopeWorkspaces(String resourceId) {
+        String scopeResourceId = StringUtils.substringBefore(resourceId, "#");
+        List<ShareScopeEntity> shareScopes = shareScopeMapper.selectShareScopesByResourceId(scopeResourceId);
+        if (shareScopes == null) {
+            return Collections.emptySet();
+        }
+        return shareScopes.stream()
+                .map(ShareScopeEntity::getWorkspaceId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+    }
+
+    /**
+     * 判断消费方空间是否被资源共享范围覆盖（含 'all' 全员共享）。
+     */
+    private boolean isCoveredByShareScope(Set<String> shareScopeWorkspaces, String appWorkspaceId) {
+        return appWorkspaceId != null
+                && (shareScopeWorkspaces.contains(CommonConstant.ALL)
+                        || shareScopeWorkspaces.contains(appWorkspaceId));
     }
 
     private @NotNull List<Relation> buildRelationsFromMapping(List<MappingEntity> mappingEntities,
@@ -418,7 +480,10 @@ public class RelationManagementService implements IRelationManagementService {
                 dbPluginAndToolIdSet.add(pluginEntity.getPluginId());
             } else {
                 // 未知格式
-                throw new AgentStudioException(StudioError.TOOL_INPUT_INVALID);
+                String detail = String.format(
+                    "Plugin [%s] has empty request_info and call_mode is not custom.",
+                    pluginEntity.getPluginId());
+                throw new AgentStudioException(StudioError.TOOL_INPUT_INVALID, List.of(detail), detail);
             }
         }
 
@@ -474,6 +539,9 @@ public class RelationManagementService implements IRelationManagementService {
                         agentTools.setAppVersion(versionId);
                         agentTools.setResourceId(resourceId);
                         agentTools.setAppWorkspaceId(workspaceId);
+                        // 记录资源真实属主空间：共享统计 SQL 按 resource_workspace_id=属主空间 过滤，
+                        // Agent→插件引用历史上不写该列（恒 NULL）导致共享统计漏算 Agent 侧引用（#1733 测试反馈）
+                        agentTools.setResourceWorkspaceId(pluginEntity.getWorkspaceId());
                         // 获取插件版本号
                         for (MappingEntity toolReference : toolReferences) {
                             if (toolReference.getResourceId().equals(resourceId)) {
@@ -520,6 +588,8 @@ public class RelationManagementService implements IRelationManagementService {
                         .map(MappingEntity::getReferenceType)
                         .orElse(ReferenceTypeEnum.DIRECT.getValue()));
                     agentTools.setAppWorkspaceId(workspaceId);
+                    // 同上：记录资源真实属主空间，避免共享统计漏算 Agent 侧引用（#1733 测试反馈）
+                    agentTools.setResourceWorkspaceId(pluginEntity.getWorkspaceId());
                     String resourceVersion = agentTools.getResourceVersion();
                     agentTools.setExtendInfo(
                         parseToolInput2ResourceParameter(pluginEntity.getPluginId(), resourceVersion, null,
@@ -528,7 +598,10 @@ public class RelationManagementService implements IRelationManagementService {
                 }
             } else {
                 // 未知格式
-                throw new AgentStudioException(StudioError.TOOL_INPUT_INVALID);
+                String detail = String.format(
+                    "Plugin [%s] has empty request_info and call_mode is not custom.",
+                    pluginEntity.getPluginId());
+                throw new AgentStudioException(StudioError.TOOL_INPUT_INVALID, List.of(detail), detail);
             }
         }
         log.debug("Mappings to insert: {}", agentToolSet);
@@ -557,7 +630,7 @@ public class RelationManagementService implements IRelationManagementService {
             toolEntity = toolMapper.selectById(resourceId.split("#")[0]);
             inputSchemaStr = toolEntity != null ? toolEntity.getInputSchema() : null;
             if (!newTool) {
-                return buildResourceInputSchema(inputSchemaStr);
+                return buildResourceInputSchema(inputSchemaStr, resourceId);
             }
             // 若为新工具类型,根据toolId更新inputSchemaStr
             if (toolId != null && inputSchemaStr != null) {
@@ -575,13 +648,31 @@ public class RelationManagementService implements IRelationManagementService {
             inputSchemaStr = toolEntity.getInputSchema();
         }
 
-        return buildResourceInputSchema(inputSchemaStr);
+        return buildResourceInputSchema(inputSchemaStr, resourceId);
     }
 
-    private String buildResourceInputSchema(String inputSchemaStr) {
+    /**
+     * FEAT-093：解析插件的 DYNAMIC 鉴权（按 resourceId 前缀取插件行；
+     * 查库失败返回 null，调用方跳过追加不阻断）。
+     */
+    private AuthInfo resolveDynamicAuthByResource(String resourceId) {
+        try {
+            String pluginId = resourceId.split("#")[0];
+            com.openjiuwen.studio.agent.manager.entity.plugin.PluginEntity plugin =
+                    pluginMapper.selectByPrimaryKey(pluginId, null);
+            return Objects.isNull(plugin) ? null : plugin.getAuthInfo();
+        } catch (Exception e) {
+            log.warn("Failed to resolve plugin auth for dynamic param append, resourceId {}: {}",
+                    resourceId, e.getMessage());
+            return null;
+        }
+    }
+
+    private String buildResourceInputSchema(String inputSchemaStr, String resourceId) {
         // 如果inputSchemaStr为空，则抛异常
         if (inputSchemaStr == null || inputSchemaStr.isEmpty()) {
-            throw new AgentStudioException(StudioError.TOOL_INPUT_SCHEMA_INVALID);
+            String detail = "input_schema is empty; cannot build resource parameter.";
+            throw new AgentStudioException(StudioError.TOOL_INPUT_SCHEMA_INVALID, List.of(detail), detail);
         }
 
         SchemaConfig inputSchema = JSON.parseObject(inputSchemaStr, SchemaConfig.class);
@@ -622,6 +713,11 @@ public class RelationManagementService implements IRelationManagementService {
             }
             toolParams.add(resourceParam);
         }
+        // FEAT-093 动态鉴权：auth_keys 头名追加为参数条目（值恒空不落库，
+        // 绑定关系由前端参数配置保存进 mapping extends——与 MCP
+        // parseMcpInput2ResourceParameter 的追加语义一致）
+        IrAdapterService.appendDynamicAuthParamsToResourceParam(
+                resolveDynamicAuthByResource(resourceId), toolParams, inputSchema.getProperties().keySet());
         return JSON.toJSONString(toolParams);
     }
 
@@ -1662,10 +1758,47 @@ public class RelationManagementService implements IRelationManagementService {
         for (ToolReference toolReference : toolReferences) {
             String pluginId = toolReference.getToolId();
             if (resourceParameters.containsKey(pluginId)) {
-                toolReference.setToolParameter(resourceParameters.get(pluginId));
+                // FEAT-093：缺动态鉴权头条目的存量快照展示层补齐（绑定保存后落库）
+                toolReference.setToolParameter(
+                        mergeDynamicAuthParamsForDisplay(pluginId, resourceParameters.get(pluginId)));
             }
         }
         return toolReferences;
+    }
+
+    /**
+     * FEAT-093：详情回显合并——智能体插件参数快照（tool_parameter）缺动态
+     * 鉴权头条目时展示层补齐（存量映射在快照生成时无追加；绑定保存后落库，
+     * 纯展示合并不写回 DB）。解析失败原样返回。
+     */
+    private String mergeDynamicAuthParamsForDisplay(String resourceId, String toolParameter) {
+        if (StringUtils.isBlank(toolParameter)) {
+            return toolParameter;
+        }
+        AuthInfo authInfo = resolveDynamicAuthByResource(resourceId);
+        if (Objects.isNull(authInfo) || Objects.isNull(authInfo.getScope())
+                || !AuthInfo.ScopeEnum.DYNAMIC.equals(authInfo.getScope())
+                || CollectionUtils.isEmpty(authInfo.getAuthKeys())) {
+            return toolParameter;
+        }
+        try {
+            List<ResourceParam> params = JSON.parseArray(toolParameter, ResourceParam.class);
+            if (Objects.isNull(params)) {
+                return toolParameter;
+            }
+            Set<String> existingNames = new HashSet<>();
+            for (ResourceParam param : params) {
+                if (Objects.nonNull(param) && StringUtils.isNotBlank(param.getName())) {
+                    existingNames.add(param.getName());
+                }
+            }
+            IrAdapterService.appendDynamicAuthParamsToResourceParam(authInfo, params, existingNames);
+            return JSON.toJSONString(params);
+        } catch (Exception e) {
+            log.warn("Failed to merge dynamic auth params for display, resourceId {}: {}",
+                    resourceId, e.getMessage());
+            return toolParameter;
+        }
     }
 
     /**
@@ -2116,7 +2249,41 @@ public class RelationManagementService implements IRelationManagementService {
             Map<String, ShareResourceEntity> finalShareResourceMap = shareResourceMap;
             // 校验共享版本清单，过滤掉版本表中已不存在（或已软删）的版本，取真实存在的最大版本
             Map<String, ResourceVersionInfo> validShareLatestMap = buildValidShareLatestVersionMap(shareResources);
+            // 资产广场锚定版本（FRS-091）：直接引用已上架插件时，升级提示的目标版本
+            // 应为广场锚定版本（plaza_version_id），而非插件最新发布版本，
+            // 否则消费方会被引导升级到广场上不可见/未锚定的版本，与版本锚定契约冲突。
+            Map<String, PluginEntity> plazaPluginMap = buildPlazaPluginMap(mappingEntities);
+            Map<String, ReleaseVersion> plazaAnchorVersionMap = new HashMap<>();
+            plazaPluginMap.values().forEach(plugin -> {
+                ReleaseVersion anchor = releaseVersionMapper.selectByAppIdAndVersionId(plugin.getPluginId(),
+                    plugin.getPlazaVersionId());
+                if (anchor != null) {
+                    plazaAnchorVersionMap.put(plugin.getPluginId(), anchor);
+                }
+            });
+            // 补充当前引用版本名称（skill 类型已从 extendInfo 设置），供前端升级弹窗按版本名展示，
+            // 避免直接展示版本系统号（长数字 ID 不直观）
+            List<ReleaseVersion> currentVersionParams = mappingEntities.stream()
+                .filter(mappingEntity -> StringUtils.isNotEmpty(mappingEntity.getResourceVersion()))
+                .map(mappingEntity -> {
+                    ReleaseVersion queryParam = new ReleaseVersion();
+                    queryParam.setAppId(mappingEntity.getResourceId());
+                    queryParam.setVersionId(mappingEntity.getResourceVersion());
+                    return queryParam;
+                })
+                .toList();
+            Map<String, String> currentVersionNameMap = currentVersionParams.isEmpty()
+                ? Collections.emptyMap()
+                : releaseVersionMapper.queryByWfVersions(currentVersionParams).stream()
+                    .collect(Collectors.toMap(
+                        version -> version.getAppId() + "#" + version.getVersionId(),
+                        ReleaseVersion::getVersionName,
+                        (existing, replacement) -> existing));
             relations.forEach(relation -> {
+                if (relation.getResourceVersionName() == null && StringUtils.isNotEmpty(relation.getResourceVersion())) {
+                    relation.setResourceVersionName(
+                        currentVersionNameMap.get(relation.getResourceId() + "#" + relation.getResourceVersion()));
+                }
                 ReleaseVersion releaseVersion = latestVersionMap.get(relation.getResourceId());
                 if (releaseVersion != null) {
                     relation.setResourceLatestVersion(releaseVersion.getVersionId());
@@ -2136,6 +2303,20 @@ public class RelationManagementService implements IRelationManagementService {
                         || shareLatestVersion.getVersionId().compareTo(relation.getResourceVersion()) >= 0)) {
                         relation.setResourceLatestVersion(shareLatestVersion.getVersionId());
                         relation.setResourceLatestVersionName(shareLatestVersion.getVersionName());
+                    }
+                }
+                // 广场已上架插件：最新版本覆盖为广场锚定版本（含共享引用）。
+                // 锚定版本是消费方在广场上唯一可见可用的版本，属主空间同样按锚定提示，
+                // 避免提示升级到广场上不可见/未锚定的版本。
+                // 共享+上架并存时不豁免：保存/导入路径（AgentPluginAdapter.getToolVersion）
+                // 对共享引用同样强制落库为广场锚定版本，升级提示必须与保存口径一致，
+                // 否则弹窗展示共享快照版本、实际保存却被改写为锚定版本，口径不一致。
+                PluginEntity plazaPlugin = plazaPluginMap.get(relation.getResourceId());
+                if (plazaPlugin != null) {
+                    ReleaseVersion anchorVersion = plazaAnchorVersionMap.get(relation.getResourceId());
+                    if (anchorVersion != null) {
+                        relation.setResourceLatestVersion(anchorVersion.getVersionId());
+                        relation.setResourceLatestVersionName(anchorVersion.getVersionName());
                     }
                 }
             });
@@ -2193,13 +2374,38 @@ public class RelationManagementService implements IRelationManagementService {
         return result;
     }
 
+    /**
+     * 从映射关系中提取已上架资产广场的插件（tool 类型）集合，key 为 pluginId。
+     * 仅返回 platform_published=1 且 published=1（与运行时锚定口径一致，避免异常状态
+     * 覆盖升级提示）且 plaza_version_id 非空的插件。
+     *
+     * @param mappingEntities 映射关系列表（resourceId 已去除 #toolId 后缀）
+     * @return pluginId -> 广场已上架插件
+     */
+    private Map<String, PluginEntity> buildPlazaPluginMap(List<MappingEntity> mappingEntities) {
+        List<String> toolResourceIds = mappingEntities.stream()
+            .filter(mappingEntity -> "tool".equals(mappingEntity.getResourceType()))
+            .map(MappingEntity::getResourceId)
+            .distinct()
+            .toList();
+        if (toolResourceIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        return pluginMapper.selectByIds(toolResourceIds).stream()
+            .filter(plugin -> Integer.valueOf(1).equals(plugin.getPlatformPublished())
+                && Integer.valueOf(1).equals(plugin.getPublished())
+                && StringUtils.isNotEmpty(plugin.getPlazaVersionId()))
+            .collect(Collectors.toMap(PluginEntity::getPluginId, plugin -> plugin,
+                (existing, replacement) -> existing));
+    }
+
     private void searchSkillResourceLatestVersion(List<Relation> relations, List<MappingEntity> mappingEntities) {
         List<String> resourceIdsSKill = mappingEntities.stream()
             .filter(mappingEntity ->
                 ResourceTypeEnum.SKILL.toString().equals(mappingEntity.getResourceType()))
             .map(MappingEntity::getResourceId)
             .toList();
-        List<SkillDetails> skillDetailsList = skillMapper.searchBySkillIds(resourceIdsSKill);
+        List<SkillDetails> skillDetailsList = skillMapper.searchBySkillIds(resourceIdsSKill, RequestContextUtils.getRequestUserDomainId());
         Map<String, SkillDetails> latestSkillVersionMap = skillDetailsList.stream()
             .collect(Collectors.toMap(SkillDetails::getSkillId, skillDetails -> skillDetails));
         relations.forEach(relation -> {
@@ -2237,6 +2443,53 @@ public class RelationManagementService implements IRelationManagementService {
                     listResourceRelationsQo.getAppType(), listResourceRelationsQo.getReferenceType());
 
             log.info("Selected {} mapping entities from database.", mappingEntities.size());
+
+            // 下架平台精选资产前的受影响引用口径（#1733 测试反馈）：统计"下架后会失去访问途径"的
+            // 跨空间引用——消费方空间既非资源属主空间、也不在当前共享范围（t_share_scope）内的引用。
+            // 不能用 reference_type 区分广场/共享引用：共享与上架并存时，消费方无论从广场还是共享入口
+            // 添加，落库均为 'share'（t_mapping 无广场渠道字段），按共享范围判定才是准确口径；
+            // 共享范围内的引用下架后仍可经共享链路解析，不受下架影响，不计入。
+            // 注意：mapping 落库时 resource_workspace_id 记的是保存方空间而非资源真实属主空间，
+            // 因此跨空间判定必须以资源表中的真实 workspace 为准，不能用 mapping 行内的 resource_workspace_id。
+            // 属主空间为 null 时（资源已删除或不支持的类型）不过滤，宁可多报不可漏报；
+            // 属主空间查询异常由 resolveRealResourceWorkspaceId 直接上抛，接口报错而非全量放行。
+            // app_workspace_id 为 null 的存量历史行无法判定消费方归属，同样按"宁可多报"保留，
+            // 避免下架确认漏掉潜在跨空间引用；该口径已写入 cross_space_only 字段说明。
+            if (Boolean.TRUE.equals(listResourceRelationsQo.getCrossSpaceOnly())) {
+                String realResourceWorkspaceId = resolveRealResourceWorkspaceId(resourceId,
+                        listResourceRelationsQo.getResourceType(), projectId);
+                Set<String> shareScopeWorkspaces = resolveShareScopeWorkspaces(resourceId);
+                mappingEntities = mappingEntities.stream()
+                        .filter(entity -> entity.getAppWorkspaceId() == null
+                                || realResourceWorkspaceId == null
+                                || (!entity.getAppWorkspaceId().equals(realResourceWorkspaceId)
+                                        && !isCoveredByShareScope(shareScopeWorkspaces, entity.getAppWorkspaceId())))
+                        .collect(Collectors.toList());
+                log.info("Filtered to {} plaza-dependent cross-space references (cross_space_only=true, "
+                                + "realResourceWorkspaceId={}, shareScope={}).",
+                        mappingEntities.size(), realResourceWorkspaceId, shareScopeWorkspaces);
+            }
+
+            // 团队共享"被引用"统计口径（#1733 测试反馈）：仅保留当前共享范围覆盖的跨空间消费方引用。
+            // 广场消费方不在共享范围内，其引用（共享+上架并存时落库同样为 'share'）不计入共享统计；
+            // 属主空间自身引用与共享无关，不计入。
+            // 属主空间为 null 时（非 tool/skill 类型或资源已删除）回退到 mapping 行内
+            // resource_workspace_id（保存方空间）比较，避免 helper 返回 null 时把属主空间
+            // 自身引用误计入共享统计；属主空间查询异常直接上抛，接口报错而非按错误口径统计。
+            if ("share".equals(listResourceRelationsQo.getReferenceType())) {
+                String realResourceWorkspaceId = resolveRealResourceWorkspaceId(resourceId,
+                        listResourceRelationsQo.getResourceType(), projectId);
+                Set<String> shareScopeWorkspaces = resolveShareScopeWorkspaces(resourceId);
+                mappingEntities = mappingEntities.stream()
+                        .filter(entity -> entity.getAppWorkspaceId() != null
+                                && !entity.getAppWorkspaceId().equals(realResourceWorkspaceId != null
+                                        ? realResourceWorkspaceId : entity.getResourceWorkspaceId())
+                                && isCoveredByShareScope(shareScopeWorkspaces, entity.getAppWorkspaceId()))
+                        .collect(Collectors.toList());
+                log.info("Filtered to {} in-share-scope references (reference_type=share, "
+                                + "realResourceWorkspaceId={}, shareScope={}).",
+                        mappingEntities.size(), realResourceWorkspaceId, shareScopeWorkspaces);
+            }
 
             // 根据 app_id、app_version、resource_id、resource_version 进行去重
             // app_version 和 resource_version 可能为空，需要使用空字符串处理
@@ -2460,7 +2713,8 @@ public class RelationManagementService implements IRelationManagementService {
         final List<String> skillIds = agentSkillList.stream()
             .map(MappingEntity::getResourceId)
             .collect(Collectors.toList());
-        List<SkillDetails> skillDetailsList = skillMapper.searchBySkillIds(skillIds);
+        List<SkillDetails> skillDetailsList = skillMapper.searchBySkillIds(skillIds,
+            RequestContextUtils.getRequestUserDomainId());
         if (CollectionUtils.isEmpty(skillDetailsList)) {
             return Collections.emptyList();
         }

@@ -620,7 +620,7 @@ public class AgentImportExportService {
         List<MappingEntity> mappingAgentSkills = mappingMapper.selectByAppIdAndResourceType(agentId,
             CommonConstant.SKILL_TYPE);
         List<String> mappingAgentSkillsIds = mappingAgentSkills.stream().map(MappingEntity::getResourceId).toList();
-        List<SkillDetails> skills = skillMapper.searchBySkillIds(mappingAgentSkillsIds);
+        List<SkillDetails> skills = skillMapper.searchBySkillIds(mappingAgentSkillsIds, RequestContextUtils.getRequestUserDomainId());
         skills.forEach(skill -> {
             skill.setObsPath(null);
         });
@@ -1337,11 +1337,12 @@ public class AgentImportExportService {
         if (CollectionUtils.isEmpty(skills)) {
             return;
         }
-        List<String> skillsNames = skills.stream().map(SkillDetails::getName).toList();
+        List<String> skillsNames = skills.stream().map(SkillDetails::getName).distinct().toList();
         Map<String, SkillDetails> skillMap = skills.stream()
             .collect(Collectors.toMap(
                 SkillDetails::getName,
-                skill -> skill
+                skill -> skill,
+                (existing, replacement) -> existing
             ));
         // 先删除引用关系
         mappingMapper.deleteBatchByAppIdAndResourceType(agent.getAgentId(), CommonConstant.SKILL_TYPE);
@@ -4007,12 +4008,13 @@ public class AgentImportExportService {
     }
 
     public boolean hasModelServiceExist(ModelServiceBase modelServiceBase, String projectId, String workspaceId) {
-        // 是否属于预置的或者空间下自创建的
+        // 是否属于预置的或者空间下自创建的，或者是公开共享的模型（IS_PUBLIC=1）
         return !Objects.isNull(modelServiceBase)
-            && (projectId.equals(modelServiceBase.getProjectId())
-                || CommonConstant.SYSTEM_DEFAULT.equals(modelServiceBase.getProjectId()))
-            && (workspaceId.equals(modelServiceBase.getWorkspaceId())
-                || CommonConstant.SYSTEM_DEFAULT.equals(modelServiceBase.getWorkspaceId()));
+            && (modelServiceBase.isPublic()
+                || (projectId.equals(modelServiceBase.getProjectId())
+                    || CommonConstant.SYSTEM_DEFAULT.equals(modelServiceBase.getProjectId()))
+                    && (workspaceId.equals(modelServiceBase.getWorkspaceId())
+                        || CommonConstant.SYSTEM_DEFAULT.equals(modelServiceBase.getWorkspaceId())));
     }
 
     public void createModel(String projectId, String workspaceId, Map<String, String> modeConfig, String providerId) {

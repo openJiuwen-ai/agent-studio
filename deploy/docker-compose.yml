@@ -164,6 +164,7 @@ services:
       redis_host: ${REDIS_HOST:-}
       redis_password: ${REDIS_PASSWORD:-}
       redis_port: ${REDIS_PORT:-6379}
+      redis_mode: ${REDIS_MODE:-}
       cluster_node_list: ${REDIS_CLUSTER_NODES:-}
       redis_master_name: ${REDIS_SENTINEL_MASTER:-}
       redis_sentinel_ports: ${REDIS_SENTINEL_PORTS:-}
@@ -215,6 +216,11 @@ services:
       KNOWLEDGE_RECALL_THRESHOLD_MAX: ${KNOWLEDGE_RECALL_THRESHOLD_MAX:-1}
       # SSO 鉴权验证地址，填写后启用 SSO 远程鉴权，留空则使用默认简单鉴权
       auth_sso_validate_url: ${AUTH_SSO_VALIDATE_URL:-}
+      # SSO 响应未携带 project_id 时，IAM 认证上下文使用的默认项目 ID
+      # （对应 application-manager.yml 中 auth.user-info.defaults.project-id 的占位符 ${user_info_defaults_project_id:0}）
+      # 默认 0 表示未配置：导出、知识库等依赖 IAM 上下文 projectId 的功能会因 project_id=0 查不到数据（表现为导出为空）
+      # SSO 接入场景请在 .env 中设置 USER_INFO_DEFAULTS_PROJECT_ID 为业务数据实际归属的 project_id
+      user_info_defaults_project_id: ${USER_INFO_DEFAULTS_PROJECT_ID:-0}
       # 系统用户 ID（逗号分隔），SSO 返回的 userId 匹配后跳过空间成员校验和权限校验
       auth_system_user_ids: ${AUTH_SYSTEM_USER_IDS:-}
       # 非图片文件上传大小上限（单位 KB，默认 131072 即 128MB）
@@ -296,6 +302,8 @@ services:
       TLS_CERT_KEY_PASSWD: ${TLS_CERT_KEY_PASSWD:-}
       TLS_CERT_KEY_PATH: /opt/cloud/agent-runtime/tls/key.pem
       TLS_CERT_PATH: /opt/cloud/agent-runtime/tls/cert.pem
+      CLOSE_URL_JUDGE_SWITCH: ${CLOSE_URL_JUDGE_SWITCH:-false}
+      PLUGIN_WHITE_URLS: ${PLUGIN_WHITE_URLS:-}
       # 沙箱服务地址（生产环境必填，配置后启用沙箱隔离执行）
       # ⚠️ 未配置时代码节点将拒绝执行，需设 ALLOW_LOCAL_CODE_EXEC=true 才能走本地（不安全）
       SECURITY_SANDBOX_SERVER: ${SECURITY_SANDBOX_SERVER:-}
@@ -335,10 +343,14 @@ services:
       TGF_LOG_DIR: /opt/cloud/logs/
       PORT: ${SERVER_PORT:-31014}
       PLUGIN_SSL_API_CERT: ${PLUGIN_SSL_API_CERT:-false}
+      PLUGIN_SSL_ALLOW_LEGACY_RENEGOTIATION: ${PLUGIN_SSL_ALLOW_LEGACY_RENEGOTIATION:-false}
       WORKFLOW_EXECUTE_TIMEOUT: ${WORKFLOW_EXECUTE_TIMEOUT:-900}
       IR_LLM_API_KEY: ${IR_LLM_API_KEY:-sk-placeholder}
       DATASOURCE_OBS_PATH_STYLE: ${DATASOURCE_OBS_PATH_STYLE:-path}
       GUNICORN_WORK_NUM: ${GUNICORN_WORK_NUM:-1}
+      # jemalloc 行为参数（空=库内默认；如 background_thread:true 开启后台页清理
+      # 降低驻留；LD_PRELOAD 由镜像内 start_server.sh 自动设置）
+      MALLOC_CONF: ${MALLOC_CONF:-}
       SECURITY_SANDBOX_TYPE: ${SECURITY_SANDBOX_TYPE:-jiuwenbox}
       OTEL_ENABLED: ${OTEL_ENABLED:-false}
       # Nginx 负载均衡模式（与 k8s studio-runtime.yaml 对齐）。
@@ -372,6 +384,8 @@ services:
       MODEL_CALL_LOGGING_ENABLED: ${MODEL_CALL_LOGGING_ENABLED:-false}
       # 性能日志开关，默认开启。设为 false 关闭 performance_logger 输出，降低日志开销
       PERFORMANCE_LOG_ENABLED: ${PERFORMANCE_LOG_ENABLED:-true}
+      # 性能日志级别：默认 WARNING（不打印）；设为 INFO 打开性能指标
+      PERFORMANCE_LOG_LEVEL: ${PERFORMANCE_LOG_LEVEL:-WARNING}
       ENABLE_INTENT_WORKFLOW: ${ENABLE_INTENT_WORKFLOW:-true}
       EXECUTION_STATE_STORAGE_MEDIUM: ${EXECUTION_STATE_STORAGE_MEDIUM:-redis}
       INSIGHT_EI_DEBUG_INFO_ENABLE: ${INSIGHT_EI_DEBUG_INFO_ENABLE:-}
@@ -411,6 +425,8 @@ services:
     environment:
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: 31015
+      # jemalloc 行为参数（空=库内默认；LD_PRELOAD 由镜像内启动脚本自动设置）
+      MALLOC_CONF: ${MALLOC_CONF:-}
       REDIS_HOST: ${REDIS_HOST:-redis}
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       REDIS_PORT: ${REDIS_PORT:-6379}

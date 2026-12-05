@@ -21,6 +21,9 @@ import static org.mockito.Mockito.when;
 
 import com.openjiuwen.studio.agent.common.utils.CryptoUtils;
 import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
+import com.openjiuwen.studio.agent.common.dto.auth.AuthInfo;
+import com.openjiuwen.studio.agent.common.dto.auth.AuthKeyInfo;
+import com.openjiuwen.studio.agent.manager.constant.CommonConstant;
 import com.openjiuwen.studio.agent.manager.constant.Constants;
 import com.openjiuwen.studio.agent.manager.dto.AgentInfo;
 import com.openjiuwen.studio.agent.manager.dto.KnowledgeRepoReference;
@@ -52,6 +55,7 @@ import org.apache.commons.lang3.Strings;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -877,6 +881,32 @@ class IrAdapterServiceTest extends BaseTest {
     }
 
     @Test
+    @DisplayName("#1806 动态鉴权头与 server_config 固定头同名：同名固定头参数被动态参数替换（运行期绑定值覆盖固定值）")
+    public void test_parseAgentMcpParams_dynamic_auth_same_name_replaces_fixed_header() throws Exception {
+        McpServiceEntity mcpEntity = mockDynamicMcpEntity(buildDynamicAuthInfo());
+        when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
+
+        try (MockedStatic<CommonUtil> commonUtilMock = mockStatic(CommonUtil.class)) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Authorization", "Bearer fixed-token");
+            headers.put("X-Keep", "keep");
+            commonUtilMock.when(() -> CommonUtil.parseMcpConfigHeaderInfo("decryptedServerConfig")).thenReturn(headers);
+
+            List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
+
+            // 同名 Authorization 只剩动态参数条目（固定值条目被替换），X-Keep 不受影响
+            List<Map<String, Object>> authParams = result.stream()
+                    .filter(p -> "Authorization".equals(p.get("name"))).toList();
+            assertEquals(1, authParams.size(), "same-name header must yield exactly one param entry");
+            assertEquals(IrAdapterService.DYNAMIC_AUTH_PARAM_DESC, authParams.get(0).get("description"));
+            assertNull(authParams.get(0).get("default_value"), "fixed credential value must not leak to runtime binding");
+            assertEquals(1, result.stream().filter(p -> "X-Keep".equals(p.get("name"))).count());
+            assertEquals("keep", result.stream()
+                    .filter(p -> "X-Keep".equals(p.get("name"))).findFirst().orElseThrow().get("default_value"));
+        }
+    }
+
+    @Test
     public void test_parseAgentMcpParams_with_validation() throws Exception {
         McpServiceEntity mcpEntity = mock(McpServiceEntity.class);
         when(mcpEntity.getServerConfig()).thenReturn("encryptedServerConfig");
@@ -890,6 +920,127 @@ class IrAdapterServiceTest extends BaseTest {
             List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, true);
             assertEquals(1, result.size());
         }
+    }
+
+    // ==== FEAT-093 动态鉴权（scope=DYNAMIC）arguments 追加用例 ====
+
+    private McpServiceEntity mockDynamicMcpEntity(AuthInfo authInfo) {
+        McpServiceEntity mcpEntity = mock(McpServiceEntity.class);
+        when(mcpEntity.getServerConfig()).thenReturn("encryptedServerConfig");
+        when(mcpEntity.getAuthInfo()).thenReturn(authInfo);
+        return mcpEntity;
+    }
+
+    private AuthInfo buildDynamicAuthInfo() {
+        AuthKeyInfo key = new AuthKeyInfo();
+        key.setTargetName("Authorization");
+        key.setAuthKey(null);
+        AuthInfo authInfo = new AuthInfo();
+        authInfo.setScope(AuthInfo.ScopeEnum.DYNAMIC);
+        authInfo.setDomain(AuthInfo.DomainEnum.HEADERS);
+        authInfo.setAuthKeys(List.of(key));
+        return authInfo;
+    }
+
+    @Test
+    @DisplayName("FEAT-093 动态鉴权：DYNAMIC auth_keys 的 target_name 追加为 Headers 入参（method=Headers/required=false）")
+    public void test_parseAgentMcpParams_dynamic_auth_appended() throws Exception {
+        McpServiceEntity mcpEntity = mockDynamicMcpEntity(buildDynamicAuthInfo());
+        when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
+
+        try (MockedStatic<CommonUtil> commonUtilMock = mockStatic(CommonUtil.class)) {
+            commonUtilMock.when(() -> CommonUtil.parseMcpConfigHeaderInfo("decryptedServerConfig"))
+                .thenReturn(new HashMap<>());
+
+            List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, true);
+
+            assertEquals(1, result.size());
+            Map<String, Object> param = result.get(0);
+            assertEquals("Authorization", param.get("name"));
+            assertEquals("Headers", param.get("method"));
+            assertEquals("string", param.get("type"));
+            assertEquals(false, param.get("required"));
+        }
+    }
+
+    @Test
+    @DisplayName("#1806 动态鉴权：与 server_config headers 同名时动态参数替换固定头参数（运行期绑定值覆盖语义）")
+    public void test_parseAgentMcpParams_dynamic_auth_same_name_replaces_server_header() throws Exception {
+        McpServiceEntity mcpEntity = mockDynamicMcpEntity(buildDynamicAuthInfo());
+        when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
+
+        try (MockedStatic<CommonUtil> commonUtilMock = mockStatic(CommonUtil.class)) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Authorization", "static-value");
+            commonUtilMock.when(() -> CommonUtil.parseMcpConfigHeaderInfo("decryptedServerConfig"))
+                .thenReturn(headers);
+
+            List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
+
+            assertEquals(1, result.size());
+            assertEquals("Authorization", result.get(0).get("name"));
+            assertEquals(IrAdapterService.DYNAMIC_AUTH_PARAM_DESC, result.get(0).get("description"));
+            assertNull(result.get(0).get("default_value"));
+        }
+    }
+
+    @Test
+    @DisplayName("#1806 动态鉴权：与 server_config headers 仅大小写不同同名时同样替换（HTTP 头名大小写不敏感）")
+    public void test_parseAgentMcpParams_dynamic_auth_same_name_case_insensitive_replaces() throws Exception {
+        McpServiceEntity mcpEntity = mockDynamicMcpEntity(buildDynamicAuthInfo());
+        when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
+
+        try (MockedStatic<CommonUtil> commonUtilMock = mockStatic(CommonUtil.class)) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("authorization", "static-value");
+            commonUtilMock.when(() -> CommonUtil.parseMcpConfigHeaderInfo("decryptedServerConfig"))
+                .thenReturn(headers);
+
+            List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
+
+            // 固定头条目（authorization/static-value）被动态条目（Authorization）替换
+            assertEquals(1, result.size());
+            assertEquals("Authorization", result.get(0).get("name"));
+            assertEquals(IrAdapterService.DYNAMIC_AUTH_PARAM_DESC, result.get(0).get("description"));
+            assertNull(result.get(0).get("default_value"));
+        }
+    }
+
+    @Test
+    @DisplayName("FEAT-093 动态鉴权：非 DYNAMIC scope 不追加（存量行为不变）")
+    public void test_parseAgentMcpParams_non_dynamic_scope_not_appended() throws Exception {
+        AuthKeyInfo key = new AuthKeyInfo();
+        key.setTargetName("Authorization");
+        key.setAuthKey("encrypted-value");
+        AuthInfo serviceAuth = new AuthInfo();
+        serviceAuth.setScope(AuthInfo.ScopeEnum.SERVICE);
+        serviceAuth.setDomain(AuthInfo.DomainEnum.HEADERS);
+        serviceAuth.setAuthKeys(List.of(key));
+
+        McpServiceEntity mcpEntity = mockDynamicMcpEntity(serviceAuth);
+        when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
+
+        try (MockedStatic<CommonUtil> commonUtilMock = mockStatic(CommonUtil.class)) {
+            commonUtilMock.when(() -> CommonUtil.parseMcpConfigHeaderInfo("decryptedServerConfig"))
+                .thenReturn(new HashMap<>());
+
+            List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
+
+            assertTrue(result.isEmpty());
+        }
+    }
+
+    @Test
+    @DisplayName("FEAT-093 动态鉴权：server_config 为空时（早期 return 之前的空 map 场景）不追加")
+    public void test_parseAgentMcpParams_dynamic_auth_with_empty_server_config() throws Exception {
+        McpServiceEntity mcpEntity = mock(McpServiceEntity.class);
+        when(mcpEntity.getServerConfig()).thenReturn(null);
+        when(mcpEntity.getAuthInfo()).thenReturn(buildDynamicAuthInfo());
+
+        List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
+
+        // serverConfig 为 null 时方法直接返回空列表（不进入 DYNAMIC 追加分支）
+        assertTrue(result.isEmpty());
     }
 
     /**
@@ -1046,6 +1197,56 @@ class IrAdapterServiceTest extends BaseTest {
         assertNotNull(result);
         assertNull(result.get("url"));
         assertNull(result.get("method"));
+    }
+
+    @Test
+    @DisplayName("#1805 object 参数之后的同级引用键不得带对象名前缀（动态鉴权 inputParameters 键须与参数名一致）")
+    public void test_setUserConfig_ref_key_after_object_param_has_no_prefix() {
+        Map<String, Object> accountArg = new HashMap<>();
+        accountArg.put("name", "account_id");
+        accountArg.put("description", "account id");
+        Map<String, Object> argumentsArg = new HashMap<>();
+        argumentsArg.put("name", "arguments");
+        argumentsArg.put("type", "object");
+        argumentsArg.put("schema", new ArrayList<>(List.of(accountArg)));
+        Map<String, Object> nameArg = new HashMap<>();
+        nameArg.put("name", "name");
+        Map<String, Object> paramsArg = new HashMap<>();
+        paramsArg.put("name", "params");
+        paramsArg.put("type", "object");
+        paramsArg.put("schema", new ArrayList<>(List.of(nameArg, argumentsArg)));
+        Map<String, Object> authArg = new HashMap<>();
+        authArg.put("name", "Authorization");
+        Map<String, Object> sessionArg = new HashMap<>();
+        sessionArg.put("name", "mcp-session-id");
+        List<Map<String, Object>> arguments =
+            new ArrayList<>(List.of(paramsArg, authArg, sessionArg));
+        Map<String, Object> resourceConfig = new HashMap<>();
+        resourceConfig.put("arguments", arguments);
+        resourceConfig.put("inputParameters", new HashMap<String, String>());
+
+        // 用户配置：object 参数按字面量配置其子级；其后两个同级参数引用入参变量
+        String extendInfo = "[{\"name\":\"params\",\"type\":\"object\",\"value\":{\"type\":\"literal\",\"content\":\"\"},"
+            + "\"schema\":[{\"name\":\"name\",\"type\":\"string\",\"value\":{\"type\":\"literal\",\"content\":\"get_account_balance\"}}]},"
+            + "{\"name\":\"Authorization\",\"type\":\"string\",\"value\":{\"type\":\"input_ref\","
+            + "\"content\":[{\"variable_key\":\"Authorization\",\"default_value\":\"\"}]}},"
+            + "{\"name\":\"mcp-session-id\",\"type\":\"string\",\"value\":{\"type\":\"input_ref\","
+            + "\"content\":[{\"variable_key\":\"mcp-session-id\",\"default_value\":\"\"}]}}]";
+
+        Map<String, Object> result = ReflectionTestUtils.invokeMethod(irAdapterService, "setUserConfig",
+            resourceConfig, extendInfo, CommonConstant.TOOL);
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, String> inputParameters = (Map<String, String>) result.get("inputParameters");
+        assertEquals(Map.of("Authorization", "{{inputs.Authorization}}", "mcp-session-id", "{{inputs.mcp-session-id}}"),
+            inputParameters);
+        // object 子级的默认值仍正常下发
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> argumentsAfter = (List<Map<String, Object>>) result.get("arguments");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> paramsSchema = (List<Map<String, Object>>) argumentsAfter.get(0).get("schema");
+        assertEquals("get_account_balance", paramsSchema.get(0).get("default_value"));
     }
 
 }

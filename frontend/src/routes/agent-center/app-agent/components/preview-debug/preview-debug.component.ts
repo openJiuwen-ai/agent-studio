@@ -45,6 +45,7 @@ import {
   VarConfigComponent
 } from "../var-config/var-config.component";
 import { MemoryVariableInputParamType } from "@routes/agent-center/interfaces/agent/app-agent.interface";
+import { buildDebugInputsPayload } from "./preview-input-vars.utils";
 import { PreviewDebugService } from "@routes/agent-center/app-agent/components/preview-debug/preview-debug.service";
 
 @Component({
@@ -470,6 +471,21 @@ export class PreviewDebugComponent {
     this.isCloseAgentParamsPanel = true;
   }
 
+  /**
+   * 调试场景记忆/变量弹窗确认兜底：事件 inputVars 部分（输入变量 tab 的值）
+   * 推给调试入参——此前 (saveMemoryVars) 未接听，记忆 tab（默认激活）上确认时
+   * 输入 tab 已填的值被静默丢弃，动态凭证 {{inputs.*}} 绑定随之无值可取。
+   * userVars 部分不在调试请求持久化（记忆变量值源=智能体 DSL）。
+   */
+  public onDebugVarMemorySaved(result: Record<string, any> | null) {
+    const inputVars = result?.["inputVars"];
+    if (Array.isArray(inputVars)) {
+      this.inputParams = inputVars
+        .filter((item: any) => item && item.key)
+        .map((item: any) => ({ ...item }));
+    }
+  }
+
   public showVarConfPanel() {
     this.isCloseAgentParamsPanel = false;
   }
@@ -482,12 +498,10 @@ export class PreviewDebugComponent {
 
   public sensitiveFlag = false;
 
+  // issue #1805：未填写（空/空白）的入参变量不发送——运行时按键缺失回退
+  // IR 默认值；显式空值键会阻断回退，动态凭证 {{inputs.*}} 随之无值可取
   private uploadInputsInMessages() {
-    let result = {};
-    for (let index = 0; index < this.inputParams.length; index++) {
-      result[this.inputParams[index].key] = this.inputParams[index].value;
-    }
-    return result;
+    return buildDebugInputsPayload(this.inputParams);
   }
 
   public postStream(messages: any, currentIndex: number) {
@@ -503,8 +517,9 @@ export class PreviewDebugComponent {
     this.isStopped = false;
     this.isUserScrolling = false;
     messages.model_deployment_id = this.deploymentId ?? "";
-    if (this.inputParams.length) {
-      messages.inputs = this.uploadInputsInMessages();
+    const debugInputs = this.uploadInputsInMessages();
+    if (Object.keys(debugInputs).length) {
+      messages.inputs = debugInputs;
     }
     this.sseInstance = this.appAgentServe.knowledgeChatSSE(
       messages,

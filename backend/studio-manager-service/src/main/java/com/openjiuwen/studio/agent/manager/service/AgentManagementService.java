@@ -1825,7 +1825,7 @@ public class AgentManagementService implements IAgentManagementService {
         if (body.getSkills() != null) {
             // 0. 还原版本场景，根据传入的skills，构造List<AgentSkillDetail>
             List<String> skillIds = body.getSkills().stream().map(SkillReference::getSkillId).toList();
-            List<SkillDetails> skillDetails = skillMapper.searchBySkillIds(skillIds);
+            List<SkillDetails> skillDetails = skillMapper.searchBySkillIds(skillIds, RequestContextUtils.getRequestUserDomainId());
             List<AgentSkillDetail> agentSkillDetails = new ArrayList<>();
             skillDetails.forEach(skill -> {
                 AgentSkillDetail agentSkillDetail = new AgentSkillDetail().setSkillId(skill.getSkillId())
@@ -2021,7 +2021,7 @@ public class AgentManagementService implements IAgentManagementService {
             .map(AgentSkillDetail::getSkillId)
             .filter(Objects::nonNull)
             .collect(Collectors.toList());
-        List<SkillDetails> skillDetailsList = skillMapper.searchBySkillIds(skillIds);
+        List<SkillDetails> skillDetailsList = skillMapper.searchBySkillIds(skillIds, RequestContextUtils.getRequestUserDomainId());
         if (CollectionUtils.isEmpty(skillDetailsList)) {
             return new HashMap<>();
         }
@@ -2156,9 +2156,20 @@ public class AgentManagementService implements IAgentManagementService {
                 (existingValue, newValue) -> existingValue));
 
         List<MappingEntity> toolReferences = new ArrayList<>();
+        // 请求内缓存（单次保存调用范围）：同一插件的多个工具复用版本解析结果，
+        // 避免 getToolVersion 内插件主键查询与广场锚定版本校验在多插件保存时产生 N+1。
+        // 键含入参版本号，锚定未命中时不同入参版本的语义不受影响。
+        Map<String, String> toolVersionCache = new HashMap<>();
         for (AgentToolDetail toolDetail : toolDetails) {
             String toolId = toolDetail.getToolId();
-            String toolVersion = agentPluginAdapter.getToolVersion(getPluginId(toolId), toolDetail.getToolVersion());
+            String cacheKey = getPluginId(toolId) + "#" + toolDetail.getToolVersion();
+            String toolVersion;
+            if (toolVersionCache.containsKey(cacheKey)) {
+                toolVersion = toolVersionCache.get(cacheKey);
+            } else {
+                toolVersion = agentPluginAdapter.getToolVersion(getPluginId(toolId), toolDetail.getToolVersion());
+                toolVersionCache.put(cacheKey, toolVersion);
+            }
             MappingEntity mappingEntity = new MappingEntity();
             mappingEntity.setAppId(agentId);
             mappingEntity.setAppType(CommonConstant.AGENT_TYPE);

@@ -90,6 +90,22 @@ class WorkflowWrapper:
     # 内部保留 type，用于 trigger 通知 wrapper start trace 已解析完成
     _START_TRACE_RESOLVED_TYPE = "__start_trace_resolved__"
 
+    @staticmethod
+    def format_stream_exception(exc: BaseException) -> tuple[Any, str]:
+        """将异常转为 StreamData 可用的 (code, message)。
+
+        TypeError 等内建异常没有 .code/.message；直接读属性会掩盖真实根因
+        （如 End 节点 inputs 为 None 时的
+        \"argument of type 'NoneType' is not iterable\"）。
+        """
+        if isinstance(exc, JiuWenBaseException):
+            return exc.error_code, exc.message
+        code = getattr(exc, "code", None)
+        if code is None:
+            code = getattr(exc, "error_code", -1)
+        msg = getattr(exc, "message", None) or str(exc)
+        return code, msg
+
     def __init__(self, node_name_type_map: dict[str, dict] = None):
         self._runtime_context: dict = {}
         self._chat_history: ConversationHistory = ConversationHistory()
@@ -139,7 +155,20 @@ class WorkflowWrapper:
         envs = self._build_envs(params)
         if agent_id:
             envs["_AGENT_ID"] = agent_id
-        session = create_workflow_session_with_trace(session_id=session_id, envs=envs)
+        # Controller 内嵌工作流由本 wrapper 自建 session；executionId 由任务
+        # 参数显式下传（ContextVar 不跨执行任务），供 OTel workflow handler
+        # 按执行隔离状态（同会话并发必需）。
+        execution_id = str(params.get("execution_id") or "")
+        if not execution_id:
+            try:
+                from jiuwen.serve.common.context import request_json
+
+                execution_id = (request_json.get() or {}).get("executionId", "")
+            except Exception:  # noqa: BLE001 - 遥测隔离失败不阻断工作流执行
+                execution_id = ""
+        session = create_workflow_session_with_trace(
+            session_id=session_id, execution_id=execution_id or None, envs=envs
+        )
         self._prepare_runtime_context(params)
 
         # 构建对话历史（每次调用都从 params 重建，因为 _chat_history 是本地字段，不存储在 checkpointer 中）
@@ -405,8 +434,7 @@ class WorkflowWrapper:
             # WorkflowAbortException（异常结束节点）已通过 CustomSchema 发出 exception 事件，
             # 不再重复发送 ERROR StreamData，避免前端弹窗。
             if not isinstance(e, WorkflowAbortException):
-                code = e.code if not isinstance(e, JiuWenBaseException) else e.error_code
-                msg = e.message
+                code, msg = WorkflowWrapper.format_stream_exception(e)
                 yield StreamData(
                     code=StreamCode.ERROR.value,
                     msg=StreamDataMsg.FAIL,
