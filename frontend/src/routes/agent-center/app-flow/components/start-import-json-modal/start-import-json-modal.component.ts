@@ -202,6 +202,13 @@ export class StartImportJsonModalComponent implements OnInit {
         if (this.isImportValue) {
           schema.default = JSON.stringify(data);
         }
+      } else if (elmTypes.every((t) => t === 'integer' || t === 'number')) {
+        // Integer + number is still a numeric array; promote to number and
+        // keep defaults when import-defaults is on (#1246 / #1561).
+        schema.items = {type: 'number'};
+        if (this.isImportValue) {
+          schema.default = JSON.stringify(data);
+        }
       } else {
         schema.items = {type: 'mixed'}; // 混合类型数组
       }
