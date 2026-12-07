@@ -112,15 +112,22 @@ class TestLoadWorkflowConstant:
 
 class TestLoadPositiveInt:
     @staticmethod
-    @pytest.mark.parametrize("raw", [float("inf"), float("-inf"), 301.5])
+    @pytest.mark.parametrize("raw", [".inf", "-.inf", "300.5"])
     def test_non_integral_numbers_fall_back_with_warning(monkeypatch, raw):
-        warnings = []
-        monkeypatch.setitem(_constant.workflow_constant, "task_execute_timeout", raw)
-        monkeypatch.setattr(_constant.logger, "warning", warnings.append)
+        from jiuwen.common.log.base import logger
 
-        assert _constant._load_positive_int("task_execute_timeout", 300) == 300
-        assert len(warnings) == 1
-        assert "task_execute_timeout" in warnings[0]
+        warnings = []
+        monkeypatch.setattr(logger, "warning", warnings.append)
+        target = _RESOURCE_DIR / "workflow_constant_bad_timeout.yaml"
+        target.write_text(f"task_execute_timeout: {raw}\n", encoding="utf-8")
+        try:
+            module = _reload_constant(monkeypatch, env=target.name)
+
+            assert module.TASK_EXECUTE_TIMEOUT == 300
+            assert len(warnings) == 1
+            assert "task_execute_timeout" in warnings[0]
+        finally:
+            target.unlink(missing_ok=True)
 
     @staticmethod
     def test_string_numeric_tolerated(monkeypatch):
