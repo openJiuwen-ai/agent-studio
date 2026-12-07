@@ -446,6 +446,7 @@ public class ShareResourceManagerService implements IShareResourceManagerService
         resourceName = ""
     )
     public void importShareResourceInfo(String projectId, String resourceId, ShareInfo shareInfo) {
+        ImportWorkflowReferences.invalidateSharedResource(resourceId);
         ShareResourceEntity existedShareResourceEntity = queryShareResourceEntityByResourceIdAndWorkspaceId(projectId,
             RequestContextUtils.getRequestWorkspaceId(), resourceId);
 

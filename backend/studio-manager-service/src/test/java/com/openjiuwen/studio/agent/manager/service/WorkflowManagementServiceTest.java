@@ -121,6 +121,70 @@ class WorkflowManagementServiceTest {
         ReflectionTestUtils.setField(workflowManagementService, "assetAppFreeTrialQuotaLimit", 10);
     }
 
+    @Test
+    void importReusesSharedResourceLookupUntilItChanges() {
+        ShareResourceEntity updated = new ShareResourceEntity();
+        updated.setResourceId("plugin-1");
+        updated.setWorkspaceId("other-space");
+        when(shareResourceManagerService.queryShareResourceEntityByResourceIdList(List.of("plugin-1")))
+            .thenReturn(List.of(), List.of(updated));
+        try (ImportWorkflowReferences scope = ImportWorkflowReferences.open();
+             MockedStatic<RequestContextUtils> request = mockStatic(RequestContextUtils.class)) {
+            request.when(RequestContextUtils::getRequestWorkspaceId).thenReturn("space");
+            workflowManagementService.updateRefResources(workflowWithPlugin("new-1"), null);
+            workflowManagementService.updateRefResources(workflowWithPlugin("new-2"), "1");
+            ImportWorkflowReferences.invalidateSharedResource("plugin-1");
+            workflowManagementService.updateRefResources(workflowWithPlugin("new-3"), null);
+        }
+
+        verify(shareResourceManagerService, times(2)).queryShareResourceEntityByResourceIdList(List.of("plugin-1"));
+        ArgumentCaptor<List<MappingEntity>> mappings = ArgumentCaptor.captor();
+        verify(mappingMapper, times(3)).insertBatch(mappings.capture());
+        assertEquals("space", mappings.getAllValues().get(0).get(0).getResourceWorkspaceId());
+        assertEquals("space", mappings.getAllValues().get(1).get(0).getResourceWorkspaceId());
+        assertEquals("other-space", mappings.getAllValues().get(2).get(0).getResourceWorkspaceId());
+    }
+
+    @Test
+    void newDraftsSkipCleanupButExistingMappingsStillRetainInvalidFlags() {
+        when(mappingMapper.selectAppIdsWithMappings(anyList())).thenReturn(List.of("orphan"));
+        MappingEntity invalid = new MappingEntity();
+        invalid.setResourceId("plugin-1#0");
+        invalid.setResourceVersion("7");
+        invalid.setResourceType(ResourceTypeEnum.TOOL.toString());
+        invalid.setValid(false);
+        when(mappingMapper.selectByAppIdAndAppVersion("new", null, null, false)).thenReturn(List.of());
+        when(mappingMapper.selectByAppIdAndAppVersion("orphan", null, null, false))
+            .thenReturn(List.of(invalid));
+
+        try (ImportWorkflowReferences scope = ImportWorkflowReferences.open();
+             MockedStatic<RequestContextUtils> ctx = mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestProjectId).thenReturn("project-1");
+            ctx.when(RequestContextUtils::getRequestWorkspaceId).thenReturn("workspace-1");
+            ImportWorkflowReferences.markNewWorkflow("new");
+            ImportWorkflowReferences.markNewWorkflow("orphan");
+            ImportWorkflowReferences.checkNewWorkflowMappings(mappingMapper);
+            workflowManagementService.updateRefResources(workflowWithPlugin("new"), null);
+            workflowManagementService.updateRefResources(workflowWithPlugin("new"), "1");
+            workflowManagementService.updateRefResources(workflowWithPlugin("orphan"), null);
+        }
+
+        verify(mappingMapper).selectByAppIdAndAppVersion("new", null, null, false);
+        verify(mappingMapper, never()).deleteBatchByAppId("new", null, false);
+        verify(mappingMapper).deleteBatchByAppId("orphan", null, false);
+        ArgumentCaptor<List<MappingEntity>> mappings = ArgumentCaptor.captor();
+        verify(mappingMapper, times(3)).insertBatch(mappings.capture());
+        assertTrue(mappings.getAllValues().get(0).get(0).isValid());
+        assertEquals("1", mappings.getAllValues().get(1).get(0).getAppVersion());
+        assertFalse(mappings.getAllValues().get(2).get(0).isValid());
+    }
+
+    private WorkflowVO workflowWithPlugin(String id) {
+        WorkflowNodeVO plugin = new WorkflowNodeVO().setName("Plugin").setType("Plugin");
+        plugin.setConfigs(new HashMap<>(Map.of("id", "plugin-1", "tool_id", "0", "version_id", "7")));
+        return new WorkflowVO().setId(id).setName(id).setConfigs(Map.of()).setNodes(List.of(plugin));
+    }
+
     // ==================== getWorkflow ====================
 
     @Test
