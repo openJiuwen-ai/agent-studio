@@ -180,13 +180,13 @@ class TestConvertArrayEmptyString:
 
     @staticmethod
     def test_optional_array_empty_string_returns_default_no_error():
-        """Optional array + '' → 容器默认值 []，无错误残留"""
+        """随包配置下，可选 array 的空串转换为 None。"""
         definition = [
             {"id": "items", "type": "array", "required": False,
              "schema": {"id": "", "type": "string"}}
         ]
         converted, errors = force_convert({"items": ""}, definition)
-        assert converted["items"] == []
+        assert converted["items"] is None
         assert errors == []
 
     @staticmethod

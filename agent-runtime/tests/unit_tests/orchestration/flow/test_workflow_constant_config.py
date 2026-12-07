@@ -236,9 +236,10 @@ class TestTypeDefaultValueOverrides:
         monkeypatch.setattr(jiuwen_logger, "warning", warnings.append)
         module = _reload_constant(monkeypatch)
         assert warnings == []
-        assert module.TYPE_DEFAULT_VALUE_DICT["integer"] == 0
-        assert module.TYPE_DEFAULT_VALUE_DICT["number"] == 0.0
-        assert module.TYPE_DEFAULT_VALUE_DICT["boolean"] is False
+        assert module.TYPE_DEFAULT_VALUE_DICT["integer"] is None
+        assert module.TYPE_DEFAULT_VALUE_DICT["number"] is None
+        assert module.TYPE_DEFAULT_VALUE_DICT["boolean"] is None
+        assert module.TYPE_DEFAULT_VALUE_DICT["array"] is None
 
     @staticmethod
     def test_number_accepts_int_and_normalizes_to_float(monkeypatch):

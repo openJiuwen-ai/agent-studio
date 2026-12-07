@@ -28,7 +28,7 @@ At startup, `studio-runtime` reads workflow timeouts and type defaults from `jiu
 
 - With Docker Compose or Kubernetes, mount the custom file read-only at `/opt/cloud/agent-runtime/app/jiuwen/resource/workflow_constant_custom.yaml` and set `WORKFLOW_CONSTANT_YAML=workflow_constant_custom.yaml` for `studio-runtime`.
 - A wheel includes `workflow_constant.yaml`. Place or mount the custom file under `site-packages/jiuwen/resource/` in the Python environment running the service.
-- Missing keys and unreadable or invalid configuration fall back to built-in defaults. The built-in defaults for `integer`, `number`, `boolean`, `array`, and `object` are `null`. To preserve the packaged behavior, start with a complete copy of `workflow_constant.yaml` and edit the values you need. The packaged values `0`, `0.0`, `false`, `[]`, and `{}` apply to nodes that use the declared type to fill null inputs.
+- Missing keys and unreadable or invalid configuration fall back to built-in defaults. Both the packaged and built-in defaults for `integer`, `number`, `boolean`, and `array` are `null`. The packaged `object` default is `{}`, and its built-in default is `null`. To preserve the packaged behavior, start with a complete copy of `workflow_constant.yaml` and edit the values you need.
 
 ## Choose a Deployment Method
 

@@ -22,7 +22,12 @@ import asyncio
 import pytest
 
 from jiuwen.extension.workflow_node.start import Start, _to_number
-from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+from jiuwen.orchestration.flow import constant
+
+
+@pytest.fixture
+def configured_array_default(monkeypatch):
+    monkeypatch.setitem(constant.TYPE_DEFAULT_VALUE_DICT, "array", [])
 
 
 class TestIoStateSingleLayerPath:
@@ -102,15 +107,15 @@ class TestTransformTypeContainerIsolation:
     """修复2：容器默认值与全局单例隔离（防跨请求污染）。"""
 
     @staticmethod
-    def test_array_default_not_shared_with_singleton():
+    def test_array_default_not_shared_with_singleton(configured_array_default):
         """空 array 默认值是拷贝，就地 append 不污染全局单例。"""
         v1 = Start._transform_type("array", "", "x")
 
         assert v1 == []
-        assert v1 is not TYPE_DEFAULT_VALUE_DICT["array"]
+        assert v1 is not constant.TYPE_DEFAULT_VALUE_DICT["array"]
 
         v1.append("polluted")
-        assert TYPE_DEFAULT_VALUE_DICT["array"] == []  # 全局未污染
+        assert constant.TYPE_DEFAULT_VALUE_DICT["array"] == []  # 全局未污染
 
         # 下一次取值是干净的
         v2 = Start._transform_type("array", "", "y")
@@ -137,14 +142,14 @@ class TestForceConvertContainerIsolation:
                  "schema": [{"id": "a", "type": "string"}]}]
 
     @staticmethod
-    def test_array_default_inplace_append_does_not_pollute():
+    def test_array_default_inplace_append_does_not_pollute(configured_array_default):
         """首次返回值原地 append 后，全局默认值保持空且第二次返回干净副本。"""
         from jiuwen.orchestration.flow.utils import force_convert
 
         r1, _ = force_convert({"arr": None}, TestForceConvertContainerIsolation._array_def())
         r1["arr"].append("X")
 
-        assert TYPE_DEFAULT_VALUE_DICT["array"] == []
+        assert constant.TYPE_DEFAULT_VALUE_DICT["array"] == []
 
         r2, _ = force_convert({"arr": None}, TestForceConvertContainerIsolation._array_def())
         assert r2["arr"] == []
@@ -157,13 +162,13 @@ class TestForceConvertContainerIsolation:
         r1, _ = force_convert({"obj": None}, TestForceConvertContainerIsolation._object_def())
         r1["obj"]["injected"] = "X"
 
-        assert TYPE_DEFAULT_VALUE_DICT["object"] == {}
+        assert constant.TYPE_DEFAULT_VALUE_DICT["object"] == {}
 
         r2, _ = force_convert({"obj": None}, TestForceConvertContainerIsolation._object_def())
         assert r2["obj"] == {}
 
     @staticmethod
-    def test_empty_string_array_optional_path_isolated():
+    def test_empty_string_array_optional_path_isolated(configured_array_default):
         """可选 array 参数空串路径（utils 空串分支）同样不泄漏引用。"""
         from jiuwen.orchestration.flow.utils import force_convert
 
@@ -174,10 +179,10 @@ class TestForceConvertContainerIsolation:
                                 "required": False}])
         r1["arr"].append("X")
 
-        assert TYPE_DEFAULT_VALUE_DICT["array"] == []
+        assert constant.TYPE_DEFAULT_VALUE_DICT["array"] == []
 
     @staticmethod
-    def test_flow_input_component_default_isolated():
+    def test_flow_input_component_default_isolated(configured_array_default):
         """FlowInput 组件消费点：非必填空值默认不污染全局。"""
         from jiuwen.extension.workflow_node.flow_input import FlowInputUtils
 
@@ -193,10 +198,10 @@ class TestForceConvertContainerIsolation:
         assert isinstance(filled.get("arr"), list)
         # 原地修改不污染全局
         filled["arr"].append("X")
-        assert TYPE_DEFAULT_VALUE_DICT["array"] == []
+        assert constant.TYPE_DEFAULT_VALUE_DICT["array"] == []
 
     @staticmethod
-    def test_consecutive_calls_return_independent_copies():
+    def test_consecutive_calls_return_independent_copies(configured_array_default):
         """连续两次调用返回互相独立的副本（非同一对象）。"""
         from jiuwen.orchestration.flow.utils import force_convert
 
@@ -212,7 +217,7 @@ class TestForceConvertContainerIsolation:
         from jiuwen.orchestration.flow.constant import get_type_default_value
 
         assert get_type_default_value("string") == ""
-        assert get_type_default_value("integer") == TYPE_DEFAULT_VALUE_DICT["integer"]
+        assert get_type_default_value("integer") == constant.TYPE_DEFAULT_VALUE_DICT["integer"]
         assert get_type_default_value("error") is None
 
     @staticmethod
@@ -220,20 +225,20 @@ class TestForceConvertContainerIsolation:
         """空 object 默认值是拷贝，就地写入不污染全局单例。"""
         v1 = Start._transform_type("object", "", "x")
 
-        assert v1 is not TYPE_DEFAULT_VALUE_DICT["object"]
+        assert v1 is not constant.TYPE_DEFAULT_VALUE_DICT["object"]
 
         v1["polluted"] = True
-        assert TYPE_DEFAULT_VALUE_DICT["object"] == {}
+        assert constant.TYPE_DEFAULT_VALUE_DICT["object"] == {}
 
         v2 = Start._transform_type("object", "", "y")
         assert v2 == {}
 
     @staticmethod
-    def test_scalar_defaults_immutable_unchanged():
-        """标量默认值（0/0.0/False/''）行为不变（不可变无需拷贝）。"""
-        assert Start._transform_type("integer", "", "x") == 0
-        assert Start._transform_type("number", "", "x") == 0.0
-        assert Start._transform_type("boolean", "", "x") is False
+    def test_packaged_scalar_defaults():
+        """随包配置保留非字符串标量的空值。"""
+        assert Start._transform_type("integer", "", "x") is None
+        assert Start._transform_type("number", "", "x") is None
+        assert Start._transform_type("boolean", "", "x") is None
         assert Start._transform_type("string", "", "x") == ""
 
 

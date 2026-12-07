@@ -28,7 +28,7 @@ openJiuwen AgentStudio 包含 4 个应用服务，支持两种部署方式。请
 
 - Docker Compose 和 Kubernetes 部署可将自定义文件只读挂载到 `/opt/cloud/agent-runtime/app/jiuwen/resource/workflow_constant_custom.yaml`。同时为 `studio-runtime` 设置 `WORKFLOW_CONSTANT_YAML=workflow_constant_custom.yaml`。
 - wheel 安装仅自带 `workflow_constant.yaml`。将自定义文件放入或挂载到当前 Python 环境的 `site-packages/jiuwen/resource/` 目录。
-- 自定义文件缺少键、无法读取或内容无效时，相关键使用内置默认值。内置 `integer`、`number`、`boolean`、`array`、`object` 默认值为 `null`。如需保持随包配置的行为，从 `workflow_constant.yaml` 复制完整配置再修改。随包配置将这五种类型的默认值设为 `0`、`0.0`、`false`、`[]`、`{}`，会影响工作流中按声明类型补齐空值的节点。
+- 自定义文件缺少键、无法读取或内容无效时，相关键使用内置默认值。随包配置和内置默认值均将 `integer`、`number`、`boolean`、`array` 设为 `null`。随包配置的 `object` 默认值为 `{}`，内置值为 `null`。如需保持随包配置的行为，从 `workflow_constant.yaml` 复制完整配置再修改。
 
 ## 选择部署方式
 

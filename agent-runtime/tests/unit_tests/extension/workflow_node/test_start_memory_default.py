@@ -305,18 +305,11 @@ class TestTransformType:
         assert Start._transform_type(data_type, value) == expected
 
     @pytest.mark.parametrize(
-        "data_type,value,expected",
-        [
-            # 空默认值按 TYPE_DEFAULT_VALUE_DICT 归一（2026-11-28 行为变更）：
-            # 与记忆变量默认值定制配置对齐，object/array 空输入物化为容器
-            ("integer", "", 0),
-            ("number", None, 0.0),
-            ("boolean", "", False),
-            ("array", "", []),
-        ],
+        "data_type,value",
+        [("integer", ""), ("number", None), ("boolean", ""), ("array", "")],
     )
-    def test_empty_non_string_returns_type_default(self, data_type, value, expected):
-        assert Start._transform_type(data_type, value) == expected
+    def test_empty_non_string_uses_packaged_null_default(self, data_type, value):
+        assert Start._transform_type(data_type, value) is None
 
     @staticmethod
     def test_invalid_json_falls_back_to_original():
@@ -508,7 +501,7 @@ class TestUserInputMemoryVarConversion:
 
         result = start._user_input_memory_var({"global_variables": {"c": ""}})
 
-        assert result["c"] == 0.0
+        assert result["c"] is None
 
     @staticmethod
     def test_unknown_var_passes_through_unchanged():

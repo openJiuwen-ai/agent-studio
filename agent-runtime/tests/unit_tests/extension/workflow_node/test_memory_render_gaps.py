@@ -181,8 +181,13 @@ class TestFillMissingRefOutputsScalarDefaults:
 
         return _fill_missing_ref_outputs(result, ctx)
 
-    def test_scalar_refs_get_type_defaults_on_end(self):
+    def test_scalar_refs_get_type_defaults_on_end(self, monkeypatch):
         """End 节点：None/空串的标量 ref 输出按类型默认值补齐（#end_ 前缀）。"""
+        from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+
+        monkeypatch.setitem(TYPE_DEFAULT_VALUE_DICT, "integer", 0)
+        monkeypatch.setitem(TYPE_DEFAULT_VALUE_DICT, "number", 0.0)
+        monkeypatch.setitem(TYPE_DEFAULT_VALUE_DICT, "boolean", False)
         result = {"userFields": {
             "#end_str": None, "#end_int": "", "#end_num": None,
             "#end_bool": None,
@@ -218,8 +223,11 @@ class TestFillMissingRefOutputsScalarDefaults:
         assert uf["#end_arr"] == []
         assert uf["#end_obj"] == {"a": ""}
 
-    def test_sub_workflow_uses_plain_keys(self):
+    def test_sub_workflow_uses_plain_keys(self, monkeypatch):
         """子工作流节点：无 #end_ 前缀，按裸 field_id 补值。"""
+        from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+
+        monkeypatch.setitem(TYPE_DEFAULT_VALUE_DICT, "integer", 0)
         result = {"userFields": {"count": None}}
         defs = [{"id": "count", "type": "integer", "sourceType": "ref"}]
 
