@@ -35,7 +35,7 @@ from redis_spi import accessor
 from redis_spi.types import Duration
 from agent_runtime.common.session_state_access import get_state_info
 from jiuwen.extension.workflow_node.utils import get_workflow_param
-from jiuwen.orchestration.flow.constant import REQUEST_VARIABLES
+from jiuwen.orchestration.flow.constant import REQUEST_VARIABLES, get_type_default_value
 from openjiuwen.core.common.logging import workflow_logger
 from openjiuwen.core.context_engine.base import ModelContext
 from openjiuwen.core.graph.executable import Input, Output
@@ -136,8 +136,8 @@ def _fill_object_default(schema: Any) -> dict:
 
     对齐 openjiuwen 对节点输出的 _convert_object 行为:空 dict 会被按 schema
     递归填充(string -> '',integer -> 0,number -> 0.0,boolean -> False,
-    array -> [],嵌套 object 递归)。保证 ${_request.obj} 与
-    ${node_start.userFields.obj} 两种引用得到相同结构。
+    array -> [],嵌套 object 递归)。默认值统一经 get_type_default_value 取值，
+    使 workflow_constant.yaml 的定制配置对用户字段注入同样生效。
     """
     if not isinstance(schema, list):
         return {}
@@ -147,13 +147,18 @@ def _fill_object_default(schema: Any) -> dict:
             continue
         sub_type = (sub.get("type") or "").lower()
         if sub_type == DataType.OBJECT.value:
-            result[sub["id"]] = _fill_object_default(sub.get("schema"))
-        elif sub_type == DataType.ARRAY.value:
-            result[sub["id"]] = []
-        elif sub_type == DataType.STRING.value:
-            result[sub["id"]] = ""
+            configured = get_type_default_value(DataType.OBJECT.value)
+            if isinstance(configured, dict) and configured:
+                result[sub["id"]] = configured
+            else:
+                result[sub["id"]] = _fill_object_default(sub.get("schema"))
         else:
-            result[sub["id"]] = _NON_STRING_EMPTY_DEFAULT.get(sub_type, "")
+            configured = get_type_default_value(sub_type)
+            result[sub["id"]] = (
+                configured
+                if configured is not None
+                else _NON_STRING_EMPTY_DEFAULT.get(sub_type, "")
+            )
     return result
 
 
@@ -454,8 +459,6 @@ class Start(WorkflowComponent):
         Returns:
             转换后的数据值，转换失败时返回原值
         """
-        from jiuwen.orchestration.flow.constant import get_type_default_value
-
         res = data_value
         if data_value is None or data_value == "":
             # 统一入口已对容器默认值深拷贝（防跨请求污染全局单例）
@@ -484,7 +487,10 @@ class Start(WorkflowComponent):
         非空默认按类型转换(object/array 的 JSON 字符串解析为 dict/list)。
         """
         if data_type == DataType.STRING.value:
-            return "" if default_value is None else default_value
+            if default_value is None or default_value == "":
+                configured = get_type_default_value(data_type)
+                return configured if configured is not None else ""
+            return default_value
         converted = Start._transform_type(data_type, default_value, "")
         if data_type == DataType.OBJECT.value:
             if converted is None or converted == {}:
@@ -492,7 +498,12 @@ class Start(WorkflowComponent):
             return converted
         if converted is not None:
             return converted
-        return _NON_STRING_EMPTY_DEFAULT.get(data_type, "")
+        configured = get_type_default_value(data_type)
+        return (
+            configured
+            if configured is not None
+            else _NON_STRING_EMPTY_DEFAULT.get(data_type, "")
+        )
 
     @staticmethod
     async def _get_redis_session_vars(
@@ -606,13 +617,22 @@ class Start(WorkflowComponent):
                 # 结构值（dict/list）不做强转：string 声明收到对象/数组时
                 # str() 会产出 Python repr（"{'a': 1}"，单引号非 JSON），
                 # 静默污染 memory 并随渲染向下游传播（json.loads 失败）；
-                # 声明与实际类型漂移时原样透传并告警，保留数据原貌。
+                # object/array 声明收到对应容器是正常输入，不应告警。
+                declared_type = str(var_types[key]).lower()
                 if isinstance(value, (dict, list)):
-                    workflow_logger.warning(
-                        "global variable %r declared as %r but got %s value; "
-                        "pass through without coercion",
-                        key, var_types[key], type(value).__name__,
+                    same_container_type = (
+                        isinstance(value, dict)
+                        and declared_type == DataType.OBJECT.value
+                    ) or (
+                        isinstance(value, list)
+                        and declared_type == DataType.ARRAY.value
                     )
+                    if not same_container_type:
+                        workflow_logger.warning(
+                            "global variable %r declared as %r but got %s value; "
+                            "pass through without coercion",
+                            key, var_types[key], type(value).__name__,
+                        )
                     memory_variables[key] = value
                 else:
                     memory_variables[key] = Start._transform_type(

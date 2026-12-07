@@ -1277,6 +1277,33 @@ _node_start_time_ctx: contextvars.ContextVar = contextvars.ContextVar(
 )
 
 
+def _find_input_definition(field_defs: Any, field_key: str) -> dict | None:
+    """在节点 inputs 定义中递归查找指定字段。
+
+    ``userFields.inputs`` 只列出顶层字段，object 子字段在各自的 ``schema``
+    中；记忆变量引用可能位于任意嵌套层级，不能只匹配顶层。
+    """
+    if isinstance(field_defs, dict):
+        field_defs = [field_defs]
+    if not isinstance(field_defs, list):
+        return None
+    for field_def in field_defs:
+        if not isinstance(field_def, dict):
+            continue
+        if field_def.get("id") == field_key:
+            return field_def
+        schema = field_def.get("schema")
+        if isinstance(schema, list):
+            found = _find_input_definition(schema, field_key)
+        elif isinstance(schema, dict) and schema:
+            found = _find_input_definition([schema], field_key)
+        else:
+            found = None
+        if found is not None:
+            return found
+    return None
+
+
 def memory_var_type_default(inputs: dict, field_key: str):
     """记忆变量引用未填时按节点 userFields.inputs 类型声明补默认值。
 
@@ -1289,38 +1316,33 @@ def memory_var_type_default(inputs: dict, field_key: str):
     模块级公开：测试直接 import 此函数注入 fake session state 驱动，
     而非复现一份本地副本（避免测试与实现同源复制导致回归漏检）。
     """
-    field_defs = _current_node_input_defs.get()
-    if not field_defs:
+    field_def = _find_input_definition(_current_node_input_defs.get(), field_key)
+    if field_def is None or not field_def.get("type"):
         return None
-    for field_def in field_defs:
-        if isinstance(field_def, dict) and field_def.get("id") == field_key:
-            if not field_def.get("type"):
-                return None
-            from jiuwen.orchestration.flow.utils import force_convert
-            try:
-                # 按类型分支传种子值：object 传 {} 使子 schema 物化
-                # （与代码节点空结构体修复同语义，子字段有默认值）；
-                # 其余类型传 None 走类型默认值（string→""，
-                # integer/number/boolean→0/0.0/False 或定制配置）
-                field_type = str(field_def.get("type", "")).lower()
-                seed = {} if field_type == "object" else None
-                converted, errors = force_convert(
-                    {field_key: seed}, [field_def]
-                )
-            except Exception as convert_err:  # noqa: BLE001
-                _logger.warning(
-                    "memory var default conversion failed for %r: %s",
-                    field_key, convert_err,
-                )
-                return None
-            if errors:
-                return None
-            _logger.info(
-                "memory var default applied: field=%r, default=%r",
-                field_key, converted.get(field_key),
-            )
-            return converted.get(field_key)
-    return None
+    from jiuwen.orchestration.flow.utils import force_convert
+    try:
+        # 按类型分支传种子值：object 传 {} 使子 schema 物化
+        # （与代码节点空结构体修复同语义，子字段有默认值）；
+        # 其余类型传 None 走类型默认值（string→""，
+        # integer/number/boolean→0/0.0/False 或定制配置）
+        field_type = str(field_def.get("type", "")).lower()
+        seed = {} if field_type == "object" else None
+        converted, errors = force_convert(
+            {field_key: seed}, [field_def]
+        )
+    except Exception as convert_err:  # noqa: BLE001
+        _logger.warning(
+            "memory var default conversion failed for %r: %s",
+            field_key, convert_err,
+        )
+        return None
+    if errors:
+        return None
+    _logger.info(
+        "memory var default applied: field=%r, default=%r",
+        field_key, converted.get(field_key),
+    )
+    return converted.get(field_key)
 
 
 def resolve_global_refs(schema, inputs, session_state, global_updates):

@@ -37,7 +37,6 @@ from jiuwen.orchestration.flow.constant import (
     ARRAY,
     SCHEMA,
     SIMPLE_TYPE_DICT,
-    TYPE_DEFAULT_VALUE_DICT,
     get_type_default_value,
     ERROR,
     CONSTANT_ARRAY_LOOP_VAR,

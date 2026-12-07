@@ -131,3 +131,34 @@ class TestConvertUserFieldDefault:
             "tags": [],
             "cnt": 0,
         }
+
+
+class TestCustomTypeDefaults:
+    """workflow_constant.yaml 定制默认值需同样作用于用户字段注入。"""
+
+    @staticmethod
+    def test_custom_defaults_apply_to_string_and_object_schema(monkeypatch):
+        from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+
+        monkeypatch.setitem(TYPE_DEFAULT_VALUE_DICT, "string", "N/A")
+        monkeypatch.setitem(TYPE_DEFAULT_VALUE_DICT, "integer", 7)
+        monkeypatch.setitem(TYPE_DEFAULT_VALUE_DICT, "array", ["custom"])
+        schema = [
+            {"id": "s", "type": "string"},
+            {"id": "i", "type": "integer"},
+            {"id": "a", "type": "array"},
+            {
+                "id": "o",
+                "type": "object",
+                "schema": [{"id": "inner", "type": "string"}],
+            },
+        ]
+
+        assert Start.convert_user_field_default("string", None) == "N/A"
+        assert Start.convert_user_field_default("string", "") == "N/A"
+        assert Start.convert_user_field_default("object", "", schema) == {
+            "s": "N/A",
+            "i": 7,
+            "a": ["custom"],
+            "o": {"inner": "N/A"},
+        }

@@ -15,7 +15,6 @@ from jiuwen.orchestration.flow.components.util import (
 from jiuwen.orchestration.flow.constant import (
     USER_FIELDS,
     WORKFLOW_CHAT_MANAGER,
-    TYPE_DEFAULT_VALUE_DICT,
     get_type_default_value,
     WORKFLOW_CHAT_HISTORY,
 )

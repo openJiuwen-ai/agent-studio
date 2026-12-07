@@ -230,7 +230,14 @@ class TestMemoryVarTypeDefault:
                 "inner_count": "${MEMORY_VARIABLE.count}",
             }
         }
-        nested_defs = [{"id": "inner_count", "type": "integer"}]
+        # 生产形态：userFields.inputs 只有顶层 outer，inner_count 在 schema 内
+        nested_defs = [
+            {
+                "id": "outer",
+                "type": "object",
+                "schema": [{"id": "inner_count", "type": "integer"}],
+            }
+        ]
         token = _current_node_input_defs.set(nested_defs)
         try:
             state = _FakeSessionState({})

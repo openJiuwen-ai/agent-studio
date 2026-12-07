@@ -488,3 +488,24 @@ class TestUserInputMemoryVarConversion:
         result = start._user_input_memory_var({"global_variables": {"extra": "v"}})
 
         assert result == {"extra": "v"}
+
+    @staticmethod
+    def test_object_array_containers_do_not_warn(monkeypatch):
+        """声明为 object/array 的容器是正常输入，不应产生漂移告警。"""
+        import jiuwen.extension.workflow_node.start as start_module
+
+        warnings = []
+        monkeypatch.setattr(
+            start_module.workflow_logger,
+            "warning",
+            lambda *args, **kwargs: warnings.append(args),
+        )
+        start = TestUserInputMemoryVarConversion._start()
+
+        result = start._user_input_memory_var(
+            {"global_variables": {"e": {"a": "x"}, "f": ["a"]}}
+        )
+
+        assert result["e"] == {"a": "x"}
+        assert result["f"] == ["a"]
+        assert warnings == []

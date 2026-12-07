@@ -77,3 +77,60 @@ class TestConvertSimpleLegacySemantics:
     @staticmethod
     def test_non_empty_object_python_repr():
         assert End._convert_simple({"a": 1}, "object") == "{'a': 1}"
+
+
+class TestStringifyTemplatePaths:
+    """按模板实际引用路径做归一：嵌套路径不应破坏父容器。"""
+
+    @staticmethod
+    def test_nested_path_only_stringifies_leaf():
+        end = End({"name": "end", "responseTemplate": "{{obj.field}}"})
+        inputs = {"obj": {"field": 3}, "other": {"x": 1}}
+
+        result = _stringify_template_vars(inputs, end._template)
+
+        assert result["obj"] == {"field": "3"}
+        assert result["other"] == {"x": 1}
+        # 原始 inputs 不被渲染副本修改
+        assert inputs["obj"]["field"] == 3
+
+    @staticmethod
+    def test_whole_container_still_stringified():
+        end = End({"name": "end", "responseTemplate": "{{obj}}"})
+        inputs = {"obj": {"a": 1}}
+
+        result = _stringify_template_vars(inputs, end._template)
+
+        assert result["obj"] == "{'a': 1}"
+
+    @staticmethod
+    def test_list_nested_path():
+        end = End({"name": "end", "responseTemplate": "{{arr[0].x}}"})
+        inputs = {"arr": [{"x": 0}]}
+
+        result = _stringify_template_vars(inputs, end._template)
+
+        assert result["arr"] == [{"x": "0"}]
+        assert inputs["arr"][0]["x"] == 0
+
+    @staticmethod
+    def test_sibling_nested_paths_share_copied_parent():
+        end = End(
+            {"name": "end", "responseTemplate": "{{obj.a}}-{{obj.b}}"}
+        )
+        inputs = {"obj": {"a": 1, "b": 2}}
+
+        result = _stringify_template_vars(inputs, end._template)
+
+        assert result["obj"] == {"a": "1", "b": "2"}
+        assert inputs["obj"] == {"a": 1, "b": 2}
+
+    @staticmethod
+    def test_plugin_wrapper_is_built_after_stringification():
+        end = End({"name": "end", "responseTemplate": "{{a}}"})
+        inputs = {"a": {"a": "x"}}
+
+        result = end._build_render_inputs(inputs, wrap_plugin_values=True)
+
+        assert isinstance(result["a"], dict)
+        assert result["a"] == {"a": "{'a': 'x'}"}
