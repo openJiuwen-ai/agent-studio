@@ -14,6 +14,7 @@ from openjiuwen.core.graph.executable import Input, Output
 from openjiuwen.core.session.node import Session
 from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.session.stream.base import CustomSchema
+from openjiuwen.core.session.utils import get_value_by_nested_path, split_nested_path
 from openjiuwen.core.workflow.components.flow.end_comp import (
     End as BaseEnd,
     EndConfig as BaseEndConfig,
@@ -56,12 +57,226 @@ _SIMPLE_TYPE_CONVERT = {
     BOOLEAN_TYPE: bool,
 }
 
-_TYPE_DEFAULT_VALUE = {
-    STRING_TYPE: "",
-    INTEGER_TYPE: None,
-    NUMBER_TYPE: None,
-    BOOLEAN_TYPE: None,
-}
+
+# 类型默认值与 workflow_constant 配置共享：定制部署 integer/number/boolean
+# 为 0/0.0/False 时，End 侧输出兜底与全局语义一致
+def _load_type_defaults() -> dict:
+    from jiuwen.orchestration.flow.constant import get_type_default_value
+
+    return {
+        STRING_TYPE: get_type_default_value("string"),
+        INTEGER_TYPE: get_type_default_value("integer"),
+        NUMBER_TYPE: get_type_default_value("number"),
+        BOOLEAN_TYPE: get_type_default_value("boolean"),
+    }
+
+
+_TYPE_DEFAULT_VALUE = _load_type_defaults()
+
+
+def _collect_leaf_nodes_falsy_safe(data: Any) -> list[tuple[str, Any]]:
+    """无模板 End 的叶子展开（agent-core extract_leaf_nodes 的 falsy 安全版）。
+
+    agent-core ``extract_leaf_nodes``（dict_utils.py:64 ``if not data: return []``）
+    在每一层递归入口都丢弃 falsy 值：合法 falsy 标量（0/0.0/False/""）、
+    空容器（[]/{}）以及含 falsy 叶子的子树全被吞掉。本函数对齐其
+    (path, value) 叶子语义与 ``format_path`` 路径格式，但 falsy 叶子
+    原样保留；``None`` 叶子保持丢弃（与 agent-core 一致——旧架构对
+    None 同样不产出该字段，非 falsy 丢弃问题的一部分）。
+
+    异步生成器叶子保持引用返回（父类 collect/transform 对其逐帧展开）。
+    """
+
+    def _walk(node: Any, path: tuple) -> list[tuple[str, Any]]:
+        if node is None:
+            return []
+        if isinstance(node, dict):
+            leaves: list[tuple[str, Any]] = []
+            for key, value in node.items():
+                leaves.extend(_walk(value, path + (str(key),)))
+            return leaves
+        if isinstance(node, list):
+            leaves = []
+            for index, item in enumerate(node):
+                leaves.extend(_walk(item, path + (f"[{index}]",)))
+            return leaves
+        # 叶子：falsy 标量 / 空容器不会进这里（dict/list 分支已接住，
+        # 空容器在 agent-core 递归入口即被吞，此处由 _walk 的容器分支
+        # 产出 0 叶子——空 dict/list 不产叶子，与 agent-core 展开结果
+        # 一致但不会因此丢兄弟节点）
+        return [(_format_leaf_path(path), node)]
+
+    if not isinstance(data, dict):
+        # 非 dict 顶层输入：与 agent-core 同样按单个叶子处理（None 除外）
+        if data is None:
+            return []
+        return [("", data)]
+    return _walk(data, ())
+
+
+def _format_leaf_path(path: tuple) -> str:
+    """按 agent-core ``format_path`` 语义拼接叶子路径（点分隔 + 索引直连）。"""
+    path_str = ""
+    for key in path:
+        if path_str == "" or key.startswith("["):
+            path_str += key
+        else:
+            path_str += f".{key}"
+    return path_str
+
+
+def _template_variable_paths(template: Any) -> set[str] | None:
+    """返回模板中实际引用的变量路径；模板不可识别时返回 None。
+
+    ``None`` 表示调用方不掌握模板段信息（如结构化输出模板），此时沿用
+    旧行为：对顶层值统一做 Python str 归一。End 的 TemplateProcessor 明确
+    保存了 ``_segments``/``_variables_positions``，可据此只处理真正被引用
+    的路径，避免把 ``{{obj.field}}`` 的父容器 ``obj`` 提前字符串化。
+    """
+    segments = getattr(template, "_segments", None)
+    positions = getattr(template, "_variables_positions", None)
+    if not isinstance(segments, list) or not isinstance(positions, (set, frozenset)):
+        return None
+    paths = set()
+    for index in positions:
+        if not isinstance(index, int):
+            continue
+        if not 0 <= index < len(segments):
+            continue
+        segment = segments[index]
+        if isinstance(segment, str) and segment:
+            paths.add(segment)
+    return paths
+
+
+def _copy_container(value: Any) -> Any:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, list):
+        return list(value)
+    return None
+
+
+def _nested_item(container: Any, key: Any) -> Any:
+    if isinstance(container, dict):
+        return container.get(key)
+    if isinstance(container, list):
+        try:
+            return container[int(key)]
+        except (TypeError, ValueError, IndexError):
+            return None
+    return None
+
+
+def _assign_nested_item(container: Any, key: Any, value: Any) -> bool:
+    if isinstance(container, dict):
+        container[key] = value
+        return True
+    if isinstance(container, list):
+        try:
+            index = int(key)
+        except (TypeError, ValueError):
+            return False
+        if -len(container) <= index < len(container):
+            container[index] = value
+            return True
+    return False
+
+
+def _set_nested_copy(target: dict, source: dict, path_parts: list, value: Any) -> None:
+    """在浅拷贝路径上写入叶子值，保持 source 不被修改。
+
+    只复制路径经过的容器（dict/list），路径之外的兄弟节点仍共享引用；
+    这样既避免修改原始 inputs，也不会深拷贝异步生成器等不可复制对象。
+    """
+    if not path_parts:
+        return
+    src = source
+    dst = target
+    for part in path_parts[:-1]:
+        src_child = _nested_item(src, part)
+        if not isinstance(src_child, (dict, list)):
+            return
+        dst_child = _nested_item(dst, part)
+        if isinstance(dst_child, (dict, list)) and dst_child is not src_child:
+            # 同一路径前缀已被前一个模板变量复制过，复用副本，避免互相覆盖
+            child_copy = dst_child
+        else:
+            child_copy = _copy_container(src_child)
+            if not _assign_nested_item(dst, part, child_copy):
+                return
+        src = src_child
+        dst = child_copy
+    _assign_nested_item(dst, path_parts[-1], value)
+
+
+def _has_nested_descendant(paths: list, parts: tuple) -> bool:
+    """判断 ``paths`` 中是否存在比 ``parts`` 更深的同源路径。"""
+    for other_parts in paths:
+        if len(other_parts) <= len(parts):
+            continue
+        if other_parts[: len(parts)] == parts:
+            return True
+    return False
+
+
+def _stringify_template_vars(variables: dict, template: Any = None) -> dict:
+    """模板变量非字符串值按旧架构 Python str 语义预字符串化。
+
+    agent-core 流式 TemplateProcessor._render_stream 对变量段直接
+    ``yield {"data": value}``（end_comp.py:437），不做 str 转换：布尔帧
+    false/true 由前端拼接成小写文本，dict/list 帧以 JSON 对象进 SSE
+    （前端强转 "[object Object]"，空 list 拼成空串）。旧架构渲染语义是
+    Python str：False→"False"、0.0→"0.0"、容器→repr（'[]'/'{...}'）。
+
+    传入 ``template`` 时只处理模板段实际引用的路径：``{{obj.field}}``
+    只转换叶子 ``obj.field``，保留父容器 dict 供
+    ``get_value_by_nested_path`` 解析；``{{obj}}`` 才把整个容器转成
+    repr。未传模板时（结构化输出模板只支持扁平 key）保留旧的全顶层
+    归一行为。None 与异步生成器保持不动（变量段按缺失跳过 / 生成器需
+    被父类逐帧消费）。
+    """
+    import inspect as _inspect
+
+    def _keep_raw(value: Any) -> bool:
+        return (
+            value is None
+            or isinstance(value, str)
+            or isinstance(value, AsyncGenerator)
+            or _inspect.isasyncgen(value)
+            or hasattr(value, "__aiter__")
+        )
+
+    if not isinstance(variables, dict):
+        return variables
+
+    paths = _template_variable_paths(template)
+    if paths is None:
+        return {
+            k: v if _keep_raw(v) else str(v)
+            for k, v in variables.items()
+        }
+
+    result = dict(variables)
+    candidates: list[tuple[tuple, Any]] = []
+    for path in paths:
+        try:
+            value = get_value_by_nested_path(path, variables)
+        except Exception:  # noqa: BLE001 - 模板路径异常不应阻断渲染
+            value = None
+        if value is None or _keep_raw(value):
+            continue
+        parts = tuple(split_nested_path(path) or [path])
+        candidates.append((parts, value))
+
+    candidate_paths = [parts for parts, _ in candidates]
+    for parts, value in candidates:
+        # 同一模板同时引用 {{obj}} 和 {{obj.field}} 时无法同时满足两种形态；
+        # 优先保留嵌套路径，跳过祖先容器，避免把子路径解析打断。
+        if _has_nested_descendant(candidate_paths, parts):
+            continue
+        _set_nested_copy(result, variables, list(parts), str(value))
+    return result
 
 # 当前执行容器键（执行期属性 _template/_batch_template 的解析上下文）。
 # 能力方法入口 set，不 reset：值随节点执行任务（pregel task.py:29 每节点
@@ -595,7 +810,12 @@ class End(BaseEnd):
 
     @staticmethod
     def _convert_simple(actual_value, expected_type: str):
-        """对单个值做简单类型强转，逻辑与旧框架 _convert_simple 一致。"""
+        """对单个值做简单类型强转，逻辑与旧框架 _convert_simple 一致。
+
+        空串（记忆变量 default_value="" 经 Start 透传）与 None 同样按类型
+        默认值归一：int("")/float("") 会抛 ValueError 静默返回 None，导致
+        模板变量渲染为空。空串仅在目标类型为 string 时保留原值。
+        """
         import inspect as _inspect
 
         # 流式数据不做强转
@@ -607,10 +827,20 @@ class End(BaseEnd):
             return actual_value
         if actual_value is None:
             return _TYPE_DEFAULT_VALUE.get(expected_type)
+        if (
+            actual_value == ""
+            and expected_type != STRING_TYPE
+            and expected_type in _TYPE_DEFAULT_VALUE
+        ):
+            # 仅标量类型在 _TYPE_DEFAULT_VALUE 中；array/object 的空串
+            # 不在此归一，交给后续分支按原值处理
+            return _TYPE_DEFAULT_VALUE.get(expected_type)
         if expected_type == ARRAY_TYPE and isinstance(actual_value, list):
-            return "" if not actual_value else str(actual_value)
+            # 旧架构 Python str 语义：空数组渲染 "[]"（不可归一为空串，
+            # 否则流式路径空 list 帧被前端拼成空文本，与现网 "[]" 不符）
+            return str(actual_value)
         if expected_type == OBJECT_TYPE and isinstance(actual_value, dict):
-            return "" if not actual_value else str(actual_value)
+            return str(actual_value)
         convert_action = _SIMPLE_TYPE_CONVERT.get(expected_type, str)
         # bool 是特殊的 int，需额外判断
         if not isinstance(actual_value, convert_action) or (
@@ -827,7 +1057,9 @@ class End(BaseEnd):
         """渲染结构化输出模板，返回 JSON 字符串"""
         if not struct_template:
             return ""
-        vars_copy = dict(variables)
+        # falsy 标量预字符串化：模板变量在 JSON 引号内，统一按旧架构
+        # Python str 语义取值，避免容器/布尔/空数组渲染出 JSON 形态
+        vars_copy = _stringify_template_vars(variables)
         vars_copy["_NODE_OUTPUT"] = (
             origin_output.get("answer", "")
             if isinstance(origin_output, dict)
@@ -895,9 +1127,11 @@ class End(BaseEnd):
             return None
 
         # 调用父类的invoke方法获取结果
-        response = self._ensure_response_dict(
-            await super().invoke(inputs, session, context)
-        )
+        # 指定回复模板渲染在 agent-core：传按模板路径归一化的副本对齐旧架构
+        # Python str 语义（False→"False"、dict→repr、[]→"[]"）；
+        # 本地 inputs 保留原值供 user_fields 输出
+        render_inputs = self._build_render_inputs(inputs)
+        response = self._ensure_response_dict(await super().invoke(render_inputs, session, context))
 
         # 提取原始文本输出
         final_output = response.get("response", "")
@@ -1040,7 +1274,10 @@ class End(BaseEnd):
         user_fields.setdefault("query", query)
         last_end_node_stream = None
         first_end_node_stream = True
-        async for output in super().stream(inputs, session, context):
+        # 指定回复模板流式渲染在 agent-core：传按模板路径归一化的副本对齐
+        # 旧架构 Python str 语义；本地 inputs 原值保留供 user_fields 输出
+        render_inputs = self._build_render_inputs(inputs)
+        async for output in super().stream(render_inputs, session, context):
             # 保存响应内容
             last_end_node_stream = output
             # payload 可能为 None；必须先 isinstance(dict) 再做 `in`，
@@ -1259,9 +1496,26 @@ class End(BaseEnd):
             return None
 
         # 调用父类的collect方法获取结果（与 invoke 一致）
-        response = self._ensure_response_dict(
-            await super().collect(final_inputs, session, context)
-        )
+        # 有模板分支走 agent-core _render,传归一化副本防模板吞 falsy 值。
+        # 无模板分支不进 agent-core 的 extract_leaf_nodes（其入口
+        # `if not data: return []` 在每层递归都丢 falsy 标量/空容器/
+        # 含 falsy 叶子的子树）：studio 侧自展开叶子（falsy 安全版，
+        # 路径格式对齐 agent-core format_path），产出与父类相同的
+        # {"output": chunks} 结构，嵌套 falsy 与空容器兄弟节点不再被吞。
+        if isinstance(final_inputs, dict) and not self._template:
+            chunks = []
+            for leaf_path, value in _collect_leaf_nodes_falsy_safe(final_inputs):
+                if isinstance(value, AsyncGenerator):
+                    async for frame in value:
+                        chunks.append({leaf_path: frame})
+                else:
+                    chunks.append({leaf_path: value})
+            response = {"output": chunks}
+        else:
+            _final_inputs_for_super = self._build_render_inputs(final_inputs)
+            response = self._ensure_response_dict(
+                await super().collect(_final_inputs_for_super, session, context)
+            )
 
         # 提取原始文本输出
         final_output = response.get("response", "")
@@ -1372,6 +1626,30 @@ class End(BaseEnd):
                 )
             else:
                 inputs[var_name] = {var_name: value}
+
+    def _build_render_inputs(
+        self,
+        inputs: Any,
+        *,
+        wrap_plugin_values: bool = False,
+        fill_count: int = 0,
+    ) -> Any:
+        """生成父类模板渲染入参，避免污染组件实际消费的原始 inputs。
+
+        字符串化必须在插件流式包装（``{var_name: value}``）之前完成：
+        先包装再 str() 会把内部包装 dict 变成文本，导致 TemplateProcessor
+        丢失变量名帧。
+        """
+        if not isinstance(inputs, dict):
+            return inputs
+        render_inputs = (
+            _stringify_template_vars(inputs, self._template)
+            if self._template
+            else inputs
+        )
+        if wrap_plugin_values:
+            self._wrap_template_variable_values(render_inputs, fill_count)
+        return render_inputs
 
     async def transform(
         self, inputs: Input, session: Session, context: ModelContext
@@ -1504,9 +1782,33 @@ class End(BaseEnd):
                     continue
                 if not (_ref.startswith("${") and _ref.endswith("}")):
                     continue
-                # get_state_info 按 io_state 点分路径读取上游节点输出；
+                # get_state_info 按点分路径读取上游节点输出；
                 # 它内部处理了 Session/NodeSession 差异（Session 类本身没有 state()）。
-                _val = get_state_info(session, f"io_state.{_ref[2:-1]}")
+                # 两种引用形态：
+                # - ${MEMORY_VARIABLE.x}：记忆变量，Start 已写入 global_state
+                #   （MEMORY_VARIABLE.x 键），走 global_state 路径；
+                # - ${node.field}：io_state 的存储结构是单层 node id
+                #   （set_outputs 经 update_by_id({node: data}) → update_dict
+                #   合并后为 {node: data}，与 start.py/loop_set_variable.py 的
+                #   读取前缀一致），引用 ${node_start.systemFields.query}
+                #   对应的存储路径就是 io_state.node_start.systemFields.query
+                #   —— 直接按 _origin 拼路径即可。
+                _origin = _ref[2:-1]
+                _val = None
+                if _origin.startswith("MEMORY_VARIABLE."):
+                    _val = get_state_info(session, f"global_state.{_origin}")
+                    if _val is None:
+                        # object/array 记忆变量：global_state 存 Start 归一的默认值
+                        # （object 缺省为 None），物化后的子字段结构在 io_state 的
+                        # node_start.userFields.memory 下 —— 回退查嵌套路径
+                        # （单层 node id，同上）
+                        _var = _origin[len("MEMORY_VARIABLE."):]
+                        _val = get_state_info(
+                            session,
+                            f"io_state.node_start.userFields.memory.{_var}",
+                        )
+                else:
+                    _val = get_state_info(session, f"io_state.{_origin}")
                 if _val is not None:
                     inputs[_fid] = _val
             # 兜底：state 读取失败/未赋值时把缺失的 batch 字段设为空串，
@@ -1536,9 +1838,19 @@ class End(BaseEnd):
             and stream_metadata.get("node_id") == "node_plugin"
         )
 
-        # 仅当上游 node_id 为 node_plugin 时，包裹模板变量值使流式 answer 携带变量名
-        if _should_wrap and isinstance(inputs, dict):
-            self._wrap_template_variable_values(inputs, max(_meta_count - 1, 0))
+        # 仅当上游 node_id 为 node_plugin 时，包裹模板变量值使流式 answer 携带变量名。
+        # 渲染副本必须在 _wrap 之前完成字符串化：否则 {var_name: value} 包装
+        # 结构会被 str() 成文本，TemplateProcessor 丢失变量名帧。
+        fill_count = max(_meta_count - 1, 0)
+        render_inputs = self._build_render_inputs(
+            inputs,
+            wrap_plugin_values=_should_wrap,
+            fill_count=fill_count,
+        )
+        # user_fields 沿用原 inputs 的包装行为（排除 AsyncGenerator），
+        # 与渲染副本相互独立，避免为了渲染而修改实际消费的入参。
+        if _should_wrap and isinstance(inputs, dict) and render_inputs is not inputs:
+            self._wrap_template_variable_values(inputs, fill_count)
 
         # 在 _wrap 之后保存干净的输入值（排除 AsyncGenerator，用于构建 user_fields）
         if isinstance(inputs, dict):
@@ -1563,7 +1875,10 @@ class End(BaseEnd):
         last_stream_output = None
 
         # 逐帧消费父类输出，即时 yield（真流式），每帧后检查中断状态
-        async for output in super().transform(inputs, session, context):
+        # 指定回复模板流式渲染在 agent-core：render_inputs 已按模板路径做
+        # Python str 归一，且保留了插件流式包装结构；本地 inputs 原值供
+        # user_fields 输出。
+        async for output in super().transform(render_inputs, session, context):
             # 每帧检查中断状态，若中断立即停止
             if self._is_workflow_interrupted(session):
                 interrupted = True

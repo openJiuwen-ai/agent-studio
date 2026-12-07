@@ -23,6 +23,10 @@ export class JsonViewerComponent {
 
   @Input() preOpen?: boolean = true;
 
+  // 是否去掉键名与字符串值的外层引号：默认保留（与既有各调用方显示一致），
+  // 仅调试详情等需要还原旧版回显形态的场景按需开启；开启后嵌套层级同样生效
+  @Input() hideQuotes?: boolean = false;
+
   public dataType: string;
 
   public showData: { [key: string]: any } | Array<any> | string;
@@ -48,9 +52,10 @@ export class JsonViewerComponent {
   }
 
   ngOnChanges(changes: SimpleChanges): void {
-    const data = changes.jsonData?.currentValue;
+    // 任一入参变化都重算展示形态（hideQuotes 单独变化时也需刷新）
+    const data = this.jsonData;
     const preOpen = changes.preOpen?.currentValue;
-    const keyIndex = changes.keyIndex?.currentValue;
+    const keyIndex = changes.keyIndex !== undefined ? changes.keyIndex.currentValue : this.keyIndex;
 
     if (data && typeof data === 'object' && !Array.isArray(data)) {
       this.dataType = 'object';
@@ -63,7 +68,13 @@ export class JsonViewerComponent {
       this.showData = String(data);
     } else if (typeof data === 'string') {
       this.dataType = 'string';
-      this.showData = keyIndex !== undefined ? `"${data}"` : data;
+      // hideQuotes 开启时字符串按原文回显（"0.0" 显示为 0.0），
+      // 与调试详情里数值/布尔的回显形态统一；空字符串保留 "" 以便与"无值"区分
+      if (this.hideQuotes) {
+        this.showData = data === '' ? '""' : data;
+      } else {
+        this.showData = keyIndex === undefined ? data : `"${data}"`;
+      }
     } else {
       this.dataType = typeof data;
       this.showData = String(data);

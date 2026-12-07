@@ -750,6 +750,21 @@ public class WorkflowRuntimeService implements IWorkflowRuntimeService {
             if (NodeType.LOOP.getType().equals(currentNode.getNodeType()) &&
                 NodeRunInfo.NodeStatusEnum.FINISHED.equals(currentNode.getNodeStatus())) {
                 currentNode.setInputs(previousNode.getInputs());
+                Map<String, Object> previousMetadata = previousNode.getMetadata();
+                Object displayInputs = previousMetadata == null ? null
+                    : previousMetadata.get(JiuwenEventProcessor.DISPLAY_INPUTS);
+                Map<String, Object> currentMetadata = currentNode.getMetadata();
+                if (displayInputs != null || (currentMetadata != null
+                    && currentMetadata.containsKey(JiuwenEventProcessor.DISPLAY_INPUTS))) {
+                    Map<String, Object> metadata = currentMetadata == null ? new HashMap<>()
+                        : new HashMap<>(currentMetadata);
+                    if (displayInputs == null) {
+                        metadata.remove(JiuwenEventProcessor.DISPLAY_INPUTS);
+                    } else {
+                        metadata.put(JiuwenEventProcessor.DISPLAY_INPUTS, displayInputs);
+                    }
+                    currentNode.setMetadata(metadata);
+                }
             }
         }
     }

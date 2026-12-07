@@ -1101,6 +1101,28 @@ async def _convert_llm_react_node(configs: dict, node_id: str, identity: dict = 
     return agent
 
 
+def _trim_field_definitions(items: Any) -> List[dict]:
+    """裁剪字段定义，仅保留调试回显所需的 id/type/schema 结构。
+
+    preDefinedFields 中夹杂 default_value、storage_method 等与回显无关
+    的字段，保留会放大 checkpoint 序列化体积，这里只取类型声明。
+    """
+    if not isinstance(items, list):
+        return []
+    trimmed: List[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        entry = {key: item[key] for key in ("id", "type") if key in item}
+        schema = item.get("schema")
+        if isinstance(schema, list):
+            entry["schema"] = _trim_field_definitions(schema)
+        elif isinstance(schema, dict) and schema:
+            entry["schema"] = _trim_field_definitions([schema])[0]
+        trimmed.append(entry)
+    return trimmed
+
+
 class IRConverter:
     """IR转换工具类。
 
@@ -1142,7 +1164,9 @@ class IRConverter:
 
         为减少 checkpoint 序列化体积，configs 仅保留 type_convert 回调必需的
         userFields/systemFields 的 inputs/outputs 子字段，移除 model、
-        templateContent、reference 等大字段。SubWorkflow 递归读取 reference
+        templateContent、reference 等大字段。Start 节点的记忆变量声明在
+        preDefinedFields 中，调试回显需按声明类型转换，因此额外保留一份
+        裁剪后的 preDefinedFields.inputs。SubWorkflow 递归读取 reference
         在裁剪前从原始 configs 完成，不受裁剪影响。
 
         返回两层 dict，按 workflow_id 隔离，避免父子/嵌套工作流中
@@ -1172,19 +1196,25 @@ class IRConverter:
             # 仅保留 type_convert 回调必需的 userFields/systemFields 子字段
             uf = raw_configs.get("userFields") or {}
             sf = raw_configs.get("systemFields") or {}
+            pdf = raw_configs.get("preDefinedFields") or {}
+            node_configs: dict = {
+                "userFields": {
+                    "inputs": uf.get("inputs", []),
+                    "outputs": uf.get("outputs", []),
+                },
+                "systemFields": {
+                    "inputs": sf.get("inputs", []),
+                    "outputs": sf.get("outputs", []),
+                },
+            }
+            # Start 的记忆变量声明只在 preDefinedFields 里，裁剪后保留供调试回显
+            pdf_inputs = _trim_field_definitions(pdf.get("inputs"))
+            if pdf_inputs:
+                node_configs["preDefinedFields"] = {"inputs": pdf_inputs}
             node_def: dict = {
                 "node_name": comp.get("name", ""),
                 "node_type": comp.get("type", ""),
-                "configs": {
-                    "userFields": {
-                        "inputs": uf.get("inputs", []),
-                        "outputs": uf.get("outputs", []),
-                    },
-                    "systemFields": {
-                        "inputs": sf.get("inputs", []),
-                        "outputs": sf.get("outputs", []),
-                    },
-                },
+                "configs": node_configs,
             }
             current_wf_defs[comp_id] = node_def
             # 递归提取 SubWorkflow 子工作流内部节点：先收集子路径，
