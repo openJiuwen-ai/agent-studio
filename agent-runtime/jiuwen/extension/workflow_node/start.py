@@ -131,6 +131,22 @@ _NON_STRING_EMPTY_DEFAULT = {
 }
 
 
+def _fallback_empty_default(data_type: str):
+    """类型默认值配置未覆盖时的兜底空值。
+
+    容器按调用新建：``_NON_STRING_EMPTY_DEFAULT`` 是模块级单例，直接返回
+    其中的 ``{}``/``[]`` 会让调用方原地 append/update 污染全局默认值，
+    同进程跨工作流、跨请求传播且不自愈（与
+    ``get_type_default_value`` 深拷贝的动机一致）。
+    """
+    empty = _NON_STRING_EMPTY_DEFAULT.get(data_type, "")
+    if isinstance(empty, dict):
+        return {}
+    if isinstance(empty, list):
+        return []
+    return empty
+
+
 def _fill_object_default(schema: Any) -> dict:
     """按 object schema 递归填充子字段类型空值。
 
@@ -157,7 +173,7 @@ def _fill_object_default(schema: Any) -> dict:
             result[sub["id"]] = (
                 configured
                 if configured is not None
-                else _NON_STRING_EMPTY_DEFAULT.get(sub_type, "")
+                else _fallback_empty_default(sub_type)
             )
     return result
 
@@ -372,7 +388,11 @@ class Start(WorkflowComponent):
                         converted = Start._transform_type(
                             data_type, default_val, var_id
                         )
-                        result[var_id] = converted
+                        # 类型默认值配置缺 array 键或显式配 null 时
+                        # _transform_type 返回 None；此处兜底空 list，避免
+                        # 下游对 memory.a[0].b 一类下标引用对 None 取值抛
+                        # TypeError（与上面 [] 物化语义一致）
+                        result[var_id] = [] if converted is None else converted
                     elif data_type == DataType.OBJECT.value:
                         # 对象:整体 default_value 优先;空默认(None/''/'{}')
                         # 时从子字段按声明类型组装子字段类型默认值(旧架构
@@ -426,11 +446,12 @@ class Start(WorkflowComponent):
                     )
                 assembled[sub["id"]] = nested
             elif sub_type == DataType.ARRAY.value:
-                # array 子字段空默认物化为 [](旧架构语义),非空按 JSON 解析
+                # array 子字段空默认物化为 [](旧架构语义),非空按 JSON 解析;
+                # 配置缺 array 默认键/配 null 时同样兜底空 list
                 converted = Start._transform_type(
                     sub_type, sub_default, sub["id"]
                 )
-                assembled[sub["id"]] = converted
+                assembled[sub["id"]] = [] if converted is None else converted
             else:
                 # 标量子字段:空默认按类型物化(integer→0,number→0.0,
                 # boolean→False,string→'')。None/'' 经 _transform_type
@@ -502,7 +523,7 @@ class Start(WorkflowComponent):
         return (
             configured
             if configured is not None
-            else _NON_STRING_EMPTY_DEFAULT.get(data_type, "")
+            else _fallback_empty_default(data_type)
         )
 
     @staticmethod

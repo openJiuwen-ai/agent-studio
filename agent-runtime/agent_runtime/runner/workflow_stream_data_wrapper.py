@@ -1088,9 +1088,13 @@ class WorkflowStreamDataWrapper:
         if payload.get("componentId", "") and self._node_id_to_name:
             node_def = self._node_id_to_name.get(payload.get("workflowId"), {}).get(payload.get("componentId", ""), {})
             if not node_def:
-                for workflow_id, nodes in self._node_id_to_name.items():
-                    if payload.get("componentId", "") in nodes:
-                        name = nodes[payload.get("componentId", "")].get("node_name", name)
+                # workflowId 未命中(如子工作流/透传帧)时按 componentId 跨工作流
+                # 回退:同时取回 node_def,否则下游 display_inputs/metaData
+                # 因缺字段定义退化为未字符串化的原始 inputs
+                for nodes in self._node_id_to_name.values():
+                    matched_def = nodes.get(payload.get("componentId", ""), {})
+                    if matched_def:
+                        node_def = matched_def
                         break
             name = node_def.get("node_name", name)
 

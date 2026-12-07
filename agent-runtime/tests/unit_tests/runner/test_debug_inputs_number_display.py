@@ -280,3 +280,36 @@ def test_trace_event_preserves_input_types_and_provides_display_values():
     assert shown["e"]["c"] == "0.0"
     # trace payload 本身保持类型化数值（仅展示副本被转换）
     assert payload["inputs"]["userFields"]["c"] == 0.0
+
+
+def test_workflow_id_miss_falls_back_to_component_id_with_node_def():
+    """workflowId 未命中时按 componentId 跨工作流回退，节点定义也要取回。
+
+    否则 name 虽能回退，但 node_def 仍为空，display_inputs 缺失，
+    调试面板退回未字符串化的原始 inputs。
+    """
+    wrapper = WorkflowStreamDataWrapper(
+        execution_id="exec-1",
+        is_debug=True,
+        conversation_id="conv-1",
+        node_id_to_name={"wf-1": {"node_llm": NODE_DEF}},
+    )
+    payload = {
+        "status": "finish",
+        "componentId": "node_llm",
+        "workflowId": "wf-unknown",
+        "componentName": "",
+        "componentType": "LLMChain",
+        "inputs": deepcopy(GROUPED_INPUTS),
+        "outputs": {},
+    }
+
+    event = wrapper._convert_trace_schema_to_stream_data(
+        SimpleNamespace(payload=payload)
+    )
+
+    data = event["data"]
+    assert data["componentName"] == "大模型"
+    shown = data["metaData"]["display_inputs"]["userFields"]
+    assert shown["c"] == "0.0"
+    assert shown["b"] == "0"

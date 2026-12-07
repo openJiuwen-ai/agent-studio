@@ -258,6 +258,25 @@ class TestExtractAssignmentValues:
 
         assert result["v_weird"] == "wv"
 
+    @staticmethod
+    def test_array_default_never_none_when_config_null(monkeypatch):
+        """类型默认值配置缺 array 键/配 null 时,空数组默认仍为 [](不返回 None)。
+
+        下游对 memory.a[0].b 一类下标引用会直接索引,None 会抛 TypeError。
+        """
+        from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+
+        monkeypatch.setitem(TYPE_DEFAULT_VALUE_DICT, "array", None)
+        fields = [
+            _var("a_empty", "array", "", schema={"id": "", "type": "string"}),
+            _var("a_brackets", "array", "[]", schema={"id": "", "type": "string"}),
+        ]
+
+        result = Start._extract_assignment_values(_memory_inputs(*fields), "session")
+
+        assert result["a_empty"] == []
+        assert result["a_brackets"] == []
+
 
 class TestTransformType:
     """_transform_type — 类型转换边界。"""
@@ -411,6 +430,17 @@ class TestAssembleObjectDefault:
         assert Start._assemble_object_default(None) == {}
         assert Start._assemble_object_default({"id": "x", "type": "string"}) == {}
         assert Start._assemble_object_default(5) == {}
+
+    @staticmethod
+    def test_nested_array_child_never_none_when_config_null(monkeypatch):
+        """嵌套 array 子字段在类型默认值配置为 null 时同样兜底 []。"""
+        from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+
+        monkeypatch.setitem(TYPE_DEFAULT_VALUE_DICT, "array", None)
+
+        assembled = Start._assemble_object_default([_var("arr", "array", "")])
+
+        assert assembled == {"arr": []}
 
 
 class TestUserInputMemoryVarConversion:
