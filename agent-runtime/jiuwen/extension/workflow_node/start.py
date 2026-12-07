@@ -458,8 +458,6 @@ class Start(WorkflowComponent):
 
         res = data_value
         if data_value is None or data_value == "":
-            if data_type == "string":
-                return ""
             # 统一入口已对容器默认值深拷贝（防跨请求污染全局单例）
             return get_type_default_value(data_type)
         try:

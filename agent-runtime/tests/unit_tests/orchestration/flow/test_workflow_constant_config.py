@@ -112,6 +112,17 @@ class TestLoadWorkflowConstant:
 
 class TestLoadPositiveInt:
     @staticmethod
+    @pytest.mark.parametrize("raw", [float("inf"), float("-inf"), 301.5])
+    def test_non_integral_numbers_fall_back_with_warning(monkeypatch, raw):
+        warnings = []
+        monkeypatch.setitem(_constant.workflow_constant, "task_execute_timeout", raw)
+        monkeypatch.setattr(_constant.logger, "warning", warnings.append)
+
+        assert _constant._load_positive_int("task_execute_timeout", 300) == 300
+        assert len(warnings) == 1
+        assert "task_execute_timeout" in warnings[0]
+
+    @staticmethod
     def test_string_numeric_tolerated(monkeypatch):
         target = _RESOURCE_DIR / "workflow_constant_str_num.yaml"
         target.write_text('task_execute_timeout: "900"\n', encoding="utf-8")

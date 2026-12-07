@@ -57,6 +57,14 @@ class TestToNumberBoolGuard:
     """缺口1：_to_number bool 抛异常 + 生产路径兜底保原值。"""
 
     @staticmethod
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_empty_string_uses_configured_default(monkeypatch, value):
+        from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT
+
+        monkeypatch.setitem(TYPE_DEFAULT_VALUE_DICT, "string", "configured")
+        assert Start._transform_type("string", value) == "configured"
+
+    @staticmethod
     def test_to_number_raises_on_bool():
         """_to_number 本身对 bool 抛 ValueError（防御语义显式化）。"""
         with pytest.raises(ValueError, match="expect number, got boolean"):

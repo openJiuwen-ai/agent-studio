@@ -415,8 +415,6 @@ def _stringify_debug_display_inputs(inputs: Any, node_def: Any) -> Any:
             memory_defs = (configs.get("userFields") or {}).get("inputs")
         converted_gv, gv_changed = _convert_group(global_vars, memory_defs)
         if gv_changed:
-            if not changed:
-                display = dict(inputs)
             display["global_variables"] = converted_gv
             changed = True
     return display if changed else inputs
@@ -1173,6 +1171,8 @@ class WorkflowStreamDataWrapper:
         parent_node_id = parent_node_id.rsplit(".", 1)[-1]
 
         _node_sf = self._node_secret_fields.get(payload.get("componentId", ""), {})
+        trace_inputs = mask_debug_data(payload.get("inputs"), _node_sf)
+        display_inputs = _stringify_debug_display_inputs(trace_inputs, node_def)
 
         data = {
             "executionId": self._execution_id,
@@ -1189,13 +1189,10 @@ class WorkflowStreamDataWrapper:
                 payload.get("componentType", ""),
             ),
             "agentParentInvokeId": "",
-            "inputs": mask_debug_data(
-                _stringify_debug_display_inputs(payload.get("inputs"), node_def),
-                _node_sf,
-            ),
+            "inputs": trace_inputs,
             "outputs": mask_debug_data(effective_outputs, _node_sf),
             "error": payload.get("error"),
-            "metaData": None,
+            "metaData": {"display_inputs": display_inputs} if display_inputs is not trace_inputs else None,
             "invokeId": payload.get("invokeId"),
             "parentInvokeId": payload.get("parentInvokeId"),
             "traceId": payload.get("traceId", ""),
@@ -1602,6 +1599,7 @@ def _register_jiuwen_callbacks() -> None:
                 },
                 node_info=node_info,
                 structure_pos=STRUCTURE_POSITION_OUTPUTS,
+                parse_boolean_strings=ctx["node_type"] == "jiuwen.code",
             )
 
         # ---------- 节点执行耗时性能日志 ----------

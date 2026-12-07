@@ -1004,8 +1004,8 @@ class End(BaseEnd):
         # 指定回复模板渲染在 agent-core：传预字符串化副本对齐旧架构
         # Python str 语义（False→"False"、dict→repr、[]→"[]"）；
         # 本地 inputs 保留原值供 user_fields 输出
-        _render_inputs = _stringify_template_vars(inputs) if isinstance(inputs, dict) else inputs
-        response = self._ensure_response_dict(await super().invoke(_render_inputs, session, context))
+        render_inputs = _stringify_template_vars(inputs) if self._template and isinstance(inputs, dict) else inputs
+        response = self._ensure_response_dict(await super().invoke(render_inputs, session, context))
 
         # 提取原始文本输出
         final_output = response.get("response", "")
@@ -1150,8 +1150,8 @@ class End(BaseEnd):
         first_end_node_stream = True
         # 指定回复模板流式渲染在 agent-core：传预字符串化副本对齐旧架构
         # Python str 语义；本地 inputs 原值保留供 user_fields 输出
-        _render_inputs = _stringify_template_vars(inputs) if isinstance(inputs, dict) else inputs
-        async for output in super().stream(_render_inputs, session, context):
+        render_inputs = _stringify_template_vars(inputs) if self._template and isinstance(inputs, dict) else inputs
+        async for output in super().stream(render_inputs, session, context):
             # 保存响应内容
             last_end_node_stream = output
             # payload 可能为 None；必须先 isinstance(dict) 再做 `in`，
@@ -1722,8 +1722,8 @@ class End(BaseEnd):
         # 指定回复模板流式渲染在 agent-core：原值直接入帧会按 JSON 形态
         # 呈现（False→"false"、dict→[object Object]、[]→空串）；传预字符串化
         # 副本对齐旧架构 Python str 语义；本地 inputs 原值保留供 user_fields 输出
-        _transform_render_inputs = _stringify_template_vars(inputs) if isinstance(inputs, dict) else inputs
-        async for output in super().transform(_transform_render_inputs, session, context):
+        render_inputs = _stringify_template_vars(inputs) if self._template and isinstance(inputs, dict) else inputs
+        async for output in super().transform(render_inputs, session, context):
             # 每帧检查中断状态，若中断立即停止
             if self._is_workflow_interrupted(session):
                 interrupted = True

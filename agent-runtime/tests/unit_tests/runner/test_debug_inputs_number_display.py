@@ -244,8 +244,7 @@ def test_missing_node_def_returns_inputs_unchanged():
     assert _stringify_debug_display_inputs(GROUPED_INPUTS, None) is GROUPED_INPUTS
 
 
-def test_trace_event_carries_stringified_inputs():
-    """_convert_trace_schema_to_stream_data 产出的调试事件回显字符串数值。"""
+def test_trace_event_preserves_input_types_and_provides_display_values():
     wrapper = WorkflowStreamDataWrapper(
         execution_id="exec-1",
         is_debug=True,
@@ -261,12 +260,20 @@ def test_trace_event_carries_stringified_inputs():
         "inputs": deepcopy(GROUPED_INPUTS),
         "outputs": {},
     }
+    payload["inputs"]["userFields"]["a"] = "0"
 
     event = wrapper._convert_trace_schema_to_stream_data(
         SimpleNamespace(payload=payload)
     )
 
-    shown = event["data"]["inputs"]["userFields"]
+    data = event["data"]
+    actual = data["inputs"]["userFields"]
+    assert actual["a"] == "0"
+    assert isinstance(actual["c"], float)
+    assert actual["b"] == 0
+    assert actual["d"] is False
+    assert isinstance(actual["e"]["c"], float)
+    shown = data["metaData"]["display_inputs"]["userFields"]
     assert shown["c"] == "0.0"
     assert shown["b"] == "0"
     assert shown["d"] == "False"

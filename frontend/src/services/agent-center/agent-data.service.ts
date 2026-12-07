@@ -155,6 +155,13 @@ export class AgentDataService {
   // 用户在预览调试更新入参变量的值
   private readonly inputMemoryInPreviewDebugger$ = new BehaviorSubject<MemoryVariableInputParamType[]>([]);
 
+  // 调试入参值所属智能体（root 单例须按智能体隔离，防切换智能体后同名变量凭证串用）
+  private inputMemoryInPreviewDebuggerAgentId: string | null = null;
+
+  // 用户在调试面板显式编辑过的入参变量键：只有这些键的调试值在重建时保留，
+  // 其余跟随 DSL 默认值（区分"用户手填值"与"DSL 初始化值"，DSL 改默认值即时生效）
+  private inputMemoryInPreviewDebuggerEditedKeys = new Set<string>();
+
   private readonly agentCachedVarMap$ = new BehaviorSubject<
     Record<string, IAgentVarCachedVal>
   >({});
@@ -193,8 +200,43 @@ export class AgentDataService {
     return this.inputMemoryVars$.asObservable();
   }
 
-  public setInputMemoryInPreviewDebugger(vars: MemoryVariableInputParamType[]) {
+  /**
+   * 写入调试入参值。
+   *
+   * @param scope.agentId 值所属智能体：与上次不同时重置编辑标记（防跨智能体串值）
+   * @param scope.editedKeys 用户编辑标记的**全量集合**（替换语义；调用方负责
+   *   合并既有标记并剔除已回到 DSL 默认值的键，避免"只增不删"导致默认值更新失效）
+   */
+  public setInputMemoryInPreviewDebugger(
+    vars: MemoryVariableInputParamType[],
+    scope?: { agentId?: string; editedKeys?: string[] },
+  ) {
+    if (scope?.agentId !== undefined) {
+      if (this.inputMemoryInPreviewDebuggerAgentId !== null
+        && scope.agentId !== this.inputMemoryInPreviewDebuggerAgentId) {
+        this.inputMemoryInPreviewDebuggerEditedKeys = new Set();
+      }
+      this.inputMemoryInPreviewDebuggerAgentId = scope.agentId;
+    }
+    if (scope?.editedKeys) {
+      this.inputMemoryInPreviewDebuggerEditedKeys = new Set(scope.editedKeys);
+    }
     this.inputMemoryInPreviewDebugger$.next(vars);
+  }
+
+  /** 调试面板当前入参变量值（合并 DSL 默认值时保留用户已填值，issue #1805）。 */
+  public getInputMemoryInPreviewDebugger(): MemoryVariableInputParamType[] {
+    return this.inputMemoryInPreviewDebugger$.getValue();
+  }
+
+  /** 调试入参值当前所属智能体（未写入过为 null）。 */
+  public getInputMemoryInPreviewDebuggerAgentId(): string | null {
+    return this.inputMemoryInPreviewDebuggerAgentId;
+  }
+
+  /** 用户显式编辑过的入参变量键（用于重建时区分用户值与 DSL 默认值）。 */
+  public getInputMemoryInPreviewDebuggerEditedKeys(): string[] {
+    return Array.from(this.inputMemoryInPreviewDebuggerEditedKeys);
   }
 
   public inputMemoryInPreviewDebuggerUpdate$() {

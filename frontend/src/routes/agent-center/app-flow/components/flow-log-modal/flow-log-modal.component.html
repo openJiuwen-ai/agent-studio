@@ -267,7 +267,7 @@
           </div>
         </div>
         <div class="json-wrap" *ngIf="!callItem?.inputsCollapsed">
-          <json-viewer [jsonData]="callItem.inputs" [hideQuotes]="true"></json-viewer>
+          <json-viewer [jsonData]="callItem.metadata?.display_inputs ?? callItem.inputs" [hideQuotes]="true"></json-viewer>
         </div>
       </div>
       <div *ngIf="!callItem.isIOEmptyOutputs; else noOutputs" class="cell-bg-border">
@@ -354,7 +354,7 @@
           </div>
         </div>
         <div class="json-wrap" *ngIf="!callItem?.inputsCollapsed">
-          <json-viewer [jsonData]="callItem.inputs" [hideQuotes]="true"></json-viewer>
+          <json-viewer [jsonData]="callItem.metadata?.display_inputs ?? callItem.inputs" [hideQuotes]="true"></json-viewer>
         </div>
       </div>
       <ng-container *ngIf="getMessagesByUuid(callItem.messages, callItem.roundSelected?.uuid) as curIO">

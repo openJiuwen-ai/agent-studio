@@ -32,6 +32,8 @@ _load_code_blacklist = load_code_blacklist
 
 JIUWEN_CODE_TYPE = "jiuwen.code"
 
+
+# FlowTemplateTransform still uses the original input conversion rules.
 _TYPE_COERCION_MAP: dict[str, type] = {
     "string": str,
     "integer": int,
@@ -160,58 +162,26 @@ def _resolve_field_type(field_def: dict) -> str | None:
     return field_type
 
 
-def _coerce_outputs(result_dict: dict, outputs_schema: list[dict]) -> dict:
-    """根据 output schema 对 Code 节点的输出结果做类型转换。
-
-    Args:
-        result_dict: 代码执行返回的原始结果字典
-        outputs_schema: IR 中定义的 outputs schema 列表，每项包含 id, type 等字段
-
-    Returns:
-        类型转换后的结果字典
-    """
-    if not outputs_schema or not isinstance(result_dict, dict):
-        return result_dict
-
-    type_map: dict[str, str] = {}
-    for field_def in outputs_schema:
-        if isinstance(field_def, dict) and "id" in field_def:
-            resolved = _resolve_field_type(field_def)
-            if resolved:
-                type_map[field_def["id"]] = resolved
-
-    if not type_map:
-        return result_dict
-
-    coerced = {}
-    for key, value in result_dict.items():
-        target_type = type_map.get(key)
-        if target_type:
-            coerced[key] = _coerce_value(value, target_type)
-        else:
-            coerced[key] = value
-    return coerced
-
-
 def _coerce_object_input(value: dict | None, field_def: dict) -> dict:
-    """按旧架构补齐 object 默认值；schema 校验失败时保留原 dict 或回退 {}。"""
+    """为缺失或为 None 的直接子字段补默认值。"""
+    if value is not None and not field_def.get("schema"):
+        return value
     field_id = field_def["id"]
-    original = {} if value is None else dict(value)
+    original = {} if value is None else value
     try:
         converted, errors = force_convert({field_id: {}}, [field_def])
-    except JiuWenBaseException as e:
-        workflow_logger.warning(
-            f"Code input object schema conversion failed for '{field_id}': {e}, "
-            "fallback to unexpanded object"
-        )
-        return original
+    except JiuWenBaseException as exc:
+        errors = exc
     if errors:
         workflow_logger.warning(
-            f"Code input object schema conversion failed for '{field_id}': {errors}, "
-            "fallback to unexpanded object"
+            f"Code input object default conversion failed for {field_id!r}: {errors}"
         )
         return original
-    return {**converted[field_id], **original}
+    defaults = converted[field_id]
+    defaults.update({
+        key: item for key, item in original.items() if item is not None or key not in defaults
+    })
+    return defaults
 
 
 def _coerce_inputs(user_fields: dict, inputs_schema: list[dict]) -> dict:
@@ -256,6 +226,33 @@ def _coerce_inputs(user_fields: dict, inputs_schema: list[dict]) -> dict:
         else:
             coerced[key] = value
     return coerced
+
+
+def _fill_null_inputs(user_fields: dict, definitions: list[dict] | dict) -> dict:
+    """Apply code node defaults to null inputs and object fields."""
+    if not isinstance(user_fields, dict):
+        return user_fields
+    if isinstance(definitions, dict):
+        definitions = [definitions]
+
+    defaults = {}
+    for definition in definitions:
+        if not isinstance(definition, dict):
+            continue
+        field_id = definition.get("id")
+        if field_id not in user_fields:
+            continue
+        value = user_fields[field_id]
+        field_type = str(definition.get("type", "")).lower()
+        if field_type == "object":
+            if value is None or isinstance(value, dict):
+                defaults[field_id] = _coerce_object_input(value, definition)
+        elif value is None:
+            if field_type == "string":
+                defaults[field_id] = ""
+            elif field_type == "array" or field_type.startswith("array<"):
+                defaults[field_id] = []
+    return {**user_fields, **defaults} if defaults else user_fields
 
 
 @dataclass
@@ -565,13 +562,11 @@ class FlowCode(WorkflowComponent):
             # 2. 懒加载 CodeRunner
             self._ensure_code_runner()
 
-            # 3. 获取用户输入
+            # Shared callbacks handle type conversion. Fill remaining null inputs
+            # here so direct component calls also receive the code node defaults.
             user_fields = inputs.get(USER_FIELDS, inputs) if inputs else {}
-
-            # 3.5 根据 input schema 做类型转换（None → 默认值）
-            inputs_schema = self._conf.user_fields.get("inputs", [])
-            if inputs_schema:
-                user_fields = _coerce_inputs(user_fields, inputs_schema)
+            input_definitions = (self._conf.user_fields or {}).get("inputs") or []
+            user_fields = _fill_null_inputs(user_fields, input_definitions)
 
             # 4. 执行代码（沙箱失败时拒绝执行，不自动回退到本地）
             from agent_runtime.common.config import settings
@@ -646,12 +641,6 @@ class FlowCode(WorkflowComponent):
                 session_id=session.get_session_id(),
             )
 
-            # 5. 根据 output schema 做类型转换
-            outputs_schema = self._conf.user_fields.get("outputs", [])
-            if outputs_schema:
-                result_dict = _coerce_outputs(result_dict, outputs_schema)
-
-            # 5.5 记录代码执行信息到 on_invoke_data
             if hasattr(session, 'trace'):
                 await session.trace(data={
                     "code_info": {

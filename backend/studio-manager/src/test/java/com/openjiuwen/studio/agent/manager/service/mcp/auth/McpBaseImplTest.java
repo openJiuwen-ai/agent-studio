@@ -668,8 +668,8 @@ class McpBaseImplTest extends BaseTest {
     }
 
     @Test
-    @DisplayName("FEAT-093 动态鉴权：参数快照按名去重（大小写不敏感）且 null 元素安全跳过")
-    void test_parseMcpInput2ResourceParameter_dynamic_dedup_and_null_safe() {
+    @DisplayName("#1806 动态鉴权：同名固定头参数被动态参数替换（大小写不敏感）且 null 元素安全跳过")
+    void test_parseMcpInput2ResourceParameter_dynamic_same_name_replaces_and_null_safe() {
         Mockito.doReturn("{\"headers\":{\"Authorization\":\"abc\"}}")
                 .when(encryptionAdapter).decrypt("enc-server-config");
         AuthKeyInfo dup = new AuthKeyInfo();
@@ -686,12 +686,36 @@ class McpBaseImplTest extends BaseTest {
 
         List<Map<String, Object>> params = parseResourceParams(mcpBase.parseMcpInput2ResourceParameter(entity));
 
-        // server 头 Authorization 保留原值；同名（大小写不同）不重复追加；null 元素不炸
+        // 同名（大小写不同）固定头 Authorization 被动态条目替换（值空不落库）；null 元素不炸
         assertEquals(2, params.size());
         Map<String, Object> auth = params.stream()
-                .filter(p -> "Authorization".equals(p.get("name"))).findFirst().orElseThrow();
-        assertEquals("abc", auth.get("default"));
+                .filter(p -> "authorization".equals(p.get("name"))).findFirst().orElseThrow();
+        assertEquals(null, auth.get("default"));
+        assertEquals("", ((Map<?, ?>) auth.get("value")).get("content"));
         assertEquals(1, params.stream().filter(p -> "X-New".equals(p.get("name"))).count());
+    }
+
+    @Test
+    @DisplayName("#1806 动态鉴权头与固定头同名：同名固定头参数被动态参数替换（运行期绑定值覆盖固定值）")
+    void test_parseMcpInput2ResourceParameter_dynamic_same_name_replaces_fixed() {
+        Mockito.doReturn("{\"headers\":{\"Authorization\":\"Bearer fixed-token\",\"X-Keep\":\"keep\"}}")
+                .when(encryptionAdapter).decrypt("enc-server-config");
+        AuthKeyInfo key = new AuthKeyInfo();
+        key.setTargetName("Authorization");
+        key.setAuthKey(null);
+        McpServiceEntity entity = buildMcpServiceEntity("enc-server-config",
+                buildDynamicAuthInfo(key));
+
+        List<Map<String, Object>> params = parseResourceParams(mcpBase.parseMcpInput2ResourceParameter(entity));
+
+        // 同名 Authorization 只剩动态参数条目（固定值被替换），X-Keep 不受影响
+        List<Map<String, Object>> authParams = params.stream()
+                .filter(p -> "Authorization".equals(p.get("name"))).toList();
+        assertEquals(1, authParams.size(), "same-name header must yield exactly one param entry");
+        assertEquals(null, authParams.get(0).get("default"));
+        assertEquals("", ((Map<?, ?>) authParams.get(0).get("value")).get("content"));
+        assertEquals("keep", params.stream()
+                .filter(p -> "X-Keep".equals(p.get("name"))).findFirst().orElseThrow().get("default"));
     }
 
     @Test

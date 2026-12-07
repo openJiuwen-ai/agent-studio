@@ -22,6 +22,14 @@ openJiuwen AgentStudio contains 4 application services, supporting two deploymen
 
 > Docker Compose orchestration includes built-in MySQL/Redis/MinIO out of the box; K8s deployment requires external instances.
 
+## Workflow Constants
+
+At startup, `studio-runtime` reads workflow timeouts and type defaults from `jiuwen/resource/workflow_constant.yaml`. Set `WORKFLOW_CONSTANT_YAML` to another filename in that directory, such as `workflow_constant_custom.yaml`, and restart the runtime to load it.
+
+- With Docker Compose or Kubernetes, mount the custom file read-only at `/opt/cloud/agent-runtime/app/jiuwen/resource/workflow_constant_custom.yaml` and set `WORKFLOW_CONSTANT_YAML=workflow_constant_custom.yaml` for `studio-runtime`.
+- A wheel includes `workflow_constant.yaml`. Place or mount the custom file under `site-packages/jiuwen/resource/` in the Python environment running the service.
+- Missing keys and unreadable or invalid configuration fall back to built-in defaults. The built-in defaults for `integer`, `number`, `boolean`, `array`, and `object` are `null`. To preserve the packaged behavior, start with a complete copy of `workflow_constant.yaml` and edit the values you need. The packaged values `0`, `0.0`, `false`, `[]`, and `{}` apply to nodes that use the declared type to fill null inputs.
+
 ## Choose a Deployment Method
 
 ### → [Docker Compose Deployment](./deploy-docker-compose.md)

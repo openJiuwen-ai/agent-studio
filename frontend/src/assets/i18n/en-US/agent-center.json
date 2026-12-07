@@ -1,4 +1,4 @@
-{
+﻿{
   "add": "Add",
   "added": "Added nodes: {}",
   "prompt": "Prompt",
@@ -1447,12 +1447,9 @@
   "plaza_offshelf_confirm": "Unpublish this asset from the Asset Plaza?",
   "plaza_onshelf_success": "Published successfully",
   "plaza_offshelf_success": "Unpublished successfully",
-  "plaza_offshelf_referenced_prefix": "This asset is referenced by the following apps. Existing references may fail to run after unpublishing: ",
-  "plaza_offshelf_referenced_summary": "{{workflow}} workflow(s), {{agent}} agent(s)",
-  "plaza_offshelf_referenced_total": " ({{count}} reference(s) in total)",
-  "plaza_offshelf_referenced_names": " ({{names}}, etc.). Unpublish anyway?",
-  "plaza_offshelf_referenced_name_separator": ", ",
-  "plaza_offshelf_referenced_no_names": ". Unpublish anyway?",
+  "plaza_offshelf_failed": "Unpublish failed, please retry later.",
+  "plaza_offshelf_reference_check_failed": "Reference check failed. Cannot confirm safe unpublish, please retry later.",
+  "plaza_offshelf_reference_inconsistent": "Reference data is inconsistent. Cannot confirm references, please contact the administrator.",
   "plaza_published_tag": "Published",
   "plaza_user_published": "User Published",
   "plaza_category": "Category",
@@ -3149,5 +3146,7 @@
   "skill_delete_input_oneClick": "Type it for me",
   "skill_delete_input_incomplete": "Please type \"DELETE\" completely",
   "skill_delete_will_delete": "The following Skill will be deleted",
-  "skill_reference_undeployed": "Not deployed"
+  "skill_reference_undeployed": "Not deployed",
+  "plaza_offshelf_referenced_alert": "This asset is referenced by the following applications across workspaces. Existing references may fail after off-shelf, and this action cannot be undone.",
+  "plaza_offshelf_references_query_failed": "Failed to load references, please try again later"
 }

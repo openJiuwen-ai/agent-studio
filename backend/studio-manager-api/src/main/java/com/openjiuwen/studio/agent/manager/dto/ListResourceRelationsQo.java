@@ -66,6 +66,12 @@ public class ListResourceRelationsQo implements Serializable {
     @Schema(description = "引用类型", example = "all")
     private String referenceType = "all";
 
+    @JsonProperty("cross_space_only")
+    @Schema(description = "仅统计跨空间直接引用（下架平台精选资产前的受影响引用口径：排除同空间组件库直引与团队共享引用；"
+        + "app_workspace_id 为空的存量历史行无法判定消费方归属，按宁可多报口径保留）",
+        example = "true")
+    private Boolean crossSpaceOnly = false;
+
     public String getResourceType() {
         return resourceType;
     }
@@ -124,6 +130,15 @@ public class ListResourceRelationsQo implements Serializable {
         return referenceType;
     }
 
+    public Boolean getCrossSpaceOnly() {
+        return Boolean.TRUE.equals(crossSpaceOnly);
+    }
+
+    public ListResourceRelationsQo setCrossSpaceOnly(Boolean crossSpaceOnly) {
+        this.crossSpaceOnly = crossSpaceOnly;
+        return this;
+    }
+
     public ListResourceRelationsQo setReferenceType(String referenceType) {
         this.referenceType = referenceType;
         return this;
@@ -141,6 +156,7 @@ public class ListResourceRelationsQo implements Serializable {
         sb.append("    version: ").append(toIndentedString(version)).append("\n");
         sb.append("    appType: ").append(toIndentedString(appType)).append("\n");
         sb.append("    referenceType: ").append(toIndentedString(referenceType)).append("\n");
+        sb.append("    crossSpaceOnly: ").append(toIndentedString(crossSpaceOnly)).append("\n");
         sb.append("}");
         return sb.toString();
     }
@@ -159,12 +175,14 @@ public class ListResourceRelationsQo implements Serializable {
             listResourceRelationsQo.offset) && Objects.equals(this.limit, listResourceRelationsQo.limit)
             && Objects.equals(this.version, listResourceRelationsQo.version) && Objects.equals(this.appType,
             listResourceRelationsQo.appType) && Objects.equals(this.referenceType,
-            listResourceRelationsQo.referenceType);
+            listResourceRelationsQo.referenceType) && Objects.equals(this.crossSpaceOnly,
+            listResourceRelationsQo.crossSpaceOnly);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(resourceType, workspaceId, offset, limit, version, appType, referenceType);
+        return Objects.hash(resourceType, workspaceId, offset, limit, version, appType, referenceType,
+            crossSpaceOnly);
     }
 
     /**

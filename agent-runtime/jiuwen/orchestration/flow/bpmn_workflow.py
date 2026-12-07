@@ -1938,6 +1938,7 @@ class BpmnWorkflow(BaseWorkflow):
                 node_name=invokable_node.name,
             ),
             structure_pos=STRUCTURE_POSITION_OUTPUTS,
+            parse_boolean_strings=invokable_node.type == NodeType.CODE.value,
         )
 
     async def _process_streaming_error(self, error, invokable, span):

@@ -283,6 +283,10 @@ def apply_template_masking_patch():
     global _TEMPLATE_MASKING_PATCHED
     if _TEMPLATE_MASKING_PATCHED:
         return
+
+    from agent_runtime.patch.template_rendering import apply as apply_template_rendering_patch
+
+    apply_template_rendering_patch()
     _TEMPLATE_MASKING_PATCHED = True
 
     from openjiuwen.core.workflow.components.flow.end_comp import (
@@ -347,4 +351,4 @@ def apply_template_masking_patch():
         render_inputs = mask_inputs_for_rendering(inputs, sf)
         return _orig_render_template(template, render_inputs)
 
-    TemplateUtils.render_template = _patched_render_template
+    TemplateUtils.render_template = staticmethod(_patched_render_template)

@@ -67,7 +67,9 @@ def _load_positive_int(key: str, default: int) -> int:
         return default
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+        if not isinstance(raw, str) and value != raw:
+            raise ValueError("fractional value")
+    except (TypeError, ValueError, OverflowError):
         logger.warning(f"workflow constant {key}={raw!r} is not an integer, fallback to {default}")
         return default
     if value <= 0:

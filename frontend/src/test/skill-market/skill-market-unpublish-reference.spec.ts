@@ -1,132 +1,124 @@
 /**
- * bug1733：Skill/插件下架前引用确认 - 引用文案聚合逻辑测试。
+ * bug1733 review2：下架动作决策纯函数 + i18n key 真实语言包校验。
  *
- * spec tsconfig(src/test/tsconfig.json)未含 reflect-metadata types，
- * 直接 import SkillMarketComponent(经 SkillDetail @autoProp → prop.ts 用 Reflect.defineMetadata）
- * 会触发 TS2339 编译失败，故不实例化组件，改为独立测 buildReferenceWarningTitle 的聚合算法
- * （与 skill-market.component.ts / plugin-market.component.ts 内实现一致）。
- *
- * 聚合逻辑（巡检修复后）：分类计数（workflow/agent，基于 relations）+ count 总数兜底
- * （count>relations.length 时显示「共 count 个引用」，因 limit 截断时分类计数不全但总数准）
- * + 名称用 relations 前 3 个 app_name，分隔符走 i18n key（zh=、 en=, ）避免硬编码顿号。
- *
- * 组件方法本身的三分支（有引用/无引用/查询失败）由后端引用查询接口已验证
- * （mock-skill-001 count=2 / mock-tool-001 count=1），见 04-changelog。
+ * 从 SkillMarketComponent 抽出 decideUnpublishAction 为独立纯函数（unpublish-action.util.ts），
+ * spec 直接 import 测真实断言（非自证式字面量），任何实现回退都会导致用例失败。
+ * i18n key 从真实语言包 json 读取校验（非 spec 内死字典），确保 key 在语言包中真实存在。
  */
+import 'reflect-metadata'; // polyfill：import SkillApi → skill.model @autoProp → prop.ts 用 Reflect.defineMetadata，spec tsconfig 缺 reflect-metadata types 需补
+import { decideUnpublishAction } from '@routes/skill-market/skill-market-component/unpublish-action.util';
+import { SkillApi } from '@agentcore/api/skill.api';
+import { throwError } from 'rxjs';
+import zhJson from '../../assets/i18n/zh-CN/agent-center.json';
+import enJson from '../../assets/i18n/en-US/agent-center.json';
 
-/** 引用方关系（后端 MappingEntity 子集，实测 app_type='agent'/'workflow'）。 */
-interface Relation {
-  app_type?: string;
-  app_name?: string;
-}
+const zhDict: any = zhJson;
+const enDict: any = enJson;
 
-/** 复制自 skill-market.component.ts buildReferenceWarningTitle 的聚合算法（保持一致）。 */
-function aggregateReferenceSummary(
-  relations: Relation[],
-  count: number,
-  t: (key: string, opts?: any) => string,
-): string {
-  const workflowCount = relations.filter(r => r?.app_type === 'workflow').length;
-  const agentCount = relations.filter(r => r?.app_type === 'agent').length;
-  const separator = t('plaza_offshelf_referenced_name_separator');
-  const names = relations
-    .map(r => r?.app_name)
-    .filter((n): n is string => !!n)
-    .slice(0, 3)
-    .join(separator);
-  const summary = t('plaza_offshelf_referenced_summary', { workflow: workflowCount, agent: agentCount });
-  const total = count > relations.length ? t('plaza_offshelf_referenced_total', { count }) : '';
-  const tail = names ? t('plaza_offshelf_referenced_names', { names }) : t('plaza_offshelf_referenced_no_names');
-  return `${t('plaza_offshelf_referenced_prefix')}${summary}${total}${tail}`;
-}
-
-describe('bug1733 下架前引用确认 - 引用文案聚合（分类计数 + count 兜底）', () => {
-  /** 模拟 i18n.transform：key + 插值变量，返回可断言的结构化串。 */
-  const t = (key: string, opts?: any): string => {
-    if (key === 'plaza_offshelf_referenced_prefix') {
-      return '[prefix]';
-    }
-    if (key === 'plaza_offshelf_referenced_summary') {
-      return `[summary:wf=${opts.workflow},agent=${opts.agent}]`;
-    }
-    if (key === 'plaza_offshelf_referenced_total') {
-      return `[total:${opts.count}]`;
-    }
-    if (key === 'plaza_offshelf_referenced_names') {
-      return `[names:${opts.names}]`;
-    }
-    if (key === 'plaza_offshelf_referenced_no_names') {
-      return '[no_names]';
-    }
-    if (key === 'plaza_offshelf_referenced_name_separator') {
-      return ',';
-    }
-    return `[${key}]`;
-  };
-
-  it('分类计数 workflow/agent（基于 relations）', () => {
-    const relations: Relation[] = [
-      { app_type: 'workflow', app_name: 'W1' },
-      { app_type: 'workflow', app_name: 'W2' },
-      { app_type: 'agent', app_name: 'A1' },
-    ];
-    const title = aggregateReferenceSummary(relations, 3, t);
-    expect(title).toContain('[summary:wf=2,agent=1]');
+describe('bug1733 review2 - decideUnpublishAction 纯函数四分支', () => {
+  it('查询失败 → blocked-error（可重试，弹"引用检查失败,请重试"）', () => {
+    expect(decideUnpublishAction(null, true)).toBe('blocked-error');
+    expect(decideUnpublishAction(null, new Error('network'))).toBe('blocked-error');
   });
 
-  it('count>relations.length（limit 截断）时显示 total 兜底', () => {
-    // relations 只有 3 个（被 limit 截断），但 count=150（真实总数）
-    const relations: Relation[] = [
-      { app_type: 'agent', app_name: 'A' },
-      { app_type: 'workflow', app_name: 'B' },
-      { app_type: 'agent', app_name: 'C' },
-    ];
-    const title = aggregateReferenceSummary(relations, 150, t);
-    // 分类计数基于 relations（截断不全），但 total 用 count=150 兜底（准确）
-    expect(title).toContain('[summary:wf=1,agent=2]');
-    expect(title).toContain('[total:150]');
+  it('查询成功 + count=0 → confirm（通用确认）', () => {
+    expect(decideUnpublishAction({ count: 0, relations: [] }, null)).toBe('confirm');
   });
 
-  it('count==relations.length（无截断）时不显示 total', () => {
-    const relations: Relation[] = [
-      { app_type: 'agent', app_name: 'A' },
-      { app_type: 'workflow', app_name: 'B' },
-    ];
-    const title = aggregateReferenceSummary(relations, 2, t);
-    expect(title).toContain('[summary:wf=1,agent=1]');
-    expect(title).not.toContain('[total:');
+  it('查询成功 + count>0 → refs-modal（DeleteRefsModalComponent 引用列表弹窗）', () => {
+    expect(decideUnpublishAction({ count: 1, relations: [{ app_type: 'agent' }] }, null)).toBe('refs-modal');
+    expect(decideUnpublishAction({ count: 150, relations: [{ app_type: 'agent' }, { app_type: 'workflow' }] }, null)).toBe('refs-modal');
   });
 
-  it('names 取前 3 个并用 separator 拼接（不硬编码顿号）', () => {
-    const relations: Relation[] = [
-      { app_type: 'agent', app_name: 'A' },
-      { app_type: 'workflow', app_name: 'B' },
-      { app_type: 'agent', app_name: 'C' },
-      { app_type: 'agent', app_name: 'D' },
-    ];
-    const title = aggregateReferenceSummary(relations, 4, t);
-    expect(title).toContain('[names:A,B,C]');
-    expect(title).not.toContain('A、B、C');
-    expect(title).not.toContain('D'); // 第 4 个不展示
+  it('查询成功 + count>0 但 relations 空 → blocked-inconsistent（数据不一致,不可重试,弹"引用数据异常,请联系管理员"）', () => {
+    expect(decideUnpublishAction({ count: 150, relations: [] }, null)).toBe('blocked-inconsistent');
+    expect(decideUnpublishAction({ count: 1, relations: null }, null)).toBe('blocked-inconsistent');
   });
 
-  it('app_name 全空时走 no_names 兜底（不展示 names 段）', () => {
-    const relations: Relation[] = [
-      { app_type: 'agent', app_name: '' },
-      { app_type: 'agent', app_name: null },
-      { app_type: 'agent' },
-    ];
-    const title = aggregateReferenceSummary(relations, 3, t);
-    expect(title).toContain('[no_names]');
-    expect(title).not.toContain('[names:');
+  it('查询成功 + count 缺失或响应异常 → blocked-error（不兜底为 0 放行，异常响应可重试）', () => {
+    expect(decideUnpublishAction({}, null)).toBe('blocked-error');
+    expect(decideUnpublishAction(null, null)).toBe('blocked-error');
+    expect(decideUnpublishAction(undefined, null)).toBe('blocked-error');
+    expect(decideUnpublishAction({ relations: [] }, null)).toBe('blocked-error'); // 缺 count
   });
 
-  it('未知 app_type 不计入 workflow/agent（容错）', () => {
-    const relations: Relation[] = [
-      { app_type: 'unknown', app_name: 'X' },
-      { app_type: 'agent', app_name: 'A1' },
+  it('查询成功 + count=0 但 relations 非空（矛盾响应）→ blocked-inconsistent（数据不一致,不可重试）', () => {
+    expect(decideUnpublishAction({ count: 0, relations: [{ app_type: 'agent' }] }, null)).toBe('blocked-inconsistent');
+    expect(decideUnpublishAction({ count: 0, relations: [{ app_type: 'workflow' }] }, null)).toBe('blocked-inconsistent');
+  });
+});
+
+describe('bug1733 review2 - i18n key 真实语言包存在性', () => {
+  it('zh-CN: 引用检查失败文案存在且语义完整', () => {
+    const msg = zhDict.plaza_offshelf_reference_check_failed;
+    expect(msg).toBeTruthy();
+    expect(msg).toContain('失败');
+    expect(msg).toContain('重试');
+  });
+
+  it('en-US: 引用检查失败文案存在且语义完整', () => {
+    const msg = enDict.plaza_offshelf_reference_check_failed;
+    expect(msg).toBeTruthy();
+    expect(msg.toLowerCase()).toContain('fail');
+    expect(msg.toLowerCase()).toContain('retry');
+  });
+
+  it('zh-CN/en-US: 引用列表查询失败文案存在（翻页失败用）', () => {
+    expect(zhDict.plaza_offshelf_references_query_failed).toBeTruthy();
+    expect(enDict.plaza_offshelf_references_query_failed).toBeTruthy();
+  });
+
+  it('zh-CN/en-US: DeleteRefsModal alertText 文案存在（有引用分支用）', () => {
+    expect(zhDict.plaza_offshelf_referenced_alert).toBeTruthy();
+    expect(enDict.plaza_offshelf_referenced_alert).toBeTruthy();
+  });
+
+  it('zh-CN/en-US: 通用确认 + 下架按钮文案存在（无引用分支用）', () => {
+    expect(zhDict.plaza_offshelf_confirm).toBeTruthy();
+    expect(enDict.plaza_offshelf_confirm).toBeTruthy();
+    expect(zhDict.plaza_offshelf).toBeTruthy();
+    expect(enDict.plaza_offshelf).toBeTruthy();
+  });
+
+  it('已删的死配置 key 不再存在于语言包（plaza_offshelf_referenced_prefix 等 6 个）', () => {
+    const deadKeys = [
+      'plaza_offshelf_referenced_prefix',
+      'plaza_offshelf_referenced_summary',
+      'plaza_offshelf_referenced_total',
+      'plaza_offshelf_referenced_names',
+      'plaza_offshelf_referenced_name_separator',
+      'plaza_offshelf_referenced_no_names',
     ];
-    const title = aggregateReferenceSummary(relations, 2, t);
-    expect(title).toContain('[summary:wf=0,agent=1]');
+    deadKeys.forEach(k => {
+      expect(zhDict[k]).toBeUndefined();
+      expect(enDict[k]).toBeUndefined();
+    });
+  });
+});
+
+/**
+ * bug1733 review2 接线用例：queryReferenceForUnpublish 查询失败时 error 透传（不被 catchError 吞成空 {relations:[]}）。
+ * 这是"查询失败阻断下架"的 API 层护栏——若回退到加 catchError(() => of({relations:[]})),
+ * 组件会收到空响应走 confirm 静默下架，本用例失败。
+ */
+describe('bug1733 review2 - queryReferenceForUnpublish 错误透传（查询失败阻断下架的 API 层护栏）', () => {
+  it('http 失败 → Observable 走 error，不返空 {relations:[]}（不被 catchError 吞错）', done => {
+    // mock httpRequest（RequestService）：get 返回 throwError；getWorkspaceId 返回测试 workspace
+    const httpMock = {
+      get: jasmine.createSpy('get').and.returnValue(throwError(() => new Error('network'))),
+      getWorkspaceId: jasmine.createSpy('getWorkspaceId').and.returnValue('ws-test'),
+    };
+    const skillApi = new SkillApi({} as any, {} as any, httpMock as any);
+    skillApi.queryReferenceForUnpublish('skill-1', 0, 10, true).subscribe({
+      next: () => {
+        fail('不应 next：查询失败必须 error 透传，不返空 {relations:[]}（否则组件走 confirm 静默下架）');
+        done();
+      },
+      error: err => {
+        expect(err).toBeTruthy();
+        expect(err.message).toBe('network');
+        done();
+      },
+    });
   });
 });

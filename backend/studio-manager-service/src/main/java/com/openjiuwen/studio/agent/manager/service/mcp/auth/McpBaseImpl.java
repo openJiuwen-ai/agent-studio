@@ -18,6 +18,7 @@ import com.openjiuwen.studio.agent.manager.entity.McpServiceEntity;
 import com.openjiuwen.studio.agent.manager.mapper.MappingMapper;
 import com.openjiuwen.studio.agent.manager.service.mcp.model.dao.McpServiceDao;
 import com.openjiuwen.studio.agent.manager.utils.CommonUtil;
+import com.openjiuwen.studio.agent.manager.utils.McpJsonUtils;
 import com.openjiuwen.studio.common.service.service.EncryptionAdapter;
 
 import jakarta.annotation.Resource;
@@ -209,6 +210,96 @@ public class McpBaseImpl implements IMcpBase {
     }
 
     /**
+     * #1785 「有效鉴权」判定：null 与全空对象（含嵌套空对象、空 map、空列表）
+     * 均为无鉴权；scope、auth_keys、iam_credentials 或任一嵌套鉴权对象含
+     * 实际字段则为有鉴权。判定用 JSON 投影逐字段检查，不依赖 toString()。
+     *
+     * @param authInfo 鉴权信息
+     * @return true 表示存在实际鉴权内容
+     */
+    @Override
+    public boolean hasEffectiveAuthInfo(AuthInfo authInfo) {
+        if (authInfo == null) {
+            return false;
+        }
+        // 业务约定：配置鉴权必带 scope（前端 selectedAuthType → auth_info.scope）
+        if (authInfo.getScope() != null) {
+            return true;
+        }
+        if (!CollectionUtils.isEmpty(authInfo.getAuthKeys())) {
+            return true;
+        }
+        // PR 2827 评审：与其他嵌套鉴权对象同口径——键存在但值全空白
+        // 的 iam_credentials 仍是无鉴权（防空白凭据落库与误判 requires_auth）
+        if (hasAnyEffectiveEntry(authInfo.getIamCredentials())) {
+            return true;
+        }
+        return hasAnyEffectiveField(authInfo.getHisIamInfo())
+            || hasAnyEffectiveField(authInfo.getHisSgov())
+            || hasAnyEffectiveField(authInfo.getCustomIamCredentials())
+            || hasAnyEffectiveField(authInfo.getCustomOauth());
+    }
+
+    /**
+     * #1785 空鉴权对象归一化：无实际鉴权内容（典型为前端无鉴权时提交的 {}）
+     * 归一化为 null，避免空凭据落库。
+     *
+     * @param authInfo 鉴权信息
+     * @return 有效鉴权原样返回；null/空对象返回 null
+     */
+    @Override
+    public AuthInfo normalizeAuthInfo(AuthInfo authInfo) {
+        return hasEffectiveAuthInfo(authInfo) ? authInfo : null;
+    }
+
+    /**
+     * 嵌套鉴权对象的「实际内容」检查：仅判非 null 不够（{"custom_oauth":{}}
+     * 仍是空鉴权），用 JSON 投影逐字段检查，null/空容器/空白字符串均视为空。
+     */
+    private static boolean hasAnyEffectiveField(Object obj) {
+        if (obj == null) {
+            return false;
+        }
+        com.fasterxml.jackson.databind.JsonNode node =
+            McpJsonUtils.strToJson(McpJsonUtils.toJson(obj));
+        if (node == null || !node.isObject() || node.isEmpty()) {
+            return false;
+        }
+        for (com.fasterxml.jackson.databind.JsonNode field : node) {
+            if (!isEffectivelyEmpty(field)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isEffectivelyEmpty(com.fasterxml.jackson.databind.JsonNode value) {
+        if (value.isNull()) {
+            return true;
+        }
+        if (value.isObject() || value.isArray()) {
+            return value.isEmpty();
+        }
+        return value.isTextual() && StringUtils.isBlank(value.asText());
+    }
+
+    /**
+     * iam_credentials map 的「实际内容」检查：任一 value 非空白即有效，
+     * 空 map 与全空白值 map 均视为无鉴权（与其他嵌套对象口径一致）。
+     */
+    private static boolean hasAnyEffectiveEntry(Map<String, String> credentials) {
+        if (credentials == null || credentials.isEmpty()) {
+            return false;
+        }
+        for (String value : credentials.values()) {
+            if (StringUtils.isNotBlank(value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * 校验鉴权
      * @param authInfo 鉴权信息
      */
@@ -332,50 +423,6 @@ public class McpBaseImpl implements IMcpBase {
         }
     }
 
-    /**
-     * FEAT-093 动态鉴权头 vs serverConfig 固定请求头同名拒绝：
-     * scope=DYNAMIC 时把 serverConfig 的 headers（递归提取）与
-     * auth_keys[].target_name 做大小写不敏感比对，同名即抛错——
-     * 固定头在运行期先注入，动态凭证头按绑定值注入，同名会互相覆盖
-     * 造成凭证值被固定头值顶掉（或反向，固定头被运行期绑定值覆盖）。
-     *
-     * @param authInfo 鉴权信息（非 DYNAMIC 或空时直接跳过）
-     * @param serverConfig MCP 服务的 serverConfig JSON（可空）
-     */
-    @Override
-    public void validDynamicAuthHeaderConflict(AuthInfo authInfo, String serverConfig) {
-        if (Objects.isNull(authInfo) || !AuthInfo.ScopeEnum.DYNAMIC.equals(authInfo.getScope())
-                || CollectionUtils.isEmpty(authInfo.getAuthKeys())
-                || StringUtils.isBlank(serverConfig)) {
-            return;
-        }
-        Map<String, String> fixedHeaders;
-        try {
-            fixedHeaders = CommonUtil.parseMcpConfigHeaderInfo(serverConfig);
-        } catch (Exception e) {
-            // 解析失败不在此处报错——调用方各自的 serverConfig 格式校验
-            // 会以更具体的错误码报出，此处跳过同名检查即可
-            log.warn("Skip dynamic auth header conflict check: serverConfig parse failed: {}", e.getMessage());
-            return;
-        }
-        if (fixedHeaders.isEmpty()) {
-            return;
-        }
-        for (AuthKeyInfo authKeyInfo : authInfo.getAuthKeys()) {
-            if (Objects.isNull(authKeyInfo) || StringUtils.isBlank(authKeyInfo.getTargetName())) {
-                continue;
-            }
-            String targetName = authKeyInfo.getTargetName();
-            for (String fixedName : fixedHeaders.keySet()) {
-                if (fixedName != null && fixedName.equalsIgnoreCase(targetName)) {
-                    throw new AgentStudioException(StudioError.MCP_AUTH_DATA_INVALID,
-                        "serverConfig header '" + fixedName
-                            + "' conflicts with dynamic auth header '" + targetName + "', remove the duplicate");
-                }
-            }
-        }
-    }
-
     @Override
     public AuthInfo validIsNeedToUpdateAuthInfo(AuthInfo newAuth, AuthInfo oldAuth) {
         log.info("Start to valid is need to update auth info!");
@@ -444,7 +491,7 @@ public class McpBaseImpl implements IMcpBase {
         // 由智能体 MCP 参数配置绑定 literal/ref——记忆变量/入参引用），与
         // IrAdapterService.appendDynamicAuthParams 的 IR 通道同源；否则单智能体
         // 详情的参数快照不含动态凭证参数，前端「MCP参数配置」入参为空、无从绑定
-        appendDynamicAuthParamsToResourceParam(mcpService, mcpParams, headerInfo.keySet());
+        appendDynamicAuthParamsToResourceParam(mcpService, mcpParams);
 
         return JSON.toJSONString(mcpParams);
     }
@@ -452,36 +499,35 @@ public class McpBaseImpl implements IMcpBase {
     /**
      * FEAT-093 动态鉴权参数追加（单智能体参数快照通道）：
      * scope=DYNAMIC 时把 auth_keys 的 target_name 追加为 ResourceParam 条目
-     * （与 server_config headers 按名去重、大小写不敏感，同 IR 通道约定）。
-     * defaultValue/value 恒空——凭证值不落库，绑定关系由前端保存进 extend_info。
+     * （与 server_config headers 按名匹配、大小写不敏感）。defaultValue/value
+     * 恒空——凭证值不落库，绑定关系由前端保存进 extend_info。
+     *
+     * <p>#1806 同名时动态参数替换 server_config 固定头条目：运行期固定头先
+     * 注入、动态凭证绑定值随后覆盖同名头（wrapper 合并语义），参数面若保留
+     * 固定条目则编排侧永远绑不动态值、运行期始终发固定值。
      *
      * @param mcpService mcp服务实体
      * @param mcpParams 待追加的参数列表
-     * @param existingNames 已存在的参数名（server_config headers），用于去重
      */
     private void appendDynamicAuthParamsToResourceParam(McpServiceEntity mcpService,
-        List<ResourceParam> mcpParams, Set<String> existingNames) {
+        List<ResourceParam> mcpParams) {
         AuthInfo authInfo = mcpService.getAuthInfo();
         if (Objects.isNull(authInfo) || Objects.isNull(authInfo.getScope())
                 || !AuthInfo.ScopeEnum.DYNAMIC.equals(authInfo.getScope())
                 || CollectionUtils.isEmpty(authInfo.getAuthKeys())) {
             return;
         }
-        Set<String> existingNamesLower = new HashSet<>();
-        for (String name : existingNames) {
-            if (name != null) {
-                existingNamesLower.add(name.toLowerCase(Locale.ROOT));
-            }
-        }
         for (AuthKeyInfo authKeyInfo : authInfo.getAuthKeys()) {
             if (Objects.isNull(authKeyInfo)) {
                 continue;
             }
             String targetName = authKeyInfo.getTargetName();
-            if (StringUtils.isBlank(targetName)
-                    || existingNamesLower.contains(targetName.toLowerCase(Locale.ROOT))) {
+            if (StringUtils.isBlank(targetName)) {
                 continue;
             }
+            // HTTP 头名大小写不敏感：同名固定头参数先移除，再由动态条目替换
+            mcpParams.removeIf(param -> param != null && param.getName() != null
+                    && targetName.equalsIgnoreCase(param.getName()));
             mcpParams.add(ResourceParam.builder()
                     .defaultValue(null)
                     .name(targetName)
@@ -494,7 +540,6 @@ public class McpBaseImpl implements IMcpBase {
                     .visibility(true)
                     .required(false)
                     .build());
-            existingNamesLower.add(targetName.toLowerCase(Locale.ROOT));
         }
     }
 
