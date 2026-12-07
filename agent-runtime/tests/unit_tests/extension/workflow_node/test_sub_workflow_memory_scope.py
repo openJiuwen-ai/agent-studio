@@ -46,7 +46,8 @@ class _FakeInnerSession:
 
 class FakeSession:
     """最小 Session：global_state/comp_state 均使用 openjiuwen 的 update_dict
-    语义（None 删除、dict merge、点分路径嵌套），与真实 commit 行为一致。"""
+    语义（None 删除、dict merge、点分路径嵌套），与真实 commit 行为一致。
+    """
 
     def __init__(self, global_state=None):
         self._global = deepcopy(global_state or {})
