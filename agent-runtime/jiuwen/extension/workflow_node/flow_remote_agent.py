@@ -375,7 +375,7 @@ class FlowRemoteAgent(WorkflowComponent):
     ) -> tuple:
         """直连模式：从 configs.direct 获取 endpoint 和 auth"""
         direct_conf = self._conf.get("direct", {})
-        endpoint = direct_conf.get("endpoint", "")
+        endpoint = (direct_conf.get("endpoint", "") or "").strip()
         if not endpoint:
             raise _build_error(
                 FlowRemoteAgentErrorCode.CONFIG_ERROR,

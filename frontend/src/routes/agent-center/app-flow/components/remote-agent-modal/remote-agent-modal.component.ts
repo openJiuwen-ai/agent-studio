@@ -323,7 +323,6 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     const configs = this.nodeInfo.configs;
     const payload: any = {
       addressing_mode: configs.addressing_mode,
-      query: configs.query,
       timeout: configs.timeout,
     };
     if (configs.addressing_mode === 'direct' && configs.direct) {
@@ -351,35 +350,6 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
       this.isTestingConnection = false;
       this.cdr.detectChanges();
     });
-  }
-
-  onOutputExtractionModeChange(mode: 'raw_text' | 'artifact_json' | 'field_mapping') {
-    if (!this.nodeInfo.configs.output_extraction) {
-      this.nodeInfo.configs.output_extraction = { mode };
-    } else {
-      this.nodeInfo.configs.output_extraction.mode = mode;
-    }
-    if (mode === 'field_mapping' && !this.nodeInfo.configs.output_extraction.field_mapping) {
-      this.nodeInfo.configs.output_extraction.field_mapping = [{ source: '', target: '' }];
-    }
-    this.onSave();
-  }
-
-  addFieldMapping() {
-    if (!this.nodeInfo.configs.output_extraction) {
-      this.nodeInfo.configs.output_extraction = { mode: 'field_mapping', field_mapping: [] };
-    }
-    if (!this.nodeInfo.configs.output_extraction.field_mapping) {
-      this.nodeInfo.configs.output_extraction.field_mapping = [];
-    }
-    this.nodeInfo.configs.output_extraction.field_mapping.push({ source: '', target: '' });
-  }
-
-  removeFieldMapping(index: number) {
-    if (this.nodeInfo.configs.output_extraction?.field_mapping) {
-      this.nodeInfo.configs.output_extraction.field_mapping.splice(index, 1);
-      this.onSave();
-    }
   }
 
   addOutputParam() {

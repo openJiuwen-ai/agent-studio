@@ -824,13 +824,8 @@ export interface IRemoteAgentNode extends INodeBase {
     addressing_mode: 'direct' | 'rdc_card';
     direct?: IRemoteAgentDirectConfig;
     rdc_card?: IRemoteAgentRdcCardConfig;
-    query: string;
     timeout: number;
     session_strategy: 'follow_lowcode' | 'always_new';
-    output_extraction?: {
-      mode: 'raw_text' | 'artifact_json' | 'field_mapping';
-      field_mapping?: { source: string; target: string }[];
-    };
     exception_process?: IExceptionProcess;
     descriptionText?: string;
     isDefaultName?: boolean;
