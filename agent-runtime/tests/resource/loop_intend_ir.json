@@ -1,0 +1,420 @@
+{
+ "configs": {
+  "model": {
+   "modelName": "495046fe-619c-419e-abf7-2abf49faf7c7|495046fe-619c-419e-abf7-2abf49faf7c7",
+   "extension": {
+    "safetyBarrier": false,
+    "deploymentId": "495046fe-619c-419e-abf7-2abf49faf7c7",
+    "authId": "dda20789-e06e-4da7-a50a-31119bb82a60"
+   },
+   "hyperParameters": {},
+   "modelType": "LLM"
+  },
+  "content_review": {
+   "enabled": true,
+   "filter": {
+    "keywords": ""
+   },
+   "replace": [],
+   "reply": []
+  }
+ },
+ "components": [
+  {
+   "outputs": {
+    "userFields": {},
+    "systemFields": {
+     "query": "",
+     "sys": {}
+    }
+   },
+   "configs": {
+    "userFields": {
+     "inputs": [],
+     "outputs": []
+    },
+    "systemFields": {
+     "inputs": [
+      {
+       "sourceType": "input",
+       "description": "用户输入",
+       "id": "query",
+       "type": "string",
+       "required": true
+      },
+      {
+       "schema": [
+        {
+         "schema": {
+          "schema": [
+           {
+            "description": "角色",
+            "id": "role",
+            "type": "string"
+           },
+           {
+            "description": "消息内容",
+            "id": "content",
+            "type": "string"
+           }
+          ],
+          "id": "",
+          "type": "object"
+         },
+         "description": "会话历史消息",
+         "id": "conversationHistory",
+         "type": "array"
+        },
+        {
+         "description": "当前系统时间",
+         "id": "currentTime",
+         "type": "string"
+        },
+        {
+         "description": "使用该工作流的唯一标识",
+         "id": "userId",
+         "type": "string"
+        },
+        {
+         "description": "工作流对话id",
+         "id": "conversationId",
+         "type": "string"
+        },
+        {
+         "description": "会话轮次",
+         "id": "dialogueCount",
+         "type": "integer"
+        }
+       ],
+       "sourceType": "input",
+       "description": "系统变量",
+       "id": "sys",
+       "type": "object",
+       "required": true
+      }
+     ],
+     "outputs": [
+      {
+       "sourceType": "input",
+       "description": "用户输入",
+       "id": "query",
+       "type": "string",
+       "required": true
+      },
+      {
+       "schema": [
+        {
+         "schema": {
+          "schema": [
+           {
+            "description": "角色",
+            "id": "role",
+            "type": "string"
+           },
+           {
+            "description": "消息内容",
+            "id": "content",
+            "type": "string"
+           }
+          ],
+          "id": "",
+          "type": "object"
+         },
+         "description": "会话历史消息",
+         "id": "conversationHistory",
+         "type": "array"
+        },
+        {
+         "description": "当前系统时间",
+         "id": "currentTime",
+         "type": "string"
+        },
+        {
+         "description": "使用该工作流的唯一标识",
+         "id": "userId",
+         "type": "string"
+        },
+        {
+         "description": "工作流对话id",
+         "id": "conversationId",
+         "type": "string"
+        },
+        {
+         "description": "会话轮次",
+         "id": "dialogueCount",
+         "type": "integer"
+        }
+       ],
+       "sourceType": "input",
+       "description": "系统变量",
+       "id": "sys",
+       "type": "object",
+       "required": true
+      }
+     ]
+    }
+   },
+   "inputs": {
+    "userFields": {},
+    "systemFields": {
+     "query": "",
+     "sys": {}
+    }
+   },
+   "name": "开始",
+   "id": "node_start",
+   "type": "jiuwen.start"
+  },
+  {
+   "outputs": {
+    "userFields": {},
+    "responseContent": ""
+   },
+   "configs": {
+    "responseMode": "directResponse",
+    "userFields": {
+     "inputs": [
+      {
+       "schema": {
+        "id": "",
+        "type": "string"
+       },
+       "sourceType": "ref",
+       "description": "最终输出",
+       "id": "result",
+       "type": "array",
+       "value": "${node_1796045678469.userFields.resilt}",
+       "required": false
+      }
+     ],
+     "outputs": []
+    },
+    "responseTemplate": "{{result}}",
+    "struct_output_template": "{\n  \"answer\": \"{{_NODE_OUTPUT}}\"\n}",
+    "systemFields": {
+     "inputs": [],
+     "outputs": []
+    },
+    "isStreamOut": true,
+    "enable_history": true,
+    "isStructMessage": false
+   },
+   "inputs": {
+    "userFields": {
+     "result": "${node_1796045678469.userFields.resilt}"
+    }
+   },
+   "name": "结束",
+   "id": "node_end",
+   "type": "jiuwen.end"
+  },
+  {
+   "outputs": {
+    "userFields": {
+     "resilt": "${node_1796045701630.name}"
+    }
+   },
+   "configs": {
+    "loopType": "numLoop",
+    "loopBody": [
+     "node_1796045701630"
+    ],
+    "userFields": {
+     "inputs": [],
+     "outputs": [
+      {
+       "schema": {
+        "id": "",
+        "type": "string"
+       },
+       "sourceType": "ref",
+       "description": "",
+       "id": "resilt",
+       "type": "array",
+       "value": "${node_1796045701630.name}",
+       "required": true
+      }
+     ]
+    },
+    "systemFields": {
+     "inputs": [],
+     "outputs": []
+    },
+    "preDefinedFields": {
+     "inputs": [
+      {
+       "sourceType": "input",
+       "description": "循环次数",
+       "id": "numLoopVar",
+       "type": "integer",
+       "required": true
+      },
+      {
+       "schema": [
+        {
+         "sourceType": "ref",
+         "description": "",
+         "id": "query",
+         "type": "string",
+         "value": "${node_start.systemFields.query}"
+        }
+       ],
+       "sourceType": "null",
+       "description": "循环之间共享参数",
+       "id": "intermediateLoopVar",
+       "type": "object",
+       "required": true
+      }
+     ],
+     "outputs": []
+    }
+   },
+   "inputs": {
+    "userFields": {},
+    "numLoopVar": 3,
+    "intermediateLoopVar": {
+     "query": "${node_start.systemFields.query}"
+    }
+   },
+   "name": "循环",
+   "id": "node_1796045678469",
+   "type": "jiuwen.loop"
+  },
+  {
+   "outputs": {
+    "result": "",
+    "reason": "",
+    "userFields": {},
+    "name": "",
+    "classificationId": ""
+   },
+   "configs": {
+    "memory": {
+     "enable": false
+    },
+    "recallThreshold": 0.8,
+    "systemFields": {
+     "inputs": [],
+     "outputs": []
+    },
+    "enableHistory": false,
+    "llm": {
+     "model": {
+      "modelName": "b4ac859c-0235-4e48-a9ad-4db5e40e757e",
+      "extension": {
+       "safetyBarrier": false,
+       "deploymentId": "b4ac859c-0235-4e48-a9ad-4db5e40e757e",
+       "authId": "6070524a-5ef3-494b-88da-619a06853068"
+      },
+      "hyperParameters": {
+       "top_p": 0.5,
+       "max_tokens": 4096,
+       "temperature": 0.5
+      },
+      "modelType": "LLM"
+     }
+    },
+    "branches": [
+     {
+      "catalog": "不确定，其他的意图",
+      "id": "branch_0"
+     },
+     {
+      "catalog": "天气问题",
+      "id": "branch_1"
+     },
+     {
+      "catalog": "旅行问题",
+      "id": "branch_2"
+     }
+    ],
+    "userFields": {
+     "inputs": [],
+     "outputs": []
+    },
+    "chatHistoryMaxTurn": 0,
+    "enableKnowledge": false,
+    "overridable": false,
+    "enableInput": true,
+    "kg": {},
+    "prompt": ""
+   },
+   "inputs": {
+    "input": "${node_1796045678469.intermediateLoopVar.query}",
+    "userFields": {}
+   },
+   "name": "意图识别",
+   "id": "node_1796045701630",
+   "type": "jiuwen.intentDetection"
+  }
+ ],
+ "metadata": {
+  "visibility": "project",
+  "publishedAt": null,
+  "type": "chat",
+  "userId": "testUser",
+  "projectId": "0",
+  "domainId": "0",
+  "workspaceId": "fe926518b4834a748f758da05869e827",
+  "updatedAt": 1796045874764,
+  "status": "draft"
+ },
+ "schemaVersion": "0.6.0",
+ "description": " loop_intend",
+ "workflowName": "loop_intend",
+ "workflowVersion": "0.6.0",
+ "workflowId": "a0c899eb-5305-403e-bdca-5957c693df91",
+ "connections": [
+  {
+   "source": {
+    "componentId": "node_1796045678469"
+   },
+   "target": {
+    "componentId": "node_end"
+   }
+  },
+  {
+   "source": {
+    "componentId": "node_start"
+   },
+   "target": {
+    "componentId": "node_1796045678469"
+   }
+  },
+  {
+   "source": {
+    "componentId": "node_1796045678469_input"
+   },
+   "target": {
+    "componentId": "node_1796045701630"
+   }
+  },
+  {
+   "source": {
+    "branchId": "node_1796045701630_branch_1",
+    "componentId": "node_1796045701630"
+   },
+   "target": {
+    "componentId": "node_1796045678469_output"
+   }
+  },
+  {
+   "source": {
+    "branchId": "node_1796045701630_branch_2",
+    "componentId": "node_1796045701630"
+   },
+   "target": {
+    "componentId": "node_1796045678469_output"
+   }
+  },
+  {
+   "source": {
+    "branchId": "node_1796045701630_branch_0",
+    "componentId": "node_1796045701630"
+   },
+   "target": {
+    "componentId": "node_1796045678469_output"
+   }
+  }
+ ]
+}
