@@ -137,14 +137,16 @@ def _template_variable_paths(template: Any) -> set[str] | None:
     positions = getattr(template, "_variables_positions", None)
     if not isinstance(segments, list) or not isinstance(positions, (set, frozenset)):
         return None
-    return {
-        segments[index]
-        for index in positions
-        if isinstance(index, int)
-        and 0 <= index < len(segments)
-        and isinstance(segments[index], str)
-        and segments[index]
-    }
+    paths = set()
+    for index in positions:
+        if not isinstance(index, int):
+            continue
+        if not 0 <= index < len(segments):
+            continue
+        segment = segments[index]
+        if isinstance(segment, str) and segment:
+            paths.add(segment)
+    return paths
 
 
 def _copy_container(value: Any) -> Any:
@@ -208,6 +210,16 @@ def _set_nested_copy(target: dict, source: dict, path_parts: list, value: Any) -
     _assign_nested_item(dst, path_parts[-1], value)
 
 
+def _has_nested_descendant(paths: list, parts: tuple) -> bool:
+    """判断 ``paths`` 中是否存在比 ``parts`` 更深的同源路径。"""
+    for other_parts in paths:
+        if len(other_parts) <= len(parts):
+            continue
+        if other_parts[: len(parts)] == parts:
+            return True
+    return False
+
+
 def _stringify_template_vars(variables: dict, template: Any = None) -> dict:
     """模板变量非字符串值按旧架构 Python str 语义预字符串化。
 
@@ -257,13 +269,11 @@ def _stringify_template_vars(variables: dict, template: Any = None) -> dict:
         parts = tuple(split_nested_path(path) or [path])
         candidates.append((parts, value))
 
+    candidate_paths = [parts for parts, _ in candidates]
     for parts, value in candidates:
         # 同一模板同时引用 {{obj}} 和 {{obj.field}} 时无法同时满足两种形态；
         # 优先保留嵌套路径，跳过祖先容器，避免把子路径解析打断。
-        if any(
-            len(other_parts) > len(parts) and other_parts[: len(parts)] == parts
-            for other_parts, _ in candidates
-        ):
+        if _has_nested_descendant(candidate_paths, parts):
             continue
         _set_nested_copy(result, variables, list(parts), str(value))
     return result
