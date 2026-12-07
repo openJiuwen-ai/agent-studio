@@ -8,7 +8,7 @@ import base64
 import ipaddress
 import os
 from typing import List, Set, Tuple, Union
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from jiuwen.common.log.base import logger
 
@@ -125,23 +125,7 @@ async def _resolve_host_ips(host: str) -> List[str]:
     return [info[4][0] for info in infos]
 
 
-async def _is_allowed_url(url: str) -> bool:
-    """仅允许白名单 origin 访问内网；其它 host 必须解析到公网地址。
-
-    白名单按 scheme+host+port 精确匹配：本地部署时对象存储监听
-    127.0.0.1:9000，若只比对 hostname，同主机的任意端口都会绕过私网
-    拦截被服务端抓取（SSRF）。附件 URL 来自用户请求，必须严格限制。
-    """
-    try:
-        parts = urlsplit(url)
-        scheme = (parts.scheme or "").lower()
-        host = (parts.hostname or "").lower()
-        port = parts.port
-    except ValueError:
-        return False
-    if scheme not in _ALLOWED_SCHEMES or not host:
-        return False
-    port = port or _default_port(scheme)
+def _is_allowlisted_origin(scheme: str, host: str, port: int) -> bool:
     for allowed_scheme, allowed_host, allowed_port in (
         _configured_allowed_origins()
     ):
@@ -150,16 +134,75 @@ async def _is_allowed_url(url: str) -> bool:
         if allowed_scheme and allowed_scheme != scheme:
             continue
         return True
+    return False
+
+
+def _pinned_request(url: str, ip: str):
+    """把 URL 的 host 换成已验证 IP，保留原 Host 与 TLS SNI。
+
+    这样下载时的连接不再做第二次 DNS 解析，消除校验与下载之间的
+    DNS rebinding 窗口。
+    """
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    default_port = _default_port(scheme)
+    literal = f"[{ip}]" if ipaddress.ip_address(ip).version == 6 else ip
+    netloc = literal if port in (None, default_port) else f"{literal}:{port}"
+    request_url = urlunsplit(
+        (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
+    )
+    host_header = host if port in (None, default_port) else f"{host}:{port}"
+    extensions = {}
+    if scheme == "https":
+        # httpcore 用该扩展覆盖 TLS server_hostname，证书仍按原域名校验
+        extensions["sni_hostname"] = host
+    return request_url, {"Host": host_header}, extensions
+
+
+async def _validated_download_target(url: str):
+    """校验 URL 并返回 (是否允许, 固定连接的 IP)。
+
+    白名单 origin 或字面量公网 IP 无需固定（IP 为 None）；域名通过
+    公网校验后返回解析出的 IP 供下载直连。解析失败或结果含私网地址
+    一律拒绝（fail-closed）。白名单按 scheme+host+port 精确匹配：本地
+    部署对象存储监听 127.0.0.1:9000 时，同主机其它端口不得绕过拦截。
+    """
+    try:
+        parts = urlsplit(url)
+        scheme = (parts.scheme or "").lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return False, None
+    if scheme not in _ALLOWED_SCHEMES or not host:
+        return False, None
+    port = port or _default_port(scheme)
+    if _is_allowlisted_origin(scheme, host, port):
+        return True, None
     if _is_blocked_literal_host(host):
-        return False
+        return False, None
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        pass
+    else:
+        # 公网字面量 IP 不存在再次解析的问题
+        return True, None
     try:
         ips = await asyncio.wait_for(
             _resolve_host_ips(host), timeout=_DNS_RESOLVE_TIMEOUT
         )
     except Exception:
-        # 解析失败时后续下载同样会失败，这里放行交由下载兜底
-        return True
-    return bool(ips) and all(not _is_blocked_ip(ip) for ip in ips)
+        logger.warning(
+            "Refuse to fetch image URL because host resolution failed: %s",
+            host,
+        )
+        return False, None
+    if not ips or any(_is_blocked_ip(ip) for ip in ips):
+        return False, None
+    return True, ips[0]
 
 
 async def resolve_image_url_to_data_uri(url: str, timeout: float = 30) -> str:
@@ -172,12 +215,17 @@ async def resolve_image_url_to_data_uri(url: str, timeout: float = 30) -> str:
     if not url or url.startswith("data:"):
         return url
 
-    if not await _is_allowed_url(url):
+    allowed, pinned_ip = await _validated_download_target(url)
+    if not allowed:
         logger.warning(
             "Refuse to fetch image URL outside allowed network: %s",
             _safe_url(url),
         )
         return url
+
+    request_url, headers, extensions = url, None, None
+    if pinned_ip:
+        request_url, headers, extensions = _pinned_request(url, pinned_ip)
 
     try:
         import httpx
@@ -185,7 +233,9 @@ async def resolve_image_url_to_data_uri(url: str, timeout: float = 30) -> str:
         async with httpx.AsyncClient(
             verify=_resolve_http_verify(), timeout=timeout
         ) as client:
-            async with client.stream("GET", url) as resp:
+            async with client.stream(
+                "GET", request_url, headers=headers, extensions=extensions
+            ) as resp:
                 resp.raise_for_status()
                 content_type = (
                     resp.headers.get("content-type", "") or ""

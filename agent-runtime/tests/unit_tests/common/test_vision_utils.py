@@ -40,6 +40,7 @@ class _FakeStreamContext:
 class _FakeClient:
     response_factory = staticmethod(lambda: _FakeStreamResponse())
     last_kwargs = None
+    last_request = None
 
     def __init__(self, *args, **kwargs):
         type(self).last_kwargs = kwargs
@@ -50,7 +51,8 @@ class _FakeClient:
     async def __aexit__(self, *args):
         return False
 
-    def stream(self, method, url):
+    def stream(self, method, url, **kwargs):
+        type(self).last_request = (url, kwargs)
         return _FakeStreamContext(self.response_factory())
 
 
@@ -85,6 +87,28 @@ async def test_download_image_to_data_uri(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_download_pins_validated_ip(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    await vision_utils.resolve_image_url_to_data_uri(
+        "http://minio.example/file/a.png"
+    )
+    request_url, kwargs = _FakeClient.last_request
+    assert request_url.startswith("http://93.184.216.34/")
+    assert kwargs["headers"]["Host"] == "minio.example"
+
+
+@pytest.mark.asyncio
+async def test_https_pinning_keeps_original_sni(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    await vision_utils.resolve_image_url_to_data_uri(
+        "https://minio.example/file/a.png"
+    )
+    request_url, kwargs = _FakeClient.last_request
+    assert request_url.startswith("https://93.184.216.34/")
+    assert kwargs["extensions"]["sni_hostname"] == "minio.example"
+
+
+@pytest.mark.asyncio
 async def test_tls_verification_enabled_by_default(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
     await vision_utils.resolve_image_url_to_data_uri(
@@ -96,7 +120,7 @@ async def test_tls_verification_enabled_by_default(monkeypatch):
 @pytest.mark.asyncio
 async def test_download_failure_returns_original_url(monkeypatch):
     class _FailingClient(_FakeClient):
-        def stream(self, method, url):
+        def stream(self, method, url, **kwargs):
             raise RuntimeError("network down")
 
     monkeypatch.setattr(httpx, "AsyncClient", _FailingClient)
@@ -126,6 +150,17 @@ async def test_rejects_hostname_resolving_to_private_ip(monkeypatch):
     monkeypatch.setattr(vision_utils, "_resolve_host_ips", _private_ips)
     monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
     url = "http://internal.example/admin.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_dns_resolution_failure_is_rejected(monkeypatch):
+    async def _resolve_fail(host):
+        raise OSError("dns timeout")
+
+    monkeypatch.setattr(vision_utils, "_resolve_host_ips", _resolve_fail)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    url = "http://slow-dns.example/a.png"
     assert await vision_utils.resolve_image_url_to_data_uri(url) == url
 
 
