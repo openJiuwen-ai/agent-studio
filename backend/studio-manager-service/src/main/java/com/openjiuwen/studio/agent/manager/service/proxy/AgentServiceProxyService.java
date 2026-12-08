@@ -1404,7 +1404,8 @@ public class AgentServiceProxyService {
     }
 
     /**
-     * 单智能体运行的 environment_id 兜底：入参非空原样返回；为空且目标智能体为
+     * 单智能体运行的 environment_id 兜底：入参非空原样返回（转发前同样做缓存回源，
+     * 见 {@link EnvironmentCacheUtil#ensureEnvironmentCache}）；为空且目标智能体为
      * 归属请求项目的单智能体（t_agent.type = agent 且 project_id 一致）时回填项目
      * 默认环境 id。多智能体（controller）/高代码（agent_new）/智能体不存在/跨项目
      * 共享智能体（opSvc 归属，checkAgentPermission 允许跨项目调用发布态）/查询
@@ -1419,7 +1420,9 @@ public class AgentServiceProxyService {
      */
     public String resolveEnvironmentIdForSingleAgent(String projectId, String agentId, String environmentId) {
         if (StringUtils.hasText(environmentId)) {
-            return environmentId;
+            // 显式环境同样收口缓存回源：runtime 只读 Redis 无 DB 回退，缓存缺失时
+            // 占位符会静默解析失败（环境归属其它项目时由工具类按 envId 反查回填）
+            return resolveEnvironmentId(projectId, environmentId);
         }
         try {
             Agent agent = agentMapper.selectById(agentId);

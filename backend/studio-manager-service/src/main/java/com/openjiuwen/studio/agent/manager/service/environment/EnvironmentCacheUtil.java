@@ -183,9 +183,11 @@ public class EnvironmentCacheUtil {
      */
     void refreshCachedEnvironmentVariables(Duration lockMaxWait) {
         RedisLock lock = null;
+        boolean locked = false;
         try {
             lock = redisClient.getLock(ENVIRONMENT_REFRESH_KEY + LOCK_STR);
-            if (!lock.tryLock(lockMaxWait)) {
+            locked = lock.tryLock(lockMaxWait);
+            if (!locked) {
                 log.info("Environment update is running; skipping.");
                 return;
             }
@@ -229,7 +231,10 @@ public class EnvironmentCacheUtil {
             log.error("Error refresh environment.", e);
             throw new AgentStudioException(StudioError.ERROR_REFRESH_ENVIRONMENT);
         } finally {
-            if (lock != null) {
+            // 仅释放本实例持有的锁：tryLock 失败时本实例对该锁没有所有权，不调用
+            // unlock。RedisLockRedisson 的实现虽有 isHeldByCurrentThread 守卫，但
+            // 接口契约不保证，未持锁解锁在按 key 删除的实现下会误删他实例的刷新锁
+            if (locked) {
                 lock.unlock();
             }
         }
@@ -251,7 +256,12 @@ public class EnvironmentCacheUtil {
      * 保证 runtime 读到的就是这份变量。只补缺失键（TTL 过期 / Redis 清空），不覆盖仍在
      * 有效期内的缓存；任何异常只记日志，不影响运行主流程。</p>
      *
-     * @param projectId 项目 id，为空时 no-op
+     * <p>显式传入的 environment_id 可能不属于调用方项目（共享智能体、跨项目发布态）：
+     * 按调用方项目维度查空时，按 envId 反查环境真实归属项目后回填——缓存键只含
+     * envId/workspaceId、与归属项目无关，回填发布方变量 runtime 才能解析（与定时刷新
+     * 全量写入所有项目环境的缓存语义一致）。</p>
+     *
+     * @param projectId 调用方项目 id，为空时 no-op
      * @param envId 环境 id，为空时 no-op
      */
     public void ensureEnvironmentCache(String projectId, String envId) {
@@ -259,8 +269,7 @@ public class EnvironmentCacheUtil {
             return;
         }
         try {
-            List<EnvironmentVariableEntity> variables = environmentVariableMapper.findByProjectIdAndEnvId(projectId,
-                envId);
+            List<EnvironmentVariableEntity> variables = findVariablesForBackfill(projectId, envId);
             if (CollectionUtils.isEmpty(variables)) {
                 return;
             }
@@ -274,6 +283,23 @@ public class EnvironmentCacheUtil {
         } catch (Exception e) {
             log.error("ensure environment cache failed, projectId: {}, envId: {}", projectId, envId, e);
         }
+    }
+
+    /**
+     * 查询回源用变量行：优先按调用方项目维度查询；查空且环境实际归属其它项目时，
+     * 按 envId 反查真实归属项目重查，避免调用方项目维度查空导致缺失缓存被静默放过。
+     */
+    private List<EnvironmentVariableEntity> findVariablesForBackfill(String projectId, String envId) {
+        List<EnvironmentVariableEntity> variables = environmentVariableMapper
+            .findByProjectIdAndEnvId(projectId, envId);
+        if (!CollectionUtils.isEmpty(variables)) {
+            return variables;
+        }
+        EnvironmentManagerEntity env = environmentManagerMapper.findById(envId);
+        if (env == null || StringUtils.isBlank(env.getProjectId()) || projectId.equals(env.getProjectId())) {
+            return variables;
+        }
+        return environmentVariableMapper.findByProjectIdAndEnvId(env.getProjectId(), envId);
     }
 
 }

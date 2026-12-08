@@ -756,6 +756,20 @@ class AgentServiceProxyServiceTest {
     }
 
     /**
+     * resolveEnvironmentIdForSingleAgent — 入参非空：显式环境的缓存同样回源
+     * （单智能体运行转发 runtime 前收口，与 resolveEnvironmentId 显式分支一致；
+     * 环境归属其它项目时由工具类按 envId 反查真实归属项目回填）
+     */
+    @Test
+    void testResolveEnvironmentIdForSingleAgent_ExplicitEnvEnsuresCache() {
+        assertEquals("env-explicit", proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "agent-1", "env-explicit"));
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "env-explicit");
+        verify(agentMapper, never()).selectById(anyString());
+        verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
+    }
+
+    /**
      * resolveEnvironmentIdForSingleAgent — 单智能体（type=agent）且默认环境存在：返回默认环境 id
      */
     @Test

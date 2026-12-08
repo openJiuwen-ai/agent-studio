@@ -13,6 +13,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -112,6 +113,9 @@ class EnvironmentCacheUtilTest {
         environmentCacheUtil.refreshCachedEnvironmentVariables();
 
         verify(environmentManagerMapper, never()).findAllWithGroupByProjectId();
+        // 定时路径拿锁失败同样不得 unlock：未持锁解锁在按 key 删除的实现下
+        // 会误删他实例正持有的刷新锁
+        verify(lock, never()).unlock();
     }
 
     @Test
@@ -310,6 +314,54 @@ class EnvironmentCacheUtilTest {
         assertDoesNotThrow(() -> environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1"));
     }
 
+    @Test
+    void testEnsureEnvironmentCache_EnvFromOtherProjectBackfillsByOwnerProject() {
+        // 共享智能体/跨项目发布态：显式 environment_id 归属其它项目，调用方项目维度查空
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-caller", "env-shared"))
+            .thenReturn(Collections.emptyList());
+        EnvironmentManagerEntity env = new EnvironmentManagerEntity();
+        env.setId("env-shared");
+        env.setProjectId("proj-owner");
+        when(environmentManagerMapper.findById("env-shared")).thenReturn(env);
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-owner", "env-shared"))
+            .thenReturn(List.of(variable("env-shared", "ws-1", "{\"k\":\"v\"}")));
+        when(redisClient.exists("environment:env-shared:workspaceId:ws-1")).thenReturn(false);
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-caller", "env-shared");
+
+        // 按 envId 反查真实归属项目回填：缺失缓存不再被调用方项目维度查空静默放过
+        verify(redisClient).set(eq("environment:env-shared:workspaceId:ws-1"), eq("{\"k\":\"v\"}"),
+            eq(Duration.ofDays(1)));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_EnvOwnedByCallerSkipsOwnerRequery() {
+        // 环境就是调用方项目自己的（只是没有变量行）：不按归属项目重查，直接 no-op
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1"))
+            .thenReturn(Collections.emptyList());
+        EnvironmentManagerEntity env = new EnvironmentManagerEntity();
+        env.setId("env-1");
+        env.setProjectId("proj-1");
+        when(environmentManagerMapper.findById("env-1")).thenReturn(env);
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1");
+
+        verify(environmentVariableMapper, times(1)).findByProjectIdAndEnvId("proj-1", "env-1");
+        verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_EnvEntityMissingNoop() {
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-x"))
+            .thenReturn(Collections.emptyList());
+        when(environmentManagerMapper.findById("env-x")).thenReturn(null);
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-x");
+
+        verify(environmentVariableMapper, times(1)).findByProjectIdAndEnvId(anyString(), anyString());
+        verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
+    }
+
     // ==================== 启动预热测试 ====================
 
     @Test
@@ -336,7 +388,10 @@ class EnvironmentCacheUtilTest {
         environmentCacheUtil.refreshCachedEnvironmentVariablesIfIdle();
 
         verify(environmentManagerMapper, never()).findAllWithGroupByProjectId();
-        verify(lock).unlock();
+        // 拿不到锁时本实例对该锁没有所有权，不得调用 unlock：
+        // RedisLock 实现若按 key 删除（不校验持有者），误释放会删掉他实例
+        // 正持有的刷新锁，导致定时刷新与预热并发执行
+        verify(lock, never()).unlock();
     }
 
     @Test
