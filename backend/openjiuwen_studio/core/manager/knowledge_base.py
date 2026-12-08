@@ -3,9 +3,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 import asyncio
 import inspect
+import ipaddress
 import json
 import os
 import re
+import socket
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -13,9 +15,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Union, Tuple, Optional
 from typing import List
+from urllib.parse import urlparse, urlunparse
+
+import httpx
 
 from fastapi import status, UploadFile
 from openjiuwen.core.common.logging import logger
+from openjiuwen_studio.core.config import settings
 from openjiuwen.core.retrieval.common.config import (
     KnowledgeBaseConfig,
     EmbeddingConfig,
@@ -1167,8 +1173,6 @@ async def _collect_weblink_files_for_sync(
 def _deepsearch_http_error_message(exc: Exception) -> str:
     """从 DeepSearch HTTP 错误响应中提取可读信息。"""
     try:
-        import httpx
-
         if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
             body = exc.response.json()
             if isinstance(body, dict):
@@ -2199,6 +2203,58 @@ async def _parse_file(
                 )
 
 
+async def _validate_weblink_url(url: str) -> Tuple[str, str]:
+    """
+    agent-studio:F-011：weblink 抓取前的 SSRF 防护。
+
+    - 仅允许 http/https、无内嵌凭据、仅常规端口（80/443）；
+    - 解析 URL 主机名的全部 A/AAAA 记录，任一记录命中
+      回环/私有/link-local/CGNAT/组播/保留地址即拒绝。
+
+    agent-studio:F-011 审查修复：校验通过后额外返回一个已通过校验的解析 IP，
+    供 http 抓取以「IP 直连 + Host 头」方式消除校验后 httpx 二次解析的 DNS rebinding 窗口。
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("URL must use http:// or https:// with a valid host")
+    if parsed.username or parsed.password:
+        raise ValueError("URL with embedded credentials is not allowed")
+    if parsed.port not in (None, 80, 443):
+        raise ValueError(f"Port {parsed.port} is not allowed for weblink URLs")
+
+    try:
+        addr_infos = await asyncio.get_running_loop().getaddrinfo(parsed.hostname, None)
+    except socket.gaierror as exc:
+        raise ValueError(f"Failed to resolve URL host: {parsed.hostname}") from exc
+
+    safe_ip = None
+    for info in addr_infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if _is_blocked_weblink_ip(ip):
+            raise ValueError(f"URL host resolves to a blocked address: {ip}")
+        if safe_ip is None:
+            safe_ip = str(ip)
+    if safe_ip is None:
+        raise ValueError(f"Failed to resolve URL host: {parsed.hostname}")
+    return url, safe_ip
+
+
+def _is_blocked_weblink_ip(ip: "ipaddress._BaseAddress") -> bool:
+    """判定 IP 是否属于禁止 weblink 抓取访问的网段。"""
+    if any(
+        getattr(ip, flag)
+        for flag in ("is_loopback", "is_private", "is_link_local", "is_multicast", "is_reserved", "is_unspecified")
+    ):
+        return True
+    # CGNAT 100.64.0.0/10（部分 Python 版本未归入 is_private）
+    if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"):
+        return True
+    return False
+
+
 async def _parse_url(url: str, doc_id: str) -> List[Document]:
     """解析 URL 为 Document 列表（weblink KB）"""
     logger.debug(f"[PARSE] Parsing URL - url: {url}, doc_id: {doc_id}")
@@ -2210,7 +2266,33 @@ async def _parse_url(url: str, doc_id: str) -> List[Document]:
     parser = AutoLinkParser()
     if not parser.supports(url):
         raise ValueError(f"Parser does not support URL: {url}")
-    documents = await parser.parse(doc=url, doc_id=doc_id, verify=False)
+    # agent-studio:F-011：SSRF 校验（主机解析后全 IP 分类，拒绝内网/元数据地址）
+    url, pinned_ip = await _validate_weblink_url(url)
+    parsed = urlparse(url)
+    fetch_url = url
+    extra_headers = {}
+    if parsed.scheme == "http" and pinned_ip:
+        # agent-studio:F-011 审查修复：http 抓取固定为已校验 IP 直连 + Host 头，
+        # 消除校验后 httpx 再独立解析 DNS 的 rebinding 窗口
+        host_part = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        netloc = host_part if parsed.port in (None, 80) else f"{host_part}:{parsed.port}"
+        fetch_url = urlunparse(
+            (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+        )
+        extra_headers["Host"] = parsed.netloc
+    # https 场景：TLS SNI 与证书校验必须使用域名（httpx 不支持连接 IP 但按域名校验证书），
+    # 保留域名请求；SSRF 已由 _validate_weblink_url 的全地址校验限制，
+    # 残余窗口仅为校验与建连之间的时间差（远端配合的 rebinding 需要精确命中该窗口）。
+    # agent-studio:F-011：TLS 证书校验可配置（KNOWLEDGE_WEBLINK_TLS_VERIFY，默认开启），禁止自动跟随重定向
+    async with httpx.AsyncClient(
+        verify=settings.weblink_tls_verify,
+        follow_redirects=False,
+        timeout=30.0,
+        headers=extra_headers or None,
+    ) as client:
+        documents = await parser.parse(
+            doc=fetch_url, doc_id=doc_id, verify=settings.weblink_tls_verify, client=client
+        )
     if not documents:
         raise ValueError(f"No content parsed from URL: {url}")
     logger.debug(f"[PARSE] Parsed URL - url: {url}, documents: {len(documents)}")

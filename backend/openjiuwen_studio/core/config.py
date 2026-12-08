@@ -108,6 +108,10 @@ class Settings(BaseSettings):
         "SYSTEMROOT,SYSTEMDRIVE,COMSPEC,APPDATA,LOCALAPPDATA,PROGRAMFILES"
     )
 
+    # 知识库 weblink 抓取 TLS 证书校验开关（agent-studio:F-011）
+    # 默认开启；仅在抓取使用自签证书的内网源时按需关闭
+    weblink_tls_verify: bool = Field(True, alias="KNOWLEDGE_WEBLINK_TLS_VERIFY")
+
     # External APIs
     openai_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None
