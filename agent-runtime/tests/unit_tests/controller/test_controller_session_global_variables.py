@@ -4,6 +4,8 @@
 工作流内赋值 +1 并写 Redis。默认值不应每轮下发给工作流，否则会压过 Redis 会话值。
 """
 
+# pylint: disable=protected-access  # 单测需白盒验证 _prepare_global_variables 等内部方法
+
 from unittest.mock import MagicMock
 
 from jiuwen.controller.agent.agent import Agent
@@ -23,13 +25,21 @@ def _make_store(global_variables=None, touched=None):
         TOUCHED_KEY: set(touched or ()),
         REQUEST_VARIABLES: {},
     }
+
+    def get_variable(key, default=None):
+        return store.get(key, default)
+
+    def set_variable(key, value):
+        store[key] = value
+
+    def add_touched(keys):
+        store[TOUCHED_KEY] = set(store[TOUCHED_KEY]) | set(keys or ())
+
     context_manager = MagicMock()
     context_manager.memory_enable = False
-    context_manager.get_global_variables.side_effect = lambda key, default=None: store.get(key, default)
-    context_manager.set_global_variables.side_effect = lambda key, value: store.__setitem__(key, value)
-    context_manager.add_touched_variables.side_effect = (
-        lambda keys: store.__setitem__(TOUCHED_KEY, set(store[TOUCHED_KEY]) | set(keys or ()))
-    )
+    context_manager.get_global_variables.side_effect = get_variable
+    context_manager.set_global_variables.side_effect = set_variable
+    context_manager.add_touched_variables.side_effect = add_touched
     return context_manager, store
 
 
@@ -85,7 +95,7 @@ def test_default_value_of_session_variable_is_not_passed_to_workflow():
 
 def test_explicitly_passed_value_marks_touched_and_is_passed():
     handler, _ = _make_handler({"rejectcount": 0})
-    handler._mark_touched_variables(["rejectcount"])
+    handler.context_manager.add_touched_variables(["rejectcount"])
     handler.context_manager.set_global_variables(GV_KEY, {"rejectcount": 0})
     assert _prepare(handler, _start_context([SESSION_REJECTCOUNT]))["rejectcount"] == 0
 
