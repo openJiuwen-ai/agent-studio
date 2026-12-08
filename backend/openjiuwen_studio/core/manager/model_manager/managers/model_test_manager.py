@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from openjiuwen_studio.core.manager.repositories import ModelConfigRepository, ModelUsageRepository
 from openjiuwen_studio.schemas.model_config import ModelTestRequest, ModelTestResponse
+from openjiuwen_studio.core.common.model_url_guard import validate_model_base_url
 from openjiuwen_studio.core.manager.model_manager.utils.security_utils import SecurityUtils
 from openjiuwen_studio.core.exceptions import (
     ModelConfigNotFoundError,
@@ -80,6 +81,12 @@ class ModelTester:
             # Validate API key
             if not api_key:
                 raise ModelTestError(f"Model {model.name} lacks a valid API key")
+
+            # agent-studio:F-012 审查修复：对存量配置在测试时重新做 SSRF 校验（拒绝内网/元数据地址）
+            try:
+                validate_model_base_url(model.base_url, label="Base URL")
+            except ValueError as exc:
+                raise ModelTestError(f"Model base URL is not allowed: {exc}") from exc
 
             # Execute model inference using ModelFactory
             try:
@@ -212,11 +219,15 @@ class ModelTester:
                     message=StatusCode.AGENT_TEST_FAILED.errmsg.format(msg=user_error_msg)
                 ) from inference_error
 
-        except (ModelConfigNotFoundError, ModelTestError, ValidationError):
-            raise
         except Exception as e:
+            # BaseError.message 为推理失败后服务端映射的受控提示，可安全透传给客户端
+            if isinstance(e, (ModelConfigNotFoundError, ModelTestError, ValidationError, BaseError)):
+                raise
             logger.error(f"Model test exception: {str(e)}")
-            raise ModelTestError(f"Model test exception: {str(e)}") from e
+            # agent-studio:F-012 审查修复：不把内部异常文本透传给客户端
+            raise ModelTestError(
+                "Model test failed, please check model related configuration"
+            ) from e
 
     def _map_inference_error_to_user_msg(self, error_message: str) -> str:
         """Return English messages so frontend can localize via i18n."""

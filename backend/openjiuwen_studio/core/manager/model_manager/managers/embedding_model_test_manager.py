@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.retrieval.common.config import EmbeddingConfig
 from openjiuwen.core.retrieval.embedding.openai_embedding import OpenAIEmbedding
+from openjiuwen_studio.core.common.model_url_guard import validate_model_base_url
 from openjiuwen_studio.core.manager.repositories import EmbeddingModelConfigRepository
 from openjiuwen_studio.schemas.embedding_model_config import EmbeddingModelTestRequest
 from openjiuwen_studio.core.manager.model_manager.utils.security_utils import SecurityUtils
@@ -70,6 +71,12 @@ class EmbeddingModelTester:
             if not api_key:
                 raise ModelTestError(f"Embedding model {model.model_name} lacks a valid API key")
             
+            # agent-studio:F-012：对存量配置在测试时重新做 SSRF 校验（拒绝内网/元数据地址）
+            try:
+                validate_model_base_url(model.api_base, label="API base URL")
+            except ValueError as e:
+                raise ModelTestError(f"Embedding model API base URL is not allowed: {e}") from e
+
             # 直接调用 embedding API，返回原始响应
             try:
                 # Create EmbeddingConfig
@@ -182,14 +189,15 @@ class EmbeddingModelTester:
                     config_issue = "configuration"
                 
                 # Build error message with config issue
+                # agent-studio:F-012：不回显上游原始响应体，仅返回脱敏后的错误分类
                 if config_issue:
-                    error_message = f"Embedding model '{model.model_name}' {config_issue} is invalid: {error_detail}"
+                    error_message = f"Embedding model '{model.model_name}' {config_issue} is invalid"
                 else:
-                    error_message = f"Embedding model '{model.model_name}' API call failed: {error_detail}"
-                
+                    error_message = f"Embedding model '{model.model_name}' API call failed"
+
                 logger.error(
                     f"Embedding model API call failed: {model.model_name} (ID: {model_id}, User ID: {user_id}), "
-                    f"error: {error_message}, status_code: {status_code}"
+                    f"upstream detail: {error_detail}, status_code: {status_code}"
                 )
                 
                 if config_issue in {"insufficient quota", "API key", "API URL", "model name", "request parameters"}:

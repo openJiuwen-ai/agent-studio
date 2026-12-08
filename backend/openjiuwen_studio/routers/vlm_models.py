@@ -20,6 +20,7 @@ from openjiuwen_studio.core.manager.model_manager.managers.vlm_model_test_manage
 )
 from openjiuwen_studio.routers.auth import get_current_user
 from openjiuwen_studio.schemas.common import ResponseModel
+from openjiuwen_studio.schemas.user import RoleType
 from openjiuwen_studio.schemas.model_config import (
     ModelProvider,
     ModelTestResponse,
@@ -53,6 +54,18 @@ def get_vlm_model_config_manager(db: Session = Depends(get_db)) -> VLMModelConfi
 
 def get_vlm_model_tester(db: Session = Depends(get_db)) -> VLMModelTester:
     return VLMModelTester(db)
+
+
+def _require_admin_user(current_user: dict) -> None:
+    """agent-studio:F-012：模型配置/测试等敏感操作仅限管理员（SUPER_USER）角色。"""
+    data = current_user.get("data") or {}
+    role = data.get("role_type")
+    role_value = getattr(role, "value", role)
+    if role_value != RoleType.SUPER_USER.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator role required",
+        )
 
 
 @vlm_models_router.get("/{space_id}", response_model=ResponseModel[VLMModelConfigList])
@@ -118,6 +131,8 @@ async def test_vlm_model_config(
     tester: VLMModelTester = Depends(get_vlm_model_tester),
     current_user: dict = Depends(get_current_user),
 ):
+    # agent-studio:F-012：模型测试涉及服务端出站请求，仅限管理员角色
+    _require_admin_user(current_user)
     try:
         test_result = await tester.test_model_config(model_id=config_id, test_request=test_request)
         if test_result.success:
@@ -141,7 +156,8 @@ async def test_vlm_model_config(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:
         logger.error(f"Error testing VLM model config: {str(exc)}")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        # agent-studio:F-012：不向客户端透传内部异常详情
+        raise HTTPException(status_code=500, detail="VLM model test failed") from exc
 
 
 @vlm_models_router.post("/", response_model=ResponseModel[VLMModelConfigResponse])

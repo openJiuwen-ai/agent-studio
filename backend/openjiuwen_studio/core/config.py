@@ -108,6 +108,14 @@ class Settings(BaseSettings):
         "SYSTEMROOT,SYSTEMDRIVE,COMSPEC,APPDATA,LOCALAPPDATA,PROGRAMFILES"
     )
 
+    # 模型 base_url 允许访问的主机白名单（agent-studio:F-012）
+    # 用于放行内网自建模型服务；逗号分隔的主机名或 IP；留空表示仅允许解析为公网地址的 URL
+    model_base_url_host_allowlist: str = ""
+
+    # 模型 base_url 允许的显式端口（agent-studio:F-012 审查修复，逗号分隔；未指定端口的 URL 始终允许）
+    # 默认放宽为常用模型服务端口 80,443,8000,8001,8080,11434
+    model_base_url_allowed_ports: str = "80,443,8000,8001,8080,11434"
+
     # 知识库 weblink 抓取 TLS 证书校验开关（agent-studio:F-011）
     # 默认开启；仅在抓取使用自签证书的内网源时按需关闭
     weblink_tls_verify: bool = Field(True, alias="KNOWLEDGE_WEBLINK_TLS_VERIFY")

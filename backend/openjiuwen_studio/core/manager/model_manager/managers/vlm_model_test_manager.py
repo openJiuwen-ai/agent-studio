@@ -11,6 +11,7 @@ from openjiuwen_studio.core.exceptions import (
     ModelConfigNotFoundError,
     ModelTestError,
 )
+from openjiuwen_studio.core.common.model_url_guard import validate_model_base_url
 from openjiuwen_studio.core.manager.model_manager.utils.security_utils import SecurityUtils
 from openjiuwen_studio.core.manager.repositories import VLMModelConfigRepository
 from openjiuwen_studio.core.utils.compatible_field import compatible_provider
@@ -45,6 +46,12 @@ class VLMModelTester:
 
         if not api_key:
             raise ModelTestError(f"Model {model.name} lacks a valid API key")
+
+        # agent-studio:F-012：对存量配置在测试时重新做 SSRF 校验（拒绝内网/元数据地址）
+        try:
+            validate_model_base_url(model.base_url, label="Base URL")
+        except ValueError as exc:
+            raise ModelTestError(f"Model base URL is not allowed: {exc}") from exc
 
         temperature = 0.7
         top_p = 0.9
@@ -91,9 +98,10 @@ class VLMModelTester:
                 cost=0.0,
             )
         except Exception as exc:
+            # agent-studio:F-012：不回显上游原始响应，详细信息仅记录到服务端日志
             logger.error(f"VLM model inference failed: {model.name} (ID: {model_id}), error: {str(exc)}")
             raise ModelTestError(
-                f"Model invocation failed, please check model related configuration: {str(exc)}"
+                "Model invocation failed, please check model related configuration"
             ) from exc
 
     @staticmethod

@@ -3,6 +3,7 @@ from typing import List, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
+from openjiuwen_studio.core.common.model_url_guard import validate_model_base_url
 from openjiuwen_studio.schemas.model_config import ModelParameters, ModelProvider
 
 
@@ -18,13 +19,6 @@ class VLMModelConfigBase(BaseModel):
     retry_count: int = Field(default=3, ge=0, le=10, description="Retry attempts")
     is_active: bool = Field(default=True, description="Whether the configuration is active")
 
-    @field_validator("base_url")
-    @classmethod
-    def validate_base_url(cls, v):
-        if v and not v.startswith(("http://", "https://")):
-            raise ValueError("Base URL must start with http:// or https://")
-        return v
-
     @field_validator("tags")
     @classmethod
     def validate_tags(cls, v):
@@ -35,6 +29,14 @@ class VLMModelConfigBase(BaseModel):
 
 class VLMModelConfigCreate(VLMModelConfigBase):
     api_key: str = Field(..., min_length=1, description="API key for the VLM provider")
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, v):
+        if v and not v.startswith(("http://", "https://")):
+            raise ValueError("Base URL must start with http:// or https://")
+        # agent-studio:F-012：SSRF 校验（拒绝内网/回环/元数据地址）
+        return validate_model_base_url(v, label="Base URL") if v else v
 
 
 class VLMModelConfigUpdate(BaseModel):
@@ -54,7 +56,8 @@ class VLMModelConfigUpdate(BaseModel):
     def validate_base_url(cls, v):
         if v and not v.startswith(("http://", "https://")):
             raise ValueError("Base URL must start with http:// or https://")
-        return v
+        # agent-studio:F-012：SSRF 校验（拒绝内网/回环/元数据地址）
+        return validate_model_base_url(v, label="Base URL") if v else v
 
     @field_validator("tags")
     @classmethod
@@ -105,7 +108,8 @@ class VLMModelConfigUpdateRequest(BaseModel):
     def validate_base_url(cls, v):
         if v and not v.startswith(("http://", "https://")):
             raise ValueError("Base URL must start with http:// or https://")
-        return v
+        # agent-studio:F-012：SSRF 校验（拒绝内网/回环/元数据地址）
+        return validate_model_base_url(v, label="Base URL") if v else v
 
     @field_validator("tags")
     @classmethod

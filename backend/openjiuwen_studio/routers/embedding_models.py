@@ -16,6 +16,7 @@ from openjiuwen_studio.core.exceptions import (
 )
 from openjiuwen_studio.routers.auth import get_current_user
 from openjiuwen_studio.schemas.common import ResponseModel
+from openjiuwen_studio.schemas.user import RoleType
 from openjiuwen_studio.schemas.embedding_model_config import (
     EmbeddingModelConfigCreate, EmbeddingModelConfigList,
     EmbeddingModelConfigRequest, EmbeddingModelConfigResponse,
@@ -31,6 +32,18 @@ def get_embedding_model_config_manager(db: Session = Depends(get_db)) -> Embeddi
 
 def get_embedding_model_tester(db: Session = Depends(get_db)) -> EmbeddingModelTester:
     return EmbeddingModelTester(db)
+
+
+def _require_admin_user(current_user: dict) -> None:
+    """agent-studio:F-012：模型配置/测试等敏感操作仅限管理员（SUPER_USER）角色。"""
+    data = current_user.get("data") or {}
+    role = data.get("role_type")
+    role_value = getattr(role, "value", role)
+    if role_value != RoleType.SUPER_USER.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator role required",
+        )
 
 
 def embedding_model_to_response(manager: EmbeddingModelConfigManager, model) -> EmbeddingModelConfigResponse:
@@ -204,7 +217,9 @@ async def test_embedding_model_config(
     tester: EmbeddingModelTester = Depends(get_embedding_model_tester),
     current_user: dict = Depends(get_current_user)
 ):
-    """测试 Embedding 模型配置 - 直接返回 API 原始响应"""
+    """测试 Embedding 模型配置 - 仅返回脱敏后的结果"""
+    # agent-studio:F-012：模型测试涉及服务端出站请求，仅限管理员角色
+    _require_admin_user(current_user)
     try:
         api_response = await tester.test_embedding_model(
             model_id=config_id,
@@ -244,8 +259,8 @@ async def test_embedding_model_config(
         raise
     except Exception as e:
         logger.error(f"Error testing embedding model configuration: {str(e)}", exc_info=True)
-        # 透传异常信息，而不是通用的 "Internal server error"
-        raise HTTPException(status_code=500, detail=str(e)) from e
+        # agent-studio:F-012：不向客户端透传内部异常详情
+        raise HTTPException(status_code=500, detail="Embedding model test failed") from e
 
 
 @embedding_models_router.post("/toggle", response_model=ResponseModel[EmbeddingModelConfigResponse])

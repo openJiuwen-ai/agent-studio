@@ -15,14 +15,34 @@ from openjiuwen_studio.schemas.model_config import (
     ModelUsageStats, ModelProvider, ModelConfigRequest
 )
 from openjiuwen_studio.schemas.common import ResponseModel
+from openjiuwen_studio.schemas.user import RoleType
 from openjiuwen_studio.core.manager.model_manager.managers import (
     ModelConfigManager, ModelTester
 )
+from openjiuwen_studio.core.exceptions import (
+    ModelApiKeyDecryptError,
+    ModelConfigNotFoundError,
+    ModelTestError,
+    ValidationError,
+)
+from openjiuwen_studio.core.common.exceptions import BaseError
 from openjiuwen_studio.routers.auth import get_current_user
 from openjiuwen_studio.core.manager.repositories import AgentRepository, PromptRelationRepository, \
         UserRepository, WorkflowRepository
 
 models_router = APIRouter(tags=["models"])
+
+
+def _require_admin_user(current_user: dict) -> None:
+    """agent-studio:F-012：模型配置/测试等敏感操作仅限管理员（SUPER_USER）角色。"""
+    data = current_user.get("data") or {}
+    role = data.get("role_type")
+    role_value = getattr(role, "value", role)
+    if role_value != RoleType.SUPER_USER.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator role required",
+        )
 
 
 def get_model_config_manager(db: Session = Depends(get_db)) -> ModelConfigManager:
@@ -281,6 +301,8 @@ async def test_model_config(
     current_user: dict = Depends(get_current_user)
 ):
     """Test a model configuration with a sample prompt"""
+    # agent-studio:F-012 审查修复：模型测试涉及服务端出站请求，仅限管理员角色
+    _require_admin_user(current_user)
     try:
         # Convert user_id_str to int for ModelTester
         user_id = int(current_user["data"]["user_id_str"])
@@ -297,27 +319,24 @@ async def test_model_config(
                 data=test_result
             )
         else:
-            # Test failed - return appropriate error response
+            # Test failed - agent-studio:F-012 审查修复：不回显测试错误详情，仅返回通用错误
             return ResponseModel(
                 code=400,  # Bad Request - indicates test failure
-                message=f"Model test failed: {test_result.error or 'Unknown error'}",
+                message="Model test failed",
                 data=test_result
             )
 
-    except ValueError as e:
-        # ModelTester throws business logic errors
-        if "not found" in str(e).lower():
-            raise HTTPException(status_code=404, detail="Model configuration not found") from e
-        else:
-            raise HTTPException(status_code=400, detail=str(e)) from e
+    except ModelConfigNotFoundError as e:
+        raise HTTPException(status_code=404, detail="Model configuration not found") from e
+    except (ModelTestError, ValidationError, ModelApiKeyDecryptError, BaseError) as e:
+        # agent-studio:F-012 审查修复：这些异常文本均为服务端生成的受控提示，
+        # 不包含上游错误体或内部异常栈
+        detail = getattr(e, "message", None) or str(e)
+        raise HTTPException(status_code=400, detail=detail) from e
     except Exception as e:
         logger.error(f"Error testing model configuration: {str(e)}")
-        # Return error details to frontend instead of generic "Internal server error"
-        error_msg = str(e)
-        # Limit error message length to avoid too large responses
-        if len(error_msg) > 500:
-            error_msg = error_msg[:500] + "..."
-        raise HTTPException(status_code=500, detail=error_msg) from e
+        # agent-studio:F-012 审查修复：不向客户端透传内部异常详情
+        raise HTTPException(status_code=500, detail="Model test failed") from e
 
 
 @models_router.post("/{config_id}/toggle", response_model=ResponseModel[ModelConfigResponse])

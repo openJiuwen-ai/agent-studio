@@ -4,6 +4,8 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, validator
 
+from openjiuwen_studio.core.common.model_url_guard import validate_model_base_url
+
 
 class ModelProvider(str, Enum):
     OPENAI = "openai"
@@ -47,7 +49,8 @@ class ModelConfigBase(BaseModel):
     def validate_base_url(cls, v):
         if v and not v.startswith(('http://', 'https://')):
             raise ValueError('Base URL must start with http:// or https://')
-        return v
+        # agent-studio:F-012 审查修复：SSRF 校验（拒绝内网/回环/元数据地址）
+        return validate_model_base_url(v, label="Base URL") if v else v
 
     @validator('tags')
     def validate_tags(cls, v):
@@ -102,7 +105,8 @@ class ModelConfigUpdate(BaseModel):
     def validate_base_url(cls, v):
         if v and not v.startswith(('http://', 'https://')):
             raise ValueError('Base URL must start with http:// or https://')
-        return v
+        # agent-studio:F-012 审查修复：SSRF 校验（拒绝内网/回环/元数据地址）
+        return validate_model_base_url(v, label="Base URL") if v else v
 
     @validator('tags')
     def validate_tags(cls, v):

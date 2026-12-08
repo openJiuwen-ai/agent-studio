@@ -4,6 +4,8 @@ from typing import Optional
 
 from pydantic import BaseModel, Field, model_validator, validator
 
+from openjiuwen_studio.core.common.model_url_guard import validate_model_base_url
+
 
 class EmbeddingProtocol(str, Enum):
     """Embedding 协议类型"""
@@ -19,17 +21,18 @@ class EmbeddingModelConfigBase(BaseModel):
     api_base: str = Field(..., description="API端点URL")
     max_batch_size: int = Field(default=8, ge=1, le=100, description="最大批处理大小")
     is_active: bool = Field(default=True, description="是否激活")
-    
-    @validator('api_base')
-    def validate_api_base(cls, v):
-        if not v.startswith(('http://', 'https://')):
-            raise ValueError('API base URL must start with http:// or https://')
-        return v
 
 
 class EmbeddingModelConfigCreate(EmbeddingModelConfigBase):
     """创建 Embedding 模型配置"""
     api_key: str = Field(..., min_length=1, description="API密钥（必填）")
+
+    @validator('api_base')
+    def validate_api_base(cls, v):
+        if not v.startswith(('http://', 'https://')):
+            raise ValueError('API base URL must start with http:// or https://')
+        # agent-studio:F-012：SSRF 校验（拒绝内网/回环/元数据地址）
+        return validate_model_base_url(v, label="API base URL")
 
 
 class EmbeddingModelConfigUpdate(BaseModel):
@@ -46,7 +49,8 @@ class EmbeddingModelConfigUpdate(BaseModel):
     def validate_api_base(cls, v):
         if v and not v.startswith(('http://', 'https://')):
             raise ValueError('API base URL must start with http:// or https://')
-        return v
+        # agent-studio:F-012：SSRF 校验（拒绝内网/回环/元数据地址）
+        return validate_model_base_url(v, label="API base URL") if v else v
 
 
 class EmbeddingModelConfigResponse(EmbeddingModelConfigBase):
@@ -84,7 +88,8 @@ class EmbeddingModelConfigUpdateRequest(BaseModel):
     def validate_api_base(cls, v):
         if v and not v.startswith(('http://', 'https://')):
             raise ValueError('API base URL must start with http:// or https://')
-        return v
+        # agent-studio:F-012：SSRF 校验（拒绝内网/回环/元数据地址）
+        return validate_model_base_url(v, label="API base URL") if v else v
 
 
 class EmbeddingModelConfigList(BaseModel):
