@@ -383,8 +383,6 @@ export abstract class WorkflowChatBaseComponent {
           const action = lastActionStep.actions[lastActionStep.actions.length - 1];
           action.content += data.text;
         }
-
-        console.log(stepPlan);
       }
 
       if (event === 'task_complete' && curPlans?.length) {
@@ -760,7 +758,6 @@ export abstract class WorkflowChatBaseComponent {
   public handlePluginStart(chunkDataObj: any,): { name: any; type: string } {
     let tool = {name: chunkDataObj.plugin.name, type: chunkDataObj.plugin.type}
     if (this.isUseSkill(chunkDataObj.plugin)) {
-      console.log(chunkDataObj.plugin)
       tool = {
         type: 'skill',
         name: this.getSkillName(chunkDataObj.plugin.arguments)

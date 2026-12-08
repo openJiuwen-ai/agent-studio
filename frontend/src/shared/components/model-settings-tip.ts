@@ -448,17 +448,6 @@ export class modelSettingsComponent implements OnInit, OnDestroy, OnChanges {
         ? this.kbParams.enable_thinking
         : null,
     });
-
-    console.log({
-      top_p: this.kbParams.top_p,
-      temperature: this.kbParams.temperature,
-      history_size: this.kbParams.history_size,
-      max_tokens: this.kbParams.max_tokens,
-      frequency_penalty: this.isLlm ? this.kbParams.frequency_penalty : null,
-      enable_thinking: (this.showThinkSwitch && this.selectedModel?.is_support_close_reasoning)
-        ? this.kbParams.enable_thinking
-        : null,
-    })
   }
 
   private setMaxReplySetting(selectedModel): void {
