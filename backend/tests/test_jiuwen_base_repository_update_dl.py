@@ -13,14 +13,24 @@ class _FakeModel:
     pass
 
 
-def _repository_with_recording_create() -> tuple[JiuwenBaseRepository, list[dict]]:
-    repository = JiuwenBaseRepository(None, _FakeModel)
-    repository._find_dl_in_sql = lambda find_id: ResponseModel(code=404, message="not found")
-    created: list[dict] = []
-    repository.register_dl_in_sql = (
-        lambda find_id, dl: created.append(dict(dl)) or ResponseModel(code=200, message="ok")
-    )
-    return repository, created
+class _RecordingRepository(JiuwenBaseRepository):
+    """A subclass, so the protected lookup is overridden, not patched from outside."""
+
+    def __init__(self) -> None:
+        super().__init__(None, _FakeModel)
+        self.created: list[dict] = []
+
+    def _find_dl_in_sql(self, find_id):
+        return ResponseModel(code=404, message="not found")
+
+    def register_dl_in_sql(self, find_id, dl):
+        self.created.append(dict(dl))
+        return ResponseModel(code=200, message="ok")
+
+
+def _repository_with_recording_create() -> tuple[_RecordingRepository, list[dict]]:
+    repository = _RecordingRepository()
+    return repository, repository.created
 
 
 def test_consecutive_creates_do_not_share_the_default_create_dl():
