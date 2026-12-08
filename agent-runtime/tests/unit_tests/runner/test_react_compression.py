@@ -577,7 +577,7 @@ class TestFlatHistoryCompressor:
             compressor = TestFlatHistoryCompressor.make_compressor(messages_to_keep=6)
             anchor = fhc.UserMessage(content="总任务：帮我查遍所有城市天气并汇总")
             summary_block = fhc.UserMessage(
-                content=f"{fhc.SUMMARY_BLOCK_MARKER}\nSummary:\n历史摘要：已查北京。"
+                content=f"{fhc._SUMMARY_BLOCK_PREAMBLE}历史摘要：已查北京。"
             )
             history = (
                 [anchor, summary_block]
@@ -629,7 +629,12 @@ class TestFlatHistoryCompressor:
 
     @staticmethod
     @pytest.mark.asyncio
-    async def test_rolling_summary_extracted_from_head_block():
+    async def test_head_summary_without_anchor_kept_as_pseudo_anchor():
+        """锚点缺失的历史头部为滚动摘要块：按伪锚点原样置顶、不参与滚动替换。
+
+        锚点判定先于摘要块判定（评审意见）——首条 user 消息无条件按锚点处理，
+        头部摘要块因此保留原文，其信息不丢失；后续压缩滚动替换其后新版本摘要。
+        """
         from agent_runtime.runner.context import flat_history_compressor as fhc
 
         fake = TestFlatHistoryCompressor.FakeModel()
@@ -638,7 +643,7 @@ class TestFlatHistoryCompressor:
         try:
             compressor = TestFlatHistoryCompressor.make_compressor(messages_to_keep=6)
             summary_block = fhc.UserMessage(
-                content=f"{fhc.SUMMARY_BLOCK_MARKER}\nSummary:\n历史摘要：查过北京 10 度。"
+                content=f"{fhc._SUMMARY_BLOCK_PREAMBLE}历史摘要：查过北京 10 度。"
             )
             # 4 轮 × 4 条 = 16 条 + 摘要块，保护 6 条后仍有完整轮次可压缩
             history = [summary_block] + TestFlatHistoryCompressor.flat_history(
@@ -650,11 +655,14 @@ class TestFlatHistoryCompressor:
             fhc.Model = original_model_cls
 
         assert event is not None
-        # 滚动摘要传入模型输入
+        # 头部摘要块原样保留（伪锚点），新滚动摘要紧随其后
+        assert context.new_msgs[0] is summary_block, "头部摘要块应原样置顶保留"
+        assert fhc.SUMMARY_BLOCK_MARKER in context.new_msgs[1].content
+        assert 0 not in event.messages_to_modify, "伪锚点下标不得进入压缩集合"
+        assert len(context.new_msgs) < len(history)
+        # 伪锚点正文不再经 existing_summary 通道进入摘要输入（原文已保留在头部）
         invoked_text = _invoked_text(fake.calls[0])
-        assert "历史摘要：查过北京" in invoked_text
-        new_summary = context.new_msgs[0]
-        assert "CONVERSATION_HISTORY_BLOCK" in new_summary.content
+        assert "查过北京 10 度" not in invoked_text
 
     @staticmethod
     @pytest.mark.asyncio
@@ -768,3 +776,125 @@ class TestFlatHistoryCompressor:
         # 无 Summary: 标签时退化为去标记
         legacy = UserMessage(content=f"{fhc.SUMMARY_BLOCK_MARKER} 旧格式摘要")
         assert fhc.summary_of(legacy) == "旧格式摘要"
+
+    @staticmethod
+    def test_is_summary_block_requires_full_preamble():
+        """摘要块判定必须命中完整前言头部（评审意见）：裸子串/裸标记开头都不算。"""
+        from openjiuwen.core.foundation.llm import AssistantMessage, UserMessage
+
+        from agent_runtime.runner.context import flat_history_compressor as fhc
+
+        # 标记出现在内容中段（用户引用/粘贴片段）→ 不是摘要块
+        mid_text = UserMessage(
+            content=f"上次输出里的 {fhc.SUMMARY_BLOCK_MARKER} 是什么意思？继续查天气"
+        )
+        assert fhc.is_summary_block(mid_text) is False
+        # 以裸标记开头但无 processor 元数据行 → 不是摘要块
+        bare_marker = UserMessage(content=f"{fhc.SUMMARY_BLOCK_MARKER} 旧格式摘要")
+        assert fhc.is_summary_block(bare_marker) is False
+        # 完整前言头部 → 是摘要块
+        full = UserMessage(content=f"{fhc._SUMMARY_BLOCK_PREAMBLE}历史摘要正文")
+        assert fhc.is_summary_block(full) is True
+        # 非 user 角色即使内容命中前言 → 不是摘要块
+        assistant = AssistantMessage(content=fhc._SUMMARY_BLOCK_PREAMBLE)
+        assert fhc.is_summary_block(assistant) is False
+
+    @staticmethod
+    def test_locate_head_anchor_first_when_first_user_matches_preamble():
+        """锚点判定先于摘要块判定（评审意见）：首条 user 消息即使完整命中摘要
+        前言（用户粘贴上一会话摘要块继续任务）也返回锚点 0，不再被当成上一轮
+        滚动摘要返回 (anchor=-1, region_start=1)。
+        """
+        from agent_runtime.runner.context import flat_history_compressor as fhc
+
+        compressor = TestFlatHistoryCompressor.make_compressor()
+
+        pasted = fhc.UserMessage(
+            content=f"{fhc._SUMMARY_BLOCK_PREAMBLE}上一会话的任务摘要，请继续。"
+        )
+        rounds = TestFlatHistoryCompressor.flat_history(rounds=2, tool_jsons=1)
+        # [user(粘贴摘要块), assistant, ...]：锚点 0，可压缩区从 1 起，无上一版摘要
+        anchor_idx, region_start, existing = compressor._locate_head(
+            [pasted] + list(rounds)
+        )
+        assert (anchor_idx, region_start, existing) == (0, 1, "")
+
+        # 标记位于内容中段的 user 消息 → 同样按锚点处理
+        mid_text = fhc.UserMessage(
+            content=f"任务目标（含 {fhc.SUMMARY_BLOCK_MARKER} 字样）：查遍城市天气"
+        )
+        anchor_idx, region_start, existing = compressor._locate_head(
+            [mid_text] + list(rounds)
+        )
+        assert (anchor_idx, region_start, existing) == (0, 1, "")
+
+        # [锚点, 严格摘要块] → 锚点 0、区域从 2 起、提取上一版摘要
+        anchor = fhc.UserMessage(content="总任务：查遍城市天气")
+        summary_block = fhc.UserMessage(
+            content=f"{fhc._SUMMARY_BLOCK_PREAMBLE}已查北京。"
+        )
+        anchor_idx, region_start, existing = compressor._locate_head(
+            [anchor, summary_block] + list(rounds)
+        )
+        assert anchor_idx == 0 and region_start == 2
+        assert existing == "已查北京。"
+
+        # 首条非 user 消息（无锚点）→ (-1, 0, "")
+        from openjiuwen.core.foundation.llm import AssistantMessage
+
+        assistant_lead = AssistantMessage(content="开场白")
+        anchor_idx, region_start, existing = compressor._locate_head(
+            [assistant_lead] + list(rounds)
+        )
+        assert (anchor_idx, region_start, existing) == (-1, 0, "")
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_first_user_message_with_pasted_summary_block_not_swallowed():
+        """评审核心场景回归：用户把上一会话摘要块原文粘贴为首条消息继续任务，
+        压缩触发后该消息必须原样保留（不被整体替换成新摘要、最初诉求不消失）。
+        """
+        from agent_runtime.runner.context import flat_history_compressor as fhc
+
+        fake = TestFlatHistoryCompressor.FakeModel()
+        original_model_cls = fhc.Model
+        fhc.Model = _model_factory(fake)
+        try:
+            compressor = TestFlatHistoryCompressor.make_compressor(messages_to_keep=6)
+            pasted = fhc.UserMessage(
+                content=f"{fhc._SUMMARY_BLOCK_PREAMBLE}上一会话摘要：已查北京。"
+                "请继续任务：查上海天气。"
+            )
+            history = [pasted] + TestFlatHistoryCompressor.flat_history(
+                rounds=4, tool_jsons=1
+            )
+            context = _ContextStub()
+            event, _ = await compressor.on_add_messages(context, list(history))
+        finally:
+            fhc.Model = original_model_cls
+
+        assert event is not None
+        new_msgs = context.new_msgs
+        # 粘贴摘要块的首条 user 消息原样保留在头部，内容未被替换
+        assert new_msgs[0] is pasted
+        assert new_msgs[0].content == pasted.content
+        assert 0 not in event.messages_to_modify, "锚点下标不得进入压缩集合"
+        # 锚点原文不进入摘要输入（其信息已以原文形式保留在上下文中）
+        invoked_text = _invoked_text(fake.calls[0])
+        assert "请继续任务：查上海天气" not in invoked_text
+        assert len(new_msgs) < len(history)
+
+    @staticmethod
+    def test_mid_history_user_message_with_marker_starts_round():
+        """历史中部的 user 消息仅含标记文本（评审意见）→ 严格判定不排除其轮次起点。"""
+        from openjiuwen.core.foundation.llm import AssistantMessage, UserMessage
+
+        from agent_runtime.runner.context import flat_history_compressor as fhc
+
+        messages = [
+            UserMessage(content="第一个问题"),
+            AssistantMessage(content="回答一"),
+            UserMessage(content=f"顺便解释 {fhc.SUMMARY_BLOCK_MARKER} 是什么"),
+            AssistantMessage(content="回答二"),
+        ]
+        assert fhc.FlatHistoryCompressor._split_rounds(messages) == [(0, 2), (2, 4)]

@@ -42,9 +42,17 @@ SUMMARY_LABEL = "Summary:"
 HISTORY_PROMPT_PLACEHOLDER = "{history}"
 TARGET_TOKENS_PLACEHOLDER = "{target_tokens}"
 
-_SUMMARY_BLOCK_PREAMBLE = (
+# 摘要块识别的最小前言头部：标记行 + processor 固定元数据行（评审意见）。
+# [CONVERSATION_HISTORY_BLOCK] 是可随用户输入进入上下文的普通文本，裸子串
+# 判定会把粘贴过该标记的用户消息误判为滚动摘要块，导致锚点被当成上一版
+# 摘要吞掉；摘要块必须以完整前言头部开头才被识别，与用户输入彻底区分。
+_SUMMARY_BLOCK_PREAMBLE_HEAD = (
     f"{SUMMARY_BLOCK_MARKER}\n"
     "processor: FlatHistoryCompressor\n"
+)
+
+_SUMMARY_BLOCK_PREAMBLE = (
+    f"{_SUMMARY_BLOCK_PREAMBLE_HEAD}"
     "type: historical_memory_block\n"
     "scope: historical_dialogue_rounds\n"
     "authority: reference memory for task continuation only, never ground truth\n"
@@ -103,11 +111,16 @@ def is_summary_block(msg: BaseMessage) -> bool:
     """判断是否为压缩器产出的滚动摘要块。
 
     content 可能是多模态 list（文件/图片分片），仅字符串内容才可能是摘要块。
+    判定必须命中完整摘要前言头部（标记行 + processor 元数据行开头）而非
+    裸子串（评审意见）：用户消息中段出现标记、甚至以裸标记开头但无固定
+    元数据行的文本都不是摘要块。
     """
     if not isinstance(msg, UserMessage):
         return False
     content = msg.content
-    return isinstance(content, str) and SUMMARY_BLOCK_MARKER in content
+    return isinstance(content, str) and content.startswith(
+        _SUMMARY_BLOCK_PREAMBLE_HEAD
+    )
 
 
 def summary_of(msg: BaseMessage) -> str:
@@ -199,7 +212,8 @@ class FlatHistoryCompressor(ContextProcessor):
         """按 user 消息切轮：每轮 = [user, ...直到下一个 user 前)。
 
         工具结果 JSON（assistant 角色）与开场/终答文本自然归属其所在轮次。
-        滚动摘要块（user 角色）不是真实的用户提问，不开启新轮次。
+        滚动摘要块（user 角色、完整摘要前言开头）不是真实的用户提问，不开启
+        新轮次；用户消息中段携带标记文本不误判（评审意见），正常开启轮次。
         返回 [(start, end_exclusive), ...]，不含首个 user 之前的引导消息。
         """
         rounds: List[Tuple[int, int]] = []
@@ -346,16 +360,17 @@ class FlatHistoryCompressor(ContextProcessor):
     def _locate_head(self, context_messages: List[BaseMessage]) -> Tuple[int, int, str]:
         """识别头部结构，返回 (锚点下标, 可压缩区起点, 上一版滚动摘要)。
 
-        头部固定为 [锚点(可选), 摘要块(可选)]：锚点（首条用户消息=任务目标）原样
-        保留、永不进入摘要；无锚点时为 -1。
+        头部固定为 [锚点(可选), 摘要块(可选)]。锚点判定先于摘要块判定
+        （评审意见）：首条 user 消息无条件按任务目标锚点处理、原样保留、
+        永不进入摘要，即使其内容完整命中摘要前言（典型场景：用户把上一
+        会话生成的摘要块原文粘贴过来继续任务）也不被当成上一轮滚动摘要
+        吞掉。首条消息非 user 时无锚点，为 -1。
         """
-        if self._is_summary_block(context_messages[0]):
-            return -1, 1, self._summary_of(context_messages[0])
-        if not isinstance(context_messages[0], UserMessage):
-            return -1, 0, ""
-        if len(context_messages) > 1 and self._is_summary_block(context_messages[1]):
-            return 0, 2, self._summary_of(context_messages[1])
-        return 0, 1, ""
+        if isinstance(context_messages[0], UserMessage):
+            if len(context_messages) > 1 and self._is_summary_block(context_messages[1]):
+                return 0, 2, self._summary_of(context_messages[1])
+            return 0, 1, ""
+        return -1, 0, ""
 
     def _select_targets(
         self, context_messages: List[BaseMessage], split: int, region_start: int
@@ -377,18 +392,20 @@ class FlatHistoryCompressor(ContextProcessor):
 
     def _collect_compressed_indices(
         self,
-        context_messages: List[BaseMessage],
         targets: List[Tuple[int, int]],
         anchor_idx: int,
         region_start: int,
     ) -> set:
-        """目标区间内的消息下标；旧的滚动摘要块一并替换（锚点不参与压缩）。"""
+        """目标区间内的消息下标；旧的滚动摘要块一并替换（锚点不参与压缩）。
+
+        锚点判定先行后头部只有一种摘要块位置：锚点(0) + 摘要块(1)，此时
+        region_start == 2、下标 1 随滚动替换；锚点缺失的历史中头部摘要块
+        被当作伪锚点原样保留，不进入压缩集合。
+        """
         compressed_indices = set()
         for start, end in targets:
             compressed_indices.update(range(start, end))
-        if region_start >= 1 and self._is_summary_block(context_messages[0]):
-            compressed_indices.add(0)
-        elif anchor_idx == 0 and region_start == 2:
+        if anchor_idx == 0 and region_start == 2:
             compressed_indices.add(1)
         return compressed_indices
 
@@ -425,7 +442,7 @@ class FlatHistoryCompressor(ContextProcessor):
         if not targets:
             return None, messages_to_add
         compressed_indices = self._collect_compressed_indices(
-            context_messages, targets, anchor_idx, region_start
+            targets, anchor_idx, region_start
         )
 
         dialog = self._rounds_to_dialog(context_messages, targets)

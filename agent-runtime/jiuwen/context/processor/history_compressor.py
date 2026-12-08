@@ -10,8 +10,12 @@ LLM 智能摘要压缩器。
 - condition：历史估算 token 超过阈值（或消息数超过阈值）时触发；
 - arun：保护最近 messages_to_keep 条消息与最后一个完整轮次，其余历史连同
   上一轮滚动摘要一起由 LLM 压缩为一条摘要消息，置顶新历史；
-- 摘要消息以 [CONTEXT_SUMMARY] 标记、user 角色注入（与记忆消息注入方式一致），
-  `ConversationHistory.get_messages_by_turn` 会将其粘附在窗口头部；
+- 摘要消息以 [CONTEXT_SUMMARY] 完整前言（含 processor 元数据行与
+  Summary: 标签）、user 角色注入，识别采用前言头部严格前缀匹配而非裸
+  子串（评审意见），`ConversationHistory.get_messages_by_turn` 会将其
+  粘附在窗口头部；
+- 锚点（首条用户消息=任务目标）判定先于摘要块判定，内容命中摘要前言的
+  用户消息也原样保留、永不吞入摘要；
 - 摘要失败：退避后下个周期重试，历史保持原样（降级为不压缩）；
 - 安全：摘要提示词含防注入条款；摘要阶段剥离 function_call 原始结构，
   仅摘要文本内容。
@@ -30,13 +34,17 @@ from jiuwen.context.base import (
     ContextHandleType,
     ContextWindow,
 )
-from jiuwen.context.history import CONTEXT_SUMMARY_MARKER, ConversationMessage
+from jiuwen.context.history import (
+    CONTEXT_SUMMARY_PREAMBLE,
+    ConversationHistory,
+    ConversationMessage,
+    context_summary_body,
+)
 from jiuwen.context.processor.base import AsyncContextProcessor, BaseAsyncProcessorConfig
 from jiuwen.context.processor.factory import ProcessorFactory
 from jiuwen.serve.controllers.execution.enum import MessageRole
 
 FUNCTION_ROLE = "tool"
-SUMMARY_MARKER = CONTEXT_SUMMARY_MARKER
 HISTORY_PROMPT_PLACEHOLDER = "{history}"
 TARGET_TOKENS_PLACEHOLDER = "{target_tokens}"
 
@@ -196,8 +204,11 @@ class HistoryCompressor(AsyncContextProcessor):
         """计算压缩切分点，返回 (anchor_end, region_start, split, existing_summary)。
 
         保护规则：
-        0. 锚点层：首条用户消息（任务目标）原样保留，永不进入摘要（其中
-           头部摘要消息除外，它属于滚动摘要而非任务目标）；
+        0. 锚点层：首条用户消息（任务目标）原样保留，永不进入摘要。锚点
+           判定先于摘要块判定（评审意见）：即使内容完整命中摘要前言（如
+           用户粘贴上一会话摘要块继续任务）也按锚点保留、不被当成上一轮
+           滚动摘要吞掉；锚点缺失的历史中头部的真实摘要块同样按伪锚点
+           原样置顶，不参与滚动替换；
         1. 最近 messages_to_keep 条消息保持原样；
         2. keep_last_round 时，最后一个完整轮次（最后一个 user 起始）整体保护；
         3. 切分点前移越过孤立 tool 消息，避免工具结果与调用指令分离；
@@ -208,25 +219,16 @@ class HistoryCompressor(AsyncContextProcessor):
         """
         total = len(messages)
         anchor_end = 0
-        if (
-            total > 0
-            and messages[0].role == MessageRole.USER.value
-            and SUMMARY_MARKER not in (messages[0].content or "")
-        ):
+        if total > 0 and messages[0].role == MessageRole.USER.value:
             anchor_end = 1
 
         region_start = anchor_end
         existing_summary = None
-        if region_start < total:
-            head = messages[region_start]
-            if (
-                head.role == MessageRole.USER.value
-                and SUMMARY_MARKER in (head.content or "")
-            ):
-                existing_summary = (head.content or "").replace(
-                    SUMMARY_MARKER, ""
-                ).strip()
-                region_start += 1
+        if region_start < total and ConversationHistory.is_context_summary(
+            messages[region_start]
+        ):
+            existing_summary = context_summary_body(messages[region_start].content)
+            region_start += 1
 
         split = max(0, total - self._config.messages_to_keep)
 
@@ -376,7 +378,7 @@ class HistoryCompressor(AsyncContextProcessor):
         intents = self._collect_intents(messages[anchor_end:split])
         summary_message = ConversationMessage(
             role=MessageRole.USER.value,
-            content=f"{SUMMARY_MARKER} {summary}",
+            content=f"{CONTEXT_SUMMARY_PREAMBLE}{summary}",
             intent=intents or None,
             enable_history=True,
         )

@@ -17,8 +17,10 @@ from jiuwen.context.base import (
 )
 from jiuwen.context.history import (
     CONTEXT_SUMMARY_MARKER,
+    CONTEXT_SUMMARY_PREAMBLE,
     ConversationHistory,
     ConversationMessage,
+    context_summary_body,
 )
 from jiuwen.context.memory import MemoryContext
 from jiuwen.context.processor.factory import ProcessorFactory
@@ -144,16 +146,19 @@ class TestSplitHistory:
         assert existing is None
 
     @staticmethod
-    def test_existing_summary_extracted_from_head():
+    def test_existing_summary_extracted_after_anchor():
         compressor = _make_compressor(_FakeModel(), messages_to_keep=3)
         messages = _make_messages(10)
+        anchor = messages[0]
         summary_msg = ConversationMessage(
-            role="user", content=f"{CONTEXT_SUMMARY_MARKER} 上一轮摘要"
+            role="user", content=f"{CONTEXT_SUMMARY_PREAMBLE}上一轮摘要"
         )
-        messages = [summary_msg] + messages
-        _, _, split, existing = compressor._split_history(messages)
-        assert existing == "上一轮摘要"
-        assert split >= 1
+        # 生产形态：压缩后的历史头部为 [锚点, 滚动摘要]
+        head = [anchor, summary_msg] + messages[1:]
+        anchor_end, region_start, _, existing = compressor._split_history(head)
+        assert anchor_end == 1
+        assert region_start == 2, "头部摘要块剥离后进入滚动替换"
+        assert existing == "上一轮摘要", "上一版摘要正文（去前言）参与增量更新"
 
     @staticmethod
     def test_anchor_detected_for_first_user_message():
@@ -165,17 +170,23 @@ class TestSplitHistory:
         assert existing is None
 
     @staticmethod
-    def test_anchor_skipped_when_head_is_summary():
+    def test_head_summary_without_anchor_kept_as_pseudo_anchor():
+        """锚点缺失的历史头部为滚动摘要块：按伪锚点原样置顶（评审意见）。
+
+        锚点判定先于摘要块判定——首条 user 消息无条件按锚点处理，头部摘要块
+        因此保留原文、不再被当成上一轮滚动摘要剥离替换。
+        """
         compressor = _make_compressor(_FakeModel(), messages_to_keep=3)
         messages = _make_messages(10)
         summary_msg = ConversationMessage(
-            role="user", content=f"{CONTEXT_SUMMARY_MARKER} 上一轮摘要"
+            role="user", content=f"{CONTEXT_SUMMARY_PREAMBLE}上一轮滚动摘要"
         )
-        anchor_end, region_start, _, _ = compressor._split_history(
+        anchor_end, region_start, _, existing = compressor._split_history(
             [summary_msg] + messages
         )
-        assert anchor_end == 0, "摘要消息本身不是锚点"
+        assert anchor_end == 1, "头部摘要块按伪锚点原样置顶保留"
         assert region_start == 1
+        assert existing is None, "伪锚点不再经 existing_summary 通道参与滚动替换"
 
     @staticmethod
     def test_split_avoids_orphan_tool_head():
@@ -187,6 +198,113 @@ class TestSplitHistory:
         assert messages[10].role == "tool", "前置条件：split 原始落点应为 tool 消息"
         assert split == 11, "切分点应前移越过孤立 tool 消息"
         assert messages[split].role != "tool"
+
+
+class TestSummaryBlockDetection:
+    """摘要块严格判定与锚点先行（评审意见回归）。"""
+
+    @staticmethod
+    def test_is_context_summary_requires_full_preamble():
+        """摘要块判定必须命中完整前言头部：裸子串/裸标记开头都不算。"""
+        # 标记出现在内容中段（用户引用/粘贴片段）→ 不是摘要块
+        marker_mid = ConversationMessage(
+            role="user",
+            content=f"上文里的 {CONTEXT_SUMMARY_MARKER} 是什么？继续任务",
+        )
+        assert ConversationHistory.is_context_summary(marker_mid) is False
+        # 以裸标记开头但无 processor 元数据行 → 不是摘要块
+        bare_prefix = ConversationMessage(
+            role="user", content=f"{CONTEXT_SUMMARY_MARKER} 旧格式摘要"
+        )
+        assert ConversationHistory.is_context_summary(bare_prefix) is False
+        # 完整前言头部 → 是摘要块
+        full = ConversationMessage(
+            role="user", content=f"{CONTEXT_SUMMARY_PREAMBLE}摘要正文"
+        )
+        assert ConversationHistory.is_context_summary(full) is True
+        # 非 user 角色 → 不是摘要块
+        assistant = ConversationMessage(
+            role="assistant", content=CONTEXT_SUMMARY_PREAMBLE
+        )
+        assert ConversationHistory.is_context_summary(assistant) is False
+        assert ConversationHistory.is_context_summary(None) is False
+
+    @staticmethod
+    def test_context_summary_body_strips_preamble():
+        """摘要正文提取：剥离完整前言，元数据不残留进滚动摘要输入。"""
+        body = context_summary_body(f"{CONTEXT_SUMMARY_PREAMBLE}已查北京。")
+        assert body == "已查北京。"
+        assert "processor:" not in body
+        assert "authority:" not in body
+        assert context_summary_body(None) == ""
+        assert context_summary_body("") == ""
+
+    @staticmethod
+    def test_split_history_anchor_first_when_first_user_matches_preamble():
+        """评审核心场景：用户把上一会话摘要块原文粘贴为首条消息继续任务，
+        首条 user 消息必须无条件按锚点保留，不被当成上一轮滚动摘要吞掉。
+        """
+        compressor = _make_compressor(_FakeModel(), messages_to_keep=3)
+        messages = _make_messages(10)
+        pasted = ConversationMessage(
+            role="user",
+            content=f"{CONTEXT_SUMMARY_PREAMBLE}上一会话摘要。请继续任务。",
+        )
+        anchor_end, region_start, _, existing = compressor._split_history(
+            [pasted] + messages
+        )
+        assert anchor_end == 1, "首条 user 消息无条件按锚点保留"
+        assert region_start == 1
+        assert existing is None, "粘贴的摘要块不得被当成上一轮滚动摘要"
+
+        # 标记位于内容中段的用户消息 → 同样按锚点处理
+        mid_text = ConversationMessage(
+            role="user",
+            content=f"任务目标（含 {CONTEXT_SUMMARY_MARKER} 字样）：继续",
+        )
+        anchor_end, region_start, _, existing = compressor._split_history(
+            [mid_text] + messages
+        )
+        assert anchor_end == 1 and region_start == 1 and existing is None
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_first_user_message_with_marker_not_swallowed():
+        """端到端：含标记文本的首条用户消息在压缩后原样保留、原文不进摘要输入。"""
+        model = _FakeModel(content="这是摘要：" + "要点 " * 50)
+        compressor = _make_compressor(model, messages_to_keep=3, messages_threshold=12)
+        anchor = ConversationMessage(
+            role="user",
+            content=f"总任务（引用 {CONTEXT_SUMMARY_MARKER} 字样）：查遍城市天气",
+        )
+        rest = _make_messages(6)
+        window = ContextWindow(chat_history=[anchor] + rest)
+
+        new_window = await compressor.arun(window)
+        new_messages = new_window.chat_history
+
+        assert new_messages[0] is anchor, "锚点（含标记文本的用户消息）原样保留"
+        assert new_messages[0].content.startswith("总任务（引用"), "锚点原文不得被替换"
+        assert anchor.content not in str(model.calls[0]), "锚点不应进入摘要输入"
+        # 新滚动摘要（完整前言格式）紧随锚点之后
+        assert ConversationHistory.is_context_summary(new_messages[1]) is True
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_compressed_summary_carries_full_preamble():
+        """压缩器产出的摘要消息必须以完整前言开头（严格判定的产出侧口径）。"""
+        model = _FakeModel(content="这是摘要：" + "要点 " * 50)
+        compressor = _make_compressor(model, messages_to_keep=3, messages_threshold=12)
+        messages = _make_messages(6)
+        window = ContextWindow(chat_history=messages)
+
+        new_window = await compressor.arun(window)
+
+        summary = new_window.chat_history[1]
+        assert summary.content.startswith(CONTEXT_SUMMARY_PREAMBLE)
+        assert ConversationHistory.is_context_summary(summary) is True
+        # 压缩器对模型输出做了 strip，正文与 strip 后的摘要一致
+        assert context_summary_body(summary.content) == model._content.strip()
 
 
 class TestArun:
@@ -320,7 +438,7 @@ class TestHandlerUpdate:
         history = ConversationHistory()
         handler = ContextHandler(history, MemoryContext())
         new_messages = [
-            ConversationMessage(role="user", content=f"{CONTEXT_SUMMARY_MARKER} s"),
+            ConversationMessage(role="user", content=f"{CONTEXT_SUMMARY_PREAMBLE}s"),
             ConversationMessage(role="user", content="q"),
             ConversationMessage(role="assistant", content="a"),
         ]
@@ -335,7 +453,7 @@ class TestHandlerUpdate:
         history.msgs = list(messages)
         # 压缩窗口基于快照（尾部 3 条 + 摘要）
         snapshot = [
-            ConversationMessage(role="user", content=f"{CONTEXT_SUMMARY_MARKER} s")
+            ConversationMessage(role="user", content=f"{CONTEXT_SUMMARY_PREAMBLE}s")
         ] + messages[-3:]
         # 压缩期间新追加一条消息
         appended = ConversationMessage(role="user", content="new round question")
@@ -476,8 +594,8 @@ class TestAsyncExecutorLifecycle:
         executor.start_run()
         await asyncio.sleep(ContextConstant.DEFAULT_ASYNC_TASK_LOOP_PERIOD + 0.2)
 
-        assert compressor._model.calls == [], 条件为假时不应触发摘要调用
-        assert executor._pending_processors == [compressor], 未触发的处理器应回填待处理列表
+        assert compressor._model.calls == [], "条件为假时不应触发摘要调用"
+        assert executor._pending_processors == [compressor], "未触发的处理器应回填待处理列表"
         executor.end_run()
         await asyncio.sleep(0)
 
@@ -490,7 +608,7 @@ class TestSummaryStickiness:
         history = ConversationHistory()
         messages = _make_messages(5)
         summary = ConversationMessage(
-            role="user", content=f"{CONTEXT_SUMMARY_MARKER} 滚动摘要"
+            role="user", content=f"{CONTEXT_SUMMARY_PREAMBLE}滚动摘要"
         )
         history.msgs = [summary] + messages
         # 取最近 2 轮：摘要应粘附头部
@@ -512,12 +630,50 @@ class TestSummaryStickiness:
         messages = _make_messages(5)
         anchor = messages[0]
         summary = ConversationMessage(
-            role="user", content=f"{CONTEXT_SUMMARY_MARKER} 滚动摘要"
+            role="user", content=f"{CONTEXT_SUMMARY_PREAMBLE}滚动摘要"
         )
         history.msgs = [anchor, summary] + messages[1:]
         result = history.get_messages_by_turn(2)
         assert result[0] is anchor, "锚点（任务目标）应粘附窗口头部"
         assert result[1] is summary, "滚动摘要应紧随锚点粘附"
+        assert result[-1] is messages[-1]
+
+    @staticmethod
+    def test_pinned_prefix_user_text_with_marker_is_not_summary():
+        """含标记文本的首条 user 消息按锚点粘附，其后的真实滚动摘要不漏粘。
+
+        评审场景：旧口径裸子串判定会把该消息当成头部摘要、只粘附它自身，
+        导致真实滚动摘要被窗口截断丢弃。
+        """
+        history = ConversationHistory()
+        messages = _make_messages(5)
+        anchor = ConversationMessage(
+            role="user", content=f"任务目标里带 {CONTEXT_SUMMARY_MARKER} 字样"
+        )
+        summary = ConversationMessage(
+            role="user", content=f"{CONTEXT_SUMMARY_PREAMBLE}滚动摘要"
+        )
+        history.msgs = [anchor, summary] + messages[1:]
+        result = history.get_messages_by_turn(2)
+        assert result[0] is anchor, "含标记文本的首条 user 消息按锚点粘附"
+        assert result[1] is summary, "真实滚动摘要仍需粘附"
+        assert result[-1] is messages[-1]
+
+    @staticmethod
+    def test_pinned_prefix_double_head_summaries():
+        """锚点缺失的历史头部为两块滚动摘要（伪锚点 + 最新版）：都粘附窗口头部。"""
+        history = ConversationHistory()
+        messages = _make_messages(5)
+        old_summary = ConversationMessage(
+            role="user", content=f"{CONTEXT_SUMMARY_PREAMBLE}第一版滚动摘要"
+        )
+        new_summary = ConversationMessage(
+            role="user", content=f"{CONTEXT_SUMMARY_PREAMBLE}第二版滚动摘要"
+        )
+        history.msgs = [old_summary, new_summary] + messages
+        result = history.get_messages_by_turn(2)
+        assert result[0] is old_summary
+        assert result[1] is new_summary
         assert result[-1] is messages[-1]
 
 
