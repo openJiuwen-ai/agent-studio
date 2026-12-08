@@ -437,11 +437,14 @@ class JiuwenBaseRepository(BaseRepository[DBFunBase]):
     return {*}
     '''
 
-    def update_dl_in_sql(self, find_id: Dict[str, Any], update_dl: Dict[str, Any], 
-                          create_dl: Dict[str, Any] = {}) -> ResponseModel[None]:
+    def update_dl_in_sql(self, find_id: Dict[str, Any], update_dl: Dict[str, Any],
+                          create_dl: Optional[Dict[str, Any]] = None) -> ResponseModel[None]:
         if self._find_dl_in_sql(find_id).code != status.HTTP_200_OK:
-            create_dl.update(update_dl)
-            return self.register_dl_in_sql(find_id, create_dl)
+            # Build the payload per call: a shared default would leak fields from
+            # one insert into the next, and mutating a caller's dict is surprising.
+            merged_dl = dict(create_dl or {})
+            merged_dl.update(update_dl)
+            return self.register_dl_in_sql(find_id, merged_dl)
         
         dl_db = self._model_class._json_2_db_data(update_dl, exclude_invalid=True, exclude_rest=False)
         rest_db_key = self._model_class.__rest_db_col_name__
