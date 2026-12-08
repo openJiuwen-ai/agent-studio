@@ -37,7 +37,7 @@ from jiuwen.orchestration.flow.constant import (
     ARRAY,
     SCHEMA,
     SIMPLE_TYPE_DICT,
-    TYPE_DEFAULT_VALUE_DICT,
+    get_type_default_value,
     ERROR,
     CONSTANT_ARRAY_LOOP_VAR,
     CONSTANT_NUM_LOOP_VAR,
@@ -228,10 +228,13 @@ async def send_stream_data_by_stream_callback(
         await stream_callback.on_recv(item)
 
 
-def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, list):
+def force_convert(
+    inputs: dict, inputs_definition: Union[list, dict], *, parse_boolean_strings: bool = False
+) -> (dict, list):
     """
     Force convert the inputs to match the inputs_definition.
     Returns the converted value and convert errors.
+    Code node outputs opt into parsing boolean strings instead of testing their truthiness.
     """
 
     # 递归转换函数
@@ -322,7 +325,7 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
 
         # 尝试转换object
         if inputs is None:
-            return TYPE_DEFAULT_VALUE_DICT.get(OBJECT)
+            return get_type_default_value(OBJECT)
         if isinstance(inputs, str):
             # 空字符串视为空值（如 MCP 可选 object 参数未填写），返回默认值而非报错；
             # 必填参数保留校验错误，避免未填写被静默吞掉
@@ -331,20 +334,20 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
                     errors.append(
                         SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT)
                     )
-                    return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
-                return TYPE_DEFAULT_VALUE_DICT.get(OBJECT)
+                    return get_type_default_value(ERROR)
+                return get_type_default_value(OBJECT)
             try:
                 converted_value = json.loads(inputs)
             except (ValueError, TypeError):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
             if not isinstance(converted_value, dict):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
         elif isinstance(inputs, dict):
             converted_value = inputs
         elif isinstance(inputs, (Generator, AsyncGenerator)):
@@ -352,7 +355,7 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
             return converted_value
         else:
             errors.append(SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT))
-            return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+            return get_type_default_value(ERROR)
 
         # 遍历转换object中的每一个属性及其definition，递归调用_convert()，并将结果存在res中
         converted_object = {}
@@ -380,7 +383,7 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
 
         # 尝试转换array
         if inputs is None:
-            return TYPE_DEFAULT_VALUE_DICT.get(ARRAY)
+            return get_type_default_value(ARRAY)
         if isinstance(inputs, str):
             # 空字符串视为空值（如 MCP 可选 array 参数未填写），返回默认值而非报错；
             # 必填参数保留校验错误，避免未填写被静默吞掉
@@ -389,25 +392,25 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
                     errors.append(
                         SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY)
                     )
-                    return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
-                return TYPE_DEFAULT_VALUE_DICT.get(ARRAY)
+                    return get_type_default_value(ERROR)
+                return get_type_default_value(ARRAY)
             try:
                 converted_value = json.loads(inputs)
             except (ValueError, TypeError):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
             if not isinstance(converted_value, list):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
         elif isinstance(inputs, list):
             converted_value = inputs
         else:
             errors.append(SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY))
-            return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+            return get_type_default_value(ERROR)
 
         # 使用同一个definition循环转换array中的每个元素
         converted_array = [None] * len(converted_value)
@@ -427,7 +430,9 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
         if condition:
             return actual_value
         if actual_value is None:
-            return TYPE_DEFAULT_VALUE_DICT.get(expected_type)
+            return get_type_default_value(expected_type)
+        if parse_boolean_strings and expected_type == BOOLEAN and isinstance(actual_value, str):
+            return actual_value.lower() in ("true", "1", "yes")
         convert_action = SIMPLE_TYPE_DICT.get(expected_type, str)
         res = None
         # bool类型是一种特殊的int，需要额外做判断，确保其被强转
@@ -467,7 +472,8 @@ def force_convert(inputs: dict, inputs_definition: Union[list, dict]) -> (dict, 
 
 
 def force_convert_component_by_schema_raise_openjiuwen_exception(
-        inputs, node_configs, node_info: WorkflowMetadata, structure_pos: str = STRUCTURE_POSITION_INPUTS):
+        inputs, node_configs, node_info: WorkflowMetadata, structure_pos: str = STRUCTURE_POSITION_INPUTS,
+        *, parse_boolean_strings: bool = False):
     """对 openjiuwen 工作流回调中的输入/输出值做类型强转，强转失败时抛出
     OpenjiuwenJiuWenBaseException（继承 ExecutionError → BaseError），
     使 openjiuwen 图引擎将其作为 BaseError 直接 re-raise。
@@ -490,6 +496,7 @@ def force_convert_component_by_schema_raise_openjiuwen_exception(
             node_configs=node_configs,
             node_info=node_info,
             structure_pos=structure_pos,
+            parse_boolean_strings=parse_boolean_strings,
         )
     except JiuWenBaseException as e:
         raise OpenjiuwenJiuWenBaseException(
@@ -512,6 +519,8 @@ def force_convert_component_by_schema_raise_exception(
     node_configs,
     node_info: WorkflowMetadata,
     structure_pos: str = STRUCTURE_POSITION_INPUTS,
+    *,
+    parse_boolean_strings: bool = False,
 ):
     """
     校验 cur_invokable_node_inputs 是否符合其类型定义
@@ -520,10 +529,12 @@ def force_convert_component_by_schema_raise_exception(
         user_converted_value, user_validation_errors = force_convert(
             inputs.get(USER_FIELDS, {}),
             node_configs.get(USER_FIELDS, {}).get(structure_pos),
+            parse_boolean_strings=parse_boolean_strings,
         )
         sys_converted_value, sys_validation_errors = force_convert(
             inputs.get(SYSTEM_FIELDS, {}),
             node_configs.get(SYSTEM_FIELDS, {}).get(structure_pos),
+            parse_boolean_strings=parse_boolean_strings,
         )
     except JiuWenBaseException as e:
         raise JiuWenBaseException(

@@ -45,6 +45,7 @@ import {
   VarConfigComponent
 } from "../var-config/var-config.component";
 import { MemoryVariableInputParamType } from "@routes/agent-center/interfaces/agent/app-agent.interface";
+import { buildDebugInputsPayload } from "./preview-input-vars.utils";
 import { PreviewDebugService } from "@routes/agent-center/app-agent/components/preview-debug/preview-debug.service";
 
 @Component({
@@ -497,12 +498,10 @@ export class PreviewDebugComponent {
 
   public sensitiveFlag = false;
 
+  // issue #1805：未填写（空/空白）的入参变量不发送——运行时按键缺失回退
+  // IR 默认值；显式空值键会阻断回退，动态凭证 {{inputs.*}} 随之无值可取
   private uploadInputsInMessages() {
-    let result = {};
-    for (let index = 0; index < this.inputParams.length; index++) {
-      result[this.inputParams[index].key] = this.inputParams[index].value;
-    }
-    return result;
+    return buildDebugInputsPayload(this.inputParams);
   }
 
   public postStream(messages: any, currentIndex: number) {
@@ -518,8 +517,9 @@ export class PreviewDebugComponent {
     this.isStopped = false;
     this.isUserScrolling = false;
     messages.model_deployment_id = this.deploymentId ?? "";
-    if (this.inputParams.length) {
-      messages.inputs = this.uploadInputsInMessages();
+    const debugInputs = this.uploadInputsInMessages();
+    if (Object.keys(debugInputs).length) {
+      messages.inputs = debugInputs;
     }
     this.sseInstance = this.appAgentServe.knowledgeChatSSE(
       messages,

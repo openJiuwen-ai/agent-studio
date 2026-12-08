@@ -65,6 +65,13 @@ public interface McpServiceMapper {
 
     int updateAuthInfo(Map<String, Object> params);
 
+    /**
+     * #1785 显式清空鉴权：仅置 auth_info = NULL（不触碰 fc_instance_status，
+     * 与部署状态解耦——清空凭据不等于重置部署，状态由 shouldTriggerAsync
+     * 分支的 update 与异步任务管理）。
+     */
+    int clearAuthInfo(Map<String, Object> params);
+
     int markAsDeleted(Map<String, Object> params);
 
     int updateFcInstanceStatus(Map<String, Object> params);

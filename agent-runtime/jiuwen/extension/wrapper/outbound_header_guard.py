@@ -43,3 +43,19 @@ def is_valid_outbound_header_value(value: str) -> bool:
         if code < 0x20 or code == 0x7F or code > 0xFF:
             return False
     return True
+
+
+def overwrite_headers_case_insensitive(headers: dict, updates: dict) -> None:
+    """按 HTTP 头名大小写不敏感语义覆盖写入 headers（就地修改）。
+
+    request_params.headers 是普通 dict：直接 update/赋值会让
+    "authorization" 与 "Authorization" 两个键并存出站，固定值未被覆盖
+    （#1806 运行期缺口——保存侧已允许动态鉴权头与 server_config 固定头
+    仅大小写不同同名）。写入前先移除既有的大小写变体键，再以更新侧
+    键名写回；与 Java 参数面 equalsIgnoreCase 同名替换同契约。
+    """
+    for name, value in updates.items():
+        lower = name.lower()
+        for existing in [k for k in headers if isinstance(k, str) and k.lower() == lower]:
+            del headers[existing]
+        headers[name] = value

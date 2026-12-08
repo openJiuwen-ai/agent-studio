@@ -586,22 +586,31 @@ public class AgentCommonService {
      * @return
      */
     public boolean isExportFileV2(MultipartFile file) {
+        long started = System.nanoTime();
+        int lines = 0;
+        String format = "unknown";
         try (BufferedReader bufferedReader = new BufferedReader(
             new InputStreamReader(file.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             // 逐行读取文件中的jsonl配置，readLine仅在文件末尾返回null，需跳过空行
             while ((line = bufferedReader.readLine()) != null) {
+                lines++;
                 if (StringUtils.isBlank(line)) {
                     continue;
                 }
                 Map<String, Object> jsonMap = jacksonObjectMapper.readValue(line, new TypeReference<>() {});
                 if (jsonMap.get("schema_version") != null) {
+                    format = "v2";
                     return true;
                 }
             }
+            format = "legacy";
         } catch (Exception e) {
             log.error("Failed to import the Agent ,", e);
             throw new AgentStudioException(StudioError.FILE_RESOLVE_FILE);
+        } finally {
+            log.info("Import format detection: format={}, bytes={}, lines={}, elapsedMs={}", format, file.getSize(),
+                lines, (System.nanoTime() - started) / 1_000_000);
         }
         return false;
     }

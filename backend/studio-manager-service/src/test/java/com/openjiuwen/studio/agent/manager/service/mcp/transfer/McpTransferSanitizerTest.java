@@ -194,6 +194,102 @@ class McpTransferSanitizerTest {
         }
 
         @Test
+        @DisplayName("P-01: 工具 schema default 审计路径带索引与 schema 上下文，不进 pendingPaths")
+        void toolDefaultAuditPathHasContext() {
+            Map<String, Object> delayProp = new LinkedHashMap<>();
+            delayProp.put("title", "Delay");
+            delayProp.put("type", "number");
+            delayProp.put("default", 1);
+            Map<String, Object> props = new LinkedHashMap<>();
+            props.put("delay", delayProp);
+            Map<String, Object> inputSchema = new LinkedHashMap<>();
+            inputSchema.put("type", "object");
+            inputSchema.put("properties", props);
+            Map<String, Object> tool = new LinkedHashMap<>();
+            tool.put("name", "slow");
+            tool.put("inputSchema", inputSchema);
+
+            McpTransferSanitizer.SanitizeResult result =
+                sanitizer.sanitizeForExport("https://example.com/mcp", null, List.of(tool), false);
+
+            // 审计路径带工具索引与 inputSchema/properties/参数名上下文（#1785：无上下文
+            // 的 /tools/default 不可定位，且重复追加无去重）
+            assertEquals(List.of("/tools/0/inputSchema/properties/delay/default"),
+                new java.util.ArrayList<>(result.redactedPaths));
+            // 工具 schema 样例清理属于安全审计，不是目标环境待补配路径（#1785）
+            assertTrue(result.pendingPaths.isEmpty());
+        }
+
+        @Test
+        @DisplayName("P-02: 多个工具的 default 审计路径按各自上下文区分")
+        void toolDefaultAuditPathsDistinctPerTool() {
+            Map<String, Object> toolA = new LinkedHashMap<>();
+            toolA.put("name", "slow");
+            toolA.put("default", "a");
+            Map<String, Object> toolB = new LinkedHashMap<>();
+            toolB.put("name", "reset");
+            toolB.put("default", "b");
+
+            McpTransferSanitizer.SanitizeResult result =
+                sanitizer.sanitizeForExport("https://example.com/mcp", null, List.of(toolA, toolB), false);
+
+            assertEquals(2, result.redactedPaths.size());
+            assertTrue(result.redactedPaths.contains("/tools/0/default"));
+            assertTrue(result.redactedPaths.contains("/tools/1/default"));
+            assertTrue(result.pendingPaths.isEmpty());
+        }
+
+        @Test
+        @DisplayName("P-03: env 非空值进 redactedPaths 且进 pendingPaths（目标环境需重填）")
+        void envValueMarkedPending() {
+            Map<String, Object> env = new LinkedHashMap<>();
+            env.put("API_KEY", "sk-12345678");
+            Map<String, Object> config = serverConfig(node(null, env));
+
+            McpTransferSanitizer.SanitizeResult result =
+                sanitizer.sanitizeForExport("https://example.com/mcp", config, List.of(), false);
+
+            assertTrue(result.redactedPaths.stream().anyMatch(p -> p.endsWith("/env/API_KEY")));
+            // #1785：env 值导出时被清空，目标环境必须重新填写，须提示待补配
+            assertTrue(result.pendingPaths.stream().anyMatch(p -> p.endsWith("/env/API_KEY")));
+        }
+
+        @Test
+        @DisplayName("P-04: 非敏感头值被清空同样进 pendingPaths（导出策略为全部头值剔除）")
+        void nonSensitiveHeaderMarkedPending() {
+            Map<String, Object> headers = new LinkedHashMap<>();
+            headers.put("X-Custom", "custom-value");
+            Map<String, Object> config = serverConfig(node(headers, null));
+
+            McpTransferSanitizer.SanitizeResult result =
+                sanitizer.sanitizeForExport("https://example.com/mcp", config, List.of(), false);
+
+            assertTrue(result.redactedPaths.stream().anyMatch(p -> p.endsWith("/headers/X-Custom")));
+            assertTrue(result.pendingPaths.stream().anyMatch(p -> p.endsWith("/headers/X-Custom")));
+        }
+
+        @Test
+        @DisplayName("P-05: URL query 值清理进 redactedPaths（审计）与 pendingPaths（待补配）")
+        void urlQueryMarkedRedactedAndPending() {
+            McpTransferSanitizer.SanitizeResult result =
+                sanitizer.sanitizeForExport("https://example.com/mcp?token=abc", null, List.of(), false);
+
+            // #1785：redacted=所有被清理路径（审计），query 值被清空也应在审计清单
+            assertTrue(result.redactedPaths.stream().anyMatch(p -> p.equals("/url/query/token")));
+            assertTrue(result.pendingPaths.stream().anyMatch(p -> p.equals("/url/query/token")));
+        }
+
+        @Test
+        @DisplayName("P-06: URL 同名 query 参数只记录一条路径（去重）")
+        void duplicateQueryPathDeduplicated() {
+            McpTransferSanitizer.SanitizeResult result =
+                sanitizer.sanitizeForExport("https://example.com/mcp?token=abc&token=xyz", null, List.of(), false);
+
+            assertEquals(1, result.pendingPaths.stream().filter("/url/query/token"::equals).count());
+            assertEquals(1, result.redactedPaths.stream().filter("/url/query/token"::equals).count());
+        }
+
+        @Test
         @DisplayName("有鉴权头时 requiresAuth=true")
         void sensitiveHeaderTriggersAuthFlag() {
             Map<String, Object> headers = new LinkedHashMap<>();

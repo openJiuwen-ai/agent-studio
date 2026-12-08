@@ -159,6 +159,18 @@ class TestEndExecStateIsolation:
 
 
 class TestEndCapabilityIsolation:
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_stream_without_template_preserves_native_values():
+        end = End()
+        inputs = {"count": 3, "ok": True, "data": {"x": 1}}
+
+        frames = [frame.payload async for frame in end.stream(inputs, _mock_session(), None)]
+
+        assert [frame["output"] for frame in frames if "output" in frame] == [
+            {"count": 3}, {"ok": True}, {"data": {"x": 1}},
+        ]
+
     @pytest.mark.asyncio
     async def test_second_execution_invoke_not_short_circuited(self):
         """复用实例：第二次执行（新 NodeSession → 新包装器）不被幂等标志短路。"""

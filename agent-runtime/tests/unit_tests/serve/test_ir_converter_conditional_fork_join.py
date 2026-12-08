@@ -278,8 +278,8 @@ async def test_conditional_fork_join_managed_by_lanes():
         if comp_id.startswith("_parallel_done__") and "__node_code__" in comp_id
     )
     assert len(done_ids) == 2, f"应恰好 2 个 lane-done，实际 {done_ids}"
-    done_p = f"_parallel_done__geqp__node_code__node_p"
-    done_q = f"_parallel_done__geqp__node_code__node_q"
+    done_p = "_parallel_done__geqp__node_code__node_p"
+    done_q = "_parallel_done__geqp__node_code__node_q"
     assert done_ids == sorted([done_p, done_q])
 
     # 2) join 入边全部改写到 lane-done；done 列表以 barrier 汇入代码节点
@@ -342,10 +342,13 @@ async def test_error_branch_join_keeps_wait_for_all():
     assert len(done_ids) == 2
     # @@ 错误分支边未被 lane 接管 → 汇聚点保留 wait_for_all 兜底
     assert "node_code" in graph.waits
-    # 错误分支由 _error_branch 节点接管，直连原 join target
-    assert "node_p_error_branch" in spec.comp_configs
-    error_targets = _collect_branch_targets(graph, "node_p_error_branch")
-    assert "node_code" in sum(error_targets.values(), [])
+    # node_p 本身是 jiuwen.branch，异常分支并入其自身路由器直连原 join target
+    error_targets = _collect_branch_targets(graph, "node_p")
+    error_branch_targets = []
+    for bid, ts in error_targets.items():
+        if bid and "@@" in bid:
+            error_branch_targets.extend(ts)
+    assert "node_code" in error_branch_targets
 
 
 @pytest.mark.asyncio
@@ -1921,16 +1924,23 @@ async def test_loop_body_non_branch_source_error_branch_not_dropped():
     )
     assert error_node in group_edges.get("lb_MSG", [])
 
-    # 合成的是 BranchComponent，且错误臂路由到 body 内目标 lb_CODE
+    # 合成的是 BranchComponent 子类（_ExecutionScopedBranchComponent），
+    # 错误臂与正常成功兜底臂在同一个路由器内互斥分发到 body 内目标 lb_CODE
+    from openjiuwen.core.workflow.components.flow.branch_comp import BranchComponent
+
     group_graph = getattr(loop_group, "_graph", None)
     error_executable = getattr(group_graph.nodes[error_node], "_executable", None)
-    assert type(error_executable).__name__ == "BranchComponent"
+    assert isinstance(error_executable, BranchComponent)
     branches = getattr(error_executable.router(), "_branches", [])
     routed = [(b.branch_id, tuple(b.target)) for b in branches]
     assert ("lb_MSG@@error_1", ("lb_CODE",)) in routed
 
-    # 正常成功边仍然保留
-    assert "lb_CODE" in group_edges.get("lb_MSG", [])
+    # 正常成功路径由同一路由器的兜底臂分发，避免与 lb_MSG 直连边并发误触发
+    assert any(
+        b.branch_id != "lb_MSG@@error_1" and "lb_CODE" in b.target
+        for b in branches
+    )
+    assert "lb_CODE" not in group_edges.get("lb_MSG", [])
 
     # 根图保持干净：只有 start/loop/end，无任何 body 派生错误分支
     root_ids = set(_get_internal(workflow).config().spec.comp_configs)

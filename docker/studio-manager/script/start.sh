@@ -21,17 +21,30 @@ else
     chmod 600 ${APP_PATH}/ssl/*.keystore
     echo "INFO: SSL certificate env vars set success"
 fi
-# 计算并设置堆内存大小
-limit_in_bytes=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)
-if [ "$limit_in_bytes" -ne "9223372036854771712" ] && [ -n "$limit_in_bytes" ]; then
+# 读取容器内存上限:cgroup v2 优先,其次 cgroup v1,均无有效值则回退宿主内存。
+# 堆大小交给 JVM 容器感知(见下方 RAMPercentage),此 limit 仅用于计算堆外 direct 内存上限
+limit_in_bytes=""
+# cgroup v2:容器自身 cgroup 路径取自 /proc/self/cgroup 的 0:: 行(private cgroup
+# namespace 下为根,--cgroupns=host 等场景为子路径),与 JVM 容器感知同口径;
+# memory.max 值为 "max" 表示无限制
+v2_path=$(awk -F: '/^0::/{print $3; exit}' /proc/self/cgroup 2>/dev/null)
+if [ -f "/sys/fs/cgroup/${v2_path#/}/memory.max" ]; then
+  v=$(cat "/sys/fs/cgroup/${v2_path#/}/memory.max" 2>/dev/null)
+  if [ -n "$v" ] && [ "$v" != "max" ]; then limit_in_bytes=$v; fi
+elif [ -f /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+  v=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)
+  if [ -n "$v" ] && [ "$v" != "9223372036854771712" ]; then limit_in_bytes=$v; fi
+fi
+if [ -n "$limit_in_bytes" ]; then
   limit_in_mb=$((${limit_in_bytes} / 1048576))
 else
   limit_in_mb=$(free -m | awk '/^Mem:/{print $2}')
 fi
 
-heap_size=$(awk "BEGIN {printf \"%.0f\", $limit_in_mb * $PERCENT_AGE}")
-INIT_JAVA_HEAP_SIZE=${heap_size}m
-MAX_JAVA_HEAP_SIZE=${heap_size}m
+# 堆:不再手算 -Xms/-Xmx(旧逻辑在 cgroup v2 宿主上读不到 v1 文件,回退按宿主内存计算,
+# 堆超过容器 hard limit 被 OOM kill)。改用 RAMPercentage,由 JVM 自身感知容器实际内存
+# (JDK 15+ 原生支持 cgroup v1/v2/k8s 限额),语义等价 limit×jvm_xmx_percent
+RAM_PERCENTAGE=$(awk "BEGIN {printf \"%.0f\", $PERCENT_AGE * 100}")
 
 direct_size=$(awk "BEGIN {printf \"%.0f\", $limit_in_mb * $DIRECT_RATIO}")
 if [ "$direct_size" -gt "$DIRECT_CAP_MB" ]; then
@@ -40,7 +53,7 @@ fi
 MAX_DIRECT_MEMORY_SIZE=${direct_size}m
 
 # 启动服务
-exec java -Xms${INIT_JAVA_HEAP_SIZE} -Xmx${MAX_JAVA_HEAP_SIZE} \
+exec java -XX:InitialRAMPercentage=${RAM_PERCENTAGE} -XX:MaxRAMPercentage=${RAM_PERCENTAGE} \
   -XX:MaxDirectMemorySize=${MAX_DIRECT_MEMORY_SIZE} \
   -Dfile.encoding=UTF-8 \
   -jar ${APP_PATH}/app/${MICROSERVICE_NAME}.jar \

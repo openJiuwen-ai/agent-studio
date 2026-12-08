@@ -26,6 +26,7 @@ from agent_runtime.context.request_context import (
 from jiuwen.extension.wrapper.outbound_header_guard import (
     is_valid_outbound_header_name,
     is_valid_outbound_header_value,
+    overwrite_headers_case_insensitive,
 )
 from jiuwen.common.configs.env_constants import PLUGIN_SSL_API_CERT_KEY
 from jiuwen.extension.wrapper.mcp_tool_wrapper import JIUWEN_RUNTIME_KWARGS
@@ -263,7 +264,7 @@ class SSEClientNew(McpClient):
         # session 级 runtime_auth，此处透传会外发未映射凭据并覆盖已映射头
         dynamic_headers = self._dynamic_auth_headers(kwargs)
         if dynamic_headers:
-            request_params.headers.update(dynamic_headers)
+            overwrite_headers_case_insensitive(request_params.headers, dynamic_headers)
 
         self._replace_mcp_headers_extra(request_params, **kwargs)
 
@@ -272,10 +273,11 @@ class SSEClientNew(McpClient):
         # 动态头名追加为 method=Headers 工具入参下发给 LLM，LLM 可能编造同名
         # 值经 RequestParamsCreator 先写入 headers；绑定值是权威配置，
         # 必须胜出（与插件链路 test_bound_value_overwrites_llm_given 同语义。
-        # server_config 固定头与动态头的同名冲突在保存侧
-        # validDynamicAuthHeaderConflict 已拒绝，此处的覆盖对象实际只有 LLM 值）
-        for name, value in self._resolve_dynamic_credential_headers().items():
-            request_params.headers[name] = value
+        # server_config 固定头与动态头允许同名（#1806 保存侧不再拒绝、参数面
+        # 以动态条目替换固定条目），运行期由绑定值覆盖固定值；覆盖对象含
+        # LLM 编造值与固定头值，大小写不敏感移除变体键）
+        overwrite_headers_case_insensitive(
+            request_params.headers, self._resolve_dynamic_credential_headers())
 
         self._execute_auth_hook(request_params, kwargs.get("name"))
 
