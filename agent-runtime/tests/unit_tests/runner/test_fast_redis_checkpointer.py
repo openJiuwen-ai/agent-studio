@@ -37,6 +37,21 @@ def _make_mock_delegate():
     return delegate
 
 
+def _smembers(index_members, sentinel_members=(b"wf-1",)):
+    """SMEMBERS side effect: NS index SET first, then sentinel SET (Step 1.5 guard)."""
+    return AsyncMock(side_effect=[set(index_members), set(sentinel_members)])
+
+
+def _scan_iter(keys):
+    """scan_iter mock yielding the given keys (prefix-delete fallback)."""
+
+    async def _gen(*args, **kwargs):
+        for key in keys:
+            yield key
+
+    return MagicMock(side_effect=_gen)
+
+
 @pytest.fixture
 def mock_delegate():
     return _make_mock_delegate()
@@ -110,11 +125,11 @@ class TestPreWorkflowExecute:
         # Delegate was called
         mock_delegate.pre_workflow_execute.assert_awaited_once()
         # SADD workflow_id to sentinel SET
-        mock_redis.sadd.assert_awaited_once_with(
+        mock_redis.sadd.assert_any_await(
             "agentBuilder:session_exists:sess-1", "wf-1"
         )
         # TTL set on the SET key
-        mock_redis.expire.assert_awaited_once_with(
+        mock_redis.expire.assert_any_await(
             "agentBuilder:session_exists:sess-1", 86400
         )
 
@@ -134,6 +149,81 @@ class TestPreWorkflowExecute:
         # Delegate was still called
         mock_delegate.pre_workflow_execute.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    async def test_fresh_run_is_marked_and_indexed(
+        self, checkpointer, mock_redis
+    ):
+        """非 InteractiveInput = 全新进入：写入 #indexed 标记并登记 fresh run。"""
+        mock_redis.sadd = AsyncMock(return_value=1)
+        mock_redis.expire = AsyncMock(return_value=True)
+        mock_session = MagicMock()
+        mock_session.session_id = MagicMock(return_value="sess-1")
+        mock_session.workflow_id = MagicMock(return_value="wf-1")
+
+        await checkpointer.pre_workflow_execute(mock_session, {"query": "hi"})
+
+        mock_redis.sadd.assert_any_await(
+            "agentBuilder:graph_ns:sess-1", "#indexed:wf-1"
+        )
+        mock_redis.expire.assert_any_await("agentBuilder:graph_ns:sess-1", 86400)
+        assert checkpointer.graph_store()._is_fresh_run("sess-1", "wf-1")
+
+    @pytest.mark.asyncio
+    async def test_resume_is_not_marked_and_clears_fresh(
+        self, checkpointer, mock_redis
+    ):
+        """InteractiveInput = 中断恢复：不打标记，且撤销可能残留的 fresh 登记。"""
+        from openjiuwen.core.session import InteractiveInput
+
+        mock_redis.sadd = AsyncMock(return_value=1)
+        mock_redis.expire = AsyncMock(return_value=True)
+        mock_session = MagicMock()
+        mock_session.session_id = MagicMock(return_value="sess-1")
+        mock_session.workflow_id = MagicMock(return_value="wf-1")
+        checkpointer._fresh_runs.add(("sess-1", "wf-1"))
+
+        await checkpointer.pre_workflow_execute(mock_session, InteractiveInput())
+
+        index_calls = [
+            c.args for c in mock_redis.sadd.await_args_list
+            if c.args[0] == "agentBuilder:graph_ns:sess-1"
+        ]
+        assert index_calls == []
+        assert not checkpointer.graph_store()._is_fresh_run("sess-1", "wf-1")
+
+    @pytest.mark.asyncio
+    async def test_empty_workflow_id_skips_mark(self, checkpointer, mock_redis):
+        """workflow_id 为空：不写标记、不登记 fresh（避免波及整个会话）。"""
+        mock_redis.sadd = AsyncMock(return_value=1)
+        mock_redis.expire = AsyncMock(return_value=True)
+        mock_session = MagicMock()
+        mock_session.session_id = MagicMock(return_value="sess-1")
+        mock_session.workflow_id = MagicMock(return_value="")
+
+        await checkpointer.pre_workflow_execute(mock_session, {"query": "hi"})
+
+        index_calls = [
+            c.args for c in mock_redis.sadd.await_args_list
+            if c.args[0] == "agentBuilder:graph_ns:sess-1"
+        ]
+        assert index_calls == []
+        assert checkpointer._fresh_runs == set()
+
+    @pytest.mark.asyncio
+    async def test_marker_write_failure_does_not_raise(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """标记 SADD 失败只告警：清理会退回 prefix 兜底，不阻断执行。"""
+        mock_redis.sadd = AsyncMock(side_effect=[1, Exception("Redis write error")])
+        mock_redis.expire = AsyncMock(return_value=True)
+        mock_session = MagicMock()
+        mock_session.session_id = MagicMock(return_value="sess-1")
+        mock_session.workflow_id = MagicMock(return_value="wf-1")
+
+        await checkpointer.pre_workflow_execute(mock_session, {"query": "hi"})
+
+        mock_delegate.pre_workflow_execute.assert_awaited_once()
+
 
 class TestPostWorkflowExecute:
     @staticmethod
@@ -150,7 +240,7 @@ class TestPostWorkflowExecute:
         """Normal completion: precise GraphStore delete + SREM from sentinel SET + workflow_storage.clear."""
         mock_redis.delete = AsyncMock(return_value=2)
         mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = AsyncMock(return_value={b"wf-1"})
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
         mock_session = self._make_session()
 
         result = {}  # No TASK_STATUS_INTERRUPT → normal completion
@@ -183,7 +273,7 @@ class TestPostWorkflowExecute:
         """Normal completion: SREM only removes own workflow_id, never DELETEs the SET."""
         mock_redis.delete = AsyncMock(return_value=2)
         mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = AsyncMock(return_value={b"wf-1"})
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
         mock_session = self._make_session()
 
         result = {}
@@ -215,7 +305,7 @@ class TestPostWorkflowExecute:
         """
         mock_redis.delete = AsyncMock(return_value=2)
         mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = AsyncMock(return_value={b"wf-1"})
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
         mock_session = self._make_session()
         test_exception = RuntimeError("boom")
 
@@ -247,7 +337,7 @@ class TestPostWorkflowExecute:
         """WorkflowAbortException (异常结束节点) clears checkpoint like normal completion."""
         mock_redis.delete = AsyncMock(return_value=2)
         mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = AsyncMock(return_value={b"wf-1"})
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
         mock_session = self._make_session()
 
         from jiuwen.extension.workflow_node.utils import WorkflowAbortException
@@ -293,7 +383,7 @@ class TestPostWorkflowExecute:
         """
         mock_redis.delete = AsyncMock(return_value=2)
         mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = AsyncMock(return_value={b"wf-1"})
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
         mock_session = self._make_session()
         test_exception = RuntimeError("workflow failed")
 
@@ -331,13 +421,31 @@ class TestPostWorkflowExecute:
         mock_redis.srem.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_fresh_mark_cleared_when_run_ends(
+        self, checkpointer, mock_redis
+    ):
+        """运行结束（完成 / 异常 / 中断）后 fresh 登记失效，恢复路径不受读守卫影响。"""
+        mock_redis.delete = AsyncMock(return_value=0)
+        mock_redis.srem = AsyncMock(return_value=1)
+        mock_redis.smembers = _smembers({b"#indexed:wf-1"})
+        mock_session = self._make_session()
+        checkpointer._fresh_runs.add(("sess-1", "wf-1"))
+
+        await checkpointer.post_workflow_execute(
+            mock_session, {"__interrupt__": True}, None
+        )
+
+        assert ("sess-1", "wf-1") not in checkpointer._fresh_runs
+
+    @pytest.mark.asyncio
     async def test_precise_delete_failure_falls_back_to_prefix_delete(
         self, checkpointer, mock_delegate, mock_redis
     ):
         """Precise batch_delete failure → fallback to prefix GraphStore delete."""
         mock_redis.delete = AsyncMock(side_effect=Exception("Redis delete error"))
         mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = AsyncMock(return_value={b"wf-1"})
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
+        mock_redis.scan_iter = MagicMock(side_effect=Exception("scan failed"))
         mock_session = self._make_session()
         result = {}  # Normal completion
 
@@ -354,7 +462,8 @@ class TestPostWorkflowExecute:
     ):
         """Both precise and prefix delete fail → fallback to delegate post_workflow_execute."""
         mock_redis.delete = AsyncMock(side_effect=Exception("Redis delete error"))
-        mock_redis.smembers = AsyncMock(return_value={b"wf-1"})
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
+        mock_redis.scan_iter = MagicMock(side_effect=Exception("scan failed"))
         getattr(mock_delegate, "_graph_state").delete = AsyncMock(
             side_effect=Exception("prefix delete also failed")
         )
@@ -373,7 +482,7 @@ class TestPostWorkflowExecute:
         """workflow_storage.clear() failure → fallback to delegate."""
         mock_redis.delete = AsyncMock(return_value=2)
         mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = AsyncMock(return_value={b"wf-1"})
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
         getattr(mock_delegate, "_workflow_storage").clear = AsyncMock(
             side_effect=Exception("Redis error in clear")
         )
@@ -392,7 +501,7 @@ class TestPostWorkflowExecute:
         """If delegate has no _workflow_storage attribute → fallback to delegate."""
         mock_redis.delete = AsyncMock(return_value=2)
         mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = AsyncMock(return_value={b"wf-1"})
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
         # Remove _workflow_storage from delegate to simulate missing attribute
         delattr(mock_delegate, "_workflow_storage")
         mock_session = self._make_session()
@@ -419,8 +528,12 @@ class TestPostWorkflowExecute:
         """
         mock_redis.delete = AsyncMock(return_value=2)
         mock_redis.srem = AsyncMock(return_value=1)
-        # NS index contains both main-wf and sub-wf
-        mock_redis.smembers = AsyncMock(return_value={b"main-wf", b"sub-wf"})
+        # NS index contains both main-wf and sub-wf; only sub-wf is marked as
+        # having entered fresh on this version
+        mock_redis.smembers = _smembers(
+            {b"main-wf", b"sub-wf", b"#indexed:sub-wf"},
+            sentinel_members=(b"main-wf", b"sub-wf"),
+        )
         # Sub-workflow completes normally
         sub_session = self._make_session(session_id="sess-1", workflow_id="sub-wf")
         result = {}
@@ -469,7 +582,9 @@ class TestPostWorkflowExecute:
         mock_redis.srem = AsyncMock(return_value=1)
         main_wf = "663621b9-f3b7-4c01-b278-960f860178f2"
         sub_ns = f"{main_wf}|exe-123|sub-wf-456"
-        mock_redis.smembers = AsyncMock(return_value={main_wf.encode(), sub_ns.encode()})
+        mock_redis.smembers = _smembers(
+            {main_wf.encode(), sub_ns.encode(), f"#indexed:{main_wf}".encode()}
+        )
 
         main_session = self._make_session(session_id="sess-1", workflow_id=main_wf)
         result = {}
@@ -652,8 +767,8 @@ class TestDelegatePassthrough:
         mock_delegate.graph_store.assert_called_once()
 
 
-class TestNsIndexFallback:
-    """Tests for NS index empty / fallback behavior."""
+class TestUnindexedWorkflowFallback:
+    """Cleanup of workflows that never entered fresh on this version."""
 
     @staticmethod
     def _make_session(session_id="sess-1", workflow_id="wf-1"):
@@ -662,61 +777,360 @@ class TestNsIndexFallback:
         mock.workflow_id = MagicMock(return_value=workflow_id)
         return mock
 
+    _TYPE_KEY = "sess-1:workflow-graph:wf-1:checkpoint_data_type"
+    _VALUE_KEY = "sess-1:workflow-graph:wf-1:checkpoint_data_value"
+    _SUB_KEY = "sess-1:workflow-graph:wf-1:node_1:1:checkpoint_data_type"
+
+    @staticmethod
+    def _index_srem_calls(mock_redis):
+        return [
+            c.args for c in mock_redis.srem.await_args_list
+            if c.args[0] == "agentBuilder:graph_ns:sess-1"
+        ]
+
     @pytest.mark.asyncio
-    async def test_empty_ns_index_with_graph_state_exists_logs(
+    async def test_unmarked_workflow_falls_back_to_prefix_delete(
         self, checkpointer, mock_delegate, mock_redis
     ):
-        """NS index empty + graph state key EXISTS → logs info, proceeds to Step 1.5."""
-        mock_redis.delete = AsyncMock(return_value=0)
+        """索引为空（老数据 / 老 Pod 写入）→ prefix 删除，不遗留 sub-NS checkpoint。"""
+        mock_redis.delete = AsyncMock(return_value=3)
         mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = AsyncMock(return_value=set())  # empty index
-        mock_redis.exists = AsyncMock(return_value=1)  # graph state key exists
+        mock_redis.smembers = _smembers(set())  # 未打标记
+        mock_redis.scan_iter = _scan_iter(
+            [self._TYPE_KEY, self._VALUE_KEY, self._SUB_KEY]
+        )
         mock_session = self._make_session()
-        result = {}
 
-        await checkpointer.post_workflow_execute(mock_session, result, None)
+        await checkpointer.post_workflow_execute(mock_session, {}, None)
 
-        # Delegate's _graph_state.delete (prefix scan) NOT called
+        mock_redis.scan_iter.assert_called_once_with(
+            match="sess-1:workflow-graph:wf-1*", count=1000
+        )
+        deleted = {k for c in mock_redis.delete.await_args_list for k in c.args}
+        assert {self._TYPE_KEY, self._VALUE_KEY, self._SUB_KEY} <= deleted
+        # 未标记：不 SREM 索引、不走 delegate 的慢路径
+        assert self._index_srem_calls(mock_redis) == []
         getattr(mock_delegate, "_graph_state").delete.assert_not_called()
-        # Delegate.post_workflow_execute NOT called
         mock_delegate.post_workflow_execute.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_empty_ns_index_skips_delete_when_no_keys(
+    async def test_indexed_ns_without_marker_still_prefix_deletes(
         self, checkpointer, mock_delegate, mock_redis
     ):
-        """NS index empty + graph state key NOT exists → logs skip, no scan_iter."""
-        mock_redis.delete = AsyncMock(return_value=0)
+        """索引里有真实 NS 但无标记（老 Pod 写入 + 本版本 save 过）→ 仍走 prefix 删除。
+
+        pregel 每次中断都会保存顶层 NS，索引里有成员不代表没有未入索引的 key。
+        """
+        mock_redis.delete = AsyncMock(return_value=2)
         mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = AsyncMock(return_value=set())  # empty index
-        mock_redis.exists = AsyncMock(return_value=0)  # no graph state key
+        mock_redis.smembers = _smembers({b"wf-1"})
+        mock_redis.scan_iter = _scan_iter([self._TYPE_KEY, self._SUB_KEY])
         mock_session = self._make_session()
-        result = {}
 
-        await checkpointer.post_workflow_execute(mock_session, result, None)
+        await checkpointer.post_workflow_execute(mock_session, {}, None)
 
-        # graph_state.delete NOT called
+        mock_redis.scan_iter.assert_called_once()
+        assert self._index_srem_calls(mock_redis) == []
         getattr(mock_delegate, "_graph_state").delete.assert_not_called()
-        # Delegate.post_workflow_execute NOT called
-        mock_delegate.post_workflow_execute.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_smembers_failure_probes_exists(
+    async def test_marker_uses_precise_delete_and_keeps_marker(
         self, checkpointer, mock_delegate, mock_redis
     ):
-        """SMEMBERS failure → EXISTS check (no prefix scan)."""
+        """已标记 → 精确删除，只 SREM 真实 NS，标记成员保留。"""
+        mock_redis.delete = AsyncMock(return_value=2)
+        mock_redis.srem = AsyncMock(return_value=1)
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
+        mock_redis.scan_iter = _scan_iter([])
+        mock_session = self._make_session()
+
+        await checkpointer.post_workflow_execute(mock_session, {}, None)
+
+        mock_redis.delete.assert_any_await(self._TYPE_KEY, self._VALUE_KEY)
+        assert self._index_srem_calls(mock_redis) == [
+            ("agentBuilder:graph_ns:sess-1", "wf-1")
+        ]
+        mock_redis.scan_iter.assert_not_called()
+        getattr(mock_delegate, "_graph_state").delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_marker_without_saved_ns_skips_delete(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """已标记但本次运行没有 save 过图状态（正常完成）→ 不删、不扫。"""
         mock_redis.delete = AsyncMock(return_value=0)
+        mock_redis.srem = AsyncMock(return_value=1)
+        mock_redis.smembers = _smembers({b"#indexed:wf-1"})
+        mock_redis.scan_iter = _scan_iter([])
+        mock_session = self._make_session()
+
+        await checkpointer.post_workflow_execute(mock_session, {}, None)
+
+        mock_redis.scan_iter.assert_not_called()
+        assert self._index_srem_calls(mock_redis) == []
+        getattr(mock_delegate, "_graph_state").delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_smembers_failure_falls_back_to_prefix_delete(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """SMEMBERS 失败 → 视为未标记，走 prefix 删除（不能只靠索引）。"""
+        mock_redis.delete = AsyncMock(return_value=1)
         mock_redis.srem = AsyncMock(return_value=1)
         mock_redis.smembers = AsyncMock(side_effect=Exception("Redis down"))
-        mock_redis.exists = AsyncMock(return_value=0)  # no graph state key
+        mock_redis.scan_iter = _scan_iter([self._SUB_KEY])
         mock_session = self._make_session()
-        result = {}
 
-        await checkpointer.post_workflow_execute(mock_session, result, None)
+        await checkpointer.post_workflow_execute(mock_session, {}, None)
 
-        # EXISTS called (not prefix scan)
-        mock_redis.exists.assert_awaited_once()
+        mock_redis.scan_iter.assert_called_once()
         getattr(mock_delegate, "_graph_state").delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_release_without_session_skips_prefix_delete_when_no_top_level_key(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """release_workflow（session=None）未标记且顶层 key 不存在 → 不做空扫。"""
+        mock_redis.delete = AsyncMock(return_value=0)
+        mock_redis.srem = AsyncMock(return_value=1)
+        mock_redis.smembers = _smembers(set())
+        mock_redis.exists = AsyncMock(return_value=0)
+        mock_redis.scan_iter = _scan_iter([self._SUB_KEY])
+
+        await checkpointer.release_workflow("sess-1", "wf-1")
+
+        mock_redis.exists.assert_awaited_once_with(self._TYPE_KEY)
+        mock_redis.scan_iter.assert_not_called()
+        getattr(mock_delegate, "_graph_state").delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_release_without_session_prefix_deletes_when_top_level_key_exists(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """release_workflow（session=None）未标记但顶层 key 存在 → prefix 删除。"""
+        mock_redis.delete = AsyncMock(return_value=2)
+        mock_redis.srem = AsyncMock(return_value=1)
+        mock_redis.smembers = _smembers(set())
+        mock_redis.exists = AsyncMock(return_value=1)
+        mock_redis.scan_iter = _scan_iter([self._TYPE_KEY, self._SUB_KEY])
+
+        await checkpointer.release_workflow("sess-1", "wf-1")
+
+        mock_redis.scan_iter.assert_called_once()
+        deleted = {k for c in mock_redis.delete.await_args_list for k in c.args}
+        assert {self._TYPE_KEY, self._SUB_KEY} <= deleted
+
+    @pytest.mark.asyncio
+    async def test_prefix_delete_failure_falls_back_to_delegate_graph_state(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """自写 prefix 删除失败 → delegate GraphStore.delete（COUNT=10 慢路径）。"""
+        mock_redis.delete = AsyncMock(return_value=0)
+        mock_redis.srem = AsyncMock(return_value=1)
+        mock_redis.smembers = _smembers(set())
+        mock_redis.scan_iter = MagicMock(side_effect=Exception("scan failed"))
+        mock_session = self._make_session()
+
+        await checkpointer.post_workflow_execute(mock_session, {}, None)
+
+        getattr(mock_delegate, "_graph_state").delete.assert_awaited_once_with(
+            "sess-1", "wf-1"
+        )
+        mock_delegate.post_workflow_execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_prefix_and_delegate_graph_state_failure_falls_back_to_delegate(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """自写 prefix 删除与 delegate GraphStore 都失败 → 走 delegate 全量清理。"""
+        mock_redis.delete = AsyncMock(return_value=0)
+        mock_redis.srem = AsyncMock(return_value=1)
+        mock_redis.smembers = _smembers(set())
+        mock_redis.scan_iter = MagicMock(side_effect=Exception("scan failed"))
+        getattr(mock_delegate, "_graph_state").delete = AsyncMock(
+            side_effect=Exception("prefix delete also failed")
+        )
+        mock_session = self._make_session()
+
+        await checkpointer.post_workflow_execute(mock_session, {}, None)
+
+        mock_delegate.post_workflow_execute.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_prefix_delete_failure_without_session_only_warns(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """session=None 时 delegate 兜底不可用：只告警，不抛异常。"""
+        mock_redis.delete = AsyncMock(return_value=0)
+        mock_redis.srem = AsyncMock(return_value=1)
+        mock_redis.smembers = _smembers(set())
+        mock_redis.exists = AsyncMock(return_value=1)
+        mock_redis.scan_iter = MagicMock(side_effect=Exception("scan failed"))
+        getattr(mock_delegate, "_graph_state").delete = AsyncMock(
+            side_effect=Exception("prefix delete also failed")
+        )
+
+        await checkpointer.release_workflow("sess-1", "wf-1")
+
+        mock_delegate.post_workflow_execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_index_srem_failure_does_not_trigger_prefix_delete(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """精确删除成功但索引 SREM 失败 → 只告警，不退回 prefix 删除。"""
+        mock_redis.delete = AsyncMock(return_value=2)
+        mock_redis.srem = AsyncMock(side_effect=Exception("Redis down"))
+        mock_redis.smembers = _smembers({b"wf-1", b"#indexed:wf-1"})
+        mock_redis.scan_iter = _scan_iter([])
+        mock_session = self._make_session()
+
+        await checkpointer.post_workflow_execute(mock_session, {}, None)
+
+        mock_redis.delete.assert_any_await(self._TYPE_KEY, self._VALUE_KEY)
+        mock_redis.scan_iter.assert_not_called()
+        getattr(mock_delegate, "_graph_state").delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_empty_workflow_id_skips_graph_delete(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """workflow_id 为空：prefix 删除会波及整个会话，直接跳过。"""
+        mock_redis.delete = AsyncMock(return_value=0)
+        mock_redis.srem = AsyncMock(return_value=1)
+        mock_redis.smembers = _smembers(set(), sentinel_members=())
+        mock_redis.scan_iter = _scan_iter([])
+        mock_session = self._make_session(workflow_id="")
+
+        await checkpointer.post_workflow_execute(mock_session, {}, None)
+
+        mock_redis.scan_iter.assert_not_called()
+        getattr(mock_delegate, "_graph_state").delete.assert_not_called()
+        mock_delegate.post_workflow_execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_sub_workflow_scope_uses_main_marker(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
+        """子工作流 scope {main}|{exe}|{sub} 归属主工作流标记 → 精确删除。"""
+        scope = "main-wf|exe-1|sub-wf"
+        mock_redis.delete = AsyncMock(return_value=2)
+        mock_redis.srem = AsyncMock(return_value=1)
+        mock_redis.smembers = _smembers(
+            {scope.encode(), b"#indexed:main-wf"},
+            sentinel_members=(b"main-wf", scope.encode()),
+        )
+        mock_redis.scan_iter = _scan_iter([])
+        mock_session = self._make_session(workflow_id=scope)
+
+        await checkpointer.post_workflow_execute(mock_session, {}, None)
+
+        mock_redis.delete.assert_any_await(
+            f"sess-1:workflow-graph:{scope}:checkpoint_data_type",
+            f"sess-1:workflow-graph:{scope}:checkpoint_data_value",
+        )
+        mock_redis.scan_iter.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_release_fast_path_skips_marker_members(
+        self, checkpointer, mock_redis
+    ):
+        """release() 快速路径不把 #indexed: 标记成员当成 NS 拼 key。"""
+        mock_redis.smembers = AsyncMock(
+            side_effect=[{b"wf-1", b"#indexed:wf-1"}, {b"wf-1"}]
+        )
+        mock_redis.delete = AsyncMock(return_value=5)
+
+        await checkpointer.release("sess-1")
+
+        all_keys = {k for c in mock_redis.delete.await_args_list for k in c.args}
+        assert not any("#indexed:" in k for k in all_keys)
+        assert "sess-1:workflow-graph:wf-1:checkpoint_data_type" in all_keys
+
+
+class TestFreshRunCheckpointGuard:
+    """NsIndexingGraphStore.get：全新进入的运行不读残留 checkpoint。"""
+
+    @staticmethod
+    def _store(mock_redis, state="state", fresh_runs=None):
+        delegate_saver = MagicMock()
+        delegate_saver.get = AsyncMock(return_value=state)
+        store = NsIndexingGraphStore(
+            delegate_saver=delegate_saver,
+            redis_client=mock_redis,
+            ttl_seconds=86400,
+            fresh_runs=fresh_runs,
+        )
+        return store, delegate_saver
+
+    @pytest.mark.asyncio
+    async def test_fresh_run_drops_and_deletes_stale_checkpoint(self, mock_redis):
+        """全新进入读到残留 checkpoint → 丢弃并精确删除 2 个 key。"""
+        mock_redis.delete = AsyncMock(return_value=2)
+        store, saver = self._store(mock_redis, fresh_runs={("sess-1", "wf-1")})
+
+        assert await store.get("sess-1", "wf-1") is None
+
+        saver.get.assert_awaited_once_with("sess-1", "wf-1")
+        mock_redis.delete.assert_awaited_once_with(
+            "sess-1:workflow-graph:wf-1:checkpoint_data_type",
+            "sess-1:workflow-graph:wf-1:checkpoint_data_value",
+        )
+
+    @pytest.mark.asyncio
+    async def test_resumed_run_returns_checkpoint(self, mock_redis):
+        """中断恢复（不在 fresh 集合）→ 正常返回 checkpoint。"""
+        mock_redis.delete = AsyncMock()
+        store, _ = self._store(mock_redis, fresh_runs=set())
+
+        assert await store.get("sess-1", "wf-1") == "state"
+        mock_redis.delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_missing_checkpoint_is_not_deleted(self, mock_redis):
+        """没有 checkpoint（绝大多数情况）→ 不产生额外 Redis 调用。"""
+        mock_redis.delete = AsyncMock()
+        store, _ = self._store(mock_redis, state=None, fresh_runs={("sess-1", "wf-1")})
+
+        assert await store.get("sess-1", "wf-1") is None
+        mock_redis.delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "ns",
+        ["wf-1:node_1:1", "wf-1|exe-1|sub-wf", "wf-1|exe-1|sub-wf:node_1:1"],
+    )
+    async def test_fresh_run_drops_sub_ns_and_scope_ns(self, mock_redis, ns):
+        """循环子图 NS 与子工作流 scope NS 同样按主工作流判定。"""
+        mock_redis.delete = AsyncMock(return_value=2)
+        store, _ = self._store(mock_redis, fresh_runs={("sess-1", "wf-1")})
+
+        assert await store.get("sess-1", ns) is None
+        mock_redis.delete.assert_awaited_once_with(
+            f"sess-1:workflow-graph:{ns}:checkpoint_data_type",
+            f"sess-1:workflow-graph:{ns}:checkpoint_data_value",
+        )
+
+    @pytest.mark.asyncio
+    async def test_other_workflow_checkpoint_is_kept(self, mock_redis):
+        """同会话其他工作流的 checkpoint 不受影响。"""
+        mock_redis.delete = AsyncMock()
+        store, _ = self._store(mock_redis, fresh_runs={("sess-1", "wf-1")})
+
+        assert await store.get("sess-1", "wf-2") == "state"
+        mock_redis.delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_stale_delete_failure_still_drops(self, mock_redis):
+        """残留删除失败只告警，仍然不恢复它。"""
+        mock_redis.delete = AsyncMock(side_effect=Exception("Redis down"))
+        store, _ = self._store(mock_redis, fresh_runs={("sess-1", "wf-1")})
+
+        assert await store.get("sess-1", "wf-1") is None
+
+    def test_graph_store_shares_fresh_runs(self, checkpointer):
+        """graph_store() 拿到的是 checkpointer 的同一份 fresh 集合。"""
+        assert checkpointer.graph_store()._fresh_runs is checkpointer._fresh_runs
 
 
 class TestNsIndexingGraphStoreSave:

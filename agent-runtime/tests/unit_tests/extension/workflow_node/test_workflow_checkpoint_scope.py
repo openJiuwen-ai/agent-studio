@@ -278,7 +278,7 @@ async def test_fast_redis_uses_parent_scoped_child_sentinel_and_delegate_session
     await _patched_compiled_invoke(compiled, {"amount": 10}, transfer)
 
     checkpoint_scope = "transfer|node_transfer_child|shared-child"
-    redis.sadd.assert_awaited_once_with(
+    redis.sadd.assert_any_await(
         "agentBuilder:session_exists:conversation-1", checkpoint_scope
     )
     delegate_pre_session = delegate.pre_workflow_execute.await_args.args[0]
