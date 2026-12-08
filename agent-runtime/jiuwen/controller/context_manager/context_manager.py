@@ -577,12 +577,27 @@ class ContextManager:
             )
             self.controller_context.task_end = state.task_end
 
+    def add_touched_variables(self, keys) -> None:
+        """记录需要下发给工作流的控制器变量键（请求显式传入 / End 节点回写）"""
+        touched = self.get_global_variables(
+            WorkflowConstants.CONTROLLER_TOUCHED_VARIABLES_KEY
+        )
+        touched = set(touched or ()) | {key for key in keys or () if key}
+        self.set_global_variables(
+            WorkflowConstants.CONTROLLER_TOUCHED_VARIABLES_KEY, touched
+        )
+
     def load_controller_global_variables(self, agent_state=None):
         """多实例下恢复全局变量"""
         if agent_state and hasattr(agent_state, "controller_global_variables"):
             self.set_global_variables(
                 WorkflowConstants.CONTROLLER_GLOBAL_VARIABLES_KEY,
                 agent_state.controller_global_variables,
+            )
+            # 兼容旧 checkpoint：无该字段时视为空集合
+            self.set_global_variables(
+                WorkflowConstants.CONTROLLER_TOUCHED_VARIABLES_KEY,
+                set(getattr(agent_state, "controller_touched_variables", None) or []),
             )
 
     def get_controller_state(self, task_id: str) -> ControllerState:
