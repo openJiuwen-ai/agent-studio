@@ -770,6 +770,69 @@ class AgentServiceProxyServiceTest {
     }
 
     /**
+     * ensureEnvironmentCache 委托 — 转发链路显式 environment_id 回源入口：
+     * 只做读时回源，不解析默认环境（百宝箱试用等跨项目资产链路使用）
+     */
+    @Test
+    void testEnsureEnvironmentCache_DelegatesToUtil() {
+        proxyService.ensureEnvironmentCache("proj-1", "env-explicit");
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "env-explicit");
+        verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
+    }
+
+    /**
+     * runWorkflowNodeExecute — 请求携带的 environment_id 转发前读时回源：
+     * runtime 只读 Redis 无 DB 回退，单节点试运行路径缓存缺失（TTL 过期 /
+     * 运行期清空）时占位符会静默解析失败
+     */
+    @Test
+    void testRunWorkflowNodeExecute_ExplicitEnvEnsuresCache() {
+        WorkflowEntity wf = new WorkflowEntity();
+        wf.setProjectId("proj-1");
+        wf.setWorkspaceId("ws-1");
+        when(workflowMapper.getWorkflowById("wf-1")).thenReturn(wf);
+
+        AgentServiceProxyService spied = spy(proxyService);
+        doReturn(new Object()).when(spied).streamWithExecutionContext(anyString(), any(HttpHeaders.class),
+            anyString());
+
+        spied.runWorkflowNodeExecute("proj-1", "ws-1", "env-explicit", "wf-1", "c-1", "n-1", new WorkflowRunReq(),
+            new HttpHeaders());
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "env-explicit");
+        // 转发 URL 仍显式携带 environment_id
+        ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+        verify(spied).streamWithExecutionContext(urlCaptor.capture(), any(HttpHeaders.class), anyString());
+        assertTrue(urlCaptor.getValue().endsWith("&environment_id=env-explicit"));
+    }
+
+    /**
+     * runWorkflowNodeExecute — environment_id 缺省：不兜底项目默认环境（单节点
+     * 试运行环境由画布显式选择），空值交由工具类 no-op，转发 URL 不带参
+     */
+    @Test
+    void testRunWorkflowNodeExecute_BlankEnvNoDefaultFallback() {
+        WorkflowEntity wf = new WorkflowEntity();
+        wf.setProjectId("proj-1");
+        wf.setWorkspaceId("ws-1");
+        when(workflowMapper.getWorkflowById("wf-1")).thenReturn(wf);
+
+        AgentServiceProxyService spied = spy(proxyService);
+        doReturn(new Object()).when(spied).streamWithExecutionContext(anyString(), any(HttpHeaders.class),
+            anyString());
+
+        spied.runWorkflowNodeExecute("proj-1", "ws-1", null, "wf-1", "c-1", "n-1", new WorkflowRunReq(),
+            new HttpHeaders());
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", null);
+        verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
+        ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+        verify(spied).streamWithExecutionContext(urlCaptor.capture(), any(HttpHeaders.class), anyString());
+        assertFalse(urlCaptor.getValue().contains("environment_id"));
+    }
+
+    /**
      * resolveEnvironmentIdForSingleAgent — 单智能体（type=agent）且默认环境存在：返回默认环境 id
      */
     @Test

@@ -360,6 +360,11 @@ public class AgentServiceProxyService {
         checkWorkflowPermission(projectId, workspaceId, workflowId);
         // 单节点试运行同样透传登录用户，保证调模型网关用户维度一致（#1728/#1761）
         RuntimeUserIdPropagator.applyLoginUser(httpHeaders);
+        // 请求携带的 environment_id 转发前读时回源（cache-aside）：runtime 只读 Redis
+        // 无 DB 回退，缓存缺失（TTL 过期 / 运行期清空，而不仅是服务重启）时插件/MCP
+        // URL 与模型 api_url 占位符会静默解析失败。单节点试运行 environment_id 由
+        // 画布显式选择：缺省不兜底项目默认环境，转发行为不变（工具类内空值 no-op）
+        environmentCacheUtil.ensureEnvironmentCache(projectId, environmentId);
         String url = "%s/v1/%s/workflows/%s/conversations/%s/node_execute/%s?workspace_id=%s";
         url = String.format(Locale.ROOT, url, runtimeEndpoint, projectId, workflowId, conversationId, nodeId,
             workspaceId);
@@ -1444,6 +1449,21 @@ public class AgentServiceProxyService {
                 projectId, agentId, e);
             return null;
         }
+    }
+
+    /**
+     * 转发前对请求携带的 environment_id 做读时回源（cache-aside）：仅保证缓存存在，
+     * 不解析也不注入项目默认环境（百宝箱试用等跨项目资产链路不能注入调用方项目
+     * 默认环境变量，跨项目注入风险见 {@link #resolveEnvironmentIdForSingleAgent} 的
+     * 同类说明）。environment_id 为空时 no-op，转发行为不变；回填的是该环境自身
+     * 归属项目的变量（工具类按 envId 反查），与 runtime 收到该 environment_id 后
+     * 将要读到的数据一致，不引入新的变量暴露面。
+     *
+     * @param projectId 项目 id
+     * @param environmentId 请求携带的 environment_id，可为空
+     */
+    public void ensureEnvironmentCache(String projectId, String environmentId) {
+        environmentCacheUtil.ensureEnvironmentCache(projectId, environmentId);
     }
 
     public Object runWebAgent(String shortCode, String projectId, HttpHeaders httpHeaders, String workspaceId,

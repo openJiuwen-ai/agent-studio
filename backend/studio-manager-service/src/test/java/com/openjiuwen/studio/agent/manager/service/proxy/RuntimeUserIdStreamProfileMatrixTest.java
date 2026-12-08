@@ -55,6 +55,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -208,6 +209,63 @@ class RuntimeUserIdStreamProfileMatrixTest {
             assertThat(body.getUserId()).isNull();
             // 不得用登录用户覆盖客户端伪造/静态值
             assertThat(inbound.getFirst(CommonConstant.CustomModel.CUSTOM_USER_ID)).isEqualTo("client-forged");
+        }
+    }
+
+    /**
+     * 百宝箱试用运行 — 请求携带的 environment_id 转发前读时回源（cache-aside）：
+     * runtime 只读 Redis 无 DB 回退，缓存缺失（TTL 过期 / 运行期清空）时占位符会
+     * 静默解析失败；转发 environment_id 原样透传（只回源缓存，不改解析结果）
+     */
+    @org.junit.jupiter.api.Test
+    void workflowAssetTrialRun_ExplicitEnvBackfillsCacheBeforeForward() {
+        try (MockedStatic<RequestContextUtils> mocked = org.mockito.Mockito.mockStatic(RequestContextUtils.class)) {
+            mocked.when(RequestContextUtils::getRequestUserDomainId).thenReturn("domain-1");
+            mocked.when(RequestContextUtils::getRequestAuthToken).thenReturn("token");
+            mocked.when(RequestContextUtils::getRequestIamCtxOptional).thenReturn(Optional.empty());
+            when(assetFreeTrialMgmtService.isInFreeTrial("wf0", "domain-1")).thenReturn(true);
+
+            MdcScope scope = mock(MdcScope.class);
+            when(agentServiceProxyService.establishExecutionScope(any(HttpHeaders.class))).thenReturn(scope);
+            ServiceWorkflowRunReq body = new ServiceWorkflowRunReq();
+            when(runtimeClient.runWorkflowWithConversation(any(), any(), any(), any(), any(), any(), any(), any(),
+                any())).thenReturn(ResponseEntity.ok("feign-ok"));
+
+            Object result = controller.runAssetsWorkflow("p0", "ws0", "env0", "wf0", "c0", null, false, body,
+                new HttpHeaders());
+
+            assertThat(result).isEqualTo("feign-ok");
+            verify(agentServiceProxyService).ensureEnvironmentCache("p0", "env0");
+            verify(runtimeClient).runWorkflowWithConversation(eq("token"), isNull(), eq("p0"), eq("wf0"), eq("c0"),
+                eq("ws0"), eq("env0"), isNull(), eq(body));
+        }
+    }
+
+    /**
+     * 百宝箱试用运行 — environment_id 缺省：不兜底项目默认环境（试用资产可能归属
+     * 其它项目，不能注入调用方默认环境变量），空值回源交由服务层 no-op，
+     * 转发不带 environment_id，行为与现状一致
+     */
+    @org.junit.jupiter.api.Test
+    void workflowAssetTrialRun_BlankEnvNoDefaultFallback() {
+        try (MockedStatic<RequestContextUtils> mocked = org.mockito.Mockito.mockStatic(RequestContextUtils.class)) {
+            mocked.when(RequestContextUtils::getRequestUserDomainId).thenReturn("domain-1");
+            mocked.when(RequestContextUtils::getRequestAuthToken).thenReturn("token");
+            mocked.when(RequestContextUtils::getRequestIamCtxOptional).thenReturn(Optional.empty());
+            when(assetFreeTrialMgmtService.isInFreeTrial("wf0", "domain-1")).thenReturn(true);
+
+            MdcScope scope = mock(MdcScope.class);
+            when(agentServiceProxyService.establishExecutionScope(any(HttpHeaders.class))).thenReturn(scope);
+            ServiceWorkflowRunReq body = new ServiceWorkflowRunReq();
+            when(runtimeClient.runWorkflowWithConversation(any(), any(), any(), any(), any(), any(), any(), any(),
+                any())).thenReturn(ResponseEntity.ok("feign-ok"));
+
+            controller.runAssetsWorkflow("p0", "ws0", null, "wf0", "c0", null, false, body, new HttpHeaders());
+
+            verify(agentServiceProxyService).ensureEnvironmentCache("p0", null);
+            verify(agentServiceProxyService, never()).resolveEnvironmentId(anyString(), any());
+            verify(runtimeClient).runWorkflowWithConversation(eq("token"), isNull(), eq("p0"), eq("wf0"), eq("c0"),
+                eq("ws0"), isNull(), isNull(), eq(body));
         }
     }
 

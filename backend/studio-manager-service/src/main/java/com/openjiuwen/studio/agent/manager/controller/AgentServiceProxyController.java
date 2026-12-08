@@ -444,6 +444,11 @@ public class AgentServiceProxyController {
         httpHeaders.add(Constants.Header.X_ASSET_APP_INVOKE_IN_FREE_TRIAL, "true");
         httpHeaders.add(Constants.Header.X_ASSET_APP_ID, workflowId);
         httpHeaders.add(Constants.Header.X_ASSET_APP_CONVERSATION_ID, conversationId);
+        // 请求携带的 environment_id 转发前读时回源：runtime 只读 Redis 无 DB 回退，
+        // 缓存缺失（TTL 过期 / 运行期清空）时占位符会静默解析失败；不兜底默认
+        // 环境（试用资产可能归属其它项目，不能注入调用方项目默认环境变量），
+        // 无 environment_id 时 no-op、转发行为不变
+        agentServiceProxyService.ensureEnvironmentCache(projectId, environmentId);
 
         return runAssets(projectId, workspaceId, environmentId, workflowId, conversationId, version, stream, body,
             httpHeaders);
