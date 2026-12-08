@@ -1,6 +1,7 @@
 /* Copyright (c) Huawei Technologies Co., Ltd. 2024-2026. All rights reserved. */
 package com.openjiuwen.studio.agent.manager.service.environment;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -9,6 +10,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -24,9 +26,13 @@ import com.openjiuwen.studio.agent.manager.mapper.EnvironmentVariableMapper;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.core.task.TaskRejectedException;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
 import java.util.Collections;
@@ -216,5 +222,172 @@ class EnvironmentCacheUtilTest {
     void testDeleteDefaultEnvironmentCache_WithNullProjectId() {
         environmentCacheUtil.deleteDefaultEnvironmentCache(null);
         verify(redisClient, never()).delete(anyString());
+    }
+
+    // ==================== 读时回源（cache-aside）测试 ====================
+
+    private EnvironmentVariableEntity variable(String envId, String workspaceId, String envVariable) {
+        EnvironmentVariableEntity entity = new EnvironmentVariableEntity();
+        entity.setEnvId(envId);
+        entity.setWorkspaceId(workspaceId);
+        entity.setEnvVariable(envVariable);
+        return entity;
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_BackfillsOnlyMissingKeys() {
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1")).thenReturn(List.of(
+            variable("env-1", "ws-missing", "{\"k\":\"v1\"}"),
+            variable("env-1", "ws-cached", "{\"k\":\"v2\"}")));
+        when(redisClient.exists("environment:env-1:workspaceId:ws-missing")).thenReturn(false);
+        when(redisClient.exists("environment:env-1:workspaceId:ws-cached")).thenReturn(true);
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1");
+
+        // 只回填缺失键，仍在有效期内的缓存不被覆盖
+        verify(redisClient).set(eq("environment:env-1:workspaceId:ws-missing"), eq("{\"k\":\"v1\"}"),
+            eq(Duration.ofDays(1)));
+        verify(redisClient, never()).set(eq("environment:env-1:workspaceId:ws-cached"), anyString(), any(Duration.class));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_BlankEnvVariableWritesEmptyObject() {
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1"))
+            .thenReturn(List.of(variable("env-1", "ws-1", "")));
+        when(redisClient.exists("environment:env-1:workspaceId:ws-1")).thenReturn(false);
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1");
+
+        verify(redisClient).set(eq("environment:env-1:workspaceId:ws-1"), eq("{}"), eq(Duration.ofDays(1)));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_BlankArgsNoop() {
+        environmentCacheUtil.ensureEnvironmentCache(null, "env-1");
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", " ");
+        environmentCacheUtil.ensureEnvironmentCache(null, null);
+
+        verify(environmentVariableMapper, never()).findByProjectIdAndEnvId(anyString(), anyString());
+        verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_NoDbRowsNoop() {
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1")).thenReturn(Collections.emptyList());
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1");
+
+        verify(redisClient, never()).exists(anyString());
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_SkipsRowWithoutWorkspace() {
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1"))
+            .thenReturn(List.of(variable("env-1", null, "{\"k\":\"v\"}")));
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1");
+
+        verify(redisClient, never()).exists(anyString());
+        verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_DbErrorSwallowed() {
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1"))
+            .thenThrow(new RuntimeException("db down"));
+
+        assertDoesNotThrow(() -> environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1"));
+
+        verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_RedisErrorSwallowed() {
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1"))
+            .thenReturn(List.of(variable("env-1", "ws-1", "{\"k\":\"v\"}")));
+        when(redisClient.exists("environment:env-1:workspaceId:ws-1")).thenThrow(new RuntimeException("redis down"));
+
+        assertDoesNotThrow(() -> environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1"));
+    }
+
+    // ==================== 启动预热测试 ====================
+
+    @Test
+    void testRefreshIfIdle_DoesNotWaitForLock() throws Exception {
+        RedisLock lock = mock(RedisLock.class);
+        when(redisClient.getLock(anyString())).thenReturn(lock);
+        when(lock.tryLock(Duration.ZERO)).thenReturn(true);
+        when(environmentManagerMapper.findAllWithGroupByProjectId()).thenReturn(Collections.emptyList());
+
+        environmentCacheUtil.refreshCachedEnvironmentVariablesIfIdle();
+
+        // 预热不排队等待他人的刷新：零等待拿锁，拿不到即跳过
+        verify(lock).tryLock(Duration.ZERO);
+        verify(lock, never()).tryLock(Duration.ofMinutes(30));
+        verify(lock).unlock();
+    }
+
+    @Test
+    void testRefreshIfIdle_LockHeldSkipsRefresh() throws Exception {
+        RedisLock lock = mock(RedisLock.class);
+        when(redisClient.getLock(anyString())).thenReturn(lock);
+        when(lock.tryLock(Duration.ZERO)).thenReturn(false);
+
+        environmentCacheUtil.refreshCachedEnvironmentVariablesIfIdle();
+
+        verify(environmentManagerMapper, never()).findAllWithGroupByProjectId();
+        verify(lock).unlock();
+    }
+
+    @Test
+    void testRefreshIfIdle_SwallowsRefreshErrors() throws Exception {
+        RedisLock lock = mock(RedisLock.class);
+        when(redisClient.getLock(anyString())).thenReturn(lock);
+        when(lock.tryLock(Duration.ZERO)).thenReturn(true);
+        when(environmentManagerMapper.findAllWithGroupByProjectId()).thenThrow(new RuntimeException("db down"));
+
+        // 定时刷新路径对外抛 AgentStudioException，预热路径必须吞掉，不能影响启动
+        assertDoesNotThrow(() -> environmentCacheUtil.refreshCachedEnvironmentVariablesIfIdle());
+        verify(lock).unlock();
+    }
+
+    @Test
+    void testWarmUpOnStartup_SubmitsRefreshToBackgroundExecutor() throws Exception {
+        ThreadPoolTaskExecutor executor = mock(ThreadPoolTaskExecutor.class);
+        ReflectionTestUtils.setField(environmentCacheUtil, "backgroundAsyncExecutor", executor);
+        ReflectionTestUtils.setField(environmentCacheUtil, "warmUpOnStartupEnabled", true);
+        RedisLock lock = mock(RedisLock.class);
+        when(redisClient.getLock(anyString())).thenReturn(lock);
+        when(lock.tryLock(Duration.ZERO)).thenReturn(true);
+        when(environmentManagerMapper.findAllWithGroupByProjectId()).thenReturn(Collections.emptyList());
+
+        environmentCacheUtil.warmUpOnStartup();
+
+        ArgumentCaptor<Runnable> task = ArgumentCaptor.forClass(Runnable.class);
+        verify(executor).execute(task.capture());
+        task.getValue().run();
+        verify(environmentManagerMapper).findAllWithGroupByProjectId();
+    }
+
+    @Test
+    void testWarmUpOnStartup_DisabledSkipsSubmit() {
+        ThreadPoolTaskExecutor executor = mock(ThreadPoolTaskExecutor.class);
+        ReflectionTestUtils.setField(environmentCacheUtil, "backgroundAsyncExecutor", executor);
+        ReflectionTestUtils.setField(environmentCacheUtil, "warmUpOnStartupEnabled", false);
+
+        environmentCacheUtil.warmUpOnStartup();
+
+        verify(executor, never()).execute(any(Runnable.class));
+        verify(redisClient, never()).getLock(anyString());
+    }
+
+    @Test
+    void testWarmUpOnStartup_ExecutorRejectedLoggedNotThrown() {
+        ThreadPoolTaskExecutor executor = mock(ThreadPoolTaskExecutor.class);
+        doThrow(new TaskRejectedException("shutdown")).when(executor).execute(any(Runnable.class));
+        ReflectionTestUtils.setField(environmentCacheUtil, "backgroundAsyncExecutor", executor);
+        ReflectionTestUtils.setField(environmentCacheUtil, "warmUpOnStartupEnabled", true);
+
+        assertDoesNotThrow(() -> environmentCacheUtil.warmUpOnStartup());
     }
 }

@@ -1376,6 +1376,7 @@ public class AgentServiceProxyService {
      * 智能体运行 environment_id 兜底：入参非空原样返回；
      * 为空时回填项目默认环境 id（单智能体无环境选择，模型 api_url 占位符按默认环境解析）。
      * 查不到默认环境或查询异常返回 null，转发 URL 不带参，行为与不兜底时一致。
+     * 解析出的环境同时做缓存回源（见 {@link EnvironmentCacheUtil#ensureEnvironmentCache}）。
      *
      * @param projectId 项目 id
      * @param environmentId 请求携带的 environment_id，可为空
@@ -1383,19 +1384,23 @@ public class AgentServiceProxyService {
      */
     public String resolveEnvironmentId(String projectId, String environmentId) {
         if (StringUtils.hasText(environmentId)) {
+            environmentCacheUtil.ensureEnvironmentCache(projectId, environmentId);
             return environmentId;
         }
+        String resolvedEnvironmentId = null;
         try {
             List<EnvironmentManagerEntity> defaults = environmentManagerMapper
                 .findByProjectIdAndIsDefaultTrue(projectId);
-            if (defaults == null || defaults.isEmpty()) {
-                return null;
+            if (defaults != null && !defaults.isEmpty()) {
+                resolvedEnvironmentId = defaults.get(0).getId();
             }
-            return defaults.get(0).getId();
         } catch (Exception e) {
             log.error("resolve default environment failed, projectId: {}", projectId, e);
-            return null;
         }
+        // runtime 只从 Redis 读环境变量且无 DB 回退：缓存缺失（TTL 1 天 / Redis 清空）时
+        // 占位符会静默解析失败，转发前按本次运行实际使用的环境回填
+        environmentCacheUtil.ensureEnvironmentCache(projectId, resolvedEnvironmentId);
+        return resolvedEnvironmentId;
     }
 
     /**

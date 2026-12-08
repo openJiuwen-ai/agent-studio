@@ -708,6 +708,43 @@ class AgentServiceProxyServiceTest {
     }
 
     /**
+     * resolveEnvironmentId — 入参非空：显式环境的缓存同样需要回源（缓存按 env 维度过期）
+     */
+    @Test
+    void testResolveEnvironmentId_ExplicitEnvEnsuresCache() {
+        assertEquals("env-explicit", proxyService.resolveEnvironmentId("proj-1", "env-explicit"));
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "env-explicit");
+    }
+
+    /**
+     * resolveEnvironmentId — 回填默认环境后按该环境回源缓存：runtime 只读 Redis，
+     * 缓存缺失时插件 URL 占位符会静默解析失败
+     */
+    @Test
+    void testResolveEnvironmentId_DefaultEnvEnsuresCache() {
+        EnvironmentManagerEntity env = new EnvironmentManagerEntity();
+        env.setId("env-default");
+        when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-1")).thenReturn(List.of(env));
+
+        assertEquals("env-default", proxyService.resolveEnvironmentId("proj-1", null));
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "env-default");
+    }
+
+    /**
+     * resolveEnvironmentId — 无默认环境：environment_id 为 null，回源交由工具类按空值 no-op
+     */
+    @Test
+    void testResolveEnvironmentId_NoDefaultEnvDelegatesNullSafe() {
+        when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-1")).thenReturn(Collections.emptyList());
+
+        assertNull(proxyService.resolveEnvironmentId("proj-1", null));
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", null);
+    }
+
+    /**
      * resolveEnvironmentIdForSingleAgent — 入参非空原样透传，不查智能体也不查默认环境
      */
     @Test

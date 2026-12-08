@@ -16,12 +16,19 @@ import lombok.extern.slf4j.Slf4j;
 
 import org.apache.commons.lang.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
 import org.springframework.util.CollectionUtils;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 @Slf4j
 @Component
@@ -43,6 +50,11 @@ public class EnvironmentCacheUtil {
 
     private static final String LOCK_STR = "_lock";
 
+    /**
+     * 定时刷新获取锁的最长等待：与他人刷新并发时排队等待其完成，而非跳过
+     */
+    private static final Duration REFRESH_LOCK_MAX_WAIT = Duration.ofMinutes(30);
+
     @Autowired
     private EnvironmentManagerMapper environmentManagerMapper;
 
@@ -51,6 +63,16 @@ public class EnvironmentCacheUtil {
 
     @Autowired
     private RedisClient redisClient;
+
+    @Autowired
+    @Qualifier("backgroundAsyncExecutor")
+    private ThreadPoolTaskExecutor backgroundAsyncExecutor;
+
+    /**
+     * 启动预热开关：关闭后缓存仅由定时刷新与环境变量写入维护
+     */
+    @Value("${env-management.variables.warm-on-startup:true}")
+    private boolean warmUpOnStartupEnabled;
 
     /**
      * 更新环境变量缓存
@@ -120,10 +142,50 @@ public class EnvironmentCacheUtil {
      */
     @Scheduled(cron = "${env-management.variables.cache-refresh-cron: 0 30 1 * * ?}")
     public void refreshCachedEnvironmentVariables() {
+        refreshCachedEnvironmentVariables(REFRESH_LOCK_MAX_WAIT);
+    }
+
+    /**
+     * 启动预热：服务就绪后在后台执行器上刷新一次环境变量缓存，不阻塞启动。
+     *
+     * <p>缓存 TTL 仅 1 天且依赖每日定时刷新；服务重启或 Redis 清空后到下次定时之前
+     * 缓存为空，runtime 按 environment_id 加载变量只会得到空结果，插件/MCP URL 与
+     * 模型 api_url 中的 {@code ${_env.plugin_url_params.VAR}} 占位符随即解析失败。
+     * 本地开发 manager 通常不在凌晨运行，该窗口会一直持续到下次环境变量写入。</p>
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void warmUpOnStartup() {
+        if (!warmUpOnStartupEnabled) {
+            return;
+        }
+        try {
+            CompletableFuture.runAsync(this::refreshCachedEnvironmentVariablesIfIdle, backgroundAsyncExecutor);
+        } catch (TaskRejectedException e) {
+            log.warn("backgroundAsyncExecutor rejected environment cache warm-up, skip: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 启动预热执行体：刷新锁已被其他实例持有（正在刷新）时直接跳过、不等待；任何异常只记日志。
+     */
+    void refreshCachedEnvironmentVariablesIfIdle() {
+        try {
+            refreshCachedEnvironmentVariables(Duration.ZERO);
+        } catch (Exception e) {
+            log.error("Environment variables warm-up on startup failed, skip.", e);
+        }
+    }
+
+    /**
+     * 刷新全部项目的环境变量缓存
+     *
+     * @param lockMaxWait 获取刷新锁的最长等待时长
+     */
+    void refreshCachedEnvironmentVariables(Duration lockMaxWait) {
         RedisLock lock = null;
         try {
             lock = redisClient.getLock(ENVIRONMENT_REFRESH_KEY + LOCK_STR);
-            if (!lock.tryLock(Duration.ofMinutes(30))) {
+            if (!lock.tryLock(lockMaxWait)) {
                 log.info("Environment update is running; skipping.");
                 return;
             }
@@ -179,6 +241,39 @@ public class EnvironmentCacheUtil {
      */
     public boolean isExistEnvironmentVariableCache(String envId, String workspaceId) {
         return redisClient.exists(String.format(PROJECT_ENVIRONMENT, envId, workspaceId));
+    }
+
+    /**
+     * 读时回源（cache-aside）：确保指定环境在各工作空间下的变量缓存存在，缺失的从 DB 回填。
+     *
+     * <p>runtime 只按 {@code environment:{envId}:workspaceId:{wsId}} 读 Redis、没有 DB 回退；
+     * manager 转发智能体/工作流运行前已解析出本次运行使用的 environment_id，在此收口回填，
+     * 保证 runtime 读到的就是这份变量。只补缺失键（TTL 过期 / Redis 清空），不覆盖仍在
+     * 有效期内的缓存；任何异常只记日志，不影响运行主流程。</p>
+     *
+     * @param projectId 项目 id，为空时 no-op
+     * @param envId 环境 id，为空时 no-op
+     */
+    public void ensureEnvironmentCache(String projectId, String envId) {
+        if (StringUtils.isBlank(projectId) || StringUtils.isBlank(envId)) {
+            return;
+        }
+        try {
+            List<EnvironmentVariableEntity> variables = environmentVariableMapper.findByProjectIdAndEnvId(projectId,
+                envId);
+            if (CollectionUtils.isEmpty(variables)) {
+                return;
+            }
+            for (EnvironmentVariableEntity variable : variables) {
+                if (StringUtils.isBlank(variable.getWorkspaceId())
+                    || isExistEnvironmentVariableCache(envId, variable.getWorkspaceId())) {
+                    continue;
+                }
+                updateEnvironmentCache(envId, variable.getWorkspaceId(), variable.getEnvVariable());
+            }
+        } catch (Exception e) {
+            log.error("ensure environment cache failed, projectId: {}, envId: {}", projectId, envId, e);
+        }
     }
 
 }
