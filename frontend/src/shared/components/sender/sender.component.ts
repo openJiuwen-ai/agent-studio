@@ -417,6 +417,11 @@ export class SenderComponent implements OnDestroy {
 
   /** 校验并上传一批文件：文件选择、粘贴、拖拽共用 */
   private handleFiles(files: File[]) {
+    // 上一批未传完时不再开新批次：多批次并行会提前把 uploading 置回 false，
+    // 导致 onSend 在附件 URL 尚未就绪时放行发送。
+    if (this.uploading) {
+      return;
+    }
     const acceptedFiles = (files || []).filter((file) => this.isAcceptedFile(file));
     if (acceptedFiles.length !== (files || []).length) {
       MessageComponent.showWarn(this.i18n.transform('file_type_error'));
@@ -517,7 +522,8 @@ export class SenderComponent implements OnDestroy {
       this.isShowFileUpload &&
       !this.disabled &&
       !this.isDisableSender &&
-      !this.recording
+      !this.recording &&
+      !this.uploading
     );
   }
 

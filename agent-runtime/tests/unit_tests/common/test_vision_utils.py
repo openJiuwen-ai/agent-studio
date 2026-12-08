@@ -10,6 +10,8 @@ from jiuwen.common import vision_utils
 _configured_allowed_origins = getattr(
     vision_utils, "_configured_allowed_origins"
 )
+_safe_url = getattr(vision_utils, "_safe_url")
+_resolve_image = getattr(vision_utils, "_resolve_image")
 
 
 class _FakeStreamResponse:
@@ -247,3 +249,53 @@ async def test_rejects_oversized_image(monkeypatch):
     monkeypatch.setattr(vision_utils, "_MAX_IMAGE_BYTES", 10)
     url = "http://minio.example/file/big.png"
     assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_octet_stream_sniffs_image_type(monkeypatch):
+    """对象存储未回写 Content-Type 时按文件头识别图片。"""
+
+    class _OpaqueClient(_FakeClient):
+        response_factory = staticmethod(
+            lambda: _FakeStreamResponse(
+                content_type="application/octet-stream",
+                chunks=(b"\x89PNG\r\n\x1a\n", b"payload"),
+            )
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _OpaqueClient)
+    result = await vision_utils.resolve_image_url_to_data_uri(
+        "http://minio.example/file/photo"
+    )
+
+    assert result.startswith("data:image/png;base64,")
+
+
+@pytest.mark.asyncio
+async def test_octet_stream_without_image_magic_is_rejected(monkeypatch):
+    class _OpaqueClient(_FakeClient):
+        response_factory = staticmethod(
+            lambda: _FakeStreamResponse(
+                content_type="application/octet-stream",
+                chunks=(b"<html>not an image</html>",),
+            )
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _OpaqueClient)
+    url = "http://minio.example/file/fake"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_blocked_url_is_flagged_for_callers():
+    url = "http://127.0.0.1:9000/internal.png"
+    value, blocked = await _resolve_image(url)
+    assert value == url
+    assert blocked is True
+
+
+def test_safe_url_strips_userinfo_and_query():
+    safe = _safe_url(
+        "http://user:pass@minio.example:9000/bucket/a.png?sign=secret"
+    )
+    assert safe == "http://minio.example:9000/bucket/a.png"

@@ -45,12 +45,12 @@ class TestUserFilesMultimodalRail:
     @pytest.mark.asyncio
     async def test_injects_images_as_data_uri_once(self, monkeypatch):
         async def fake_resolve(url, timeout=30):
-            return "data:image/png;base64,AAAA"
+            return "data:image/png;base64,AAAA", False
 
         from jiuwen.common import vision_utils
 
         monkeypatch.setattr(
-            vision_utils, "resolve_image_url_to_data_uri", fake_resolve
+            vision_utils, "_resolve_image", fake_resolve
         )
 
         rail = UserFilesMultimodalRail([_image_file()])

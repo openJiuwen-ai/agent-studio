@@ -9,12 +9,10 @@ from jiuwen.common import vision_utils
 
 @pytest.mark.asyncio
 async def test_build_multimodal_content_converts_image_and_keeps_video(monkeypatch):
-    async def fake_resolve(url):
-        return f"data:image/png;base64,{url}"
+    async def fake_resolve(url, timeout=30):
+        return f"data:image/png;base64,{url}", False
 
-    monkeypatch.setattr(
-        vision_utils, "resolve_image_url_to_data_uri", fake_resolve
-    )
+    monkeypatch.setattr(vision_utils, "_resolve_image", fake_resolve)
     image_file = {
         "type": "image_url",
         "image_url": {"url": "http://minio.example/a.png"},
@@ -47,3 +45,21 @@ async def test_build_multimodal_content_converts_image_and_keeps_video(monkeypat
 async def test_build_multimodal_content_without_files():
     content = await vision_utils.build_multimodal_content({"content": "hi"})
     assert content == [{"type": "text", "text": "hi"}]
+
+
+@pytest.mark.asyncio
+async def test_build_multimodal_content_drops_blocked_image(monkeypatch):
+    async def fake_resolve(url, timeout=30):
+        return url, True
+
+    monkeypatch.setattr(vision_utils, "_resolve_image", fake_resolve)
+    blocked_file = {
+        "type": "image_url",
+        "image_url": {"url": "http://127.0.0.1:9000/internal.png"},
+    }
+
+    content = await vision_utils.build_multimodal_content(
+        {"content": "看图", "files": [blocked_file]}
+    )
+
+    assert content == [{"type": "text", "text": "看图"}]

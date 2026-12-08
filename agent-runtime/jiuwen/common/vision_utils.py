@@ -18,13 +18,53 @@ _ALLOWED_SCHEMES = {"http", "https"}
 _ALLOWED_HOSTS_ENV = "JIUWEN_VISION_URL_ALLOWED_HOSTS"
 _HTTP_VERIFY_ENV = "JIUWEN_VISION_HTTP_VERIFY"
 _DNS_RESOLVE_TIMEOUT = 3
+# 对象存储上传未回写 Content-Type 时下载会得到 octet-stream，按文件头兜底识别
+_OPAQUE_CONTENT_TYPES = {"", "application/octet-stream", "binary/octet-stream"}
+_IMAGE_MAGIC = (
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"BM", "image/bmp"),
+    (b"II*\x00", "image/tiff"),
+    (b"MM\x00*", "image/tiff"),
+)
+
+
+def _sniff_image_type(head: bytes) -> str:
+    """按文件头识别图片类型，兜底对象存储缺失 Content-Type 的场景。"""
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    for magic, mime in _IMAGE_MAGIC:
+        if head.startswith(magic):
+            return mime
+    return ""
+
+
+def _may_be_image(declared_type: str) -> bool:
+    """image/* 直接放行；空/octet-stream 需下载后按文件头判断。"""
+    return (
+        declared_type.startswith("image/")
+        or declared_type in _OPAQUE_CONTENT_TYPES
+    )
+
+
+def _resolve_image_content_type(declared_type: str, head: bytes) -> str:
+    """声明为 image/* 时以其为准，否则按文件头嗅探。"""
+    if declared_type.startswith("image/"):
+        return declared_type
+    return _sniff_image_type(head)
 
 
 def _safe_url(url: str) -> str:
-    """日志脱敏：去掉 query（签名 URL 的 query 含临时凭证）。"""
+    """日志脱敏：去掉 userinfo（可能含账号口令）与 query（签名含临时凭证）。"""
     try:
         parts = urlsplit(url)
-        return f"{parts.scheme}://{parts.netloc}{parts.path}"
+        host = parts.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        port = f":{parts.port}" if parts.port else ""
+        return f"{parts.scheme}://{host}{port}{parts.path}"
     except Exception:
         return "<invalid-url>"
 
@@ -205,15 +245,14 @@ async def _validated_download_target(url: str):
     return True, ips[0]
 
 
-async def resolve_image_url_to_data_uri(url: str, timeout: float = 30) -> str:
-    """将图片 URL 转为 base64 data URI，确保模型服务端可直接使用。
+async def _resolve_image(url: str, timeout: float = 30) -> Tuple[str, bool]:
+    """抓取图片并转 data URI。
 
-    - data URI 原样返回；
-    - 仅抓取 http/https 且通过内网/公网校验的图片，限制 content-type 与响应体大小；
-    - 任一步失败时返回原始 URL 兜底，避免阻断本轮对话。
+    返回 ``(value, blocked)``：``blocked=True`` 表示地址被私网/协议等安全策略
+    拒绝，调用方应丢弃该附件，而不是把原始地址转发给模型。
     """
     if not url or url.startswith("data:"):
-        return url
+        return url, False
 
     allowed, pinned_ip = await _validated_download_target(url)
     if not allowed:
@@ -221,7 +260,7 @@ async def resolve_image_url_to_data_uri(url: str, timeout: float = 30) -> str:
             "Refuse to fetch image URL outside allowed network: %s",
             _safe_url(url),
         )
-        return url
+        return url, True
 
     request_url, headers, extensions = url, None, None
     if pinned_ip:
@@ -240,13 +279,13 @@ async def resolve_image_url_to_data_uri(url: str, timeout: float = 30) -> str:
                 content_type = (
                     resp.headers.get("content-type", "") or ""
                 ).split(";")[0].strip().lower()
-                if not content_type.startswith("image/"):
+                if not _may_be_image(content_type):
                     logger.warning(
                         "Skip non-image response for %s, content-type=%s",
                         _safe_url(url),
                         content_type or "<empty>",
                     )
-                    return url
+                    return url, False
                 data = bytearray()
                 async for chunk in resp.aiter_bytes():
                     data.extend(chunk)
@@ -256,22 +295,45 @@ async def resolve_image_url_to_data_uri(url: str, timeout: float = 30) -> str:
                             _MAX_IMAGE_BYTES,
                             _safe_url(url),
                         )
-                        return url
+                        return url, False
+                image_type = _resolve_image_content_type(
+                    content_type, bytes(data[:16])
+                )
+                if not image_type:
+                    logger.warning(
+                        "Skip non-image payload for %s, content-type=%s",
+                        _safe_url(url),
+                        content_type or "<empty>",
+                    )
+                    return url, False
                 b64 = base64.b64encode(bytes(data)).decode("utf-8")
-                return f"data:{content_type};base64,{b64}"
+                return f"data:{image_type};base64,{b64}", False
     except Exception as e:
         logger.warning(
             "Failed to resolve image URL to base64, using original URL: %s, error: %s",
             _safe_url(url),
             e,
         )
-        return url
+        return url, False
+
+
+async def resolve_image_url_to_data_uri(url: str, timeout: float = 30) -> str:
+    """将图片 URL 转为 base64 data URI，确保模型服务端可直接使用。
+
+    - data URI 原样返回；
+    - 仅抓取 http/https 且通过内网/公网校验的图片，限制响应体大小；
+    - content-type 优先用响应头，对象存储未回写类型时按文件头识别；
+    - 任一步失败时返回原始 URL 兜底，避免阻断本轮对话。
+    """
+    value, _ = await _resolve_image(url, timeout)
+    return value
 
 
 async def build_multimodal_content(prompt_item: dict) -> List[dict]:
     """把 user message 中的 files 转成文本 + 图片/视频混合 content。
 
     图片先下载转 base64，避免模型服务端无法访问对象存储的内网签名 URL；
+    被安全策略拒绝的图片直接剔除，不作为原始 URL 转发给模型；
     视频保持 URL 透传（需模型服务能访问该地址）。
     """
     mix_content = [{"type": "text", "text": prompt_item.get("content") or ""}]
@@ -283,7 +345,11 @@ async def build_multimodal_content(prompt_item: dict) -> List[dict]:
             image_url = dict(file.get("image_url") or {})
             url = image_url.get("url")
             if isinstance(url, str) and url:
-                image_url["url"] = await resolve_image_url_to_data_uri(url)
+                url, blocked = await _resolve_image(url)
+                if blocked:
+                    # 被安全策略拒绝的地址不转发给模型供应商，直接丢弃该片段
+                    continue
+                image_url["url"] = url
             mix_content.append({**file, "image_url": image_url})
         elif file_type == "video_url":
             mix_content.append(file)
