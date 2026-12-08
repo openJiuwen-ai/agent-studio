@@ -181,7 +181,10 @@ class EvaluationHarness:
             custom_metric_defs = (suite_data.get("config") or {}).get("custom_metrics") or []
 
             from openjiuwen_studio.core.executor.evaluation.metrics import compute_aggregate_metrics
-            metrics = compute_aggregate_metrics(results, custom_metric_defs=custom_metric_defs)
+            # 同步聚合计算放入线程池，避免阻塞事件循环
+            metrics = await asyncio.to_thread(
+                compute_aggregate_metrics, results, custom_metric_defs=custom_metric_defs
+            )
 
             # ── Regression / anomaly detection ────────────────────────────
             try:

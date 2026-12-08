@@ -14,6 +14,10 @@ from typing import Any, Dict, List, Optional
 from openjiuwen_studio.core.executor.evaluation.reliability_metrics import (
     compute_all_reliability_metrics
 )
+from openjiuwen_studio.core.executor.evaluation.safe_code_runner import (
+    run_user_function,
+    to_plain_payload,
+)
 
 
 def _comb(n: int, k: int) -> float:
@@ -404,23 +408,29 @@ def compute_custom_metrics(
     plain dicts that all built-in metrics receive (fields: task_id, passed,
     score, latency_ms, token_usage, error_message, grader_results, …).
 
+    用户代码不再在后端进程内 exec：先做 AST 白名单校验（只允许纯计算节点），
+    再在隔离子进程中以受限 builtins 执行（agent-studio:F-004 修复）。
+
     Returns a dict mapping metric name → value (float or nested dict).
     Any definition that errors returns {"error": "<message>"} for that key.
     """
     output: Dict[str, Any] = {}
+    results_payload = to_plain_payload(results)
     for defn in custom_metric_defs:
         name = str(defn.get("name", "")).strip()
-        code = str(defn.get("code", "")).strip()
+        code = defn.get("code", "")
         if not name or not code:
             continue
+        if not name.isidentifier():
+            output[name] = {"error": "Metric name must be a valid identifier"}
+            continue
         try:
-            namespace: Dict[str, Any] = {}
-            exec(compile(code, f"<custom_metric:{name}>", "exec"), namespace)  # nosec B102
-            compute_fn = namespace.get("compute")
-            if not callable(compute_fn):
-                output[name] = {"error": "No compute(results) function defined"}
-                continue
-            raw = compute_fn(results)
+            raw = run_user_function(
+                code=code,
+                function_name="compute",
+                args=[results_payload],
+                context=f"<custom_metric:{name}>",
+            )
             output[name] = raw if isinstance(raw, dict) else float(raw)
         except Exception as exc:
             output[name] = {"error": str(exc)}

@@ -11,6 +11,7 @@ Each grader receives:
 And returns:
     {grader_name, grader_type, passed, score, details}
 """
+import asyncio
 import json
 import re
 import traceback
@@ -18,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen_studio.schemas.evaluation import GraderType
+from openjiuwen_studio.core.executor.evaluation.safe_code_runner import run_user_function
 
 
 class GraderEngine:
@@ -61,7 +63,7 @@ class GraderEngine:
                 elif grader_type == GraderType.MODEL_BASED:
                     result = await self._run_model_based(grader_cfg, execution_trace, expected_output, space_id)
                 elif grader_type == GraderType.CODE_BASED:
-                    result = self._run_code_based(grader_cfg, execution_trace, expected_output)
+                    result = await self._run_code_based(grader_cfg, execution_trace, expected_output)
                 else:
                     result = {
                         "grader_name": grader_name,
@@ -339,7 +341,7 @@ class GraderEngine:
     # ──────────────────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _run_code_based(cfg: Dict, trace: Dict, expected: Any) -> Dict:
+    async def _run_code_based(cfg: Dict, trace: Dict, expected: Any) -> Dict:
         grader_name = cfg.get("name", "code_based")
         inner = cfg.get("config", {})
         code = inner.get("code", "")
@@ -355,12 +357,16 @@ class GraderEngine:
             }
 
         try:
-            namespace: Dict[str, Any] = {}
-            exec(compile(code, "<grader>", "exec"), namespace)  # nosec B102
-            grade_fn = namespace.get(fn_name)
-            if not callable(grade_fn):
-                raise ValueError(f"Function '{fn_name}' not found or not callable")
-            result = grade_fn(trace, expected)
+            # 用户 grader 代码不再在后端进程内 exec：先做 AST 白名单校验，
+            # 再在隔离子进程中以受限 builtins 执行（agent-studio:F-004 修复）；
+            # 阻塞的子进程调用放入线程池执行，避免阻塞事件循环
+            result = await asyncio.to_thread(
+                run_user_function,
+                code=code,
+                function_name=fn_name,
+                args=[trace, expected],
+                context="<grader>",
+            )
             if not isinstance(result, dict):
                 result = {"passed": bool(result), "score": 1.0 if result else 0.0}
             return {

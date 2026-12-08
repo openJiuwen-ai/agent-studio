@@ -283,61 +283,68 @@ class TestTranscriptCheck:
 # pylint: disable=protected-access
 class TestCodeBasedGrader:
     @staticmethod
-    def test_simple_pass(engine):
+    @pytest.mark.asyncio
+    async def test_simple_pass(engine):
         code = """
 def grade(trace, expected):
     output = trace.get("final_output", "")
     return {"passed": "hello" in str(output), "score": 1.0 if "hello" in str(output) else 0.0}
 """
         grader = _code_grader(code)
-        result = engine._run_code_based(grader, _trace(final_output="hello world"), None)
+        result = await engine._run_code_based(grader, _trace(final_output="hello world"), None)
         assert result["passed"] is True
         assert result["score"] == pytest.approx(1.0)
 
     @staticmethod
-    def test_simple_fail(engine):
+    @pytest.mark.asyncio
+    async def test_simple_fail(engine):
         code = """
 def grade(trace, expected):
     return {"passed": False, "score": 0.0}
 """
         grader = _code_grader(code)
-        result = engine._run_code_based(grader, _trace(), None)
+        result = await engine._run_code_based(grader, _trace(), None)
         assert result["passed"] is False
 
     @staticmethod
-    def test_no_code_returns_error(engine):
+    @pytest.mark.asyncio
+    async def test_no_code_returns_error(engine):
         grader = _code_grader("")
-        result = engine._run_code_based(grader, _trace(), None)
+        result = await engine._run_code_based(grader, _trace(), None)
         assert result["passed"] is False
         assert "error" in result
 
     @staticmethod
-    def test_syntax_error_returns_error(engine):
+    @pytest.mark.asyncio
+    async def test_syntax_error_returns_error(engine):
         grader = _code_grader("def grade(!!invalid")
-        result = engine._run_code_based(grader, _trace(), None)
+        result = await engine._run_code_based(grader, _trace(), None)
         assert result["passed"] is False
         assert "error" in result
 
     @staticmethod
-    def test_missing_function_returns_error(engine):
+    @pytest.mark.asyncio
+    async def test_missing_function_returns_error(engine):
         code = "x = 1  # no grade function defined"
         grader = _code_grader(code)
-        result = engine._run_code_based(grader, _trace(), None)
+        result = await engine._run_code_based(grader, _trace(), None)
         assert result["passed"] is False
         assert "error" in result
 
     @staticmethod
-    def test_function_returns_bool(engine):
+    @pytest.mark.asyncio
+    async def test_function_returns_bool(engine):
         code = """
 def grade(trace, expected):
     return True
 """
         grader = _code_grader(code)
-        result = engine._run_code_based(grader, _trace(final_output="anything"), None)
+        result = await engine._run_code_based(grader, _trace(final_output="anything"), None)
         assert result["passed"] is True
 
     @staticmethod
-    def test_custom_function_name(engine):
+    @pytest.mark.asyncio
+    async def test_custom_function_name(engine):
         code = """
 def my_evaluator(trace, expected):
     return {"passed": True, "score": 0.9}
@@ -347,9 +354,22 @@ def my_evaluator(trace, expected):
             "grader_type": GraderType.CODE_BASED,
             "config": {"code": code, "function_name": "my_evaluator"},
         }
-        result = engine._run_code_based(grader, _trace(final_output="ok"), None)
+        result = await engine._run_code_based(grader, _trace(final_output="ok"), None)
         assert result["passed"] is True
         assert result["score"] == pytest.approx(0.9)
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_format_method_rejected(engine):
+        # str.format 已从方法白名单移除：format-field 逃逸（读取属性链）不可再被调用
+        code = """
+def grade(trace, expected):
+    return {"passed": "{0.__class__}".format(trace)}
+"""
+        grader = _code_grader(code)
+        result = await engine._run_code_based(grader, _trace(final_output="x"), None)
+        assert result["passed"] is False
+        assert "error" in result
 
 
 # ──────────────────────────────────────────────────────────────────────────────
