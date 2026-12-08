@@ -18,13 +18,70 @@ _POSIX_DOW_NAMES = {
 }
 
 
+def _expand_numeric_dow_range(start: str, end: str, step: int = 1) -> str | None:
+    """Expand a numeric POSIX day-of-week range into explicit day names.
+
+    POSIX numbers Sunday as both 0 and 7. In a range that starts above 0 a
+    trailing 0 is the Sunday alias (7), matching croniter (e.g. 2-0/2 means
+    2,4,6); 0-0 is still just Sunday. Genuine reversed ranges such as 5-1
+    wrap around the week. APScheduler's from_crontab() interprets bare
+    numeric day-of-week values with its own 0=Mon convention and rejects
+    reversed name ranges, so expand the range to a comma-separated list of
+    3-letter names in POSIX order. Returns None when a bound is not numeric
+    or the step is invalid.
+    """
+    if not (start.isdigit() and end.isdigit()):
+        return None
+    start_value, end_value = int(start), int(end)
+    if not (0 <= start_value <= 7 and 0 <= end_value <= 7):
+        return None
+    if step <= 0:
+        return None
+
+    # croniter treats a numeric end of 0 in a range starting above 0 as the
+    # Sunday alias 7 (2-0/2 -> 2,4,6), while 0-0 is still just Sunday. Only a
+    # genuine reversed range with a non-zero end (5-1) wraps around the week.
+    if end_value == 0 and start_value > 0:
+        end_value = 7
+
+    # Walk the POSIX value range, wrapping from 7 back to 0 until we reach end.
+    values = []
+    value = start_value
+    while True:
+        values.append(value)
+        if value == end_value:
+            break
+        value = value + 1 if value < 7 else 0
+        if value == start_value:
+            break
+
+    names = []
+    for offset, value in enumerate(values):
+        if offset % step:
+            continue
+        name = _POSIX_DOW_NAMES[str(value)]
+        if name not in names:
+            names.append(name)
+    return ",".join(names)
+
+
 def _normalize_dow_token(token: str) -> str:
     """Replace a single dow token (number, range, step) with name equivalents."""
     if "/" in token:
         base, step = token.split("/", 1)
+        if not step.isdigit():
+            return token
+        if "-" in base:
+            start, end = base.split("-", 1)
+            expanded = _expand_numeric_dow_range(start, end, int(step))
+            if expanded is not None:
+                return expanded
         return f"{_normalize_dow_token(base)}/{step}"
     if "-" in token:
         start, end = token.split("-", 1)
+        expanded = _expand_numeric_dow_range(start, end)
+        if expanded is not None:
+            return expanded
         return f"{_POSIX_DOW_NAMES.get(start, start)}-{_POSIX_DOW_NAMES.get(end, end)}"
     return _POSIX_DOW_NAMES.get(token, token)
 
@@ -34,6 +91,8 @@ def _normalize_posix_cron(cron_expr: str) -> str:
     Convert the day-of-week field of a POSIX cron expression from numeric
     values to 3-letter abbreviations so that APScheduler's from_crontab()
     interprets them correctly (APScheduler numeric 0=Mon ≠ POSIX numeric 0=Sun).
+    Numeric ranges are expanded to explicit names so that 0-7 (every day) and
+    wraparound ranges such as 5-1 keep their POSIX meaning.
     """
     parts = cron_expr.strip().split()
     if len(parts) != 5:
