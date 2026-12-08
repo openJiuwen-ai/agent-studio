@@ -7,6 +7,8 @@ services:
       - "<<SANDBOX_GATEWAY_HOST_PORT>>:<<SANDBOX_GATEWAY_PORT>>"
     environment:
       - SANDBOX_SERVER_URL=http://<<SANDBOX_SERVER_SERVICE>>:<<SANDBOX_SERVER_PORT>>/run
+      # agent-studio:F-008 审查修复：透传沙箱令牌，否则 gateway 无法鉴权调用 /run（恒 503）
+      - SANDBOX_AUTH_TOKEN=${SANDBOX_AUTH_TOKEN:-}
     networks:
       - <<JIUWEN_NETWORK_NAME>>
     restart: unless-stopped
@@ -31,6 +33,8 @@ services:
       - "<<SANDBOX_SERVER_HOST_PORT>>:<<SANDBOX_SERVER_PORT>>"
     environment:
       - ENABLE_LINUX_SANDBOX=<<ENABLE_LINUX_SANDBOX>>
+      # agent-studio:F-008 审查修复：透传沙箱令牌，未配置时 /run 保持关闭（503）
+      - SANDBOX_AUTH_TOKEN=${SANDBOX_AUTH_TOKEN:-}
     networks:
       - <<JIUWEN_NETWORK_NAME>>
     restart: unless-stopped

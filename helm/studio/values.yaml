@@ -61,6 +61,8 @@ configmap:
     OBS_SECRET_ACCESS_KEY: ""
     SSL_PASSWORD: ""
     SSRF_PROTECT_ENABLED: "False"
+    # agent-studio:F-008：sandbox gateway/run 鉴权令牌，须与 sandbox server 配置一致；留空则 /run 保持关闭（503）
+    SANDBOX_AUTH_TOKEN: ""
     WORKER_NUM: "1"
     WORKFLOW_EXECUTE_TIMEOUT: "300"
     VITE_ENABLE_NEW_AUTH: "True"

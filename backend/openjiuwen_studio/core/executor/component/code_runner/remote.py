@@ -12,17 +12,22 @@ from openjiuwen_studio.core.executor.component.code_runner.base import CodeRunne
 class RemoteCodeRunner(CodeRunner):
     def __init__(self, code_sandbox_url: str) -> None:
         self.code_sandbox_url: str = code_sandbox_url
+        # agent-studio:F-008：沙箱服务已开启令牌鉴权，调用时必须携带
+        self.sandbox_auth_token: str = os.getenv("SANDBOX_AUTH_TOKEN", "").strip()
 
     async def run(self, code_language: str, code_str: str, timeout: float, params: Dict[str, Any]) -> Any:
         dedented_code = textwrap.dedent(code_str)
         payload = {"language": code_language, "code": dedented_code, "inputs": params, "timeout": timeout}
-        
+        headers = {"Content-Type": "application/json"}
+        if self.sandbox_auth_token:
+            headers["Authorization"] = f"Bearer {self.sandbox_auth_token}"
+
         # Use AsyncClient for non-blocking HTTP requests
         async with httpx.AsyncClient() as client:
             response = await client.post(
                 self.code_sandbox_url,
                 json=payload,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 timeout=timeout
             )
         
