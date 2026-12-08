@@ -2492,7 +2492,7 @@ export interface RuntimeRemoveResponse {
 
 // Runtime 重置会话请求类型
 export interface RuntimeResetConversationRequest {
-  target_url: string
+  agent_id: string
   space_id: string
   conversation_id: string
 }
@@ -2510,7 +2510,7 @@ export interface RuntimeResetConversationResponse {
 
 // Runtime 已部署智能体详情请求类型
 export interface RuntimeAgentDetailRequest {
-  target_url: string
+  agent_id: string
   space_id: string
 }
 

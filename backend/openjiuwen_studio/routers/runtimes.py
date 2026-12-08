@@ -203,7 +203,8 @@ async def proxy_deployed_agent_query(
 ):
     """
     将发布页聊天请求转发到已部署 Runtime 的 /query（SSE），避免浏览器直连 Runtime 触发 CORS。
-    请求体须包含 target_url、space_id，以及 Runtime 所需的 messages、conversation_id、user_id、stream 等字段。
+    请求体须包含 agent_id、space_id，以及 Runtime 所需的 messages、conversation_id、user_id、stream 等字段。
+    目标地址由服务端根据 agent_id + space_id 从部署记录解析，不接受用户提供的 target_url（SSRF 防护）。
     """
     try:
         body = await http_request.json()
@@ -212,17 +213,18 @@ async def proxy_deployed_agent_query(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid JSON body",
         ) from e
-    target_url = body.get("target_url")
+    agent_id = body.get("agent_id")
     space_id = body.get("space_id")
-    if not target_url or not space_id:
+    if not agent_id or not space_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="target_url and space_id are required",
+            detail="agent_id and space_id are required",
         )
     _ = check_user_space(space_id, current_user)
+    target_url = await rtm.resolve_deployed_agent_url(agent_id, space_id)
 
     async def byte_stream():
-        async for chunk in rtm.stream_deployed_agent_query(str(target_url), space_id, body):
+        async for chunk in rtm.stream_deployed_agent_query(target_url, space_id, body):
             yield chunk
 
     return StreamingResponse(
@@ -243,7 +245,8 @@ async def proxy_deployed_agent_reset_conversation(
 ):
     """
     将发布页新对话请求转发到已部署 Runtime 的 /reset_conversation，避免浏览器直连 Runtime 触发 CORS。
-    请求体须包含 target_url、space_id、conversation_id。
+    请求体须包含 agent_id、space_id、conversation_id。
+    目标地址由服务端根据 agent_id + space_id 从部署记录解析，不接受用户提供的 target_url（SSRF 防护）。
     """
     try:
         body = await http_request.json()
@@ -253,17 +256,18 @@ async def proxy_deployed_agent_reset_conversation(
             detail="Invalid JSON body",
         ) from e
 
-    target_url = body.get("target_url")
+    agent_id = body.get("agent_id")
     space_id = body.get("space_id")
     conversation_id = body.get("conversation_id")
-    if not target_url or not space_id or not conversation_id:
+    if not agent_id or not space_id or not conversation_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="target_url, space_id and conversation_id are required",
+            detail="agent_id, space_id and conversation_id are required",
         )
 
     _ = check_user_space(space_id, current_user)
-    result = await rtm.reset_deployed_agent_conversation(str(target_url), space_id, body)
+    target_url = await rtm.resolve_deployed_agent_url(agent_id, space_id)
+    result = await rtm.reset_deployed_agent_conversation(target_url, space_id, body)
     res = ResponseModel(
         code=status.HTTP_200_OK,
         message="Reset conversation successful",
@@ -279,7 +283,8 @@ async def proxy_deployed_agent_detail(
 ):
     """
     将发布页详情查询请求转发到已部署 Runtime 的 /agent_detail，避免浏览器直连 Runtime 触发 CORS。
-    请求体须包含 target_url、space_id。
+    请求体须包含 agent_id、space_id。
+    目标地址由服务端根据 agent_id + space_id 从部署记录解析，不接受用户提供的 target_url（SSRF 防护）。
     """
     try:
         body = await http_request.json()
@@ -289,16 +294,17 @@ async def proxy_deployed_agent_detail(
             detail="Invalid JSON body",
         ) from e
 
-    target_url = body.get("target_url")
+    agent_id = body.get("agent_id")
     space_id = body.get("space_id")
-    if not target_url or not space_id:
+    if not agent_id or not space_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="target_url and space_id are required",
+            detail="agent_id and space_id are required",
         )
 
     _ = check_user_space(space_id, current_user)
-    result = await rtm.get_deployed_agent_detail(str(target_url), space_id)
+    target_url = await rtm.resolve_deployed_agent_url(agent_id, space_id)
+    result = await rtm.get_deployed_agent_detail(target_url, space_id)
     res = ResponseModel(
         code=status.HTTP_200_OK,
         message="Get agent detail successful",

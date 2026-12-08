@@ -330,6 +330,56 @@ async def get_deploy_info(
     return result
 
 
+def _append_runtime_endpoint(base_url: str, endpoint: str) -> str:
+    """
+    按旧前端契约将 /query、/reset_conversation、/agent_detail 拼接到部署记录 url 基址后
+    （agent-studio:F-003 审查修复：F-003 改为服务端解析基址后需自行拼接 Runtime 接口路径）。
+
+    兼容部署记录 url 本身已带路径的情况：已带目标路径则原样返回；带 /query 时替换为目标路径。
+    """
+    normalized = (base_url or "").strip()
+    if not normalized:
+        return normalized
+    normalized = normalized.rstrip("/")
+    if normalized.endswith(endpoint):
+        return normalized
+    if endpoint != "/query" and normalized.endswith("/query"):
+        return normalized[: -len("/query")] + endpoint
+    return f"{normalized}{endpoint}"
+
+
+async def resolve_deployed_agent_url(
+        agent_id,
+        space_id,
+) -> str:
+    """
+    服务端根据 agent_id + space_id 从部署记录解析已授权的 Runtime 访问地址，
+    不接受用户提供的 target_url（agent-studio:F-003 SSRF 修复）。
+    """
+    deploy_infos = await get_deploy_info(agent_id, space_id)
+    target_url = ""
+    # get_deploy_info 按 create_at 升序返回，取最后一条带非空 url 的记录
+    for item in deploy_infos or []:
+        url = ((item or {}).get("url") or "").strip()
+        if url:
+            target_url = url
+    if not target_url:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Deployment URL is empty",
+        )
+    parsed = urlparse(target_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        logger.warning(
+            f"Blocked invalid runtime target URL for agent_id={agent_id}, space_id={space_id}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid runtime target URL",
+        )
+    return target_url
+
+
 async def delete_deploy_agent(
         deployment_id,
         user_id,
@@ -484,7 +534,7 @@ async def stream_deployed_agent_query(
         # AG-UI SSE: 每条事件以 data: 开头并以空行结尾
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
-    target = (target_url or "").strip()
+    target = _append_runtime_endpoint((target_url or "").strip(), "/query")
     if not target:
         yield _agui_run_error_event(
             StatusCode.AGENT_RUNTIME_DEPLOYMENT_URL_EMPTY.code,
@@ -497,7 +547,7 @@ async def stream_deployed_agent_query(
 
     timeout = httpx.Timeout(600.0, connect=30.0)
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as http:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as http:
             async with http.stream(
                 "POST",
                 target,
@@ -507,7 +557,7 @@ async def stream_deployed_agent_query(
                     "Accept": "text/event-stream",
                 },
             ) as resp:
-                if resp.status_code >= 400:
+                if resp.status_code >= 300:
                     err = await resp.aread()
                     err_text = err.decode('utf-8', errors='replace')[:2000].strip()
                     logger.error(
@@ -555,7 +605,7 @@ async def reset_deployed_agent_conversation(
     """
     服务端转发重置会话请求到已部署 Runtime /reset_conversation，避免浏览器直连 Runtime 触发 CORS。
     """
-    target = (target_url or "").strip()
+    target = _append_runtime_endpoint((target_url or "").strip(), "/reset_conversation")
     if not target:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -572,7 +622,7 @@ async def reset_deployed_agent_conversation(
 
     timeout = httpx.Timeout(120.0, connect=30.0)
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as http:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as http:
             resp = await http.post(
                 target,
                 json=forward,
@@ -581,7 +631,7 @@ async def reset_deployed_agent_conversation(
                     "Accept": "application/json",
                 },
             )
-            if resp.status_code >= 400:
+            if resp.status_code >= 300:
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=(
@@ -608,7 +658,7 @@ async def get_deployed_agent_detail(
     """
     服务端转发详情查询请求到已部署 Runtime /agent_detail，避免浏览器直连 Runtime 触发 CORS。
     """
-    target = (target_url or "").strip()
+    target = _append_runtime_endpoint((target_url or "").strip(), "/agent_detail")
     if not target:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -617,13 +667,13 @@ async def get_deployed_agent_detail(
 
     timeout = httpx.Timeout(120.0, connect=30.0)
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as http:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as http:
             resp = await http.get(
                 target,
                 params={"space_id": space_id},
                 headers={"Accept": "application/json"},
             )
-            if resp.status_code >= 400:
+            if resp.status_code >= 300:
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=(

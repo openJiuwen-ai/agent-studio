@@ -100,7 +100,7 @@ export const useResetConversation = () => {
 // 查询已部署智能体详情
 export const useRuntimeAgentDetail = (request: RuntimeAgentDetailRequest, options?: { enabled?: boolean }) => {
   return useQuery(
-    ['runtime', 'agent_detail', request.target_url, request.space_id],
+    ['runtime', 'agent_detail', request.agent_id, request.space_id],
     async () => {
       const response = await RuntimeService.agentDetail(request)
       if (!isSuccessCode(response.code)) {
@@ -109,7 +109,7 @@ export const useRuntimeAgentDetail = (request: RuntimeAgentDetailRequest, option
       return response
     },
     {
-      enabled: options?.enabled !== false && !!request.target_url && !!request.space_id,
+      enabled: options?.enabled !== false && !!request.agent_id && !!request.space_id,
       staleTime: 0,
       cacheTime: 0,
       retry: 2,

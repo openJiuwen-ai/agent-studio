@@ -63,7 +63,7 @@ export class RuntimeService {
     try {
       const apiClient = getApiClient()
       const response = await apiClient.post<RuntimeResetConversationResponse>(API_ENDPOINTS.RUNTIME.RESET_CONVERSATION, {
-        target_url: request.target_url,
+        agent_id: request.agent_id,
         space_id: request.space_id,
         conversation_id: request.conversation_id,
       })
@@ -79,7 +79,7 @@ export class RuntimeService {
     try {
       const apiClient = getApiClient()
       const response = await apiClient.post<RuntimeAgentDetailResponse>(API_ENDPOINTS.RUNTIME.AGENT_DETAIL, {
-        target_url: request.target_url,
+        agent_id: request.agent_id,
         space_id: request.space_id,
       })
       return response.data

@@ -157,24 +157,6 @@ const AgentPublishPage: React.FC = () => {
     return `${normalized}/query`
   }
 
-  const appendResetConversationPath = (url: string): string => {
-    const trimmed = (url || '').trim()
-    if (!trimmed) return ''
-    const normalized = trimmed.replace(/\/+$/, '')
-    if (normalized.endsWith('/reset_conversation')) return normalized
-    if (normalized.endsWith('/query')) return normalized.replace(/\/query$/, '/reset_conversation')
-    return `${normalized}/reset_conversation`
-  }
-
-  const appendAgentDetailPath = (url: string): string => {
-    const trimmed = (url || '').trim()
-    if (!trimmed) return ''
-    const normalized = trimmed.replace(/\/+$/, '')
-    if (normalized.endsWith('/agent_detail')) return normalized
-    if (normalized.endsWith('/query')) return normalized.replace(/\/query$/, '/agent_detail')
-    return `${normalized}/agent_detail`
-  }
-
   const handleBack = () => {
     navigate('/dashboard/agents')
   }
@@ -218,7 +200,7 @@ const AgentPublishPage: React.FC = () => {
   const handleResetConversation = async (): Promise<boolean> => {
     try {
       const data = await resetConversationMutation.mutateAsync({
-        target_url: appendResetConversationPath(runtimeApiUrl),
+        agent_id: String(agentId),
         space_id: String(spaceId),
         conversation_id: conversationId,
       })
@@ -248,13 +230,12 @@ const AgentPublishPage: React.FC = () => {
   const baseUrl = API_CONFIG.BASE_URL || '/api/v1'
   /** 经中台转发到 Runtime /query，与页面同域，避免直连 localhost:port 触发 CORS */
   const runtimeProxyQueryUrl = `${String(baseUrl).replace(/\/$/, '')}${API_ENDPOINTS.RUNTIME.QUERY}`
-  const deployedAgentDetailTargetUrl = appendAgentDetailPath(String(primaryDeployDetail?.url || ''))
   const runtimeAgentDetailQuery = useRuntimeAgentDetail(
     {
-      target_url: deployedAgentDetailTargetUrl,
+      agent_id: String(agentId),
       space_id: String(spaceId),
     },
-    { enabled: isRuntimeDetailEnabled && isRuntimeReady && !!deployedAgentDetailTargetUrl && !!spaceId }
+    { enabled: isRuntimeDetailEnabled && isRuntimeReady && !!agentId && !!spaceId }
   )
   const runtimeAgentDetailData = runtimeAgentDetailQuery.data?.data as any
   const runtimeAgent = runtimeAgentDetailData?.data?.agent as
@@ -384,7 +365,6 @@ const AgentPublishPage: React.FC = () => {
                   const messages = Array.isArray(input?.messages) ? input.messages : []
                   return {
                     agent_id: String(draftAgent?.agent_id || runtimeAgent?.agent_id || agentId),
-                    target_url: runtimeApiUrl,
                     space_id: String(spaceId),
                     messages,
                     conversation_id: conversationId,
