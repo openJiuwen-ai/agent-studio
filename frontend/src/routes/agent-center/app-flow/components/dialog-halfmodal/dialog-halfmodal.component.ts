@@ -219,16 +219,17 @@ export class DialogHalfmodalComponent
     isRetrieve: true,
   };
 
-  /** Controller 系统参数弹窗可见性（activeWorkflows/workflowSequence，仅 multi 模式） */
+  /** Controller 系统参数弹窗可见性（activeWorkflows/workflowSequence/intent，仅 multi 模式） */
   public isSystemParamsModalVisible = false;
 
   /** 弹窗编辑草稿：换行/逗号分隔的工作流 id 文本 */
-  public systemParamsDraft = { activeWorkflows: '', workflowSequence: '' };
+  public systemParamsDraft = { activeWorkflows: '', workflowSequence: '', intent: '' };
 
   /** 已生效的 Controller 系统参数（解析后的 id 数组；未配置的键不落，后端按"未传"处理） */
   public controllerSystemParams: {
     activeWorkflows?: string[];
     workflowSequence?: string[];
+    intent?: string;
   } = {};
 
   // 自动追问接口是否失败。若失败，则隐藏【你可以继续提问】
@@ -247,7 +248,7 @@ export class DialogHalfmodalComponent
       this.currWorkflow?.workflow_details?.memory_config?.memory_repo_id ?? '';
   }
 
-  /** 多智能体(Controller)模式：activeWorkflows/workflowSequence 系统参数仅此模式生效 */
+  /** 多智能体(Controller)模式：activeWorkflows/workflowSequence/intent 系统参数仅此模式生效 */
   public get isMultiAgentMode(): boolean {
     return this.type === 'multi';
   }
@@ -256,7 +257,8 @@ export class DialogHalfmodalComponent
   public get hasControllerSystemParams(): boolean {
     return Boolean(
       this.controllerSystemParams.activeWorkflows?.length ||
-        this.controllerSystemParams.workflowSequence?.length,
+        this.controllerSystemParams.workflowSequence?.length ||
+        this.controllerSystemParams.intent,
     );
   }
 
@@ -680,6 +682,7 @@ export class DialogHalfmodalComponent
     this.systemParamsDraft = {
       activeWorkflows: (this.controllerSystemParams.activeWorkflows ?? []).join('\n'),
       workflowSequence: (this.controllerSystemParams.workflowSequence ?? []).join('\n'),
+      intent: this.controllerSystemParams.intent ?? '',
     };
     this.isSystemParamsModalVisible = true;
   }
@@ -692,9 +695,11 @@ export class DialogHalfmodalComponent
   public confirmSystemParamsModal(): void {
     const activeWorkflows = this.parseWorkflowIdList(this.systemParamsDraft.activeWorkflows);
     const workflowSequence = this.parseWorkflowIdList(this.systemParamsDraft.workflowSequence);
+    const intent = (this.systemParamsDraft.intent ?? '').trim();
     this.controllerSystemParams = {
       ...(activeWorkflows.length ? { activeWorkflows } : {}),
       ...(workflowSequence.length ? { workflowSequence } : {}),
+      ...(intent ? { intent } : {}),
     };
     this.isSystemParamsModalVisible = false;
     this.cdr.markForCheck();
@@ -719,12 +724,15 @@ export class DialogHalfmodalComponent
     if (this.type !== 'multi') {
       return;
     }
-    const { activeWorkflows, workflowSequence } = this.controllerSystemParams;
+    const { activeWorkflows, workflowSequence, intent } = this.controllerSystemParams;
     if (activeWorkflows?.length) {
       startInputs.activeWorkflows = [...activeWorkflows];
     }
     if (workflowSequence?.length) {
       startInputs.workflowSequence = [...workflowSequence];
+    }
+    if (intent) {
+      startInputs.intent = intent;
     }
   }
 
