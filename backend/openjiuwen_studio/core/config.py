@@ -98,6 +98,16 @@ class Settings(BaseSettings):
     # 安全默认值：默认启用带密码校验的新认证流程（agent-studio:F-002 修复）
     enable_new_auth: bool = Field(True, alias="VITE_ENABLE_NEW_AUTH")
 
+    # MCP stdio 插件安全配置（agent-studio:F-007）
+    # stdio 命令白名单：逗号分隔的可执行文件/脚本路径（不区分大小写）；留空表示禁用全部 stdio 插件
+    mcp_stdio_command_allowlist: str = ""
+    # stdio 子进程允许注入的环境变量键（逗号分隔，不区分大小写）；其它键一律丢弃。
+    # fail-closed：留空表示丢弃全部用户环境变量；配置 "*" 才显式全放行（危险变量仍强制丢弃）
+    mcp_stdio_env_allowlist: str = (
+        "PATH,HOME,LANG,LC_ALL,TMPDIR,TMP,TEMP,"
+        "SYSTEMROOT,SYSTEMDRIVE,COMSPEC,APPDATA,LOCALAPPDATA,PROGRAMFILES"
+    )
+
     # External APIs
     openai_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None

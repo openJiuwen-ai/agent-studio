@@ -13,6 +13,11 @@ from openjiuwen_studio.core.common.dsl import PluginCodeConfig as DlPluginCodeCo
 from openjiuwen_studio.core.common.dsl import RestfulApiSchema as DlRestfulApiSchema, Param
 from openjiuwen_studio.core.common.dsl import McpConfig as DlMcpConfig, McpTransport
 from openjiuwen_studio.core.common.mcp_transport_utils import merge_mcp_server_url_query_params
+from openjiuwen_studio.core.common.mcp_stdio_guard import (
+    build_safe_stdio_env,
+    validate_mcp_stdio_args,
+    validate_mcp_stdio_command,
+)
 
 from openjiuwen_studio.core.executor.component.component_impl.code_comp import CodeComponent
 from openjiuwen_studio.core.common.exceptions import JiuWenExecuteException
@@ -296,17 +301,27 @@ class PluginMcpTool(Tool):
             if conf.transport == McpTransport.STDIO:
                 cmd = mcp_params.get("command") or conf.url or ""
                 extra_args = list(mcp_params.get("args") or [])
-                # If command is a bare Python script (.py), run it via the interpreter.
-                # Otherwise (command is already an executable/interpreter), use it directly.
-                if cmd.endswith(".py"):
-                    mcp_params["command"] = sys.executable
-                    mcp_params["args"] = [cmd] + extra_args
-                else:
-                    mcp_params["command"] = cmd
-                    mcp_params["args"] = extra_args
-                mcp_params.setdefault("env", None)
                 mcp_params.setdefault("cwd", os.getcwd())
                 mcp_params.setdefault("encoding_error_handler", "strict")
+                # agent-studio:F-007 审查修复：运行期构建 stdio 子进程参数前再次执行白名单校验，
+                # 防止历史库数据或绕过创建期校验的数据直接拉起任意子进程
+                try:
+                    if str(cmd).strip().endswith(".py"):
+                        # If command is a bare Python script (.py), run it via the interpreter:
+                        # 脚本路径本身必须在白名单内，由服务端受控解释器启动；
+                        # command 固定为 sys.executable，不参与白名单比对（与 plugin.py 对齐）
+                        mcp_params["command"] = sys.executable
+                        mcp_params["args"] = [validate_mcp_stdio_command(cmd)] + validate_mcp_stdio_args(extra_args)
+                    else:
+                        mcp_params["command"] = validate_mcp_stdio_command(cmd)
+                        mcp_params["args"] = validate_mcp_stdio_args(extra_args)
+                    mcp_params["env"] = build_safe_stdio_env(mcp_params.get("env"))
+                except ValueError as exc:
+                    raise JiuWenExecuteException(
+                        StatusCode.PLUGIN_CODE_TOOL_INVOKE_ERROR.code,
+                        message=StatusCode.PLUGIN_CODE_TOOL_INVOKE_ERROR.errmsg.format(msg=str(exc)),
+                        node_id=conf.tool_id,
+                    ) from exc
                 server_url = conf.url or ""
                 url_auth_query: Dict[str, str] = {}
             elif not conf.url:

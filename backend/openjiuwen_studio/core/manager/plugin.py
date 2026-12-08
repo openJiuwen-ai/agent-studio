@@ -7,7 +7,9 @@ import copy
 import io
 import json
 import os
+import shutil
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 import uuid
@@ -31,6 +33,11 @@ except ImportError:
     logger.warning("jsonschema library not available, plugin validation will be skipped")
 
 from openjiuwen_studio.core.common.mcp_transport_utils import merge_mcp_server_url_query_params
+from openjiuwen_studio.core.common.mcp_stdio_guard import (
+    build_safe_stdio_env,
+    validate_mcp_stdio_args,
+    validate_mcp_stdio_command,
+)
 from openjiuwen_studio.core.common.url_validator import validate_plugin_url
 from openjiuwen_studio.core.database import milliseconds, get_minio_client
 import openjiuwen_studio.core.manager.convertor.plugin as convert
@@ -377,6 +384,10 @@ def _build_safe_stdio_params(config: "_McpConnectionConfig") -> dict:
     command, args, and env are taken from config.params, which are loaded from
     the database (set when the plugin was created) — not from the API request
     body. encoding_error_handler is validated against an explicit allowlist.
+
+    agent-studio:F-007 加固：命令必须通过白名单校验（拒绝 shell 解释器与
+    代码求值参数）；环境变量按白名单重建，不再继承后端进程环境；一次性
+    临时工作目录由调用方创建并在使用结束后统一清理。
     """
     _valid_handlers = {"strict", "ignore", "replace"}
     raw_params = dict(config.params or {})
@@ -385,23 +396,24 @@ def _build_safe_stdio_params(config: "_McpConnectionConfig") -> dict:
         handler = "strict"
 
     cmd = raw_params.get("command") or config.url or ""
-    extra_args = list(raw_params.get("args") or [])
-    env = raw_params.get("env") or None
+    extra_args = validate_mcp_stdio_args(raw_params.get("args"))
 
     # If command is a bare Python script (.py), run it via the interpreter.
     # Otherwise (command is already an executable/interpreter), use it directly.
-    if cmd.endswith(".py"):
+    if str(cmd).strip().endswith(".py"):
+        # 脚本路径本身必须在白名单内，由服务端受控解释器启动
         command = sys.executable
-        args = [cmd] + extra_args
+        args = [validate_mcp_stdio_command(cmd)] + extra_args
     else:
-        command = cmd
+        command = validate_mcp_stdio_command(cmd)
         args = extra_args
+
+    env = build_safe_stdio_env(raw_params.get("env"))
 
     return {
         "command": command,
         "args": args,
         "env": env,
-        "cwd": os.getcwd(),
         "encoding_error_handler": handler,
     }
 
@@ -466,9 +478,20 @@ async def _discover_and_create_mcp_tools(
             )
 
     if mcp_transport_enum == PluginMcpTransport.PLUGIN_MCP_TRANSPORT_STDIO:
-        mcp_params = _build_safe_stdio_params(config)
+        try:
+            mcp_params = _build_safe_stdio_params(config)
+        except ValueError as exc:
+            return ResponseModel(
+                code=status.HTTP_403_FORBIDDEN,
+                message=str(exc),
+            )
+        # 一次性临时工作目录：在本函数内创建，并在下方 finally 统一删除，
+        # 覆盖 connect 失败、list_tools 异常等所有提前返回路径
+        mcp_params["cwd"] = tempfile.mkdtemp(prefix="mcp_stdio_")
+        stdio_cwd = mcp_params["cwd"]
     else:
         mcp_params = dict(config.params or {})
+        stdio_cwd = None
 
     server_config = McpServerConfig(
         server_name=server_name,
@@ -501,27 +524,31 @@ async def _discover_and_create_mcp_tools(
         transport_label = "Playwright"
 
     try:
-        connected = await client.connect()
-        if not connected:
+        try:
+            connected = await client.connect()
+            if not connected:
+                return ResponseModel(
+                    code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    message=f"Failed to connect to MCP {transport_label} server at '{config.url}'",
+                )
+
+            try:
+                tool_cards = await client.list_tools()
+            finally:
+                await client.disconnect()
+
+        except Exception as e:
+            logger.error(
+                f"MCP {transport_label} discovery error for plugin '{plugin_id}': {e}",
+                exc_info=True,
+            )
             return ResponseModel(
                 code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                message=f"Failed to connect to MCP {transport_label} server at '{config.url}'",
+                message=f"MCP {transport_label} connection/discovery failed: {str(e)}",
             )
-
-        try:
-            tool_cards = await client.list_tools()
-        finally:
-            await client.disconnect()
-
-    except Exception as e:
-        logger.error(
-            f"MCP {transport_label} discovery error for plugin '{plugin_id}': {e}",
-            exc_info=True,
-        )
-        return ResponseModel(
-            code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            message=f"MCP {transport_label} connection/discovery failed: {str(e)}",
-        )
+    finally:
+        if stdio_cwd:
+            shutil.rmtree(stdio_cwd, ignore_errors=True)
 
     # Discovery succeeded — purge every previously stored tool for this plugin
     # before inserting the freshly discovered set.
@@ -659,6 +686,16 @@ def plugin_create(
 
     rest_data: dict = {}
     if req.plugin_type == PluginType.PLUGIN_TYPE_CLOUD_MCP and req.mcp_transport is not None:
+        # agent-studio:F-007：stdio 命令/参数/env 属于特权配置，创建时即校验
+        if req.mcp_transport == PluginMcpTransport.PLUGIN_MCP_TRANSPORT_STDIO:
+            try:
+                validate_mcp_stdio_command(req.command)
+                validate_mcp_stdio_args(req.args)
+            except ValueError as exc:
+                return ResponseModel(
+                    code=status.HTTP_403_FORBIDDEN,
+                    message=str(exc),
+                )
         rest_data["mcp_transport"] = req.mcp_transport
         mcp_params = {}
         if req.command:
@@ -666,7 +703,9 @@ def plugin_create(
         if req.args:
             mcp_params["args"] = req.args
         if req.env:
-            mcp_params["env"] = req.env
+            safe_env = build_safe_stdio_env(req.env)
+            if safe_env:
+                mcp_params["env"] = safe_env
         if mcp_params:
             rest_data["params"] = mcp_params
 
@@ -967,6 +1006,20 @@ def plugin_update(
     explicitly_set = set(getattr(req, 'model_fields_set', set()) or set())
     mcp_stdio_updates = {k: getattr(req, k) for k in mcp_stdio_keys if k in explicitly_set}
     if mcp_stdio_updates:
+        # agent-studio:F-007 审查修复：更新写库前对 command/args/env 执行与创建期一致的 stdio
+        # 白名单校验，防止通过更新接口绕过创建期校验注入特权 stdio 配置
+        try:
+            if 'command' in mcp_stdio_updates:
+                mcp_stdio_updates['command'] = validate_mcp_stdio_command(mcp_stdio_updates['command'])
+            if 'args' in mcp_stdio_updates:
+                mcp_stdio_updates['args'] = validate_mcp_stdio_args(mcp_stdio_updates['args'])
+            if 'env' in mcp_stdio_updates:
+                mcp_stdio_updates['env'] = build_safe_stdio_env(mcp_stdio_updates['env'])
+        except ValueError as exc:
+            return ResponseModel(
+                code=status.HTTP_403_FORBIDDEN,
+                message=str(exc),
+            )
         mcp_params = dict(merged_rest.get('params') or {})
         mcp_params.update(mcp_stdio_updates)
         merged_rest['params'] = mcp_params
