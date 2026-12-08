@@ -56,7 +56,12 @@ from jiuwen.extension.patches.parallel_branch_grouping_patch import (
 )
 from jiuwen.extension.workflow_node.flow_agent import FlowAgent, FlowAgentConfig
 from jiuwen.extension.workflow_node.flow_aggregate import Aggregate
-from jiuwen.extension.workflow_node.flow_api import FlowApi
+from jiuwen.extension.workflow_node.flow_api import (
+    OLD_IR_PLUGIN_RESPONSE,
+    RAW_OUTPUT_DELTA,
+    FlowApi,
+    has_legacy_raw_output,
+)
 from jiuwen.extension.workflow_node.flow_card import FlowCard, FlowCardConfig
 from jiuwen.extension.workflow_node.flow_exception import ExceptionInfo
 from jiuwen.extension.workflow_node.flow_extractor import Extractor
@@ -2928,6 +2933,10 @@ class IRConverter:
 
         if resolved_type in {"jiuwen.message", "jiuwen.card", "jiuwen.flowCard"}:
             if stream_inputs_schema is not None:
+                if resolved_type == "jiuwen.message":
+                    stream_inputs_schema = _bind_message_plugin_deltas(
+                        stream_inputs_schema, node_by_id or {}
+                    )
                 _add_workflow_comp_with_exception(
                     workflow,
                     node_id,
@@ -4524,6 +4533,25 @@ def _extract_ref_source_id(value: Any) -> str | None:
     if not inner or "." not in inner:
         return None
     return inner.split(".")[0]
+
+
+def _bind_message_plugin_deltas(schema: Any, node_by_id: dict[str, dict]) -> Any:
+    """Keep legacy plugin completion frames out of a Message's streaming inputs."""
+    if isinstance(schema, dict):
+        return {key: _bind_message_plugin_deltas(value, node_by_id) for key, value in schema.items()}
+    if isinstance(schema, list):
+        return [_bind_message_plugin_deltas(value, node_by_id) for value in schema]
+
+    source_id = _extract_ref_source_id(schema)
+    if source_id is None or schema != f"${{{source_id}.userFields.{OLD_IR_PLUGIN_RESPONSE}}}":
+        return schema
+    source = node_by_id.get(source_id, {})
+    configs = source.get("configs") or {}
+    if source.get("type") in {"jiuwen.plugin", "jiuwen.api", "jiuwen.flowApi"} and configs.get("streaming"):
+        outputs = (configs.get("userFields") or {}).get("outputs") or []
+        if has_legacy_raw_output(outputs):
+            return f"${{{source_id}.{RAW_OUTPUT_DELTA}}}"
+    return schema
 
 
 def _split_inputs_schema_by_source(

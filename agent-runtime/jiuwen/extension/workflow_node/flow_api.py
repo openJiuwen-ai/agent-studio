@@ -57,6 +57,13 @@ USER_FIELDS = "userFields"
 EXCEPTIONENABLE = "exceptionEnable"
 EXCEPTIONSUPPRESSION = "exceptionSuppression"
 OLD_IR_PLUGIN_RESPONSE = "raw_output"
+RAW_OUTPUT_DELTA = "__raw_output_delta__"
+
+
+def has_legacy_raw_output(outputs: list[dict]) -> bool:
+    return {field.get("id") for field in outputs if field.get("id") is not None} == {
+        OLD_IR_PLUGIN_RESPONSE
+    }
 
 
 class FlowApiStatusCode(Enum):
@@ -800,6 +807,7 @@ class FlowApi(WorkflowComponent):
         final_output_dict = {"final_output": ""}
         execution_id = session.get_session_id() if session else ""
         output_definition_list = self._get_outputs_list_from_conf()
+        legacy_raw_output = has_legacy_raw_output(output_definition_list)
 
         # 从 session 中获取当前节点信息，构建流式 metadata
         inner_session = getattr(session, "_inner", None)
@@ -830,19 +838,22 @@ class FlowApi(WorkflowComponent):
                         isinstance(answer, dict)
                         and OLD_IR_PLUGIN_RESPONSE not in answer
                     ):
-                        formatted_res = {
+                        user_fields = {
                             output.get("id"): answer.get(output.get("id"))
                             for output in output_definition_list
                         }
-                        yield {
-                            USER_FIELDS: formatted_res,
-                            "__stream_metadata__": streaming_meta,
-                        }
                     else:
-                        yield {
-                            USER_FIELDS: answer,
-                            "__stream_metadata__": streaming_meta,
-                        }
+                        user_fields = answer
+                    frame = {USER_FIELDS: user_fields, "__stream_metadata__": streaming_meta}
+                    if legacy_raw_output:
+                        # Message binds to this field on partial frames only. Keep the
+                        # existing userFields shape for other consumers of the stream.
+                        frame[RAW_OUTPUT_DELTA] = (
+                            answer.get(OLD_IR_PLUGIN_RESPONSE, answer)
+                            if isinstance(answer, dict)
+                            else answer
+                        )
+                    yield frame
 
         finish_meta = {
             "node_id": stream_node_id,
