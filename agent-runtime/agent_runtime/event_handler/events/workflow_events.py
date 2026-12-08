@@ -4,7 +4,7 @@
 
 import time
 import traceback
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 from jiuwen.serve.controllers.execution.enum import ConversationEvent
 from jiuwen.orchestration.flow.enum import NodeType
@@ -18,6 +18,7 @@ from agent_runtime.event_handler.base.constants import (
     INTERACTION_NODE,
     EXCEPTION_NO_KEY,
     RESPONSE_CONTENT,
+    USER_FIELDS,
     EVENT_THROUGH,
 )
 from agent_runtime.event_handler.base.models import (
@@ -101,6 +102,15 @@ class WorkflowEventsProcessor(BaseEventsProcessor):
         """解析 workflow_name：data 优先，回退 trace.workflow_name。"""
         return data.get("workflow_name") or (trace.workflow_name if trace else None)
 
+    @staticmethod
+    def _extract_user_fields(data: Dict[str, Any]) -> Optional[dict]:
+        """提取 End 节点 user_fields（runner 封装于 data.outputs.user_fields）。"""
+        outputs = data.get("outputs")
+        user_fields = outputs.get(USER_FIELDS) if isinstance(outputs, dict) else None
+        if user_fields is None:
+            user_fields = data.get(USER_FIELDS)
+        return user_fields if isinstance(user_fields, dict) and user_fields else None
+
     @classmethod
     def process_workflow_start(cls, full_data: Dict[str, Any], trace: Trace = None) -> Any:
         # WorkflowRunner.run_streaming 的 workflow_start 帧 data 携带
@@ -179,6 +189,8 @@ class WorkflowEventsProcessor(BaseEventsProcessor):
             if trace.outputs is None:
                 trace.outputs = {}
             trace.outputs[RESPONSE_CONTENT] = final_msg
+            # 为空时保留键（"user_fields": {}），保证响应契约稳定
+            trace.outputs[USER_FIELDS] = cls._extract_user_fields(data) or {}
         elif collect_node_messages:
             FieldDataProcessor.process_node_message(node_type=node_type, full_data=full_data, trace=trace)
         FieldDataProcessor.process_history_message(node_type=node_type, full_data=full_data, trace=trace)
@@ -243,11 +255,16 @@ class WorkflowEventsProcessor(BaseEventsProcessor):
         )
         trace.dialogue_end = True
         trace.end_time = current_time
+        data = full_data.get("data", {}) or {}
+        outputs = {RESPONSE_CONTENT: data.get("answer")}
+        outputs[USER_FIELDS] = (
+            cls._extract_user_fields(data) or (trace.outputs or {}).get(USER_FIELDS) or {}
+        )
         workflow_end_data = WorkflowEndDataField(
             status=trace.status,
             error_code=trace.error_code,
             error_message=trace.error_message,
-            outputs={RESPONSE_CONTENT: full_data.get("data", {}).get("answer")},
+            outputs=outputs,
             metadata=trace.metadata,
             start_time=trace.start_time,
             end_time=current_time,

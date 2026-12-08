@@ -17,6 +17,7 @@ DEFAULT_STATUS = {"code": 1, "desc": "succeeded"}
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%f%z"
 EXCEPTION_NO_KEY = "jiuwen_exception_node_id"
 RESPONSE_CONTENT = "responseContent"
+USER_FIELDS = "user_fields"
 
 # 包含 NodeType 枚举值（如 jiuwen.LLMComponent）和组件类名（如 LLMChain）两种格式
 
