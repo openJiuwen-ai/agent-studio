@@ -41,6 +41,9 @@ def hash_password(plain_password: str) -> str:
 
 
 def verify_password(plain_password: str, user_db: UserDBPd) -> bool:
+    # 空口令一律视为认证失败：禁止历史空密码账号免密登录
+    if not plain_password:
+        return False
     stored = user_db.password or ""
     if stored.startswith(f"{_PBKDF2_PREFIX}$"):
         parts = stored.split("$")
@@ -56,8 +59,10 @@ def verify_password(plain_password: str, user_db: UserDBPd) -> bool:
             return False
         computed = _pbkdf2_hash(plain_password, salt, iterations)
         return secrets.compare_digest(computed, hashed_hex)
-    # 兼容历史 SHA256 哈希
-    return hashlib.sha256(plain_password.encode()).hexdigest() == stored
+    # 兼容历史 SHA256 哈希（恒定时间比较）
+    return secrets.compare_digest(
+        hashlib.sha256(plain_password.encode()).hexdigest(), stored
+    )
 
 
 def authenticate_user(email: str, password: str):

@@ -95,7 +95,8 @@ class Settings(BaseSettings):
     smtp_alias: str = "openJiuwen"
     
     # 用户认证类型开关,只用在后端
-    enable_new_auth: bool = Field(False, alias="VITE_ENABLE_NEW_AUTH")
+    # 安全默认值：默认启用带密码校验的新认证流程（agent-studio:F-002 修复）
+    enable_new_auth: bool = Field(True, alias="VITE_ENABLE_NEW_AUTH")
 
     # External APIs
     openai_api_key: Optional[str] = None

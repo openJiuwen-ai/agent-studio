@@ -8,12 +8,11 @@ from openjiuwen.core.common.logging import logger
 
 from openjiuwen_studio.core.config import settings
 from openjiuwen_studio.core.manager.login_manager import session_auth
-from openjiuwen_studio.core.manager.login_manager.user import create_user_db
+from openjiuwen_studio.core.manager.login_manager.user import create_space_db, create_user_db
 from openjiuwen_studio.core.manager.login_manager.security_manager import SecurityManager
 from openjiuwen_studio.core.manager.repositories.user_repository import user_repository
 from openjiuwen_studio.core.manager.model_manager.utils import SecurityUtils
 from openjiuwen_studio.core.manager.login_manager.pre_installed import pre_install
-from openjiuwen_studio.routers.auth import create_space_db
 from openjiuwen_studio.routers.users import create_user_response
 from openjiuwen_studio.schemas.user import RoleType, UserDBPd
 from openjiuwen_studio.core.manager.login_manager.session_auth import (create_access_token,
