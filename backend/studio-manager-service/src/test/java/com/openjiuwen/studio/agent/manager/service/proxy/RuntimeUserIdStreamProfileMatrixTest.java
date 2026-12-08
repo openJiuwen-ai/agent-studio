@@ -11,6 +11,7 @@ import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
 import com.openjiuwen.studio.agent.common.utils.SpringBeanUtils;
 import com.openjiuwen.studio.agent.manager.constant.CommonConstant;
 import com.openjiuwen.studio.agent.manager.constant.Constant;
+import com.openjiuwen.studio.agent.manager.dto.ServiceRunAgentReq;
 import com.openjiuwen.studio.agent.manager.dto.ServiceWorkflowRunReq;
 import com.openjiuwen.studio.agent.manager.entity.WorkflowEntity;
 import com.openjiuwen.studio.agent.manager.mapper.AgentMapper;
@@ -266,6 +267,66 @@ class RuntimeUserIdStreamProfileMatrixTest {
             verify(agentServiceProxyService, never()).resolveEnvironmentId(anyString(), any());
             verify(runtimeClient).runWorkflowWithConversation(eq("token"), isNull(), eq("p0"), eq("wf0"), eq("c0"),
                 eq("ws0"), isNull(), isNull(), eq(body));
+        }
+    }
+
+    /**
+     * 百宝箱 Agent 试用运行 — 请求携带的 environment_id 转发前读时回源（cache-aside）：
+     * 与 workflow 试用入口同款收口；runtime 只读 Redis 无 DB 回退，缓存缺失时发布方
+     * 智能体的占位符会静默解析失败；转发 environment_id 原样透传（只回源缓存）
+     */
+    @org.junit.jupiter.api.Test
+    void agentAssetTrialRun_ExplicitEnvBackfillsCacheBeforeForward() {
+        try (MockedStatic<RequestContextUtils> mocked = org.mockito.Mockito.mockStatic(RequestContextUtils.class)) {
+            mocked.when(RequestContextUtils::getRequestUserDomainId).thenReturn("domain-1");
+            mocked.when(RequestContextUtils::getRequestAuthToken).thenReturn("token");
+            mocked.when(RequestContextUtils::getRequestIamCtxOptional).thenReturn(Optional.empty());
+            when(assetFreeTrialMgmtService.isInFreeTrial("ag0", "domain-1")).thenReturn(true);
+
+            MdcScope scope = mock(MdcScope.class);
+            when(agentServiceProxyService.establishExecutionScope(any(HttpHeaders.class))).thenReturn(scope);
+            ServiceRunAgentReq body = new ServiceRunAgentReq();
+            when(runtimeClient.runAgentWithConversation(any(), any(), any(), any(), any(), any(), any(), any(), any(),
+                any(), any(), any())).thenReturn(ResponseEntity.ok("feign-ok"));
+
+            Object result = controller.runAssetsAgentWithConversation("p0", "ws0", null, "ag0", "c0", null, null,
+                false, body, new HttpHeaders(), "env0");
+
+            assertThat(result).isEqualTo("feign-ok");
+            verify(agentServiceProxyService).ensureEnvironmentCache("p0", "env0");
+            verify(runtimeClient).runAgentWithConversation(eq("token"), any(), isNull(), eq("p0"), eq("ag0"), eq("c0"),
+                eq("ws0"), isNull(), isNull(), isNull(), eq("env0"), eq(body));
+        }
+    }
+
+    /**
+     * 百宝箱 Agent 试用运行 — environment_id 缺省：不做默认环境兜底（第三方发布 IR，
+     * 不能把本项目默认环境变量注入发布方智能体），空值回源交由服务层 no-op，
+     * 转发不带 environment_id，行为与现状一致
+     */
+    @org.junit.jupiter.api.Test
+    void agentAssetTrialRun_BlankEnvNoDefaultFallback() {
+        try (MockedStatic<RequestContextUtils> mocked = org.mockito.Mockito.mockStatic(RequestContextUtils.class)) {
+            mocked.when(RequestContextUtils::getRequestUserDomainId).thenReturn("domain-1");
+            mocked.when(RequestContextUtils::getRequestAuthToken).thenReturn("token");
+            mocked.when(RequestContextUtils::getRequestIamCtxOptional).thenReturn(Optional.empty());
+            when(assetFreeTrialMgmtService.isInFreeTrial("ag0", "domain-1")).thenReturn(true);
+
+            MdcScope scope = mock(MdcScope.class);
+            when(agentServiceProxyService.establishExecutionScope(any(HttpHeaders.class))).thenReturn(scope);
+            ServiceRunAgentReq body = new ServiceRunAgentReq();
+            when(runtimeClient.runAgentWithConversation(any(), any(), any(), any(), any(), any(), any(), any(), any(),
+                any(), any(), any())).thenReturn(ResponseEntity.ok("feign-ok"));
+
+            controller.runAssetsAgentWithConversation("p0", "ws0", null, "ag0", "c0", null, null, false, body,
+                new HttpHeaders(), null);
+
+            verify(agentServiceProxyService).ensureEnvironmentCache("p0", null);
+            verify(agentServiceProxyService, never()).resolveEnvironmentId(anyString(), any());
+            verify(agentServiceProxyService, never()).resolveEnvironmentIdForSingleAgent(anyString(), anyString(),
+                any());
+            verify(runtimeClient).runAgentWithConversation(eq("token"), any(), isNull(), eq("p0"), eq("ag0"), eq("c0"),
+                eq("ws0"), isNull(), isNull(), isNull(), isNull(), eq(body));
         }
     }
 
