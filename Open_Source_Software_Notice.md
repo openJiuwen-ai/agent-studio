@@ -1328,7 +1328,7 @@ Portions copyright 2005 Sun Microsystems, Inc.
 Please see above.
 
 
-**Software :** org.apache.tomcat.embed:tomcat-embed-core 10.1.54
+**Software :** org.apache.tomcat.embed:tomcat-embed-core 10.1.62
 
 **Copyright notice :** (c) Copyright International Business Machines Corporation 2002
 Copyright (c) 2009, 2021 Oracle and/or its affiliates
@@ -1346,7 +1346,7 @@ Copyright (c) 1999-2026, The Apache Software Foundation
 Please see above.
 
 
-**Software :** org.apache.tomcat.embed:tomcat-embed-el 10.1.55
+**Software :** org.apache.tomcat.embed:tomcat-embed-el 10.1.62
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
 
@@ -1355,7 +1355,7 @@ Please see above.
 Please see above.
 
 
-**Software :** org.apache.tomcat.embed:tomcat-embed-el 10.1.54
+**Software :** org.apache.tomcat.embed:tomcat-embed-el 10.1.62
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
 
@@ -1364,7 +1364,7 @@ Please see above.
 Please see above.
 
 
-**Software :** org.apache.tomcat.embed:tomcat-embed-websocket 10.1.55
+**Software :** org.apache.tomcat.embed:tomcat-embed-websocket 10.1.62
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
 
@@ -1373,7 +1373,7 @@ Please see above.
 Please see above.
 
 
-**Software :** org.apache.tomcat.embed:tomcat-embed-websocket 10.1.54
+**Software :** org.apache.tomcat.embed:tomcat-embed-websocket 10.1.62
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
 
@@ -1382,7 +1382,7 @@ Please see above.
 Please see above.
 
 
-**Software :** org.apache.tomcat:tomcat-annotations-api 10.1.55
+**Software :** org.apache.tomcat:tomcat-annotations-api 10.1.62
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
 
@@ -4016,7 +4016,7 @@ Portions copyright 2005 Sun Microsystems, Inc.
 Please see above.
 
 
-**Software :** org.apache.tomcat.embed:tomcat-embed-core 10.1.54
+**Software :** org.apache.tomcat.embed:tomcat-embed-core 10.1.62
 
 **Copyright notice :** (c) Copyright International Business Machines Corporation 2002
 Copyright (c) 2009, 2021 Oracle and/or its affiliates
@@ -4034,7 +4034,7 @@ Copyright (c) 1999-2026, The Apache Software Foundation
 Please see above.
 
 
-**Software :** org.apache.tomcat.embed:tomcat-embed-el 10.1.55
+**Software :** org.apache.tomcat.embed:tomcat-embed-el 10.1.62
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
 
@@ -4043,7 +4043,7 @@ Please see above.
 Please see above.
 
 
-**Software :** org.apache.tomcat.embed:tomcat-embed-el 10.1.54
+**Software :** org.apache.tomcat.embed:tomcat-embed-el 10.1.62
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
 
@@ -4052,7 +4052,7 @@ Please see above.
 Please see above.
 
 
-**Software :** org.apache.tomcat.embed:tomcat-embed-websocket 10.1.55
+**Software :** org.apache.tomcat.embed:tomcat-embed-websocket 10.1.62
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
 
@@ -4061,7 +4061,7 @@ Please see above.
 Please see above.
 
 
-**Software :** org.apache.tomcat.embed:tomcat-embed-websocket 10.1.54
+**Software :** org.apache.tomcat.embed:tomcat-embed-websocket 10.1.62
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
 
@@ -4070,7 +4070,7 @@ Please see above.
 Please see above.
 
 
-**Software :** org.apache.tomcat:tomcat-annotations-api 10.1.55
+**Software :** org.apache.tomcat:tomcat-annotations-api 10.1.62
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
 
