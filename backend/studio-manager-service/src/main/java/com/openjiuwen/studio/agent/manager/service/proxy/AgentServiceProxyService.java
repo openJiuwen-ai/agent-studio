@@ -1383,7 +1383,7 @@ public class AgentServiceProxyService {
      * 为空时回填项目默认环境 id（单智能体无环境选择，模型 api_url 占位符按默认环境解析）。
      * 查不到默认环境或查询异常返回 null，转发 URL 不带参，行为与不兜底时一致。
      * 解析出的环境同时做缓存回源（见 {@link EnvironmentCacheUtil#ensureEnvironmentCache}），
-     * 回源按 (envId, 转发 workspace) 维度收口，保证 runtime 实际读的键被回填。
+     * 回源按 (envId, 转发 workspace) 维度收口（同项目；跨项目 fail-closed）。
      *
      * @param projectId 项目 id
      * @param workspaceId 转发给 runtime 的 workspace id
@@ -1431,7 +1431,7 @@ public class AgentServiceProxyService {
         String environmentId) {
         if (StringUtils.hasText(environmentId)) {
             // 显式环境同样收口缓存回源：runtime 只读 Redis 无 DB 回退，缓存缺失时
-            // 占位符会静默解析失败（环境归属其它项目时由工具类按 envId 反查回填）
+            // 占位符会静默解析失败（回源严格按调用方项目维度，跨项目 fail-closed）
             return resolveEnvironmentId(projectId, workspaceId, environmentId);
         }
         try {
@@ -1460,10 +1460,9 @@ public class AgentServiceProxyService {
      * 转发前对请求携带的 environment_id 做读时回源（cache-aside）：仅保证缓存存在，
      * 不解析也不注入项目默认环境（百宝箱试用等跨项目资产链路不能注入调用方项目
      * 默认环境变量，跨项目注入风险见 {@link #resolveEnvironmentIdForSingleAgent} 的
-     * 同类说明）。environment_id 为空时 no-op，转发行为不变；回填的是该环境自身
-     * 归属项目的变量（工具类按 envId 反查），与 runtime 收到该 environment_id 后
-     * 将要读到的数据一致，不引入新的变量暴露面；回源按 (envId, 转发 workspace)
-     * 维度收口并带节流短路，稳态不产生 DB 访问。
+     * 同类说明）。environment_id 为空时 no-op，转发行为不变；回源严格按调用方项目
+     * 维度收口（environment_id 归属其它项目时不回填，防跨项目变量注入），并带
+     * (envId, 转发 workspace) 节流短路，稳态不产生 DB 访问。
      *
      * @param projectId 项目 id
      * @param workspaceId 转发给 runtime 的 workspace id

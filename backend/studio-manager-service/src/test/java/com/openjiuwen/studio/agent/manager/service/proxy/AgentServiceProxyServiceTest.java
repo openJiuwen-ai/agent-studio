@@ -760,7 +760,7 @@ class AgentServiceProxyServiceTest {
     /**
      * resolveEnvironmentIdForSingleAgent — 入参非空：显式环境的缓存同样回源
      * （单智能体运行转发 runtime 前收口，与 resolveEnvironmentId 显式分支一致；
-     * 环境归属其它项目时由工具类按 envId 反查真实归属项目回填）
+     * 回源严格按调用方项目维度，跨项目 fail-closed）
      */
     @Test
     void testResolveEnvironmentIdForSingleAgent_ExplicitEnvEnsuresCache() {

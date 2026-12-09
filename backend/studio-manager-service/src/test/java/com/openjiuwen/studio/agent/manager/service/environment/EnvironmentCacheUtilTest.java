@@ -4,6 +4,7 @@ package com.openjiuwen.studio.agent.manager.service.environment;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -38,6 +39,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 @ExtendWith(MockitoExtension.class)
 class EnvironmentCacheUtilTest {
@@ -332,10 +334,21 @@ class EnvironmentCacheUtilTest {
         when(redisClient.exists("environment:env-1:workspaceId:ws-1")).thenReturn(false);
 
         environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1");
-        // 窗口内第二次：本地节流直接返回，不重复查 DB / Redis
-        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1");
-
         verify(environmentVariableMapper, times(1)).findByProjectIdAndEnvId("proj-1", "env-1");
+
+        // 窗口内后续请求被节流：不重复查 DB / Redis
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1");
+        verify(environmentVariableMapper, times(1)).findByProjectIdAndEnvId("proj-1", "env-1");
+
+        // 滑动窗口回归（自愈能力）：被节流的请求不得刷新窗口起点——否则持续流量下
+        // 窗口永不结束，缓存清空 / TTL 过期 / 上次回源失败后无法在窗口到期后自愈重试
+        @SuppressWarnings("unchecked")
+        Map<String, Long> lastAttempt = (Map<String, Long>) ReflectionTestUtils
+            .getField(environmentCacheUtil, "ensureLastAttemptMs");
+        Long windowStart = lastAttempt.get("env-1|ws-1");
+        assertNotNull(windowStart);
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1");
+        assertEquals(windowStart, lastAttempt.get("env-1|ws-1"));
 
         // 窗口过期后恢复回源（测试以 0 窗口模拟窗口过期）
         ReflectionTestUtils.setField(environmentCacheUtil, "ensureAttemptIntervalMs", 0L);
@@ -357,50 +370,19 @@ class EnvironmentCacheUtilTest {
     }
 
     @Test
-    void testEnsureEnvironmentCache_EnvFromOtherProjectBackfillsByOwnerProject() {
-        // 共享智能体/跨项目发布态：显式 environment_id 归属其它项目，调用方项目维度查空
+    void testEnsureEnvironmentCache_EnvFromOtherProjectSkipsBackfill() {
+        // 跨项目 fail-closed：显式传入归属其它项目的 environment_id 时不回填——
+        // 回源需要「环境归属项目 == 运行目标归属项目」的授权校验与发布资产/通道的
+        // 真实 workspace，当前链路无法可信获得；无条件反查回填会把任意他项目 envId
+        // 的变量写入调用方 workspace 的缓存键被 runtime 解析（跨项目变量注入）
         when(environmentVariableMapper.findByProjectIdAndEnvId("proj-caller", "env-shared"))
             .thenReturn(Collections.emptyList());
-        EnvironmentManagerEntity env = new EnvironmentManagerEntity();
-        env.setId("env-shared");
-        env.setProjectId("proj-owner");
-        when(environmentManagerMapper.findById("env-shared")).thenReturn(env);
-        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-owner", "env-shared"))
-            .thenReturn(List.of(variable("env-shared", "ws-owner", "{\"k\":\"v\"}")));
-        when(redisClient.exists("environment:env-shared:workspaceId:ws-owner")).thenReturn(false);
-
-        // 转发 workspace 恰有归属项目行：行回填即覆盖 runtime 读的键，不重复写
-        environmentCacheUtil.ensureEnvironmentCache("proj-caller", "ws-owner", "env-shared");
-
-        // 按 envId 反查真实归属项目回填：缺失缓存不再被调用方项目维度查空静默放过
-        verify(redisClient, times(1)).set(eq("environment:env-shared:workspaceId:ws-owner"), eq("{\"k\":\"v\"}"),
-            eq(Duration.ofDays(1)));
-    }
-
-    @Test
-    void testEnsureEnvironmentCache_CrossProjectBackfillsRuntimeWorkspaceKey() {
-        // 跨项目链路（百宝箱试用/共享智能体）：runtime 按 (envId, 请求 workspace) 读
-        // 缓存，而变量行挂在归属项目的 workspace 下——请求 workspace 无行时按归属
-        // 项目行值补写该键，保证发布方占位符解析到发布方配置
-        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-caller", "env-shared"))
-            .thenReturn(Collections.emptyList());
-        EnvironmentManagerEntity env = new EnvironmentManagerEntity();
-        env.setId("env-shared");
-        env.setProjectId("proj-owner");
-        when(environmentManagerMapper.findById("env-shared")).thenReturn(env);
-        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-owner", "env-shared"))
-            .thenReturn(List.of(variable("env-shared", "ws-owner", "{\"k\":\"v\"}")));
-        when(redisClient.exists("environment:env-shared:workspaceId:ws-owner")).thenReturn(false);
-        when(redisClient.exists("environment:env-shared:workspaceId:ws-caller")).thenReturn(false);
 
         environmentCacheUtil.ensureEnvironmentCache("proj-caller", "ws-caller", "env-shared");
 
-        // 归属项目行键回填
-        verify(redisClient).set(eq("environment:env-shared:workspaceId:ws-owner"), eq("{\"k\":\"v\"}"),
-            eq(Duration.ofDays(1)));
-        // runtime 实际读的键（envId + 请求 workspace）同样回填发布方行值
-        verify(redisClient).set(eq("environment:env-shared:workspaceId:ws-caller"), eq("{\"k\":\"v\"}"),
-            eq(Duration.ofDays(1)));
+        verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
+        // 不按 envId 反查归属项目：无授权来源的反查即放大注入面
+        verify(environmentManagerMapper, never()).findById(anyString());
     }
 
     @Test
@@ -417,34 +399,6 @@ class EnvironmentCacheUtilTest {
         // 同项目缺行不兜底：变量按 workspace 维度配置是既有语义，
         // 不向未配置变量的 workspace 复制其它 workspace 的值
         verify(redisClient, never()).set(eq("environment:env-1:workspaceId:ws-2"), anyString(), any(Duration.class));
-    }
-
-    @Test
-    void testEnsureEnvironmentCache_EnvOwnedByCallerSkipsOwnerRequery() {
-        // 环境就是调用方项目自己的（只是没有变量行）：不按归属项目重查，直接 no-op
-        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1"))
-            .thenReturn(Collections.emptyList());
-        EnvironmentManagerEntity env = new EnvironmentManagerEntity();
-        env.setId("env-1");
-        env.setProjectId("proj-1");
-        when(environmentManagerMapper.findById("env-1")).thenReturn(env);
-
-        environmentCacheUtil.ensureEnvironmentCache("proj-1", null, "env-1");
-
-        verify(environmentVariableMapper, times(1)).findByProjectIdAndEnvId("proj-1", "env-1");
-        verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
-    }
-
-    @Test
-    void testEnsureEnvironmentCache_EnvEntityMissingNoop() {
-        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-x"))
-            .thenReturn(Collections.emptyList());
-        when(environmentManagerMapper.findById("env-x")).thenReturn(null);
-
-        environmentCacheUtil.ensureEnvironmentCache("proj-1", null, "env-x");
-
-        verify(environmentVariableMapper, times(1)).findByProjectIdAndEnvId(anyString(), anyString());
-        verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
     }
 
     // ==================== 启动预热测试 ====================

@@ -271,7 +271,7 @@ public class EnvironmentCacheUtil {
     }
 
     /**
-     * 读时回源（cache-aside）：确保指定环境在各工作空间下的变量缓存存在，缺失的从 DB 回填。
+     * 读时回源（cache-aside）：确保调用方项目指定环境在各工作空间下的变量缓存存在，缺失的从 DB 回填。
      *
      * <p>runtime 只按 {@code environment:{envId}:workspaceId:{wsId}} 读 Redis、没有 DB 回退；
      * manager 转发智能体/工作流运行前已解析出本次运行使用的 environment_id 与转发
@@ -280,16 +280,16 @@ public class EnvironmentCacheUtil {
      *
      * <p>热路径保护（本方法覆盖普通运行、百宝箱试用、网页短链等转发链路）：稳态下
      * runtime 要读的键已存在，每次运行仅一次本地节流窗口判断即返回、0 次 DB 访问；
-     * 窗口内同（环境, workspace）只尝试一次回源，成功或失败均计入窗口——Redis 不可用
-     * 时不再逐请求重复打 DB/Redis，错误日志与重试均被窗口约束（失败退避）。</p>
+     * 窗口起点只在真正发起回源尝试时刷新——持续流量不会顺延窗口，缓存被清空、TTL
+     * 过期或上次回源失败后，窗口到期即自愈重试；回源失败（如 Redis 不可用）同样计入
+     * 窗口（失败退避），不再逐请求重复打 DB/Redis，错误日志按窗口收敛。</p>
      *
-     * <p>显式传入的 environment_id 可能不属于调用方项目（共享智能体、跨项目发布态）：
-     * 按调用方项目维度查空时，按 envId 反查环境真实归属项目后回填——缓存键只含
-     * envId/workspaceId、与归属项目无关，回填发布方变量 runtime 才能解析（与定时刷新
-     * 全量写入所有项目环境的缓存语义一致）。跨项目时 runtime 按请求 workspace 读的
-     * 键不在归属项目行的覆盖范围内，按归属项目的行值补写该键，保证发布方占位符解析
-     * 到发布方配置（与网页短链转发通道 workspace 的语义一致），不引入调用方变量；
-     * 同项目缺行不兜底（变量按 workspace 维度配置是既有语义）。</p>
+     * <p>严格按调用方项目维度回源（fail-closed）：environment_id 归属其它项目时不回填
+     * （同项目维度查空即 no-op）。跨项目回源需要「环境归属项目 == 运行目标归属项目」
+     * 的授权校验与发布资产/发布通道的真实 workspace（同网页短链转发通道 workspace 的
+     * 机制），当前转发链路无法低成本可信获得这些信息；若放开会把任意他项目 envId 的
+     * 变量写入调用方 workspace 的缓存键被 runtime 解析，构成跨项目环境变量注入。
+     * 跨项目运行保持合入前行为（缓存缺失时占位符解析失败），不放大攻击面。</p>
      *
      * @param projectId 调用方项目 id，为空时 no-op
      * @param workspaceId 转发给 runtime 的 workspace id（runtime 读缓存的维度），可为空
@@ -304,32 +304,31 @@ public class EnvironmentCacheUtil {
         }
         String throttleKey = envId + "|" + workspaceId;
         try {
-            // 节流窗口先占位（含失败）：窗口内不再查 DB/Redis；稳态时每次运行只付
-            // 一次本地 map 判断，Redis 故障期错误日志按窗口收敛
+            // compute 原子判重，窗口起点仅在放行（真正发起回源尝试）时刷新为本次：
+            // - 窗口内：沿用旧起点，持续流量不会无限顺延窗口，保证缓存清空/
+            //   TTL 过期/上次失败后窗口到期即自愈重试
+            // - 窗口外：起点刷新为本次，并发请求只放行首个（其余进入新窗口）
+            // 节流与否经 throttled 标志显式传出（不用时间戳数值比较判断——同毫秒
+            // 内旧起点与本次 now 数值相等，数值比较会把窗口内请求误判为放行）
             long now = System.currentTimeMillis();
-            Long lastAttempt = ensureLastAttemptMs.put(throttleKey, now);
-            if (lastAttempt != null && now - lastAttempt < ensureAttemptIntervalMs) {
+            boolean[] throttled = new boolean[1];
+            ensureLastAttemptMs.compute(throttleKey, (key, lastAttempt) -> {
+                if (lastAttempt != null && now - lastAttempt < ensureAttemptIntervalMs) {
+                    throttled[0] = true;
+                    return lastAttempt;
+                }
+                return now;
+            });
+            if (throttled[0]) {
                 return;
             }
             // 稳态短路：runtime 本次要读的键已在缓存内，无需查 DB
             if (StringUtils.isNotBlank(workspaceId) && isExistEnvironmentVariableCache(envId, workspaceId)) {
                 return;
             }
+            // 严格同项目维度回源（跨项目 fail-closed，见方法 javadoc）
             List<EnvironmentVariableEntity> variables = environmentVariableMapper
                 .findByProjectIdAndEnvId(projectId, envId);
-            boolean crossProject = false;
-            if (CollectionUtils.isEmpty(variables)) {
-                // 显式 environment_id 可能归属其它项目（共享智能体/跨项目发布态）：
-                // 按 envId 反查真实归属项目重查，避免调用方项目维度查空导致缺失缓存
-                // 被静默放过
-                EnvironmentManagerEntity env = environmentManagerMapper.findById(envId);
-                if (env == null || StringUtils.isBlank(env.getProjectId())
-                    || projectId.equals(env.getProjectId())) {
-                    return;
-                }
-                crossProject = true;
-                variables = environmentVariableMapper.findByProjectIdAndEnvId(env.getProjectId(), envId);
-            }
             if (CollectionUtils.isEmpty(variables)) {
                 return;
             }
@@ -340,47 +339,10 @@ public class EnvironmentCacheUtil {
                 }
                 updateEnvironmentCache(envId, variable.getWorkspaceId(), variable.getEnvVariable());
             }
-            if (crossProject) {
-                backfillRuntimeWorkspaceKey(envId, workspaceId, variables);
-            }
         } catch (Exception e) {
             log.error("ensure environment cache failed, projectId: {}, workspaceId: {}, envId: {}",
                 projectId, workspaceId, envId, e);
         }
-    }
-
-    /**
-     * 跨项目链路兜底：runtime 按 (envId, 转发 workspace) 读缓存，而变量行挂在环境
-     * 归属项目的 workspace 下。请求 workspace 无对应行（百宝箱试用/共享智能体等）时，
-     * runtime 要读的键不在行回填范围内，按归属项目的行值补写该键；请求 workspace
-     * 已有行（行回填覆盖）或键已存在时不重复写。
-     */
-    private void backfillRuntimeWorkspaceKey(String envId, String runtimeWorkspaceId,
-        List<EnvironmentVariableEntity> variables) {
-        if (StringUtils.isBlank(runtimeWorkspaceId)) {
-            return;
-        }
-        for (EnvironmentVariableEntity variable : variables) {
-            if (runtimeWorkspaceId.equals(variable.getWorkspaceId())) {
-                return;
-            }
-        }
-        if (isExistEnvironmentVariableCache(envId, runtimeWorkspaceId)) {
-            return;
-        }
-        EnvironmentVariableEntity fallback = null;
-        for (EnvironmentVariableEntity variable : variables) {
-            if (StringUtils.isNotBlank(variable.getWorkspaceId())) {
-                fallback = variable;
-                break;
-            }
-        }
-        if (fallback == null) {
-            return;
-        }
-        log.warn("environment {} has no variable row for runtime workspace {}, backfill with owner-project "
-            + "row of workspace {}", envId, runtimeWorkspaceId, fallback.getWorkspaceId());
-        updateEnvironmentCache(envId, runtimeWorkspaceId, fallback.getEnvVariable());
     }
 
 }
