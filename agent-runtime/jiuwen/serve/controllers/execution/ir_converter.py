@@ -3,6 +3,7 @@
 
 """This module contains an IRConverter."""
 
+import hashlib
 import inspect
 import json
 import logging
@@ -10,7 +11,8 @@ import os
 import re
 import secrets
 import copy
-from collections import defaultdict
+import weakref
+from collections import OrderedDict, defaultdict
 from contextvars import ContextVar
 from typing import Any, AsyncIterator, Dict, Iterable, List, NamedTuple, Optional
 
@@ -173,10 +175,82 @@ class _LLMModelIdentifiers(NamedTuple):
     agent_name: str = ""
 
 _BASE_AGENT_SWITCH = "BASE_AGENT_SWITCH"
-_AGENT_CORE_REGISTERED_MODEL_IDS = set()
+_AGENT_CORE_MODEL_CACHE_MAX_SIZE = 256
+# 已注册的 agent-core 模型缓存键（OrderedDict 维护 LRU 顺序，按上限淘汰已空闲的旧配置实例）
+_AGENT_CORE_REGISTERED_MODEL_IDS = OrderedDict()
 # 模型显示名缓存（model_id → 人读名）：与 _AGENT_CORE_REGISTERED_MODEL_IDS 同生命周期，
 # 供重复注册早退路径回带显示名（provider 只在首次注册时跑）。
 _AGENT_CORE_MODEL_DISPLAY_NAMES = {}
+# 活跃 AgentCoreModelLayer 弱引用索引（model_id → WeakSet[AgentCoreModelLayer]）：
+# 避免 LRU 淘汰把仍在途/被引用的模型资源从 resource_mgr 中移除。
+_AGENT_CORE_MODEL_ACTIVE_LAYERS = {}
+
+
+def _track_agent_core_model_layer(model_id: str, layer: Any) -> None:
+    """登记活跃的 AgentCoreModelLayer 弱引用，实例回收后自动解除淘汰保护。"""
+    if not model_id or layer is None:
+        return
+    layers = _AGENT_CORE_MODEL_ACTIVE_LAYERS.get(model_id)
+    if layers is None:
+        layers = weakref.WeakSet()
+        _AGENT_CORE_MODEL_ACTIVE_LAYERS[model_id] = layers
+    layers.add(layer)
+
+
+def _has_active_model_layers(model_id: str) -> bool:
+    """判断指定缓存键是否仍被存活的 AgentCoreModelLayer 引用。"""
+    layers = _AGENT_CORE_MODEL_ACTIVE_LAYERS.get(model_id)
+    if not layers:
+        _AGENT_CORE_MODEL_ACTIVE_LAYERS.pop(model_id, None)
+        return False
+    return True
+
+
+def _remove_agent_core_model_resource(resource_mgr, model_id: str) -> bool:
+    """从 resource_mgr 移除指定模型资源；仅在移除成功时返回 True，保证与本地缓存状态一致。"""
+    if resource_mgr is None or not hasattr(resource_mgr, "remove_model"):
+        return False
+    try:
+        remove_result = resource_mgr.remove_model(model_id=model_id)
+    except Exception as exc:
+        logger.warning(
+            "Failed to evict agent-core model resource: model_id=%s, error=%s",
+            model_id,
+            exc,
+        )
+        return False
+    is_ok = getattr(remove_result, "is_ok", None)
+    if callable(is_ok) and not bool(is_ok()):
+        logger.warning(
+            "Failed to evict agent-core model resource: model_id=%s, result=%s",
+            model_id,
+            remove_result,
+        )
+        return False
+    return True
+
+
+def _record_agent_core_registered_model(
+    model_id: str, display_name: str, resource_mgr=None
+) -> None:
+    """记录已注册的 agent-core 模型键，并按 LRU 顺序淘汰已无活跃引用的最旧配置实例。"""
+    _AGENT_CORE_REGISTERED_MODEL_IDS[model_id] = None
+    _AGENT_CORE_REGISTERED_MODEL_IDS.move_to_end(model_id)
+    _AGENT_CORE_MODEL_DISPLAY_NAMES[model_id] = display_name
+
+    if len(_AGENT_CORE_REGISTERED_MODEL_IDS) <= _AGENT_CORE_MODEL_CACHE_MAX_SIZE:
+        return
+
+    for candidate_id in list(_AGENT_CORE_REGISTERED_MODEL_IDS.keys()):
+        if len(_AGENT_CORE_REGISTERED_MODEL_IDS) <= _AGENT_CORE_MODEL_CACHE_MAX_SIZE:
+            break
+        if candidate_id == model_id or _has_active_model_layers(candidate_id):
+            continue
+        if not _remove_agent_core_model_resource(resource_mgr, candidate_id):
+            continue
+        _AGENT_CORE_REGISTERED_MODEL_IDS.pop(candidate_id, None)
+        _AGENT_CORE_MODEL_DISPLAY_NAMES.pop(candidate_id, None)
+        _AGENT_CORE_MODEL_ACTIVE_LAYERS.pop(candidate_id, None)
 
 # 可插拔的 ModelConfigProvider 工厂函数，默认使用 IRModelConfigProvider。
 # WorkflowRunner 在初始化时根据 MODEL_CONFIG_STRATEGY 环境变量覆盖此函数，
@@ -4312,6 +4386,57 @@ class IRConverter:
             "LLM",
         }
 
+    _EPHEMERAL_MODEL_EXTENSION_KEYS = frozenset(
+        {
+            "x_auth_token",
+            "x-auth-token",
+            "authorization",
+            "agentcoresessionid",
+            "agent_core_session_id",
+            "session_id",
+            "agentcoreagentid",
+            "agent_core_agent_id",
+            "agent_id",
+            "agentcoreagentname",
+            "agent_core_agent_name",
+            "agent_name",
+            "agentcoremodelid",
+            "agent_core_model_id",
+            "model_id",
+        }
+    )
+
+    @staticmethod
+    def _build_agent_core_model_cache_key(base_model_id: str, model_configs: dict) -> str:
+        """为 agent-core 模型注册生成包含关键配置摘要的缓存键，避免同 model_id 参数碰撞。"""
+        if not base_model_id:
+            return ""
+        from jiuwen.extension.wrapper.model_wrapper import AGENT_CORE_MODEL_CACHE_SEP
+
+        model_name = model_configs.get("modelName") or ""
+        model_type = model_configs.get("modelType") or ""
+        hyper_parameters = model_configs.get("hyperParameters") or {}
+        extension = model_configs.get("extension") or {}
+        stable_extension = {}
+        for k, v in extension.items():
+            if isinstance(k, str) and k.lower() not in IRConverter._EPHEMERAL_MODEL_EXTENSION_KEYS:
+                stable_extension[k] = v
+
+        has_custom_name = bool(model_name and model_name != base_model_id)
+        has_custom_cfg = bool(hyper_parameters or stable_extension or model_type)
+        if not has_custom_cfg and not has_custom_name:
+            return base_model_id
+
+        fingerprint = {
+            "modelName": model_name or base_model_id,
+            "modelType": model_type,
+            "hyperParameters": hyper_parameters,
+            "extension": stable_extension,
+        }
+        canonical = json.dumps(fingerprint, sort_keys=True, ensure_ascii=False, default=str)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+        return f"{base_model_id}{AGENT_CORE_MODEL_CACHE_SEP}{digest}"
+
     @staticmethod
     async def _create_agent_core_llm_model(
         model_configs: dict,
@@ -4326,13 +4451,16 @@ class IRConverter:
         from jiuwen.integration.agent_core_model_new import AgentCoreModelLayer
 
         extension = model_configs.get("extension", {}) or {}
-        model_id = (
+        base_model_id = (
             extension.get("agentCoreModelId")
             or extension.get("agent_core_model_id")
             or extension.get("model_id")
             or model_configs.get("modelId")
             or model_configs.get("modelName")
             or ""
+        )
+        registered_model_id = IRConverter._build_agent_core_model_cache_key(
+            base_model_id, model_configs
         )
         session_id = (
             extension.get("agentCoreSessionId")
@@ -4357,16 +4485,18 @@ class IRConverter:
             or ""
         )
         model_display_name = await IRConverter._register_agent_core_llm_model(
-            model_id, model_configs
+            registered_model_id, model_configs
         )
-        return AgentCoreModelLayer(
+        layer = AgentCoreModelLayer(
             runtime=ModelWrapper(),
-            default_model_id=model_id,
+            default_model_id=registered_model_id,
             default_session_id=session_id,
             default_agent_id=resolved_agent_id,
             model_display_name=model_display_name,
             default_agent_name=resolved_agent_name,
         )
+        _track_agent_core_model_layer(registered_model_id, layer)
+        return layer
 
     @staticmethod
     async def _register_agent_core_llm_model(
@@ -4384,6 +4514,7 @@ class IRConverter:
         if not model_id:
             return ""
         if model_id in _AGENT_CORE_REGISTERED_MODEL_IDS:
+            _AGENT_CORE_REGISTERED_MODEL_IDS.move_to_end(model_id)
             logger.debug(
                 "Agent-core model resource already registered: model_id=%s",
                 model_id,
@@ -4392,10 +4523,12 @@ class IRConverter:
             return _AGENT_CORE_MODEL_DISPLAY_NAMES.get(model_id, "")
 
         from agent_runtime.common.model_adapters import adapt_ir_converter_model_config
+        from jiuwen.extension.wrapper.model_wrapper import strip_model_cache_suffix
         from openjiuwen.core.foundation.llm import Model
         from openjiuwen.core.runner import Runner
 
-        adapted_conf = adapt_ir_converter_model_config(model_configs, model_id)
+        raw_model_id = strip_model_cache_suffix(model_id)
+        adapted_conf = adapt_ir_converter_model_config(model_configs, raw_model_id)
 
         provider = _get_model_config_provider()
         llm_comp_config = await provider.get_llm_config(adapted_conf)
@@ -4410,10 +4543,9 @@ class IRConverter:
             )
             or ""
         )
-        _AGENT_CORE_MODEL_DISPLAY_NAMES[model_id] = model_display_name
 
         # Extract model name for logging
-        model_name = model_configs.get("modelName") or model_id
+        model_name = model_configs.get("modelName") or raw_model_id
 
         try:
             from agent_runtime.common.request_scoped_model import (
@@ -4453,7 +4585,9 @@ class IRConverter:
 
         if not succeeded:
             if "resource already exist" in str(add_result):
-                _AGENT_CORE_REGISTERED_MODEL_IDS.add(model_id)
+                _record_agent_core_registered_model(
+                    model_id, model_display_name, Runner.resource_mgr
+                )
                 logger.info(
                     f"Agent-core model resource already exists in runner: model_id={model_id}",
                     simple_log="agent-core model resource already exists",
@@ -4463,7 +4597,9 @@ class IRConverter:
                 f"Failed to register agent-core model resource: {add_result}"
             )
 
-        _AGENT_CORE_REGISTERED_MODEL_IDS.add(model_id)
+        _record_agent_core_registered_model(
+            model_id, model_display_name, Runner.resource_mgr
+        )
         logger.info(
             f"Registered agent-core model resource: model_id={model_id}, model={model_name}",
             simple_log="registered agent-core model resource",
