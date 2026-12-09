@@ -181,4 +181,21 @@ class KbConnectionStorageServiceTest {
         assertEquals("rerank-ms-001", rerankerConfig.get("model_service_id").asText());
         assertEquals("ws-002", rerankerConfig.get("workspace_id").asText());
     }
+
+    @Test
+    void hasOpenJiuwenModelConfig_detectsPresenceInObsJson() {
+        MgObsService mockObs = Mockito.mock(MgObsService.class);
+        KbConnectionStorageService obsService = new KbConnectionStorageService(mockObs);
+
+        Mockito.when(mockObs.getObjectOrNull("kb-connection/ir/connection/conn-with-model.json"))
+            .thenReturn("{\"connectionId\":\"conn-with-model\",\"params\":[{\"code\":\"model_config\",\"value\":\"{\\\"model_service_id\\\":\\\"svc-1\\\"}\"}]}");
+        Mockito.when(mockObs.getObjectOrNull("kb-connection/ir/connection/conn-no-model.json"))
+            .thenReturn("{\"connectionId\":\"conn-no-model\",\"params\":[{\"code\":\"auth_mode\",\"value\":\"openjiuwen\"}]}");
+        Mockito.when(mockObs.getObjectOrNull("kb-connection/ir/connection/conn-missing.json"))
+            .thenReturn(null);
+
+        assertTrue(obsService.hasOpenJiuwenModelConfig("conn-with-model"));
+        assertFalse(obsService.hasOpenJiuwenModelConfig("conn-no-model"));
+        assertFalse(obsService.hasOpenJiuwenModelConfig("conn-missing"));
+    }
 }
