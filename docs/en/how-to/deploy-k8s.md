@@ -81,7 +81,7 @@ docker load -i studio-console_*.tar
 
 **Method 2: Online Pull**
 
-1. Change `spec.template.spec.containers.image` in each YAML to the repository address (e.g. `ghcr.io/<owner>/openjiuwen_agent_studio/studio-manager:latest`)
+1. Change `spec.template.spec.containers.image` in each YAML to the repository address (e.g. `ghcr.io/openjiuwen-ai/agent-studio/studio-manager:latest`)
 2. Change `imagePullPolicy` from the default `Never` to `Always`
 3. For private registries, create the `default-secret` already referenced in the YAMLs:
 

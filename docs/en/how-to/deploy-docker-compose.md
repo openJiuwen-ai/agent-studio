@@ -75,7 +75,7 @@ cp .env.template .env
 First check whether images are published to the GHCR public repository:
 
 ```bash
-docker pull ghcr.io/openjiuwen/openjiuwen_agent_studio/studio-console:latest
+docker pull ghcr.io/openjiuwen-ai/agent-studio/studio-console:latest
 ```
 
 > The probe uses the `:latest` tag (CI pushes this tag on every build), which is independent of the offline package version on the Release page. If the pull succeeds, images are published and Method 1 (online pull) can be used. If you get 403/404, images are not yet published; use Method 2 (offline import).
@@ -97,7 +97,7 @@ Configure the following variables:
 ```bash
 IMAGE_SOURCE=ghcr
 IMAGE_TAG=latest
-GHCR_IMAGE_REPOSITORY=ghcr.io/openjiuwen/openjiuwen_agent_studio
+GHCR_IMAGE_REPOSITORY=ghcr.io/openjiuwen-ai/agent-studio
 GHCR_USERNAME=
 GHCR_TOKEN=
 ```
