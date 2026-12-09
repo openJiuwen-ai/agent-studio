@@ -184,7 +184,9 @@ class GreedyOptimizer(BasicOptimizer):
                 )
                 prompt_update = None
                 continue
-            if is_append_only_rewrite(prompt_update, prompt):
+            if not placeholder_changed and is_append_only_rewrite(
+                prompt_update, prompt
+            ):
                 last_rejection = "append_only"
                 rejected_count += 1
                 logger.info(
@@ -422,6 +424,9 @@ class BeamSearchOptimizer(GreedyOptimizer):
             )
 
         candidate_prompts_with_score = []
+        # 跟踪有效子代数：若全部子代被判重复/append-only 跳过，返回 None 跳过本轮，
+        # 不评估基线登记重复版本（评估噪声可能将基线当作提升）
+        valid_children = 0
 
         for candidate in self._candidates:
             full_prompt = self._get_full_prompt(candidate[0], candidate[1])
@@ -454,6 +459,7 @@ class BeamSearchOptimizer(GreedyOptimizer):
                     optimized_full_prompt, train_data, self._stop_event
                 )
             # 与父代重复时复用父代得分，跳过重复评估
+            valid_children += 1
             candidate_prompts_with_score.append(
                 (prompt_candidate, placeholder_candidate, score)
             )
@@ -485,6 +491,7 @@ class BeamSearchOptimizer(GreedyOptimizer):
                     )
                 else:
                     score = None
+                valid_children += 1
                 candidate_prompts_with_score.append(
                     (prompt_candidate, placeholder_candidate, score)
                 )
@@ -510,6 +517,16 @@ class BeamSearchOptimizer(GreedyOptimizer):
             deduped_candidates.append(candidate)
             if len(deduped_candidates) >= TuneConstant.DEFAULT_PROMPT_CANDIDATES_NUM:
                 break
+        # 全部子代被判重复/append-only 跳过：无有效子代，返回 None 跳过本轮，
+        # 不评估基线登记重复版本（评估噪声可能将基线当作提升）
+        if valid_children == 0:
+            self._skip_rounds += 1
+            logger.warning(
+                f"Beam search: no valid child candidate (all skipped as "
+                f"duplicate/append-only, cumulative_skip_rounds={self._skip_rounds}); "
+                f"skipping evaluation this round."
+            )
+            return OptimizeOutput(prompt=None, placeholder=None, score=None)
         self._candidates = deduped_candidates
         logger.info(
             f"Beam search optimize finished: candidates={len(self._candidates)}, "

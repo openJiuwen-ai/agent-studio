@@ -53,3 +53,63 @@ class TestPlaceholderContentChanged:
         original = [{"name": "tone", "content": "friendly"}]
         new = [{"content": "formal"}]
         assert self._changed(new, original) is True
+
+
+def test_do_optimize_accepts_placeholder_only_rewrite():
+    """端到端：指令本体不变 + placeholder content 实质改写的候选必须被接受，
+    _skip_rounds 不递增（巡检 #2 调用链覆盖）。
+
+    helper 返回 True 只是豁免条件，行 187 append-only 判定也须受
+    not placeholder_changed 约束，否则占位符类候选仍被误拒、整轮 skip。
+    """
+    from types import SimpleNamespace
+
+    from agent_builder.prompt.tune.instruction.base_optimizer import OptimizeOutput
+    from agent_builder.prompt.tune.instruction.instruction_optimizer import GreedyOptimizer
+
+    opt = object.__new__(GreedyOptimizer)
+    original_placeholder = [{"name": "tone", "content": "friendly"}]
+    setattr(opt, "_params", SimpleNamespace(
+        external_knowledge=None,
+        placeholder=original_placeholder,  # 走 _process_with_placeholder 分支
+    ))
+    setattr(opt, "_tools", None)
+    setattr(opt, "_seen_prompts", [])
+    setattr(opt, "_seen_instructions", [])
+    setattr(opt, "_skip_rounds", 0)
+    import threading
+    setattr(opt, "_stop_event", threading.Event())
+    setattr(opt, "_prompt_pool", {
+        "append_retry_guidance": "guidance-append",
+        "dedup_retry_guidance": "guidance-dedup",
+    })
+    setattr(opt, "_get_textual_gradient", lambda prompt, bad_cases, ext: ("", ""))
+
+    # 基线完整提示词 vs 候选完整提示词返回不同串，确保 is_duplicate_in 判不重复
+    def fake_get_full_prompt(prompt, placeholder):
+        # 基线用原 placeholder，候选用改写后 → 完整提示词不同
+        content = placeholder[0].get("content", "") if placeholder else ""
+        return f"full-{content}"
+    setattr(opt, "_get_full_prompt", fake_get_full_prompt)
+
+    # _process_with_placeholder 返回：指令本体不变 + placeholder content 改写
+    rewritten_placeholder = [{"name": "tone", "content": "formal"}]
+    setattr(
+        opt,
+        "_process_with_placeholder",
+        lambda instruction, example_string, critique_text, tools, extra_guidance=None: (
+            "baseline-instruction",  # 指令本体未变
+            rewritten_placeholder,     # placeholder content 实质改写
+        ),
+    )
+
+    # 桩评估器，返回有效得分
+    setattr(opt, "_evaluator", SimpleNamespace(
+        evaluate=lambda prompt, dataset, stop_event: (0.9, [], []),
+    ))
+
+    result = opt.do_optimize("baseline-instruction", [], [])
+
+    assert isinstance(result, OptimizeOutput)
+    assert result.prompt is not None, "指令本体不变+placeholder 改写的候选应被接受，不应被指令本体判重/append-only 误拒"
+    assert opt._skip_rounds == 0, "有效候选不应触发 _skip_rounds 递增"

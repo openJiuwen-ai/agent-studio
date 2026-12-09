@@ -52,15 +52,15 @@ def is_duplicate(
 def is_append_only_rewrite(candidate: str, base: str) -> bool:
     """判断候选是否为"原样保留原文、仅在其前后追加内容"的无效改写。
 
-    归一化后相等或原文完整嵌入候选（前插/后附均算），都视为未改写原文。
-    实质性改写（保留部分原文但修改了后文）不会命中子串检查，不会误伤。
+    仅检测"原文完整嵌入候选（前插/后附均算）"这一追加式改写形态；
+    归一化相等已由 is_duplicate / is_duplicate_in 覆盖，此处不再重复判定，
+    避免相等候选被双重判定。实质性改写（保留部分原文但修改了后文）不会
+    命中子串检查，不会误伤。
     """
     norm_candidate = normalize_text(candidate)
     norm_base = normalize_text(base)
     if not norm_candidate or not norm_base:
         return False
-    if norm_candidate == norm_base:
-        return True
     return len(norm_candidate) > len(norm_base) and norm_base in norm_candidate
 
 

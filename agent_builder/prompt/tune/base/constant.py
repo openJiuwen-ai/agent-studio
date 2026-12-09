@@ -57,7 +57,9 @@ class TuneConstant:
     DEFAULT_STOP_SCORE: float = 1.0
 
     """ 候选提示词去重参数 """
-    PROMPT_DEDUP_SIMILARITY_THRESHOLD: float = 0.85
+    # 阈值 0.95：长文本（300~2000 字）局部增量改写归一化后 ratio 通常 0.92~0.98，
+    # 0.85 会误判为重复逼模型每轮大幅重写；0.95 放行多数正常增量改写，仍拦几乎复制
+    PROMPT_DEDUP_SIMILARITY_THRESHOLD: float = 0.95
     # 示例轮避重指引中列出的近期已生成示例段数量上限（避免提示过长）
     EXAMPLE_SEEN_MEMORY_SIZE: int = 5
 

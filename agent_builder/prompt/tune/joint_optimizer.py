@@ -1335,6 +1335,18 @@ class JointOptimizer:
             if iter_num < self.params.num_iter - 1:
                 self.save_state(progress_info, record)
 
+        # 可观测性：所有精炼轮次都被跳过（去重重试耗尽无有效候选）时，在进度
+        # 标记 all_rounds_skipped，避免任务报成功但用户看不到"无有效候选轮次"
+        if (
+            self.selected_optimizer is not None
+            and getattr(self.selected_optimizer, "_skip_rounds", 0)
+            >= self.params.num_iter
+        ):
+            progress_info["all_rounds_skipped"] = True
+            logger.warning(
+                f"Joint optimize task finished but all {self.params.num_iter} "
+                f"refine rounds skipped (no effective candidate generated)."
+            )
         progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FINISHED
         progress_info["run_time"] = calc_run_time(progress_info["create_time"])
         self.save_state(progress_info, record)
