@@ -209,12 +209,12 @@ class Qwen(BaseModel, BaseChatModel):
                             tc.id = tool_call["id"]
                         tools_call_list.append(tc)
                 if tools_call_list:
-                    # 单个 tool_call 返回对象，多个返回列表（下游已支持，与 _stream() 一致）
-                    tools_call = (
-                        tools_call_list[0]
-                        if len(tools_call_list) == 1
-                        else tools_call_list
-                    )
+                    # 非流式消费方（llm_service.py / react.py / stream_post_utils.py /
+                    # tune/base.py）均按单个 ToolCall 对象访问 .name / .args，
+                    # 返回 List 会导致 AttributeError。与 _stream() 不同——_stream
+                    # 的下游通过 yield 逐条消费、当前仅返回首个调用。
+                    # 后续如需支持并行调用，需同步改造下游消费方，单独 PR 处理。
+                    tools_call = tools_call_list[0]
                     usage_metadata.finish_reason = "function_call"
                 else:
                     # 解析失败兜底：保留原始 res_content（如 assistant 文本回复），

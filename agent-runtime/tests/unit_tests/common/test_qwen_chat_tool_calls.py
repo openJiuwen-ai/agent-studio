@@ -257,11 +257,12 @@ class TestQwenChatToolCalls:
         assert result.name == "create_meeting"
 
     def test_parallel_tool_calls(self):
-        """并行调用：多个有效 tool_calls → 返回 List[ToolCall]，id 各自正确。
+        """并行调用：多个有效 tool_calls → 非流式路径仅返回首个 ToolCall。
 
-        review（chenfeng）L187/L205：原代码 break 只取首个；
-        第二次 review L205：双循环残留 tool_call 变量导致 id 错配。
-        修复后合并为单循环，id 在当前迭代中正确绑定。
+        review（HY）：_stream() 多调用返回 List[ToolCall]，但 _chat() 下游消费方
+        （llm_service.py / react.py / stream_post_utils.py / tune/base.py）均按
+        单个对象访问 .name / .args，返回 List 会导致 AttributeError。
+        本 PR 范围仅修复崩溃，并行调用支持需同步改造下游，单独 PR 处理。
         """
         message = {
             "role": "assistant",
@@ -286,14 +287,10 @@ class TestQwenChatToolCalls:
             ],
         }
         result = self._run_chat(message).tool_calls
-        assert isinstance(result, list)
-        assert len(result) == 2
-        assert result[0].name == "create_meeting"
-        assert result[0].args == {"title": "周会"}
-        assert result[0].id == "call_a"
-        assert result[1].name == "query_meetings"
-        assert result[1].args == {"date": "2026-09-28"}
-        assert result[1].id == "call_b"
+        assert isinstance(result, ToolCall)
+        assert result.name == "create_meeting"
+        assert result.args == {"title": "周会"}
+        assert result.id == "call_a"
 
     def test_tool_calls_message_content_none_fallback(self):
         """工具调用消息 content=None（标准协议）→ 兜底为空串，不再 pydantic ValidationError。"""
