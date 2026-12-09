@@ -55,6 +55,14 @@ class Dialect(ABC):
     def describe_column_type_sql(self, table_name: str, column_name: str) -> str:
         """Generate SQL to get current column type."""
 
+    @abstractmethod
+    def add_column_sql(self, table_name: str, column_name: str, column_type: str) -> str:
+        """Generate ALTER TABLE ADD COLUMN SQL."""
+
+    @abstractmethod
+    def column_exists_sql(self, table_name: str, column_name: str) -> str:
+        """Generate SQL to check if a column exists (returns count row)."""
+
     def escape_value(self, value) -> str:
         """Escape a Python value for inline SQL usage."""
         if value is None:
@@ -108,6 +116,15 @@ class MysqlDialect(Dialect):
     def describe_column_type_sql(self, table_name: str, column_name: str) -> str:
         return f"DESCRIBE `{table_name}`"
 
+    def add_column_sql(self, table_name: str, column_name: str, column_type: str) -> str:
+        return f"ALTER TABLE `{table_name}` ADD COLUMN `{column_name}` {column_type}"
+
+    def column_exists_sql(self, table_name: str, column_name: str) -> str:
+        return (
+            "SELECT COUNT(*) FROM information_schema.columns "
+            f"WHERE table_name = '{table_name}' AND column_name = '{column_name}'"
+        )
+
 
 class GaussDBDialect(Dialect):
     """GaussDB dialect — no quoting, inline values, ON DUPLICATE KEY UPDATE upsert, CREATE IF NOT EXISTS."""
@@ -154,6 +171,15 @@ class GaussDBDialect(Dialect):
     def describe_column_type_sql(self, table_name: str, column_name: str) -> str:
         return (
             "SELECT data_type FROM information_schema.columns "
+            f"WHERE table_name = '{table_name}' AND column_name = '{column_name}'"
+        )
+
+    def add_column_sql(self, table_name: str, column_name: str, column_type: str) -> str:
+        return f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}"
+
+    def column_exists_sql(self, table_name: str, column_name: str) -> str:
+        return (
+            "SELECT COUNT(*) FROM information_schema.columns "
             f"WHERE table_name = '{table_name}' AND column_name = '{column_name}'"
         )
 
@@ -210,6 +236,15 @@ class PostgreSQLDialect(Dialect):
     def describe_column_type_sql(self, table_name: str, column_name: str) -> str:
         return (
             f"SELECT data_type FROM information_schema.columns "
+            f"WHERE table_name = '{table_name}' AND column_name = '{column_name}'"
+        )
+
+    def add_column_sql(self, table_name: str, column_name: str, column_type: str) -> str:
+        return f'ALTER TABLE "{table_name}" ADD COLUMN "{column_name}" {column_type}'
+
+    def column_exists_sql(self, table_name: str, column_name: str) -> str:
+        return (
+            "SELECT COUNT(*) FROM information_schema.columns "
             f"WHERE table_name = '{table_name}' AND column_name = '{column_name}'"
         )
 

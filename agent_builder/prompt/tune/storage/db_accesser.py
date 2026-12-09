@@ -90,6 +90,7 @@ class DBConstant:
         DBTable.Field(name="task_description", type="TEXT"),
         DBTable.Field(name="opt_placeholder", type="TEXT"),
         DBTable.Field(name="sampled_error_case", type="TEXT"),
+        DBTable.Field(name="skipped_rounds", type="INT"),
     ]
 
     HISTORY_COLUMNS: List[DBTable.Field] = [
@@ -242,6 +243,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
                 sampled_error_case=json.dumps(
                     context["sampled_incorrect_data"], ensure_ascii=False
                 ),
+                skipped_rounds=context.get("skipped_rounds", 0),
             )
             iteration_round = context.get("iter_num")
             history = context.get("history")
@@ -345,7 +347,35 @@ class DbContextAccesser(BaseContextStoreAccesser):
         self._cases_table.create()
         self._progress_table.create()
         self._history_table.create()
+        # 存量兼容：progress 表若缺 skipped_rounds 列（旧库无该列），ALTER ADD
+        self._ensure_column_exists(
+            DBConstant.PROGRESS_TABLE, "skipped_rounds", "INT"
+        )
         logger.info("init db success")
+
+    def _ensure_column_exists(
+        self, table_name: str, column_name: str, column_type: str
+    ) -> None:
+        """存量兼容：检查列是否存在，不存在则 ALTER ADD COLUMN（不抛错中断启动）。"""
+        if not table_name or not column_name:
+            return
+        d = self._progress_table.dialect
+        try:
+            check_sql = d.column_exists_sql(table_name, column_name)
+            result = DBUtil.execute(check_sql)
+            # information_schema COUNT(*) 返回 0 表示列不存在
+            exists = bool(result and result[0][0] > 0) if result else False
+            if not exists:
+                add_sql = d.add_column_sql(table_name, column_name, column_type)
+                DBUtil.execute(add_sql)
+                logger.info(
+                    f"Added missing column {column_name} ({column_type}) to {table_name}."
+                )
+        except Exception as e:
+            # 存量兼容不应中断启动，降级为 warning
+            logger.warning(
+                f"Failed to ensure column {column_name} in {table_name}: {e}"
+            )
 
     def fix_stale_tasks(self):
         """Fix stale running/stopping tasks left from previous process crash/restart"""
@@ -488,6 +518,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
         context["status"] = result.get("status")
         context["iter_num"] = result.get("iteration_round")
         context["sampled_incorrect_data"] = json.loads(result.get("sampled_error_case"))
+        context["skipped_rounds"] = result.get("skipped_rounds", 0)
 
     def _load_cases(self, context: Dict[str, Any], result: Dict[str, Any]) -> None:
         """load cases from store"""

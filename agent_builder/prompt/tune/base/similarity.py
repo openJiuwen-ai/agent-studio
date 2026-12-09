@@ -31,7 +31,10 @@ def text_similarity(text_a: str, text_b: str) -> float:
         return 1.0
     if not norm_a or not norm_b:
         return 0.0
-    return difflib.SequenceMatcher(None, norm_a, norm_b).ratio()
+    # 关闭 autojunk：长文本（≥200 字符）autojunk 启发式会把高频字（的/是/了/e/t/a）
+    # 标记为 popular 当 junk 删除，但仍计入 ratio 分母，导致 ratio 系统性低估
+    # 5%~15%，"几乎相同"候选 ratio≈0.90 < 阈值被漏判为非重复，防作弊对长提示词失效
+    return difflib.SequenceMatcher(None, norm_a, norm_b, autojunk=False).ratio()
 
 
 def is_duplicate(
