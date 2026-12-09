@@ -126,13 +126,16 @@ class GreedyOptimizer(BasicOptimizer):
         last_rejection = None
         prompt_update, placeholder_update = None, None
         for attempt in range(TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES):
+            # 仅在候选命中重复/追加式改写时注入对应避重引导；parse_failed
+            # （缺 <PROMPT_OPTIMIZED> 或空白）注入 dedup_retry_guidance 与真实
+            # 失败原因不符，改为不注入引导，让 LLM 自由重试格式
             extra_guidance = (
                 self._prompt_pool[
                     "append_retry_guidance"
                     if last_rejection == "append_only"
                     else "dedup_retry_guidance"
                 ]
-                if last_rejection
+                if last_rejection in ("append_only", "duplicate")
                 else None
             )
             attempt_start = time.perf_counter()
@@ -508,24 +511,37 @@ class BeamSearchOptimizer(GreedyOptimizer):
         deduped_candidates = []
         kept_full_prompts = []
         kept_instructions = []
+        kept_placeholders = []
         for candidate in sorted_candidates:
             candidate_full_prompt = self._get_full_prompt(candidate[0], candidate[1])
             if is_duplicate_in(candidate_full_prompt, kept_full_prompts):
                 continue
-            # 指令本体级判重：完整提示词含示例段会稀释相似度导致漏判
-            if kept_instructions and is_duplicate_in(
-                candidate[0], kept_instructions
+            # 指令本体级判重：完整提示词含示例段会稀释相似度导致漏判。
+            # 但仅占位符改写的候选（指令本体未变、placeholder 实质改写）是有效候选，
+            # 不应在指令本体判重这一关被误丢——与 GreedyOptimizer.do_optimize 一致，
+            # 占位符有实质改写时跳过本体判重
+            placeholder_changed = any(
+                self._placeholder_content_changed(candidate[1], kept)
+                for kept in kept_placeholders
+            ) if kept_placeholders else False
+            if (
+                not placeholder_changed
+                and kept_instructions
+                and is_duplicate_in(candidate[0], kept_instructions)
             ):
                 continue
             kept_full_prompts.append(candidate_full_prompt)
             kept_instructions.append(candidate[0])
+            kept_placeholders.append(candidate[1])
             deduped_candidates.append(candidate)
             if len(deduped_candidates) >= TuneConstant.DEFAULT_PROMPT_CANDIDATES_NUM:
                 break
         # 全部子代被判重复/append-only 跳过：无有效子代，返回 None 跳过本轮，
         # 不评估基线登记重复版本（评估噪声可能将基线当作提升）
         if valid_children == 0:
-            self._skip_rounds += 1
+            # 不重复累加 _skip_rounds：每个父候选的 super().do_optimize（Greedy）
+            # 在重试耗尽时已累加过（行 224），此处再累加会导致单轮被重复计数、
+            # skipped_rounds 失真；只保留 warning 供观测
             logger.warning(
                 f"Beam search: no valid child candidate (all skipped as "
                 f"duplicate/append-only, cumulative_skip_rounds={self._skip_rounds}); "
