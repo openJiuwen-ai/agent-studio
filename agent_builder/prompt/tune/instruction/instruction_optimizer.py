@@ -4,11 +4,17 @@
 import copy
 import random
 import re
+import time
 from typing import Optional, List
 
 from agent_builder.common.exception.status_code import StatusCode
 from agent_builder.common.logging.base import logger
 from agent_builder.prompt.tune.base.constant import TuneConstant
+from agent_builder.prompt.tune.base.similarity import (
+    is_append_only_rewrite,
+    is_duplicate,
+    is_duplicate_in,
+)
 from agent_builder.prompt.tune.instruction.base_optimizer import (
     BasicOptimizer,
     OptimizeOutput,
@@ -102,46 +108,136 @@ class GreedyOptimizer(BasicOptimizer):
     def do_optimize(
         self, prompt: str, bad_cases: List, dataset: List
     ) -> OptimizeOutput:
-
+        total_start = time.perf_counter()
+        critique_start = time.perf_counter()
         textual_gradient, error_example_string = self._get_textual_gradient(
             prompt, bad_cases, self._params.external_knowledge
         )
+        critique_time = time.perf_counter() - critique_start
 
-        prompt_update = None
-        placeholder_update = None
-        for _ in range(5):
+        generation_start = time.perf_counter()
+        baseline_full_prompt = self._get_full_prompt(prompt, self._params.placeholder)
+        if not is_duplicate_in(baseline_full_prompt, self._seen_prompts):
+            self._seen_prompts.append(baseline_full_prompt)
+        if not is_duplicate_in(prompt, self._seen_instructions):
+            self._seen_instructions.append(prompt)
+        rejected_full_prompts = []
+        rejected_count = 0
+        last_rejection = None
+        prompt_update, placeholder_update = None, None
+        for attempt in range(TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES):
+            extra_guidance = (
+                self._prompt_pool[
+                    "append_retry_guidance"
+                    if last_rejection == "append_only"
+                    else "dedup_retry_guidance"
+                ]
+                if last_rejection
+                else None
+            )
+            attempt_start = time.perf_counter()
             if not self._params.placeholder:
                 prompt_update = self._process_without_placeholder(
-                    prompt, error_example_string, textual_gradient, self._tools
+                    prompt,
+                    error_example_string,
+                    textual_gradient,
+                    self._tools,
+                    extra_guidance=extra_guidance,
                 )
                 placeholder_update = None
             else:
                 prompt_update, placeholder_update = self._process_with_placeholder(
-                    prompt, error_example_string, textual_gradient, self._tools
+                    prompt,
+                    error_example_string,
+                    textual_gradient,
+                    self._tools,
+                    extra_guidance=extra_guidance,
                 )
-            # 仅接受非空（strip 后非空白）的候选；空白内容视为提取失败，
-            # 继续重试而非提前跳出
-            if prompt_update and prompt_update.strip():
-                break
-            prompt_update = None
-            placeholder_update = None
-        if not prompt_update or not prompt_update.strip():
-            # 重试耗尽仍无有效候选：明确失败并说明精炼问题，而非把 None /
-            # 无效内容传入组合与评估链路
-            raise JiuWenBaseException(
-                StatusCode.PROMPT_OPTIMIZE_REFINE_INSTRUCTION_ERROR.code,
-                StatusCode.PROMPT_OPTIMIZE_REFINE_INSTRUCTION_ERROR.errmsg.format(
-                    error_msg=(
-                        "Failed to extract a valid refined prompt candidate "
-                        "after 5 attempts (missing/empty <PROMPT_OPTIMIZED> tags)"
-                    )
-                ),
+            attempt_time = time.perf_counter() - attempt_start
+            if not prompt_update:
+                last_rejection = "parse_failed"
+                logger.info(
+                    f"Refine attempt {attempt + 1}: time_cost={attempt_time:.2f}s, "
+                    f"parse_failed."
+                )
+                continue
+            # 指令本体级判定：完整提示词含系统追加的示例段，LLM 在指令前后追加
+            # 示例/说明会稀释整体相似度导致漏判，故先对指令本体判重并检测
+            # "原样保留原文、仅追加内容"的无效改写
+            if is_duplicate_in(prompt_update, [prompt, *self._seen_instructions]):
+                last_rejection = "duplicate"
+                rejected_count += 1
+                logger.info(
+                    f"Refine attempt {attempt + 1}: time_cost={attempt_time:.2f}s, "
+                    f"instruction duplicated with baseline, retrying with dedup "
+                    f"guidance."
+                )
+                prompt_update = None
+                continue
+            if is_append_only_rewrite(prompt_update, prompt):
+                last_rejection = "append_only"
+                rejected_count += 1
+                logger.info(
+                    f"Refine attempt {attempt + 1}: time_cost={attempt_time:.2f}s, "
+                    f"append-only rewrite of baseline, retrying with append "
+                    f"guidance."
+                )
+                prompt_update = None
+                continue
+            candidate_full_prompt = self._get_full_prompt(
+                prompt_update, placeholder_update
             )
+            if not is_duplicate_in(
+                candidate_full_prompt,
+                [
+                    baseline_full_prompt,
+                    *rejected_full_prompts,
+                    *self._seen_prompts,
+                ],
+            ):
+                logger.info(
+                    f"Refine attempt {attempt + 1}: time_cost={attempt_time:.2f}s, "
+                    f"accepted."
+                )
+                break
+            last_rejection = "duplicate"
+            rejected_count += 1
+            rejected_full_prompts.append(candidate_full_prompt)
+            logger.info(
+                f"Refine attempt {attempt + 1}: time_cost={attempt_time:.2f}s, "
+                f"duplicated with baseline, retrying with dedup guidance."
+            )
+            prompt_update = None
+        generation_time = time.perf_counter() - generation_start
+        if not prompt_update:
+            # 重试耗尽仍无有效改写：跳过本轮评估，避免重复版本进入历史
+            self._skip_rounds += 1
+            logger.warning(
+                f"Refine attempts exhausted without a valid rewrite "
+                f"(attempts={attempt + 1}, rejected={rejected_count}, "
+                f"cumulative_skip_rounds={self._skip_rounds}); "
+                f"skipping evaluation this round."
+            )
+            return OptimizeOutput(prompt=None, placeholder=None, score=None)
         optimized_full_prompt = self._get_full_prompt(prompt_update, placeholder_update)
+        if not is_duplicate_in(optimized_full_prompt, self._seen_prompts):
+            self._seen_prompts.append(optimized_full_prompt)
+        if not is_duplicate_in(prompt_update, self._seen_instructions):
+            self._seen_instructions.append(prompt_update)
+        eval_start = time.perf_counter()
         acc, sampled_incorrect_data, evaluations = self._evaluator.evaluate(
             optimized_full_prompt, dataset, self._stop_event
         )
-        logger.info("prompt update successful")
+        eval_time = time.perf_counter() - eval_start
+        logger.info(
+            f"Greedy optimize finished: critique_time={critique_time:.2f}s, "
+            f"generation_time={generation_time:.2f}s "
+            f"(attempts={attempt + 1}, dedup_rejected={rejected_count}), "
+            f"eval_time={eval_time:.2f}s, "
+            f"total_time={time.perf_counter() - total_start:.2f}s, "
+            f"dataset_size={len(dataset)}, seen_prompts={len(self._seen_prompts)}, "
+            f"skip_rounds={self._skip_rounds}, score={acc}."
+        )
         return OptimizeOutput(
             prompt=prompt_update,
             placeholder=placeholder_update,
@@ -151,7 +247,8 @@ class GreedyOptimizer(BasicOptimizer):
         )
 
     def _process_with_placeholder(
-        self, instruction, error_example_string, textual_gradient, tools
+        self, instruction, error_example_string, textual_gradient, tools,
+        extra_guidance=None,
     ):
         """处理有占位符的情况"""
         self._params.opt_placeholder = "\n".join(
@@ -172,6 +269,8 @@ class GreedyOptimizer(BasicOptimizer):
         opt_prompt_meta = opt_prompt_meta.replace(
             "{{API_TOOLS_DESCRIPTION}}", str(tools) if tools else "None"
         )
+        if extra_guidance:
+            opt_prompt_meta += extra_guidance
         refined_meta = self._chat_completion(opt_prompt_meta)
         meta_update_res = self._parse_optimized_prompt(refined_meta)
 
@@ -217,7 +316,7 @@ class GreedyOptimizer(BasicOptimizer):
         return meta_update_res, optimized_placeholders
 
     def _process_without_placeholder(
-        self, instruction, example_string, critique_text, tools
+        self, instruction, example_string, critique_text, tools, extra_guidance=None
     ):
         """处理没有占位符的情况"""
         opt_prompt_meta = self._prompt_pool["critique_refine_template_normal"]
@@ -231,6 +330,8 @@ class GreedyOptimizer(BasicOptimizer):
         opt_prompt_meta = opt_prompt_meta.replace(
             "{{API_TOOLS_DESCRIPTION}}", str(tools) if tools else "None"
         )
+        if extra_guidance:
+            opt_prompt_meta += extra_guidance
 
         refined_meta = self._chat_completion(opt_prompt_meta)
 
@@ -266,6 +367,7 @@ class BeamSearchOptimizer(GreedyOptimizer):
         """
         Generates and applies a critique to improve instruction based on errors
         """
+        beam_start = time.perf_counter()
         if len(dataset) > TuneConstant.DEFAULT_TRAIN_DATASET_NUM:
             train_data = random.sample(
                 dataset, k=TuneConstant.DEFAULT_TRAIN_DATASET_NUM
@@ -297,19 +399,26 @@ class BeamSearchOptimizer(GreedyOptimizer):
                 opt_result.prompt,
                 opt_result.placeholder,
             )
+            # 重写无效（重复/仅追加/解析失败）时跳过该子代，不进入候选集
             if not prompt_candidate:
-                raise JiuWenBaseException(
-                    StatusCode.PROMPT_OPTIMIZE_REFINE_INSTRUCTION_ERROR.code,
-                    StatusCode.PROMPT_OPTIMIZE_REFINE_INSTRUCTION_ERROR.errmsg.format(
-                        error_msg="Get empty model reply"
-                    ),
+                logger.info(
+                    "Beam search: candidate rewrite invalid, child skipped."
                 )
+                continue
+            # "原样保留原文仅追加内容"的子代与父代实质相同，不进入候选集
+            if is_append_only_rewrite(prompt_candidate, candidate[0]):
+                logger.info(
+                    "Beam search: append-only rewrite of parent, child skipped."
+                )
+                continue
             optimized_full_prompt = self._get_full_prompt(
                 prompt_candidate, placeholder_candidate
             )
-            score, _, _ = self._evaluator.evaluate(
-                optimized_full_prompt, train_data, self._stop_event
-            )
+            if not is_duplicate(optimized_full_prompt, full_prompt):
+                score, _, _ = self._evaluator.evaluate(
+                    optimized_full_prompt, train_data, self._stop_event
+                )
+            # 与父代重复时复用父代得分，跳过重复评估
             candidate_prompts_with_score.append(
                 (prompt_candidate, placeholder_candidate, score)
             )
@@ -322,21 +431,56 @@ class BeamSearchOptimizer(GreedyOptimizer):
                 break
 
         if not is_contain_best_prompt:
-            opt_result = super().do_optimize(
-                prompt, self._params.placeholder, train_data
+            opt_result = super().do_optimize(prompt, bad_cases, train_data)
+            prompt_candidate, placeholder_candidate = (
+                opt_result.prompt,
+                opt_result.placeholder,
             )
-            optimized_full_prompt = self._get_full_prompt(
-                opt_result.prompt, opt_result.placeholder
-            )
-            score, _, _ = self._evaluator.evaluate(
-                optimized_full_prompt, train_data, self._stop_event
-            )
-            candidate_prompts_with_score.append(
-                (opt_result.prompt, opt_result.placeholder, score)
-            )
-        self._candidates = sorted(
-            candidate_prompts_with_score, key=lambda x: x[2] if x[2] is not None else -1, reverse=True
-        )[: TuneConstant.DEFAULT_PROMPT_CANDIDATES_NUM]
+            # 重写无效或仅追加式改写时跳过，不进入候选集
+            if prompt_candidate and not is_append_only_rewrite(prompt_candidate, prompt):
+                optimized_full_prompt = self._get_full_prompt(
+                    prompt_candidate, placeholder_candidate
+                )
+                baseline_full_prompt = self._get_full_prompt(
+                    prompt, self._params.placeholder
+                )
+                if not is_duplicate(optimized_full_prompt, baseline_full_prompt):
+                    score, _, _ = self._evaluator.evaluate(
+                        optimized_full_prompt, train_data, self._stop_event
+                    )
+                else:
+                    score = None
+                candidate_prompts_with_score.append(
+                    (prompt_candidate, placeholder_candidate, score)
+                )
+        sorted_candidates = sorted(
+            candidate_prompts_with_score,
+            key=lambda x: x[2] if x[2] is not None else -1,
+            reverse=True,
+        )
+        deduped_candidates = []
+        kept_full_prompts = []
+        kept_instructions = []
+        for candidate in sorted_candidates:
+            candidate_full_prompt = self._get_full_prompt(candidate[0], candidate[1])
+            if is_duplicate_in(candidate_full_prompt, kept_full_prompts):
+                continue
+            # 指令本体级判重：完整提示词含示例段会稀释相似度导致漏判
+            if kept_instructions and is_duplicate_in(
+                candidate[0], kept_instructions
+            ):
+                continue
+            kept_full_prompts.append(candidate_full_prompt)
+            kept_instructions.append(candidate[0])
+            deduped_candidates.append(candidate)
+            if len(deduped_candidates) >= TuneConstant.DEFAULT_PROMPT_CANDIDATES_NUM:
+                break
+        self._candidates = deduped_candidates
+        logger.info(
+            f"Beam search optimize finished: candidates={len(self._candidates)}, "
+            f"time_cost={time.perf_counter() - beam_start:.2f}s, "
+            f"train_data_size={len(train_data)}, dataset_size={len(dataset)}."
+        )
         return self._evaluate_topn_candidate(dataset)
 
     def _evaluate_topn_candidate(self, dataset: List, top_n: int = 2) -> OptimizeOutput:

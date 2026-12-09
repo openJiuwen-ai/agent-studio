@@ -1,0 +1,73 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
+"""
+Prompt similarity utilities for candidate dedup during optimization.
+
+仅依赖标准库，用于优化任务迭代中"新候选提示词 vs 基线提示词"的重复判定，
+防止把与原提示词相同/几乎相同的候选送去评估。
+"""
+
+import difflib
+import re
+
+from agent_builder.prompt.tune.base.constant import TuneConstant
+
+# 保留：中文、字母、数字；其余（空白、中英文标点、markdown符号等）全部剔除
+_KEEP_PATTERN = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+
+def normalize_text(text: str) -> str:
+    """归一化文本：只保留中文/字母/数字并转小写，消除排版与标点差异。"""
+    if not text:
+        return ""
+    return "".join(_KEEP_PATTERN.findall(text)).lower()
+
+
+def text_similarity(text_a: str, text_b: str) -> float:
+    """计算两段文本归一化后的相似度（0~1）。"""
+    norm_a = normalize_text(text_a)
+    norm_b = normalize_text(text_b)
+    if not norm_a and not norm_b:
+        return 1.0
+    if not norm_a or not norm_b:
+        return 0.0
+    return difflib.SequenceMatcher(None, norm_a, norm_b).ratio()
+
+
+def is_duplicate(
+    text_a: str,
+    text_b: str,
+    threshold: float = TuneConstant.PROMPT_DEDUP_SIMILARITY_THRESHOLD,
+) -> bool:
+    """判断两段文本是否视为重复：归一化后相等，或相似度不低于阈值。"""
+    norm_a = normalize_text(text_a)
+    norm_b = normalize_text(text_b)
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+    return text_similarity(norm_a, norm_b) >= threshold
+
+
+def is_append_only_rewrite(candidate: str, base: str) -> bool:
+    """判断候选是否为"原样保留原文、仅在其前后追加内容"的无效改写。
+
+    归一化后相等或原文完整嵌入候选（前插/后附均算），都视为未改写原文。
+    实质性改写（保留部分原文但修改了后文）不会命中子串检查，不会误伤。
+    """
+    norm_candidate = normalize_text(candidate)
+    norm_base = normalize_text(base)
+    if not norm_candidate or not norm_base:
+        return False
+    if norm_candidate == norm_base:
+        return True
+    return len(norm_candidate) > len(norm_base) and norm_base in norm_candidate
+
+
+def is_duplicate_in(
+    candidate: str,
+    baseline_list,
+    threshold: float = TuneConstant.PROMPT_DEDUP_SIMILARITY_THRESHOLD,
+) -> bool:
+    """判断候选文本是否与给定文本集合中任意一个重复。"""
+    return any(is_duplicate(candidate, item, threshold) for item in baseline_list)

@@ -29,6 +29,10 @@ def _make_optimizer(**params_kwargs):
     for key, value in params_kwargs.items():
         setattr(optimizer.params, key, value)
     optimizer.sampled_incorrect_data = []
+    # _refine_examples 去重判定会读 params.full_prompt 并写 _seen_example_parts；
+    # MagicMock 默认返回 MagicMock 会让 normalize_text 抛 TypeError，故补设字符串值
+    optimizer.params.full_prompt = ""
+    optimizer._seen_example_parts = []
     return optimizer
 
 

@@ -50,9 +50,20 @@ class TuneConstant:
     DEFAULT_EVALUATION_METHOD: str = EVALUATION_METHOD_LLM
     DEFAULT_MAX_RUNNING_TASK_NUM: int = 64
     DEFAULT_PROMPT_CANDIDATES_NUM: int = 3
-    DEFAULT_EVAL_EXECUTE_NUM: int = 3
+    # 评估打分默认单次执行（多轮取均值会成倍增加评估耗时；
+    # 如需启用，任务创建时传 optimizeInfo.eval_execute_num=3）
+    DEFAULT_EVAL_EXECUTE_NUM: int = 1
     DEFAULT_TRAIN_DATASET_NUM: int = 32
     DEFAULT_STOP_SCORE: float = 1.0
+
+    """ 候选提示词去重参数 """
+    PROMPT_DEDUP_SIMILARITY_THRESHOLD: float = 0.85
+    # 示例轮避重指引中列出的近期已生成示例段数量上限（避免提示过长）
+    EXAMPLE_SEEN_MEMORY_SIZE: int = 5
+
+    """ 优化器生成调用温度预设（仅候选生成，不影响评估/推理模型） """
+    DEFAULT_OPTIMIZE_GEN_TEMPERATURE: float = 0.7
+    DEFAULT_OPTIMIZE_GEN_TOP_P: float = 0.9
 
     """ 优化参数上下限阈值 """
     MIN_ITERATION_NUM: int = 1
@@ -65,6 +76,8 @@ class TuneConstant:
     MAX_COT_EXAMPLE_NUM: int = 5
     MIN_EARLY_STOPPING_SCORE: float = 0.0
     MAX_EARLY_STOPPING_SCORE: float = 1.0
+    MIN_EVAL_EXECUTE_NUM: int = 1
+    MAX_EVAL_EXECUTE_NUM: int = 5
 
     """ 持久化配置 """
     MYSQL_STORAGE: str = "MYSQL"

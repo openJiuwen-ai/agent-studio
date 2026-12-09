@@ -20,6 +20,7 @@ from agent_builder.prompt.tune.base.case import CaseManager
 from agent_builder.prompt.tune.base.constant import TuneConstant
 from agent_builder.prompt.tune.base.context import History
 from agent_builder.prompt.tune.base.context_manager import ContextManager
+from agent_builder.prompt.tune.base.similarity import normalize_text
 from agent_builder.prompt.tune.base.utils import (
     LLMModelProcess,
     OptimizeInfo,
@@ -74,6 +75,9 @@ class JointOptimizer:
     def __init__(self):
         self.model = None
         self.assistant_model = None
+        # 候选生成专用模型（高温），示例/指令等"生成类"调用使用；
+        # 评估/推理等要求稳定性的调用仍使用 self.model
+        self.gen_model = None
         self.evaluator = None
         self.dataset = None
         self.params = JointParams()
@@ -83,6 +87,9 @@ class JointOptimizer:
         self.variable = []
         self.prompt_pool = load_prompt_pool_from_yaml()
         self.selected_optimizer: Optional[BasicOptimizer] = None
+        # 示例轮跨轮记忆：记录每轮生成过的示例段（含部署示例），
+        # 防止输入不变时每轮重复生成同一示例、重复评估并重复记录版本
+        self._seen_example_parts: List[str] = []
 
     @staticmethod
     def get_opt_schema(placeholder):
@@ -274,7 +281,9 @@ class JointOptimizer:
             raise OnStopException(f"Task {task_id} stopped")
         return True
 
-    def chat_completion(self, user_prompt, system_prompt=None, is_assistant=False):
+    def chat_completion(
+        self, user_prompt, system_prompt=None, is_assistant=False, use_gen_model=False
+    ):
         """
         Generates a chat response from user and optional system prompts
         """
@@ -284,11 +293,12 @@ class JointOptimizer:
         messages.append({"role": "user", "content": user_prompt})
         for i in range(TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES):
             try:
-                response = (
-                    self.assistant_model.chat(messages)
-                    if is_assistant
-                    else self.model.chat(messages)
-                )
+                if is_assistant:
+                    response = self.assistant_model.chat(messages)
+                elif use_gen_model and self.gen_model is not None:
+                    response = self.gen_model.chat(messages)
+                else:
+                    response = self.model.chat(messages)
                 if not response or response.get("content") is None:
                     raise JiuWenBaseException(
                         StatusCode.LLM_FALSE_RESULT_ERROR.code,
@@ -424,7 +434,9 @@ class JointOptimizer:
                     placeholders_to_update[i]["content"] = content
                     break
 
-    def generate_best_examples(self, progress_info: Dict[str, Any]) -> List:
+    def generate_best_examples(
+        self, progress_info: Dict[str, Any], extra_guidance: str = None
+    ) -> List:
         """
         Generates optimized examples based on critique and error data for a task
         """
@@ -467,9 +479,13 @@ class JointOptimizer:
                 task_description=self.params.filled_instruction,
                 num_examples=self.params.cot_example_num,
             )
+            if extra_guidance:
+                few_shot_opt_prompt += extra_guidance
 
             # 获取模型返回的 synthetic examples
-            response = self.chat_completion(few_shot_opt_prompt)
+            response = self.chat_completion(
+                few_shot_opt_prompt, use_gen_model=True
+            )
             return self.extract_examples_frm_response(response)
 
         except (KeyError, TypeError, AttributeError) as e:
@@ -477,7 +493,9 @@ class JointOptimizer:
             logger.info(f"Error generating best examples: {e}")
             return []
 
-    def select_best_examples(self, progress_info: Dict[str, Any]) -> List:
+    def select_best_examples(
+        self, progress_info: Dict[str, Any], extra_guidance: str = None
+    ) -> List:
         """
         Selects the best examples for a task based on error data and ground truth
         """
@@ -510,9 +528,13 @@ class JointOptimizer:
                 num_examples=self.params.example_num,
                 error_examples=example_string_error,
             )
+            if extra_guidance:
+                few_shot_opt_prompt += extra_guidance
 
             # 获取模型生成的 synthetic examples
-            response = self.chat_completion(few_shot_opt_prompt)
+            response = self.chat_completion(
+                few_shot_opt_prompt, use_gen_model=True
+            )
             return self.extract_examples_frm_response(response)
 
         except (KeyError, TypeError, AttributeError, IndexError) as e:
@@ -531,7 +553,9 @@ class JointOptimizer:
                 answer=answer,
             )
 
-            response = self.chat_completion(user_prompt=prompt_template)
+            response = self.chat_completion(
+                user_prompt=prompt_template, use_gen_model=True
+            )
             return response
 
         except (KeyError, TypeError, AttributeError):
@@ -596,27 +620,27 @@ class JointOptimizer:
             num_error_examples = min(num_examples, len(error_cases))
             sampled_examples.extend(random.sample(error_cases, num_error_examples))
 
-            # 如果需要更多示例，从数据集中随机采样。
-            # 已选错误行由 evaluator 从 dataset 按索引 deepcopy 生成（order 即
-            # 原始行下标），按索引精确排除其原始行即可——同 question/variable
-            # 的其他行保留；不能用整字典相等（错误行与原始行永不相等，原始行会
-            # 再次进入填充池被重复抽取），也不能按键去重（会一次性排除所有同键行）
-            # 仅收集携带 order 的行（evaluator 错误行）：无 order 的普通 dataset
-            # 行不参与来源排除。生产调用链中 sampled_examples 的错误行均带
-            # order；若未来无 order 行进入错误集并再走补足路径，需另行处理
-            # 来源排除（当前无此调用路径，保持行为不变）
-            selected_orders = {
-                data["order"]
-                for data in sampled_examples
-                if isinstance(data, dict) and "order" in data
-            }
-            remaining_dataset = [
-                data
-                for idx, data in enumerate(dataset)
-                if idx not in selected_orders
-            ]
+            # 如果需要更多示例，从数据集中随机采样
             if len(sampled_examples) < num_examples:
                 remaining_examples = num_examples - len(sampled_examples)
+                # 已选错误行由 evaluator 从 dataset 按索引 deepcopy 生成（order 即
+                # 原始行下标），按索引精确排除其原始行即可——同 question/variable
+                # 的其他行保留；不能用整字典相等（错误行与原始行永不相等，原始行会
+                # 再次进入填充池被重复抽取），也不能按键去重（会一次性排除所有同键行）
+                # 仅收集携带 order 的行（evaluator 错误行）：无 order 的普通 dataset
+                # 行不参与来源排除。生产调用链中 sampled_examples 的错误行均带
+                # order；若未来无 order 行进入错误集并再走补足路径，需另行处理
+                # 来源排除（当前无此调用路径，保持行为不变）
+                selected_orders = {
+                    data["order"]
+                    for data in sampled_examples
+                    if isinstance(data, dict) and "order" in data
+                }
+                remaining_dataset = [
+                    data
+                    for idx, data in enumerate(dataset)
+                    if idx not in selected_orders
+                ]
                 sampled_examples.extend(
                     random.sample(
                         remaining_dataset,
@@ -658,6 +682,19 @@ class JointOptimizer:
             else self.dataset
         )
 
+    @staticmethod
+    def _build_opt_gen_model(model_info: LLMModelInfo) -> LLMModelProcess:
+        """优化器候选生成专用模型：调用方未显式指定温度时使用更高的预设值，
+        提升候选多样性、降低与原提示词重复的概率；评估/推理模型不受影响。"""
+        overrides = {}
+        if "temperature" not in model_info.model_fields_set:
+            overrides["temperature"] = TuneConstant.DEFAULT_OPTIMIZE_GEN_TEMPERATURE
+        if "top_p" not in model_info.model_fields_set:
+            overrides["top_p"] = TuneConstant.DEFAULT_OPTIMIZE_GEN_TOP_P
+        if overrides:
+            model_info = model_info.model_copy(update=overrides)
+        return LLMModelProcess(model_info)
+
     def do_optimize(
         self,
         task_info: TaskInfo,
@@ -694,6 +731,7 @@ class JointOptimizer:
         try:
             self.model = LLMModelProcess(model_info)
             self.assistant_model = LLMModelProcess(assistant_info)
+            self.gen_model = self._build_opt_gen_model(model_info)
             if (
                 optimize_info.user_compare_options
                 == TuneConstant.LLM_EVALUATION_TYPE_SUBJECTIVE
@@ -717,7 +755,7 @@ class JointOptimizer:
 
             optimize_algo_config = OptimizeAlgoConfig(
                 params=self.params,
-                model=self.model,
+                model=self.gen_model,
                 stop_event=progress_info.get("cancel_event"),
                 evaluator=self.evaluator,
                 tools=progress_info.get("optimize_info").tools,
@@ -832,6 +870,7 @@ class JointOptimizer:
             try:
                 self.model = LLMModelProcess(model_info)
                 self.assistant_model = LLMModelProcess(assistant_info)
+                self.gen_model = self._build_opt_gen_model(model_info)
                 if (
                     optimize_info.user_compare_options
                     == TuneConstant.LLM_EVALUATION_TYPE_SUBJECTIVE
@@ -853,7 +892,7 @@ class JointOptimizer:
                 )
                 optimize_algo_config = OptimizeAlgoConfig(
                     params=self.params,
-                    model=self.model,
+                    model=self.gen_model,
                     stop_event=progress_info.get("cancel_event"),
                     evaluator=self.evaluator,
                     tools=progress_info.get("optimize_info").tools,
@@ -1058,7 +1097,7 @@ class JointOptimizer:
 
         return example_strings
 
-    def _refine_task_instruction(self, progress_info: Dict[str, Any]) -> History:
+    def _refine_task_instruction(self, progress_info: Dict[str, Any]) -> Optional[History]:
         """
         Refines task instruction by evaluating and updating based on critique feedback
         """
@@ -1070,6 +1109,14 @@ class JointOptimizer:
         acc_tmp = opt_result.score
         sampled_incorrect_data = opt_result.error_cases
         evaluations = opt_result.evaluations
+        if meta_update_res is None:
+            # 重试耗尽仍无有效改写（重复/仅追加/解析失败）：跳过本轮，
+            # 不评估、不入历史，避免出现与基线相同的重复版本
+            logger.info(
+                "Refine instruction skipped: no valid rewrite generated after "
+                "retries."
+            )
+            return None
         if acc_tmp is None:
             raise JiuWenBaseException(
                 error_code=StatusCode.PROMPT_OPTIMIZE_REFINE_INSTRUCTION_ERROR.code,
@@ -1105,6 +1152,16 @@ class JointOptimizer:
             evaluations=evaluations,
         )
 
+    def _build_avoid_seen_guidance(self) -> str:
+        """
+        构建示例避重指引：列出近期已生成过的示例段，要求生成明显不同的新示例
+        """
+        recent = self._seen_example_parts[-TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE :]
+        seen_string = "\n---\n".join(recent)
+        return self.prompt_pool["examples_avoid_seen_guidance"].replace(
+            "{{SEEN_EXAMPLES}}", seen_string
+        )
+
     def _refine_examples(self, progress_info: Dict[str, Any]) -> Optional[History]:
         """
         Refines examples by selecting the best ones and evaluating their impact on task performance
@@ -1112,27 +1169,85 @@ class JointOptimizer:
         if self.params.example_num == 0 and self.params.cot_example_num == 0:
             return None
 
-        examples_tmp = (
-            self.select_best_examples(progress_info)
-            if self.params.example_num > 0
-            else None
+        current_example_part = (
+            self._prepare_example_strings(self.params.examples)
+            if self.params.examples
+            else ""
+        ) + (
+            self._prepare_example_strings(self.params.cot_examples)
+            if self.params.cot_examples
+            else ""
         )
-        cot_examples_tmp = (
-            self.generate_best_examples(progress_info)
-            if self.params.cot_example_num > 0
-            else None
-        )
+        # 部署示例纳入跨轮记忆：判定重复时不只对比部署示例，
+        # 还要对比历史轮次已生成过的示例段，防止同一未部署示例被反复生成
+        if current_example_part and not any(
+            normalize_text(current_example_part) == normalize_text(seen)
+            for seen in self._seen_example_parts
+        ):
+            self._seen_example_parts.append(current_example_part)
 
-        example_string = (
-            self._prepare_example_strings(examples_tmp) if examples_tmp else ""
-        )
-        example_string_cot = (
-            self._prepare_example_strings(cot_examples_tmp) if cot_examples_tmp else ""
-        )
+        for attempt in range(2):
+            # 重试时注入避重指引，明确列出已尝试过的示例
+            extra_guidance = self._build_avoid_seen_guidance() if attempt == 1 else None
+            examples_tmp = (
+                self.select_best_examples(progress_info, extra_guidance=extra_guidance)
+                if self.params.example_num > 0
+                else None
+            )
+            cot_examples_tmp = (
+                self.generate_best_examples(progress_info, extra_guidance=extra_guidance)
+                if self.params.cot_example_num > 0
+                else None
+            )
 
-        full_prompt = self.prompt_combine(
-            self.params.filled_instruction, example_string, example_string_cot
-        )
+            example_string = (
+                self._prepare_example_strings(examples_tmp) if examples_tmp else ""
+            )
+            example_string_cot = (
+                self._prepare_example_strings(cot_examples_tmp) if cot_examples_tmp else ""
+            )
+
+            # 生成失败（返回空）时跳过本轮，避免评估无示例的提示词
+            if not example_string and not example_string_cot:
+                logger.info("Refine examples skipped: no examples generated.")
+                return None
+
+            full_prompt = self.prompt_combine(
+                self.params.filled_instruction, example_string, example_string_cot
+            )
+            new_example_part = example_string + example_string_cot
+            # 示例是否变化是同一性问题而非相似度问题（示例字符串带固定模板外壳，
+            # 不同内容也会高度相似），故用归一化相等判定：与部署示例或历史已见
+            # 示例重复则带避重指引重生成一次，仍重复则跳过本轮，
+            # 避免重复的全量评估与重复的迭代记录
+            new_norm = normalize_text(new_example_part)
+            is_duplicated = (
+                new_norm == normalize_text(current_example_part)
+                or normalize_text(full_prompt)
+                == normalize_text(self.params.full_prompt)
+                or any(
+                    new_norm == normalize_text(seen)
+                    for seen in self._seen_example_parts
+                )
+            )
+            if is_duplicated:
+                if attempt == 0:
+                    logger.info(
+                        "Refine examples: generated examples duplicated with "
+                        "deployed/seen, regenerating once with avoid-seen "
+                        "guidance."
+                    )
+                    continue
+                logger.info(
+                    "Refine examples skipped: examples duplicated with the "
+                    "deployed/seen examples after retry."
+                )
+                return None
+            break
+
+        # 通过判定的示例段纳入跨轮记忆
+        self._seen_example_parts.append(new_example_part)
+
         acc_tmp, sampled_incorrect_data, evaluations = self.eval(
             full_prompt, progress_info
         )
@@ -1158,8 +1273,6 @@ class JointOptimizer:
                 evaluations=evaluations,
             )
 
-        # 示例精炼未带来提升：指令与示例均未变更，不登记新版本，
-        # 避免多轮示例精炼登记出候选文本完全相同的重复版本
         return None
 
     def _refine_task_iteratively(

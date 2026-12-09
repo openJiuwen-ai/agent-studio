@@ -7,9 +7,9 @@ agentBuilder chain Template evaluator
 import ast
 import copy
 import json
-import random
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from agent_builder.serve.common.concurrency import submit_with_log_vars
 
@@ -45,6 +45,9 @@ class JointEvaluatorWithRef:
         self.llm_parallel = optimize_info.llm_parallel
         self.eval_mode = optimize_info.eval_mode
         self.access_answer_prompt = prompt
+        self.execute_num = getattr(
+            optimize_info, "eval_execute_num", TuneConstant.DEFAULT_EVAL_EXECUTE_NUM
+        )
 
     @staticmethod
     def parse_json(input_string, max_length=10000):
@@ -217,19 +220,51 @@ class JointEvaluatorWithRef:
 
         return example_evaluation, res_compare, reason
 
+    @staticmethod
+    def _merge_example_runs(run_results):
+        """合并同一样本多次执行的结果：得分取均值，预测与理由优先取失败run"""
+        scores = [score for _, score in run_results]
+        chosen = run_results[-1][0]
+        for run_evaluation, score in run_results:
+            if score < 1:
+                chosen = run_evaluation
+                break
+        chosen["score"] = round(sum(scores) / len(scores), 4) if scores else 0
+        return chosen
+
     def evaluate(self, prompt, dataset, cancel_event: threading.Event):
-        """eval"""
-        res_evaluation = []
-        score_result = []
-        num_thread = min(self.llm_parallel, len(dataset))
+        """eval: 每个样本执行 execute_num 次推理打分，样本得分取多次均值"""
+        start_time = time.perf_counter()
+        logger.info(
+            f"Evaluation started: dataset_size={len(dataset)}, "
+            f"execute_num={self.execute_num}, llm_parallel={self.llm_parallel}."
+        )
+        run_results = {}
+        run_durations = {}
+        total_tasks = len(dataset) * self.execute_num
+        num_thread = min(self.llm_parallel, total_tasks)
+
+        def timed_process_example(example_idx, prompt_arg, example, cancel):
+            run_start = time.perf_counter()
+            try:
+                return self.process_example(
+                    example_idx, prompt_arg, example, cancel
+                )
+            finally:
+                run_durations.setdefault(example_idx, []).append(
+                    time.perf_counter() - run_start
+                )
 
         with ThreadPoolExecutor(max_workers=num_thread) as executor:
-            futures = [
-                submit_with_log_vars(executor,
-                    self.process_example, example_idx, prompt, example, cancel_event
-                )
-                for example_idx, example in enumerate(dataset)
-            ]
+            futures = {}
+            for example_idx, example in enumerate(dataset):
+                for _ in range(self.execute_num):
+                    future = submit_with_log_vars(
+                        executor,
+                        timed_process_example, example_idx, prompt, example,
+                        cancel_event,
+                    )
+                    futures[future] = example_idx
 
             for future in as_completed(futures):
                 if cancel_event.is_set():
@@ -242,16 +277,45 @@ class JointEvaluatorWithRef:
                     logger.error(f"Error processing future result: {e}")
                     raise e
 
-                score_result.append(res_compare)
-                res_evaluation.append(example_evaluation)
+                run_results.setdefault(futures[future], []).append(
+                    (example_evaluation, res_compare)
+                )
 
-        accuracy = sum(score_result) / len(score_result) if score_result else 0
-        res_evaluation = sorted(res_evaluation, key=lambda x: x["order"])
-        res_eval = [item for item in res_evaluation if item.get("score", 0) == 0]
-        res_eval = random.sample(
-            res_eval,
-            min(TuneConstant.DEFAULT_EVAL_MAX_EXAMPLE_SAMPLE_NUM, len(res_eval)),
-        )
+        res_evaluation = []
+        score_result = []
+        for example_idx in sorted(run_results):
+            merged_evaluation = self._merge_example_runs(run_results[example_idx])
+            res_evaluation.append(merged_evaluation)
+            score_result.append(merged_evaluation.get("score", 0))
+
+        # 准确率统一保留两位小数，随 History/进度落库并透传给前端
+        accuracy = round(sum(score_result) / len(score_result), 2) if score_result else 0
+        elapsed = time.perf_counter() - start_time
+        all_durations = [d for durations in run_durations.values() for d in durations]
+        if all_durations:
+            slowest_examples = sorted(
+                ((sum(durations), idx) for idx, durations in run_durations.items()),
+                reverse=True,
+            )[:3]
+            logger.info(
+                f"Evaluation finished: accuracy={accuracy:.4f}, "
+                f"time_cost={elapsed:.2f}s, total_runs={len(all_durations)}, "
+                f"run_time_avg={sum(all_durations) / len(all_durations):.2f}s, "
+                f"run_time_max={max(all_durations):.2f}s, "
+                f"slowest_examples="
+                f"{[(idx, f'{total:.1f}s') for total, idx in slowest_examples]}."
+            )
+        else:
+            logger.info(
+                f"Evaluation finished: accuracy={accuracy:.4f}, "
+                f"time_cost={elapsed:.2f}s, total_runs=0."
+            )
+        # 任一run失败的样本都算错误样本，优先选取均值最低（持续失败）的样本
+        res_eval = [
+            item for item in res_evaluation if item.get("score", 0) < 1
+        ]
+        res_eval = sorted(res_eval, key=lambda x: x.get("score", 0))
+        res_eval = res_eval[: TuneConstant.DEFAULT_EVAL_MAX_EXAMPLE_SAMPLE_NUM]
 
         return accuracy, res_eval, res_evaluation
 

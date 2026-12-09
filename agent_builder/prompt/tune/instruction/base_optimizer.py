@@ -5,6 +5,7 @@ partition optimizer
 """
 
 import threading
+import time
 from abc import ABC, abstractmethod
 from typing import List, Dict, Optional, Any, Tuple, Callable
 
@@ -46,6 +47,15 @@ class BasicOptimizer(ABC):
         self._evaluator = evaluator
         self._tools = tools
         self._user_compare_rule = user_compare_rule
+        # 任务级跨轮去重记忆：记录本任务内已生成/已评估过的完整提示词，
+        # 防止后续轮次重复生成历史候选（含被拒候选与历史基线）造成重复评估
+        self._seen_prompts: List[str] = []
+        # 指令本体级去重记忆：完整提示词包含系统追加的示例段，示例变化会稀释
+        # 相似度导致漏判，故单独记录指令本体用于跨轮判重
+        self._seen_instructions: List[str] = []
+        # 跨轮累计：去重重试耗尽、本轮无有效候选被跳过的次数。用于在最终任务
+        # 结果上体现"无候选轮次"，避免所有轮静默跳过导致任务假完成不可观测
+        self._skip_rounds: int = 0
 
     @abstractmethod
     def do_optimize(
@@ -74,6 +84,8 @@ class BasicOptimizer(ABC):
                 "{{APIS_DESCRIPTION}}", str(self._tools) if self._tools else "None"
             )
             prompt = system_prompt_prefix + prompt
+        else:
+            prompt = prompt
 
         meta_critique_prompt = self._prompt_pool["meta_critique_template"].format(
             instruction=prompt,
@@ -93,8 +105,14 @@ class BasicOptimizer(ABC):
         for i in range(TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES):
             if self._stop_event.is_set():
                 raise OnStopException("Task stop")
+            call_start = time.perf_counter()
             try:
                 response = self._model.chat(messages)
+                logger.info(
+                    f"Optimizer LLM call: "
+                    f"time_cost={time.perf_counter() - call_start:.2f}s, "
+                    f"round={i + 1}/{TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES}."
+                )
                 if not response or response.get("content") is None:
                     raise JiuWenBaseException(
                         StatusCode.LLM_FALSE_RESULT_ERROR.code,
@@ -106,13 +124,15 @@ class BasicOptimizer(ABC):
 
             except (KeyError, AttributeError, TypeError, JiuWenBaseException) as e:
                 logger.info(
-                    f"Inference failed at round {i}/{TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES}: {str(e)}"
+                    f"Inference failed at round {i}/{TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES} "
+                    f"after {time.perf_counter() - call_start:.2f}s: {str(e)}"
                 )
                 if i == TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES - 1:
                     raise e
             except Exception as e:
                 logger.info(
-                    f"Inference failed at round {i}/{TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES}: {str(e)}"
+                    f"Inference failed at round {i}/{TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES} "
+                    f"after {time.perf_counter() - call_start:.2f}s: {str(e)}"
                 )
                 if i == TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES - 1:
                     raise e
