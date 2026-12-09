@@ -292,8 +292,10 @@ class JointEvaluatorWithRef:
             res_evaluation.append(merged_evaluation)
             score_result.append(merged_evaluation.get("score", 0))
 
-        # 准确率统一保留两位小数，随 History/进度落库并透传给前端
-        accuracy = round(sum(score_result) / len(score_result), 2) if score_result else 0
+        # 准确率保留原始精度用于控制流比较（acc_tmp > acc_base / 早停 / 去重
+        # isclose），避免 round 两位小数后跨过比较边界造成误判早停或忽略真实
+        # 提升；展示/落库的两位小数在 History.success_rate 落库点 round
+        accuracy = sum(score_result) / len(score_result) if score_result else 0
         elapsed = time.perf_counter() - start_time
         all_durations = [d for durations in run_durations.values() for d in durations]
         if all_durations:

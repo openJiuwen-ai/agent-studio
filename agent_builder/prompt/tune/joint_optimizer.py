@@ -592,7 +592,7 @@ class JointOptimizer:
         return History(
             optimized_prompt=base_prompt,
             iteration_round=0,
-            success_rate=self.acc_base,
+            success_rate=round(self.acc_base, 2),
             evaluations=evaluations,
         )
 
@@ -902,6 +902,15 @@ class JointOptimizer:
                 self.selected_optimizer = get_selected_algorithm(
                     optimize_info.optimize_algo, optimize_algo_config
                 )
+                # 续跑恢复指令级去重记忆：selected_optimizer 刚重建，
+                # 从 checkpoint 恢复历史候选记忆，避免重新生成并评估已见候选
+                if self.selected_optimizer is not None:
+                    self.selected_optimizer._seen_prompts = list(
+                        progress_info.get("seen_prompts", [])
+                    )
+                    self.selected_optimizer._seen_instructions = list(
+                        progress_info.get("seen_instructions", [])
+                    )
                 logger.info(f"external knowledge: {self.params.external_knowledge}")
                 self.dataset = CaseManager.validate_with_convert(
                     [case.model_dump() for case in optimize_info.cases],
@@ -972,6 +981,16 @@ class JointOptimizer:
             progress_info["iter_num"] = self.iter_num
             progress_info["sampled_incorrect_data"] = self.sampled_incorrect_data
             progress_info["run_time"] = calc_run_time(progress_info["create_time"])
+            # 跨轮去重记忆持久化：continue_optimize 重建 optimizer 时恢复，
+            # 避免断点续跑丢失历史候选记忆、重新生成并评估已出现过的重复候选
+            progress_info["seen_example_parts"] = list(self._seen_example_parts)
+            if self.selected_optimizer is not None:
+                progress_info["seen_prompts"] = list(
+                    self.selected_optimizer._seen_prompts
+                )
+                progress_info["seen_instructions"] = list(
+                    self.selected_optimizer._seen_instructions
+                )
 
             if history_record:
                 if "history" not in progress_info:
@@ -1016,6 +1035,9 @@ class JointOptimizer:
             self.params.base_instruction, self.params.placeholder
         )
         self.sampled_incorrect_data = progress_info["sampled_incorrect_data"]
+        # 恢复跨轮去重记忆（_seen_example_parts 在 self；_seen_prompts/
+        # _seen_instructions 在 selected_optimizer，selected_optimizer 重建后恢复）
+        self._seen_example_parts = list(progress_info.get("seen_example_parts", []))
         if "cur_accuracy" not in progress_info:
             progress_info["cur_accuracy"] = [
                 hist.success_rate for hist in progress_info["history"]
@@ -1147,7 +1169,7 @@ class JointOptimizer:
             examples=self._prepare_examples(self.params.examples)
             + self._prepare_examples(self.params.cot_examples),
             filled_prompt=full_prompt,
-            success_rate=acc_tmp,
+            success_rate=round(acc_tmp, 2),
             iteration_round=self.iter_num,
             evaluations=evaluations,
         )
@@ -1268,7 +1290,7 @@ class JointOptimizer:
                 examples=self._prepare_examples(examples_tmp)
                 + self._prepare_examples(cot_examples_tmp),
                 filled_prompt=full_prompt,
-                success_rate=acc_tmp,
+                success_rate=round(acc_tmp, 2),
                 iteration_round=self.iter_num,
                 evaluations=evaluations,
             )
