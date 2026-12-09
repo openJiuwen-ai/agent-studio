@@ -373,3 +373,59 @@ class TestQwenChatToolCalls:
         }
         result = self._run_chat(message).tool_calls
         assert _no_valid_toolcall(result)
+
+    def test_choices_empty_list(self):
+        """choices 为空列表 → 不 IndexError，安全兜底。
+
+        review（vencent-m）L152：res_json.get("choices", [{}])[0] 只防缺失不防空列表。
+        """
+        qwen = self._make_qwen()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "id": "x",
+            "model": "m",
+            "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+        with patch(
+            "jiuwen.common.llm_service.language_model.qwen.requests.post",
+            return_value=mock_resp,
+        ), patch(
+            "jiuwen.common.llm_service.language_model.qwen.TemplateManager"
+        ) as tm, patch(
+            "jiuwen.common.llm_service.language_model.qwen.ModelUtil.truncate_params",
+            side_effect=lambda p: (0.5, 0.5),
+        ):
+            tm.return_value.get.return_value = MagicMock(content=[])
+            aim = qwen._chat([])
+        assert aim.content == ""
+        assert _no_valid_toolcall(aim.tool_calls)
+
+    def test_message_non_dict(self):
+        """message 为真值非 dict（如字符串）→ 不 AttributeError，安全兜底。
+
+        review（vencent-m）L166：or {} 只兜底 falsy，真值非 dict 仍 .get 崩溃。
+        """
+        qwen = self._make_qwen()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "id": "x",
+            "model": "m",
+            "choices": [{"finish_reason": "stop", "message": "not a dict"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+        with patch(
+            "jiuwen.common.llm_service.language_model.qwen.requests.post",
+            return_value=mock_resp,
+        ), patch(
+            "jiuwen.common.llm_service.language_model.qwen.TemplateManager"
+        ) as tm, patch(
+            "jiuwen.common.llm_service.language_model.qwen.ModelUtil.truncate_params",
+            side_effect=lambda p: (0.5, 0.5),
+        ):
+            tm.return_value.get.return_value = MagicMock(content=[])
+            aim = qwen._chat([])
+        assert aim.content == ""
+        assert _no_valid_toolcall(aim.tool_calls)

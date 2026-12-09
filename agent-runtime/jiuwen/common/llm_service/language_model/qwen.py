@@ -149,7 +149,13 @@ class Qwen(BaseModel, BaseChatModel):
         )
         if res.status_code == 200:
             res_json = res.json()
-            tools_flag = res_json.get("choices", [])[0].get("finish_reason", "stop")
+            choices = res_json.get("choices") or [{}]
+            choice = choices[0] if isinstance(choices, list) and choices else {}
+            tools_flag = (
+                choice.get("finish_reason", "stop")
+                if isinstance(choice, dict)
+                else "stop"
+            )
             usage_metadata = UsageMetadata(
                 code=0,
                 errmsg="成功",
@@ -162,8 +168,9 @@ class Qwen(BaseModel, BaseChatModel):
                 usage_metadata.output_tokens,
                 usage_metadata.total_tokens,
             ) = self._extract_tokens_from_response(res_json)
-            # 统一提取 message_info，防御 message 为 null 或缺失
-            message_info = res_json.get("choices", [{}])[0].get("message") or {}
+            # 统一提取 message_info，防御 message 为 null/缺失/非 dict
+            raw_message = choice.get("message") if isinstance(choice, dict) else None
+            message_info = raw_message if isinstance(raw_message, dict) else {}
             res_content = message_info.get("content")
             # 工具调用消息标准协议 content 为 null，而 AIMessage.content 不接受 None，统一兜底为空串
             if res_content is None:
