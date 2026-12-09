@@ -7,7 +7,7 @@ import asyncio
 import base64
 import ipaddress
 import os
-from typing import List, Set, Tuple, Union
+from typing import List, Optional, Set, Tuple, Union
 from urllib.parse import urlsplit, urlunsplit
 
 from jiuwen.common.log.base import logger
@@ -35,10 +35,28 @@ def _sniff_image_type(head: bytes) -> str:
     """按文件头识别图片类型，兜底对象存储缺失 Content-Type 的场景。"""
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
+    if head[4:8] == b"ftyp":
+        if head[8:12] in (b"avif", b"avis"):
+            return "image/avif"
+        if head[8:12] in (b"heic", b"heix", b"heif", b"mif1"):
+            return "image/heic"
     for magic, mime in _IMAGE_MAGIC:
         if head.startswith(magic):
             return mime
     return ""
+
+
+def _looks_like_svg(head: bytes) -> bool:
+    """粗略识别 SVG 文件头（文本格式，无固定二进制魔数）。"""
+    text = head.lstrip().lower()
+    if text.startswith(b"<svg"):
+        return True
+    if not text.startswith(b"<?xml"):
+        return False
+    end = text.find(b"?>")
+    if end < 0:
+        return False
+    return text[end + 2:].lstrip().startswith(b"<svg")
 
 
 def _may_be_image(declared_type: str) -> bool:
@@ -50,10 +68,17 @@ def _may_be_image(declared_type: str) -> bool:
 
 
 def _resolve_image_content_type(declared_type: str, head: bytes) -> str:
-    """声明为 image/* 时以其为准，否则按文件头嗅探。"""
-    if declared_type.startswith("image/"):
-        return declared_type
-    return _sniff_image_type(head)
+    """以文件头为准识别图片类型，声明的 Content-Type 仅作参考。
+
+    白名单/公网地址也可能返回伪造的 Content-Type，声明为 image/* 时同样
+    要求文件头匹配；SVG 为文本格式，按首段特征识别。
+    """
+    sniffed = _sniff_image_type(head)
+    if sniffed:
+        return sniffed
+    if declared_type == "image/svg+xml" and _looks_like_svg(head):
+        return "image/svg+xml"
+    return ""
 
 
 def _safe_url(url: str) -> str:
@@ -141,6 +166,9 @@ def _is_blocked_ip(value: str) -> bool:
         ip = ipaddress.ip_address(value.strip("[]"))
     except ValueError:
         return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        # 显式按映射的 IPv4 判定，兼容旧解释器对 mapped 地址的宽松分类
+        ip = ip.ipv4_mapped
     return (
         ip.is_private
         or ip.is_loopback
@@ -297,7 +325,7 @@ async def _resolve_image(url: str, timeout: float = 30) -> Tuple[str, bool]:
                         )
                         return url, False
                 image_type = _resolve_image_content_type(
-                    content_type, bytes(data[:16])
+                    content_type, bytes(data[:512])
                 )
                 if not image_type:
                     logger.warning(
@@ -322,11 +350,21 @@ async def resolve_image_url_to_data_uri(url: str, timeout: float = 30) -> str:
 
     - data URI 原样返回；
     - 仅抓取 http/https 且通过内网/公网校验的图片，限制响应体大小；
-    - content-type 优先用响应头，对象存储未回写类型时按文件头识别；
+    - 类型以文件头为准，对象存储未回写 Content-Type 时也能识别；
     - 任一步失败时返回原始 URL 兜底，避免阻断本轮对话。
     """
     value, _ = await _resolve_image(url, timeout)
     return value
+
+
+async def resolve_image_url(url: str, timeout: float = 30) -> Optional[str]:
+    """解析图片 URL，供需要区分“被拒绝”的调用方使用。
+
+    返回 ``None`` 表示地址被私网/协议等安全策略拒绝，调用方应跳过该图片；
+    其余失败仍返回原始 URL 兜底。
+    """
+    value, blocked = await _resolve_image(url, timeout)
+    return None if blocked else value
 
 
 async def build_multimodal_content(prompt_item: dict) -> List[dict]:
@@ -334,7 +372,7 @@ async def build_multimodal_content(prompt_item: dict) -> List[dict]:
 
     图片先下载转 base64，避免模型服务端无法访问对象存储的内网签名 URL；
     被安全策略拒绝的图片直接剔除，不作为原始 URL 转发给模型；
-    视频保持 URL 透传（需模型服务能访问该地址）。
+    视频透传前复用同一网络白名单校验，被拒时同样剔除；data: 视频原样保留。
     """
     mix_content = [{"type": "text", "text": prompt_item.get("content") or ""}]
     for file in prompt_item.get("files") or []:
@@ -352,5 +390,16 @@ async def build_multimodal_content(prompt_item: dict) -> List[dict]:
                 image_url["url"] = url
             mix_content.append({**file, "image_url": image_url})
         elif file_type == "video_url":
+            video_url = file.get("video_url")
+            url = video_url.get("url") if isinstance(video_url, dict) else ""
+            if isinstance(url, str) and url:
+                if not url.startswith("data:"):
+                    allowed, _ = await _validated_download_target(url)
+                    if not allowed:
+                        logger.warning(
+                            "Drop video URL outside allowed network: %s",
+                            _safe_url(url),
+                        )
+                        continue
             mix_content.append(file)
     return mix_content

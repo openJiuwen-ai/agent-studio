@@ -2,6 +2,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
 """Tests for jiuwen.common.vision_utils."""
 
+import base64
+
 import httpx
 import pytest
 
@@ -12,10 +14,21 @@ _configured_allowed_origins = getattr(
 )
 _safe_url = getattr(vision_utils, "_safe_url")
 _resolve_image = getattr(vision_utils, "_resolve_image")
+_is_blocked_ip = getattr(vision_utils, "_is_blocked_ip")
+
+_PNG_PAYLOAD = b"\x89PNG\r\n\x1a\nfake-image"
+_PNG_DATA_URI = (
+    "data:image/png;base64,"
+    + base64.b64encode(_PNG_PAYLOAD).decode("utf-8")
+)
 
 
 class _FakeStreamResponse:
-    def __init__(self, content_type="image/png; charset=utf-8", chunks=(b"fake-image",)):
+    def __init__(
+        self,
+        content_type="image/png; charset=utf-8",
+        chunks=(_PNG_PAYLOAD,),
+    ):
         self.headers = {"content-type": content_type}
         self._chunks = chunks
 
@@ -85,7 +98,7 @@ async def test_download_image_to_data_uri(monkeypatch):
     result = await vision_utils.resolve_image_url_to_data_uri(
         "http://minio.example/file/a.png?sign=x"
     )
-    assert result == "data:image/png;base64,ZmFrZS1pbWFnZQ=="
+    assert result == _PNG_DATA_URI
 
 
 @pytest.mark.asyncio
@@ -181,7 +194,7 @@ async def test_allowlisted_origin_bypasses_private_resolution(monkeypatch):
     result = await vision_utils.resolve_image_url_to_data_uri(
         "http://storage.example/bucket/a.png"
     )
-    assert result == "data:image/png;base64,ZmFrZS1pbWFnZQ=="
+    assert result == _PNG_DATA_URI
 
 
 @pytest.mark.asyncio
@@ -223,7 +236,7 @@ async def test_allowlisted_origin_restricts_port_and_scheme(monkeypatch):
     allowed = "http://127.0.0.1:9000/bucket/a.png"
     assert (
         await vision_utils.resolve_image_url_to_data_uri(allowed)
-        == "data:image/png;base64,ZmFrZS1pbWFnZQ=="
+        == _PNG_DATA_URI
     )
 
     other_port = "http://127.0.0.1:8080/admin.png"
@@ -299,3 +312,58 @@ def test_safe_url_strips_userinfo_and_query():
         "http://user:pass@minio.example:9000/bucket/a.png?sign=secret"
     )
     assert safe == "http://minio.example:9000/bucket/a.png"
+
+
+def test_ipv4_mapped_addresses_are_blocked():
+    assert _is_blocked_ip("::ffff:127.0.0.1") is True
+    assert _is_blocked_ip("::ffff:10.0.0.1") is True
+
+
+@pytest.mark.asyncio
+async def test_rejects_ipv4_mapped_loopback_url(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    url = "http://[::ffff:127.0.0.1]:9000/internal.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_declared_image_type_without_magic_is_rejected(monkeypatch):
+    """声明 image/png 但文件头不是图片时不得进入多模态输入。"""
+
+    class _ForgedClient(_FakeClient):
+        response_factory = staticmethod(
+            lambda: _FakeStreamResponse(
+                content_type="image/png",
+                chunks=(b"<html>forged</html>",),
+            )
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _ForgedClient)
+    url = "http://minio.example/file/forged.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_svg_is_recognized_by_content(monkeypatch):
+    class _SvgClient(_FakeClient):
+        response_factory = staticmethod(
+            lambda: _FakeStreamResponse(
+                content_type="image/svg+xml",
+                chunks=(
+                    b'<?xml version="1.0"?>'
+                    b'<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+                ),
+            )
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _SvgClient)
+    result = await vision_utils.resolve_image_url_to_data_uri(
+        "http://minio.example/file/a.svg"
+    )
+    assert result.startswith("data:image/svg+xml;base64,")
+
+
+@pytest.mark.asyncio
+async def test_resolve_image_url_returns_none_when_blocked():
+    url = "http://127.0.0.1:9000/internal.png"
+    assert await vision_utils.resolve_image_url(url) is None

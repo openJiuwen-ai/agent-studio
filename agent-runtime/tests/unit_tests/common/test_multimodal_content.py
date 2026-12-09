@@ -7,6 +7,19 @@ import pytest
 from jiuwen.common import vision_utils
 
 
+@pytest.fixture(autouse=True)
+def _isolate_network(monkeypatch):
+    """视频 URL 需要做过网络校验：默认解析为公网地址。"""
+
+    async def _public_ips(host):
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(
+        vision_utils, "_configured_allowed_origins", lambda: set()
+    )
+    monkeypatch.setattr(vision_utils, "_resolve_host_ips", _public_ips)
+
+
 @pytest.mark.asyncio
 async def test_build_multimodal_content_converts_image_and_keeps_video(monkeypatch):
     async def fake_resolve(url, timeout=30):
@@ -63,3 +76,31 @@ async def test_build_multimodal_content_drops_blocked_image(monkeypatch):
     )
 
     assert content == [{"type": "text", "text": "看图"}]
+
+
+@pytest.mark.asyncio
+async def test_build_multimodal_content_drops_blocked_video():
+    video_file = {
+        "type": "video_url",
+        "video_url": {"url": "http://127.0.0.1:9000/video/a.mp4"},
+    }
+
+    content = await vision_utils.build_multimodal_content(
+        {"content": "看视频", "files": [video_file]}
+    )
+
+    assert content == [{"type": "text", "text": "看视频"}]
+
+
+@pytest.mark.asyncio
+async def test_build_multimodal_content_keeps_data_uri_video():
+    video_file = {
+        "type": "video_url",
+        "video_url": {"url": "data:video/mp4;base64,AAAA"},
+    }
+
+    content = await vision_utils.build_multimodal_content(
+        {"content": "看视频", "files": [video_file]}
+    )
+
+    assert content[-1] == video_file

@@ -28,7 +28,7 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error, ExecutionError
 from jiuwen.common.exception.status_code import StatusCode as JiuWenStatusCode
 from jiuwen.common.exception.base import JiuWenBaseException
-from jiuwen.common.vision_utils import resolve_image_url_to_data_uri
+from jiuwen.common.vision_utils import resolve_image_url
 from jiuwen.extension.workflow.execution_session_ctx import (
     get_stream_final_output,
     set_stream_final_output,
@@ -881,10 +881,12 @@ class LLMChain(WorkflowComponent):
                 urls = [urls]
             resolved = []
             for url in urls:
-                if isinstance(url, str) and url:
-                    resolved.append(await self._resolve_image_url(url))
-                else:
-                    resolved.append(url)
+                if not isinstance(url, str) or not url:
+                    continue
+                resolved_url = await self._resolve_image_url(url)
+                # 被安全策略拒绝的图片返回 None，跳过以免原 URL 外发给模型
+                if resolved_url is not None:
+                    resolved.append(resolved_url)
             inputs[key] = resolved
 
     def _get_vision(self, messages: list[dict], inputs: dict) -> list[dict]:
@@ -923,9 +925,9 @@ class LLMChain(WorkflowComponent):
         return messages
 
     @staticmethod
-    async def _resolve_image_url(url: str) -> str:
-        """将图片 URL 转为 base64 data URI，确保模型服务端可直接使用"""
-        return await resolve_image_url_to_data_uri(url)
+    async def _resolve_image_url(url: str) -> Optional[str]:
+        """将图片 URL 转为 base64 data URI；被安全策略拒绝时返回 None。"""
+        return await resolve_image_url(url)
 
     def _insert_memory_message(self, messages: list[dict], inputs: dict) -> None:
         """Inject retrieved long-term memory before the current user prompt."""
