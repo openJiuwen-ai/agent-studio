@@ -165,8 +165,16 @@ class GreedyOptimizer(BasicOptimizer):
                 continue
             # 指令本体级判定：完整提示词含系统追加的示例段，LLM 在指令前后追加
             # 示例/说明会稀释整体相似度导致漏判，故先对指令本体判重并检测
-            # "原样保留原文、仅追加内容"的无效改写
-            if is_duplicate_in(prompt_update, [prompt, *self._seen_instructions]):
+            # "原样保留原文、仅追加内容"的无效改写。
+            # 但仅优化占位符的候选（指令本体未变、placeholder 实质改写）是有效候选，
+            # 不应在指令本体判重这一关被误拒——仅当占位符未实质改写时才判本体重复，
+            # 占位符有变化时留给后续完整提示词判重（行 192，含 placeholder 变化）决定
+            placeholder_changed = self._placeholder_content_changed(
+                placeholder_update, self._params.placeholder
+            )
+            if not placeholder_changed and is_duplicate_in(
+                prompt_update, [prompt, *self._seen_instructions]
+            ):
                 last_rejection = "duplicate"
                 rejected_count += 1
                 logger.info(
@@ -247,6 +255,31 @@ class GreedyOptimizer(BasicOptimizer):
             error_cases=sampled_incorrect_data or [],
             evaluations=evaluations or [],
         )
+
+    @staticmethod
+    def _placeholder_content_changed(new_placeholders, original_placeholders) -> bool:
+        """判断占位符内容是否发生实质改写。
+
+        仅优化占位符的候选（指令本体未变、placeholder content 改写）是有效候选，
+        不应被指令本体判重误拒。比较 new_placeholders 与 original_placeholders
+        中各占位符的 content，任一不同即视为实质改写。
+        """
+        if not new_placeholders:
+            return False
+        original_by_name = {
+            p.get("name"): p.get("content", "")
+            for p in (original_placeholders or [])
+            if isinstance(p, dict)
+        }
+        for p in new_placeholders:
+            if not isinstance(p, dict):
+                continue
+            name = p.get("name")
+            if name is None:
+                return True
+            if p.get("content", "") != original_by_name.get(name, ""):
+                return True
+        return False
 
     def _process_with_placeholder(
         self, instruction, error_example_string, textual_gradient, tools,

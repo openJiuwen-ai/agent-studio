@@ -779,7 +779,10 @@ class JointOptimizer:
             baseline_history = self.evaluate_baseline(progress_info)
 
             self.prepare_few_shot_examples()
-            if baseline_history.success_rate >= self.params.early_stop_score:
+            # 早停用原始精度 self.acc_base 比较，不用 baseline_history.success_rate
+            # （后者为展示已 round 两位，0.996→1.0 会误判早停；与后续迭代循环用
+            # 未四舍五入的 self.acc_base 保持一致）
+            if self.acc_base >= self.params.early_stop_score:
                 logger.info(
                     "Early stopping activated due to target accuracy being reached."
                 )
