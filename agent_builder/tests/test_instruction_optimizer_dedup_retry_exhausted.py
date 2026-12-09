@@ -62,3 +62,21 @@ def test_retry_exhausted_returns_none_and_counts_skip():
     result2 = opt.do_optimize("baseline-instruction", [], [])
     assert result2.prompt is None
     assert opt._skip_rounds == 2, "同一 optimizer 实例应跨轮累计 _skip_rounds"
+
+
+def test_whitespace_candidate_treated_as_parse_failed():
+    """strip 后空白的候选（<PROMPT_OPTIMIZED> 内只有空白）视为提取失败，
+    重试耗尽返回 None，不当作有效候选送评估（巡检 #1 strip 校验）。"""
+    opt = _make_optimizer()
+    # 桩返回空白字符串：not prompt_update.strip() 为 True，判 parse_failed
+    setattr(
+        opt,
+        "_process_without_placeholder",
+        lambda instruction, example_string, critique_text, tools, extra_guidance=None: "   ",
+    )
+
+    result = opt.do_optimize("baseline-instruction", [], [])
+
+    assert result.prompt is None, "空白候选应判 parse_failed，重试耗尽返回 None"
+    assert opt._skip_rounds == 1, "空白候选重试耗尽应累计 _skip_rounds"
+

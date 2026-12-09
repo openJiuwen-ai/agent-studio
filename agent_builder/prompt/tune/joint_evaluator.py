@@ -45,9 +45,13 @@ class JointEvaluatorWithRef:
         self.llm_parallel = optimize_info.llm_parallel
         self.eval_mode = optimize_info.eval_mode
         self.access_answer_prompt = prompt
+        # eval_execute_num 在 OptimizeInfo 中为 Optional[int]，getattr 带默认值
+        # 仅在属性缺失时生效；属性存在但为 None 时仍返回 None，后续
+        # len(dataset) * self.execute_num 会抛 TypeError 使任务在评估阶段以
+        # 非 400 失败。显式将 None/非正数回退到默认值，保证 total_tasks 可算
         self.execute_num = getattr(
             optimize_info, "eval_execute_num", TuneConstant.DEFAULT_EVAL_EXECUTE_NUM
-        )
+        ) or TuneConstant.DEFAULT_EVAL_EXECUTE_NUM
 
     @staticmethod
     def parse_json(input_string, max_length=10000):

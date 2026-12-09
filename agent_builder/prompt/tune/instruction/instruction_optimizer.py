@@ -154,7 +154,9 @@ class GreedyOptimizer(BasicOptimizer):
                     extra_guidance=extra_guidance,
                 )
             attempt_time = time.perf_counter() - attempt_start
-            if not prompt_update:
+            # 仅接受非空（strip 后非空白）的候选；空白内容（<PROMPT_OPTIMIZED>
+            # 内只有空白）视为提取失败，继续重试而非当作有效候选送评估
+            if not prompt_update or not prompt_update.strip():
                 last_rejection = "parse_failed"
                 logger.info(
                     f"Refine attempt {attempt + 1}: time_cost={attempt_time:.2f}s, "
@@ -209,8 +211,8 @@ class GreedyOptimizer(BasicOptimizer):
             )
             prompt_update = None
         generation_time = time.perf_counter() - generation_start
-        if not prompt_update:
-            # 重试耗尽仍无有效改写：跳过本轮评估，避免重复版本进入历史
+        if not prompt_update or not prompt_update.strip():
+            # 重试耗尽仍无有效改写（含空白候选）：跳过本轮评估，避免重复版本进入历史
             self._skip_rounds += 1
             logger.warning(
                 f"Refine attempts exhausted without a valid rewrite "
