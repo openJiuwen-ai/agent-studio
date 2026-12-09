@@ -193,6 +193,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
             optimize_algo=context["optimize_info"].optimize_algo,
             external_knowledge=context["optimize_info"].external_knowledge,
             user_compare_rules=context["optimize_info"].user_compare_rules,
+            eval_execute_num=context["optimize_info"].eval_execute_num,
         )
 
         optimize_info = dict(
@@ -567,6 +568,11 @@ class DbContextAccesser(BaseContextStoreAccesser):
         opt_info.early_stop_score = extra_data.get("early_stop_score")
         opt_info.optimize_algo = extra_data.get("optimize_algo")
         opt_info.external_knowledge = extra_data.get("external_knowledge")
+        # eval_execute_num 续跑回填：旧库 extra_data 无该键（None）时保持 OptimizeInfo 默认值，
+        # 避免续跑后 execute_num 静默回落为 1（用户传 5 续跑变 1，前后轮评估口径不一致）
+        opt_info.eval_execute_num = (
+            extra_data.get("eval_execute_num") or opt_info.eval_execute_num
+        )
         context["raw_templates"] = [result.get("base_prompt")]
 
     def _load_job_info(self, context: Dict[str, Any], result: Dict[str, Any]) -> None:

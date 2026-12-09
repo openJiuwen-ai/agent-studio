@@ -454,11 +454,16 @@ class BeamSearchOptimizer(GreedyOptimizer):
             optimized_full_prompt = self._get_full_prompt(
                 prompt_candidate, placeholder_candidate
             )
-            if not is_duplicate(optimized_full_prompt, full_prompt):
-                score, _, _ = self._evaluator.evaluate(
-                    optimized_full_prompt, train_data, self._stop_event
+            # 与父代重复的子代实质相同，不计为有效子代也不进候选集
+            # （否则 valid_children 永远 >0，"全无效跳过本轮"保护形同虚设）
+            if is_duplicate(optimized_full_prompt, full_prompt):
+                logger.info(
+                    "Beam search: child duplicated with parent, skipped."
                 )
-            # 与父代重复时复用父代得分，跳过重复评估
+                continue
+            score, _, _ = self._evaluator.evaluate(
+                optimized_full_prompt, train_data, self._stop_event
+            )
             valid_children += 1
             candidate_prompts_with_score.append(
                 (prompt_candidate, placeholder_candidate, score)

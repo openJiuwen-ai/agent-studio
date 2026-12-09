@@ -914,6 +914,10 @@ class JointOptimizer:
                     self.selected_optimizer._seen_instructions = list(
                         progress_info.get("seen_instructions", [])
                     )
+                    # 续跑恢复累计跳过轮次，避免续跑后从 0 开始覆盖已持久化的 skipped_rounds
+                    self.selected_optimizer._skip_rounds = progress_info.get(
+                        "skipped_rounds", 0
+                    ) or 0
                 logger.info(f"external knowledge: {self.params.external_knowledge}")
                 self.dataset = CaseManager.validate_with_convert(
                     [case.model_dump() for case in optimize_info.cases],
