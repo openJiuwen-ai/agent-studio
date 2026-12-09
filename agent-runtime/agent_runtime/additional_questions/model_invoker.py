@@ -52,6 +52,8 @@ class AdditionalQuestionsModelInvoker:
             api_key="sk-placeholder",
             api_base="https://studio-placeholder",
             timeout=base.timeout,
+            stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+            stream_idle_timeout=base.stream_idle_timeout,
             verify_ssl=base.ssl_verify,
             model_service_id=model_config.model_service_id,
             auth_id=model_config.auth_id,
