@@ -129,6 +129,7 @@ class ContextManager(metaclass=Singleton):
             time_cost=context["run_time"],
             status=context["status"],
             evaluation_method=context["optimize_info"].eval_mode,
+            skipped_rounds=context.get("skipped_rounds", 0),
         )
         history = context["history"] if "history" in context else []
         return SingleTaskInfo(history=history, progress=progress).model_dump()

@@ -40,6 +40,9 @@ class Progress(BaseModel):
     time_cost: int = Field(default=0)
     status: str = Field(default=TaskStatus.TASK_FAILED)
     evaluation_method: str = Field(default="")
+    # 累计跳过轮次数（去重重试耗尽无有效候选被跳过的轮次），
+    # 供用户侧观测"无有效候选轮次"，避免任务报成功但用户看不到
+    skipped_rounds: int = Field(default=0)
 
 
 class History(BaseModel):

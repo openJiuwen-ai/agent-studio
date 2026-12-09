@@ -994,6 +994,10 @@ class JointOptimizer:
                 progress_info["seen_instructions"] = list(
                     self.selected_optimizer._seen_instructions
                 )
+                # 跳过轮次累计持久化：供任务结果透出"无有效候选轮次"
+                progress_info["skipped_rounds"] = getattr(
+                    self.selected_optimizer, "_skip_rounds", 0
+                )
 
             if history_record:
                 if "history" not in progress_info:
@@ -1335,17 +1339,16 @@ class JointOptimizer:
             if iter_num < self.params.num_iter - 1:
                 self.save_state(progress_info, record)
 
-        # 可观测性：所有精炼轮次都被跳过（去重重试耗尽无有效候选）时，在进度
-        # 标记 all_rounds_skipped，避免任务报成功但用户看不到"无有效候选轮次"
-        if (
-            self.selected_optimizer is not None
-            and getattr(self.selected_optimizer, "_skip_rounds", 0)
-            >= self.params.num_iter
-        ):
-            progress_info["all_rounds_skipped"] = True
+        # 可观测性：累计跳过轮次（去重重试耗尽无有效候选）透出到任务结果，
+        # 避免任务报成功但用户看不到"无有效候选轮次"。
+        # 不设 >= num_iter 门槛——refine_task_flag 随机二选一，指令精炼实际轮次
+        # 可能少于 num_iter，_skip_rounds 达不到 num_iter；始终存累计，有跳过即 warning
+        skipped_rounds = getattr(self.selected_optimizer, "_skip_rounds", 0) if self.selected_optimizer else 0
+        progress_info["skipped_rounds"] = skipped_rounds
+        if skipped_rounds > 0:
             logger.warning(
-                f"Joint optimize task finished but all {self.params.num_iter} "
-                f"refine rounds skipped (no effective candidate generated)."
+                f"Joint optimize task finished with {skipped_rounds} refine "
+                f"round(s) skipped (no effective candidate generated)."
             )
         progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FINISHED
         progress_info["run_time"] = calc_run_time(progress_info["create_time"])
