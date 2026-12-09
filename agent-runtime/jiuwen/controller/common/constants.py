@@ -26,8 +26,6 @@ class WorkflowConstants:
     START_WORKFLOW_EXECUTED_KEY = "start_workflow_executed"
     START_WORKFLOW_COMPLETED_KEY = "start_workflow_completed"
     CONTROLLER_GLOBAL_VARIABLES_KEY = "controller_global_variables"
-    # 需要下发给工作流的控制器变量键（请求显式传入 / End 节点回写），默认初始化值不在其中
-    CONTROLLER_TOUCHED_VARIABLES_KEY = "controller_touched_variables"
     WORKFLOW_FIXED_RESPONSE = "response"
     INTENT = "intent"
     CONVERSATION_ID = "conversation_id"

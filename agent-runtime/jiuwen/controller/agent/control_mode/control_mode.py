@@ -103,18 +103,10 @@ class ControllerMode(BaseMode):
         self.context_manager.set_global_variables(
             WorkflowConstants.CONTROLLER_GLOBAL_VARIABLES_KEY, global_variables
         )
-        # 默认值不算"显式传入"：下发工作流时跳过其中声明为会话变量的键，交给 Redis 会话值
-        self.context_manager.set_global_variables(
-            WorkflowConstants.CONTROLLER_TOUCHED_VARIABLES_KEY, set()
-        )
         logger.debug(
             "task_id: %s| Set global_variables to context successfully. data=%s",
             self.task_id, global_variables,
         )
-
-    def mark_touched_variables(self, keys):
-        """记录需要下发给工作流的控制器变量键（请求显式传入 / End 节点回写）"""
-        self.context_manager.add_touched_variables(keys)
 
     def update_input_global_variables(self, global_variables):
         """从input中更新全局变量"""
@@ -124,17 +116,14 @@ class ControllerMode(BaseMode):
         if controller_global_variables is None or not global_variables:
             return
         is_updated = False
-        updated_keys = []
         for key, value in global_variables.items():
             if key and key in controller_global_variables:
                 controller_global_variables.update({key: value})
                 is_updated = True
-                updated_keys.append(key)
         if is_updated:
             self.context_manager.set_global_variables(
                 "controller_global_variables", controller_global_variables
             )
-            self.mark_touched_variables(updated_keys)
             logger.debug(
                 "task_id: %s| controller global variables updated from input: %s",
                 self.task_id, type(controller_global_variables),

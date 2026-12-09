@@ -4,7 +4,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Union, Generator, Dict, Any, AsyncGenerator, List, Optional
+from typing import Union, Generator, Dict, Any, AsyncGenerator, Optional
 
 from jiuwen.common.exception.base import JiuWenBaseException
 from jiuwen.common.exception.status_code import StatusCode
@@ -63,9 +63,6 @@ class AgentState:
     controller_global_variables: Dict[str, Any] = field(
         default_factory=dict
     )  # 控制器全局变量
-    controller_touched_variables: List[str] = field(
-        default_factory=list
-    )  # 需要下发给工作流的控制器变量键（请求显式传入 / End 回写）
     created_at: datetime = field(default_factory=datetime.now)
 
 
@@ -167,12 +164,6 @@ class Agent(BaseAgent):
             controller_global_variables=self.context_manager.get_global_variables(
                 "controller_global_variables", {}
             ),
-            controller_touched_variables=sorted(
-                self.context_manager.get_global_variables(
-                    "controller_touched_variables", set()
-                )
-                or set()
-            ),
         )
         serialized_agent_state = serialize_object(agent_state)
         logger.info(
@@ -199,12 +190,6 @@ class Agent(BaseAgent):
             plan_execute_state=plan_execute_state,
             controller_global_variables=self.context_manager.get_global_variables(
                 "controller_global_variables", {}
-            ),
-            controller_touched_variables=sorted(
-                self.context_manager.get_global_variables(
-                    "controller_touched_variables", set()
-                )
-                or set()
             ),
         )
         return agent_state
@@ -276,11 +261,6 @@ class Agent(BaseAgent):
             "controller_global_variables"
         )
         if controller_global_vars:
-            # 请求显式传入（非空）的控制器变量键需要下发给工作流，不能被下方的默认值补齐规则跳过
-            self.context_manager.add_touched_variables(
-                key for key, value in global_variables.items()
-                if key in controller_global_vars and value is not None and value != ""
-            )
             # 遍历controller_global_variables中的每个键值对
             for key, value in controller_global_vars.items():
                 # 只有当global_variables中该key不存在，或者值为None或空字符串时，才使用controller的值

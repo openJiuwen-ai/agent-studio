@@ -38,13 +38,7 @@ from jiuwen.controller.task_executor.constants import (
 from jiuwen.controller.task_executor.handler.base_handler import BaseHandler
 from jiuwen.controller.utils.utils import MessageConverter
 from jiuwen.controller.workflow.workflow import SpiffWorkflowControllerWorkflow
-from jiuwen.extension.workflow_node.start import (
-    ASSIGNMENT,
-    ASSIGNMENT_PERMANENT,
-    ASSIGNMENT_SESSION,
-    MEMORY,
-    Start,
-)
+from jiuwen.extension.workflow_node.start import Start
 from jiuwen.extension.wrapper.workflow_instance_layer import (
     OpenJiuWenWorkflowInstanceLayer,
 )
@@ -700,7 +694,7 @@ class WorkflowHandler(BaseHandler):
     ) -> dict:
         """准备工作流执行所需的参数"""
         # 获取并过滤全局变量
-        self._prepare_global_variables(workflow_req_params, workflow_context)
+        self._prepare_global_variables(workflow_req_params)
         raw_history = self.context_manager.get_message_by_intent(
             workflow_context.workflow_name if not use_all_history else None
         )
@@ -1174,40 +1168,7 @@ class WorkflowHandler(BaseHandler):
             if global_variables.get(k) is None:
                 global_variables[k] = v
 
-    @staticmethod
-    def _get_session_memory_keys(workflow_context) -> set:
-        """提取目标工作流 Start 节点声明为会话记忆变量的键。
-
-        门控条件与 Start 节点的 Redis 会话变量存取保持一致（storage_method=assignment，
-        aging_level=session/permanent）。
-        """
-        ir_json = getattr(workflow_context, "workflow_ir", None)
-        if not ir_json:
-            return set()
-        for comp in ir_json.get("components") or []:
-            if comp.get("type") != "jiuwen.start":
-                continue
-            keys = set()
-            pre_defined = (comp.get("configs") or {}).get("preDefinedFields") or {}
-            for item in pre_defined.get("inputs") or []:
-                if not isinstance(item, dict) or item.get("id") != MEMORY:
-                    continue
-                for field in item.get("schema") or []:
-                    if not isinstance(field, dict) or not field.get("id"):
-                        continue
-                    aging_level = field.get("aging_level")
-                    if aging_level == ASSIGNMENT_PERMANENT:
-                        aging_level = ASSIGNMENT_SESSION
-                    if field.get("storage_method") == ASSIGNMENT and aging_level == ASSIGNMENT_SESSION:
-                        keys.add(field["id"])
-            return keys
-        return set()
-
-    def _mark_touched_variables(self, keys) -> None:
-        """记录需要下发给工作流的控制器变量键（请求显式传入 / End 节点回写）"""
-        self.context_manager.add_touched_variables(keys)
-
-    def _prepare_global_variables(self, workflow_req_params, workflow_context=None):
+    def _prepare_global_variables(self, workflow_req_params):
         def _filter_none(d: dict[str, Any] | None) -> dict[str, Any]:
             """过滤字典中的None值"""
             return {k: v for k, v in (d or {}).items() if v is not None}
@@ -1222,33 +1183,7 @@ class WorkflowHandler(BaseHandler):
             )
             or {}
         )
-        # 控制器默认初始化的值不下发给工作流中声明为会话变量的同名键：
-        # 否则默认值会在 Start 节点压过 Redis 会话值并回写 Redis，导致会话变量每轮被重置。
-        # 仅请求显式传入（update_input_global_variables）/ End 回写（_update_output_global_variables）
-        # 过的键才下发，会话值改由 Start 节点从 Redis 读取；非会话变量保持原逻辑。
-        session_memory_keys = self._get_session_memory_keys(workflow_context)
-        touched_keys = (
-            self.context_manager.get_global_variables(
-                WorkflowConstants.CONTROLLER_TOUCHED_VARIABLES_KEY
-            )
-            or set()
-        )
-        skip_keys = {
-            key for key in raw_controller_vars
-            if key not in touched_keys and key in session_memory_keys
-        }
-        controller_variables = _filter_none({
-            key: value
-            for key, value in raw_controller_vars.items()
-            if key not in skip_keys
-        })
-        # update_controller_global_variables 会把控制器默认值补进请求级 global_variables，
-        # 同样需要剔除，否则会经请求级通道下发（其优先级高于控制器变量）。
-        # 仅剔除与控制器当前值相同的（即默认值补齐），不同的值视为显式传入，保留
-        global_variables = {
-            key: value for key, value in global_variables.items()
-            if key not in skip_keys or value != raw_controller_vars.get(key)
-        }
+        controller_variables = _filter_none(raw_controller_vars)
 
         # 调用工作流前从context_manager获取全局变量 request_variables，传入workflow_req_params
         request_variables = _filter_none(
@@ -1392,11 +1327,8 @@ class WorkflowHandler(BaseHandler):
                             action_after_completion
                         )
                 # 检测提问器中断，不会上报中断消息，后续统一逻辑
-                elif (
-                    output.data.get("should_interrupt", False)
-                    or output.data.get("node_type") == NodeType.QUESTIONER.value
-                ):
-                    workflow_status["questioner_interrupted"] = True
+                # QA 帧恒带 should_interrupt=True，必须先按 need_reply 判断：
+                # need_reply 为假时工作流并未停下等待用户回复，不能算中断
                 elif output.data.get("node_type") == NodeType.QA.value:
                     logger.debug(
                         "task_id: %s| QA Message detected in workflow stream: %s",
@@ -1405,6 +1337,11 @@ class WorkflowHandler(BaseHandler):
                     )
                     if output.data.get("need_reply", True):
                         workflow_status["questioner_interrupted"] = True
+                elif (
+                    output.data.get("should_interrupt", False)
+                    or output.data.get("node_type") == NodeType.QUESTIONER.value
+                ):
+                    workflow_status["questioner_interrupted"] = True
                 if output.msg == StreamDataMsg.MESSAGE_END.value:
                     self.__process_message_end_event(
                         output,
@@ -1566,8 +1503,6 @@ class WorkflowHandler(BaseHandler):
             self.context_manager.set_global_variables(
                 "controller_global_variables", controller_global_variables
             )
-            # End 回写的值下一轮需要显式下发给工作流（它可能不是会话变量）
-            self._mark_touched_variables(updated_keys)
             # 同步更新 workflow_req_params 中的 global_variables 和 context_manager 中的
             # REQUEST_VARIABLES，避免后续子工作流 _prepare_global_variables 合并时被旧值覆盖
             self._sync_end_fields_to_shared_stores(
