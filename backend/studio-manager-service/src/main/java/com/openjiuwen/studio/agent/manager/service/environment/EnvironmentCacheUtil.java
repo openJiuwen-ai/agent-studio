@@ -16,12 +16,21 @@ import lombok.extern.slf4j.Slf4j;
 
 import org.apache.commons.lang.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
 import org.springframework.util.CollectionUtils;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Slf4j
 @Component
@@ -43,6 +52,23 @@ public class EnvironmentCacheUtil {
 
     private static final String LOCK_STR = "_lock";
 
+    /**
+     * 定时刷新获取锁的最长等待：与他人刷新并发时排队等待其完成，而非跳过
+     */
+    private static final Duration REFRESH_LOCK_MAX_WAIT = Duration.ofMinutes(30);
+
+    /**
+     * 读时回源节流窗口：窗口内同 (envId, workspace) 只尝试一次回源（成功或失败均计入）。
+     * 取 10 分钟——稳态 0 次 DB 访问；Redis 清空/故障后最坏一个窗口内补上回源。
+     */
+    private static final long DEFAULT_ENSURE_ATTEMPT_INTERVAL_MS = 10 * 60 * 1000L;
+
+    /**
+     * 节流表容量上限：key 为 (envId, workspaceId)，基数受环境×工作空间数据量约束；
+     * 超限整体清空（仅短暂失去节流，不构成正确性问题）。
+     */
+    private static final int ENSURE_LAST_ATTEMPT_MAX_ENTRIES = 10000;
+
     @Autowired
     private EnvironmentManagerMapper environmentManagerMapper;
 
@@ -51,6 +77,24 @@ public class EnvironmentCacheUtil {
 
     @Autowired
     private RedisClient redisClient;
+
+    @Autowired
+    @Qualifier("backgroundAsyncExecutor")
+    private ThreadPoolTaskExecutor backgroundAsyncExecutor;
+
+    /**
+     * 启动预热开关：关闭后缓存仅由定时刷新与环境变量写入维护
+     */
+    @Value("${env-management.variables.warm-on-startup:true}")
+    private boolean warmUpOnStartupEnabled;
+
+    /**
+     * 最近一次读时回源尝试时间（含失败），key 为 (envId, workspaceId)；
+     * 非静态、非 final 供测试覆盖窗口时长
+     */
+    private long ensureAttemptIntervalMs = DEFAULT_ENSURE_ATTEMPT_INTERVAL_MS;
+
+    private final Map<String, Long> ensureLastAttemptMs = new ConcurrentHashMap<>();
 
     /**
      * 更新环境变量缓存
@@ -120,10 +164,52 @@ public class EnvironmentCacheUtil {
      */
     @Scheduled(cron = "${env-management.variables.cache-refresh-cron: 0 30 1 * * ?}")
     public void refreshCachedEnvironmentVariables() {
+        refreshCachedEnvironmentVariables(REFRESH_LOCK_MAX_WAIT);
+    }
+
+    /**
+     * 启动预热：服务就绪后在后台执行器上刷新一次环境变量缓存，不阻塞启动。
+     *
+     * <p>缓存 TTL 仅 1 天且依赖每日定时刷新；服务重启或 Redis 清空后到下次定时之前
+     * 缓存为空，runtime 按 environment_id 加载变量只会得到空结果，插件/MCP URL 与
+     * 模型 api_url 中的 {@code ${_env.plugin_url_params.VAR}} 占位符随即解析失败。
+     * 本地开发 manager 通常不在凌晨运行，该窗口会一直持续到下次环境变量写入。</p>
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void warmUpOnStartup() {
+        if (!warmUpOnStartupEnabled) {
+            return;
+        }
+        try {
+            CompletableFuture.runAsync(this::refreshCachedEnvironmentVariablesIfIdle, backgroundAsyncExecutor);
+        } catch (TaskRejectedException e) {
+            log.warn("backgroundAsyncExecutor rejected environment cache warm-up, skip: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 启动预热执行体：刷新锁已被其他实例持有（正在刷新）时直接跳过、不等待；任何异常只记日志。
+     */
+    void refreshCachedEnvironmentVariablesIfIdle() {
+        try {
+            refreshCachedEnvironmentVariables(Duration.ZERO);
+        } catch (Exception e) {
+            log.error("Environment variables warm-up on startup failed, skip.", e);
+        }
+    }
+
+    /**
+     * 刷新全部项目的环境变量缓存
+     *
+     * @param lockMaxWait 获取刷新锁的最长等待时长
+     */
+    void refreshCachedEnvironmentVariables(Duration lockMaxWait) {
         RedisLock lock = null;
+        boolean locked = false;
         try {
             lock = redisClient.getLock(ENVIRONMENT_REFRESH_KEY + LOCK_STR);
-            if (!lock.tryLock(Duration.ofMinutes(30))) {
+            locked = lock.tryLock(lockMaxWait);
+            if (!locked) {
                 log.info("Environment update is running; skipping.");
                 return;
             }
@@ -167,7 +253,10 @@ public class EnvironmentCacheUtil {
             log.error("Error refresh environment.", e);
             throw new AgentStudioException(StudioError.ERROR_REFRESH_ENVIRONMENT);
         } finally {
-            if (lock != null) {
+            // 仅释放本实例持有的锁：tryLock 失败时本实例对该锁没有所有权，不调用
+            // unlock。RedisLockRedisson 的实现虽有 isHeldByCurrentThread 守卫，但
+            // 接口契约不保证，未持锁解锁在按 key 删除的实现下会误删他实例的刷新锁
+            if (locked) {
                 lock.unlock();
             }
         }
@@ -179,6 +268,81 @@ public class EnvironmentCacheUtil {
      */
     public boolean isExistEnvironmentVariableCache(String envId, String workspaceId) {
         return redisClient.exists(String.format(PROJECT_ENVIRONMENT, envId, workspaceId));
+    }
+
+    /**
+     * 读时回源（cache-aside）：确保调用方项目指定环境在各工作空间下的变量缓存存在，缺失的从 DB 回填。
+     *
+     * <p>runtime 只按 {@code environment:{envId}:workspaceId:{wsId}} 读 Redis、没有 DB 回退；
+     * manager 转发智能体/工作流运行前已解析出本次运行使用的 environment_id 与转发
+     * workspace，在此收口回填，保证 runtime 读到的就是这份变量。只补缺失键（TTL 过期 /
+     * Redis 清空），不覆盖仍在有效期内的缓存；任何异常只记日志，不影响运行主流程。</p>
+     *
+     * <p>热路径保护（本方法覆盖普通运行、百宝箱试用、网页短链等转发链路）：稳态下
+     * runtime 要读的键已存在，每次运行仅一次本地节流窗口判断即返回、0 次 DB 访问；
+     * 窗口起点只在真正发起回源尝试时刷新——持续流量不会顺延窗口，缓存被清空、TTL
+     * 过期或上次回源失败后，窗口到期即自愈重试；回源失败（如 Redis 不可用）同样计入
+     * 窗口（失败退避），不再逐请求重复打 DB/Redis，错误日志按窗口收敛。</p>
+     *
+     * <p>严格按调用方项目维度回源（fail-closed）：environment_id 归属其它项目时不回填
+     * （同项目维度查空即 no-op）。跨项目回源需要「环境归属项目 == 运行目标归属项目」
+     * 的授权校验与发布资产/发布通道的真实 workspace（同网页短链转发通道 workspace 的
+     * 机制），当前转发链路无法低成本可信获得这些信息；若放开会把任意他项目 envId 的
+     * 变量写入调用方 workspace 的缓存键被 runtime 解析，构成跨项目环境变量注入。
+     * 跨项目运行保持合入前行为（缓存缺失时占位符解析失败），不放大攻击面。</p>
+     *
+     * @param projectId 调用方项目 id，为空时 no-op
+     * @param workspaceId 转发给 runtime 的 workspace id（runtime 读缓存的维度），可为空
+     * @param envId 环境 id，为空时 no-op
+     */
+    public void ensureEnvironmentCache(String projectId, String workspaceId, String envId) {
+        if (StringUtils.isBlank(projectId) || StringUtils.isBlank(envId)) {
+            return;
+        }
+        if (ensureLastAttemptMs.size() > ENSURE_LAST_ATTEMPT_MAX_ENTRIES) {
+            ensureLastAttemptMs.clear();
+        }
+        String throttleKey = envId + "|" + workspaceId;
+        try {
+            // compute 原子判重，窗口起点仅在放行（真正发起回源尝试）时刷新为本次：
+            // - 窗口内：沿用旧起点，持续流量不会无限顺延窗口，保证缓存清空/
+            //   TTL 过期/上次失败后窗口到期即自愈重试
+            // - 窗口外：起点刷新为本次，并发请求只放行首个（其余进入新窗口）
+            // 节流与否经 throttled 标志显式传出（不用时间戳数值比较判断——同毫秒
+            // 内旧起点与本次 now 数值相等，数值比较会把窗口内请求误判为放行）
+            long now = System.currentTimeMillis();
+            boolean[] throttled = new boolean[1];
+            ensureLastAttemptMs.compute(throttleKey, (key, lastAttempt) -> {
+                if (lastAttempt != null && now - lastAttempt < ensureAttemptIntervalMs) {
+                    throttled[0] = true;
+                    return lastAttempt;
+                }
+                return now;
+            });
+            if (throttled[0]) {
+                return;
+            }
+            // 稳态短路：runtime 本次要读的键已在缓存内，无需查 DB
+            if (StringUtils.isNotBlank(workspaceId) && isExistEnvironmentVariableCache(envId, workspaceId)) {
+                return;
+            }
+            // 严格同项目维度回源（跨项目 fail-closed，见方法 javadoc）
+            List<EnvironmentVariableEntity> variables = environmentVariableMapper
+                .findByProjectIdAndEnvId(projectId, envId);
+            if (CollectionUtils.isEmpty(variables)) {
+                return;
+            }
+            for (EnvironmentVariableEntity variable : variables) {
+                if (StringUtils.isBlank(variable.getWorkspaceId())
+                    || isExistEnvironmentVariableCache(envId, variable.getWorkspaceId())) {
+                    continue;
+                }
+                updateEnvironmentCache(envId, variable.getWorkspaceId(), variable.getEnvVariable());
+            }
+        } catch (Exception e) {
+            log.error("ensure environment cache failed, projectId: {}, workspaceId: {}, envId: {}",
+                projectId, workspaceId, envId, e);
+        }
     }
 
 }

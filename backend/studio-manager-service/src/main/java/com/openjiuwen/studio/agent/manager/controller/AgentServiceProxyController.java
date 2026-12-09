@@ -301,6 +301,12 @@ public class AgentServiceProxyController {
         httpHeaders.add(Constants.Header.X_ASSET_APP_INVOKE_IN_FREE_TRIAL, "true");
         httpHeaders.add(Constants.Header.X_ASSET_APP_ID, agentId);
         httpHeaders.add(Constants.Header.X_ASSET_APP_CONVERSATION_ID, conversationId);
+        // 请求携带的 environment_id 转发前读时回源（与 runAssetsWorkflow 同款收口）：
+        // runtime 只读 Redis 无 DB 回退，缓存缺失（TTL 过期 / 运行期清空）时发布方
+        // 智能体的插件/MCP URL 与模型 api_url 占位符会静默解析失败；回源严格按
+        // 调用方项目维度（跨项目 fail-closed，防变量注入），不兜底默认环境（见下），
+        // 无 environment_id 时 no-op、转发行为不变
+        agentServiceProxyService.ensureEnvironmentCache(projectId, workspaceId, environmentId);
 
         // 百宝箱试用运行第三方发布 IR：不做默认环境兜底，避免把本项目默认环境
         // 变量注入发布方智能体（发布方占位符 api_url 可能指向发布方自选端点）
@@ -341,8 +347,10 @@ public class AgentServiceProxyController {
         @RequestParam(value = "environment_id", required = false) String environmentId) {
         checkAgentPermission(projectId, workspaceId, agentId, version);
         // 单智能体无环境选择：environment_id 缺省时回填项目默认环境，模型 api_url
-        // 占位符按默认环境解析（仅单智能体；多智能体保持既有不带参行为）
-        environmentId = agentServiceProxyService.resolveEnvironmentIdForSingleAgent(projectId, agentId, environmentId);
+        // 占位符按默认环境解析（仅单智能体；多智能体保持既有不带参行为）；回源按
+        // (envId, 转发 workspace) 维度收口
+        environmentId = agentServiceProxyService.resolveEnvironmentIdForSingleAgent(projectId, workspaceId, agentId,
+            environmentId);
         return runningAgent(projectId, workspaceId, agentType, agentId, conversationId, version, type, stream, body,
             httpHeaders, environmentId);
     }
@@ -444,6 +452,12 @@ public class AgentServiceProxyController {
         httpHeaders.add(Constants.Header.X_ASSET_APP_INVOKE_IN_FREE_TRIAL, "true");
         httpHeaders.add(Constants.Header.X_ASSET_APP_ID, workflowId);
         httpHeaders.add(Constants.Header.X_ASSET_APP_CONVERSATION_ID, conversationId);
+        // 请求携带的 environment_id 转发前读时回源：runtime 只读 Redis 无 DB 回退，
+        // 缓存缺失（TTL 过期 / 运行期清空）时占位符会静默解析失败；回源严格按
+        // 调用方项目维度（跨项目 fail-closed，防变量注入）；不兜底默认环境（试用
+        // 资产可能归属其它项目，不能注入调用方项目默认环境变量），无 environment_id
+        // 时 no-op、转发行为不变
+        agentServiceProxyService.ensureEnvironmentCache(projectId, workspaceId, environmentId);
 
         return runAssets(projectId, workspaceId, environmentId, workflowId, conversationId, version, stream, body,
             httpHeaders);
@@ -479,8 +493,9 @@ public class AgentServiceProxyController {
         @RequestHeader HttpHeaders httpHeaders) {
         checkWorkflowPermission(projectId, workspaceId, workflowId);
         // 工作流无环境选择：environment_id 缺省时回填项目默认环境，插件/MCP URL 与
-        // 模型 api_url 中的 ${_env.plugin_url_params.VAR} 占位符按默认环境解析
-        environmentId = agentServiceProxyService.resolveEnvironmentId(projectId, environmentId);
+        // 模型 api_url 中的 ${_env.plugin_url_params.VAR} 占位符按默认环境解析；
+        // 回源按 (envId, 转发 workspace) 维度收口
+        environmentId = agentServiceProxyService.resolveEnvironmentId(projectId, workspaceId, environmentId);
         return runAssets(projectId, workspaceId, environmentId, workflowId, conversationId, version, stream, body,
             httpHeaders);
     }

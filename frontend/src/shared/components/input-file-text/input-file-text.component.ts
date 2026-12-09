@@ -771,11 +771,6 @@ export class InputFileTextComponent {
   }
 
   upLoadFile(): void {
-    console.log('upLoadFile');
     this.addTag('123','byc');
-  }
-
-  optimizePrompt(): void {
-    console.log('Optimize prompt clicked');
   }
 }

@@ -119,12 +119,10 @@ export class WebSocketConnection {
    * Register a message handler for a specific message type
    */
   on(messageType: string, handler: Function): void {
-    console.log(`[WSConnection:${this.sessionId}] Registering handler for '${messageType}'`);
     if (!this.messageHandlers.has(messageType)) {
       this.messageHandlers.set(messageType, []);
     }
     this.messageHandlers.get(messageType).push(handler);
-    console.log(`[WSConnection:${this.sessionId}] Handler registered for '${messageType}', total count: ${this.messageHandlers.get(messageType).length}`);
   }
 
   /**
@@ -145,18 +143,10 @@ export class WebSocketConnection {
    * Emit an event to all registered handlers
    */
   emit(messageType: string, data: any): void {
-    console.log(`[WSConnection:${this.sessionId}] emit called:`, {
-      messageType,
-      data,
-      handlerCount: this.messageHandlers.get(messageType)?.length || 0,
-    });
-
     const handlers = this.messageHandlers.get(messageType) || [];
-    console.log(`[WSConnection:${this.sessionId}] handlers for ${messageType}:`, handlers);
 
     handlers.forEach((handler) => {
       try {
-        console.log(`[WSConnection:${this.sessionId}] executing handler for ${messageType}`);
         handler(data);
       } catch (error) {
         console.error(
@@ -165,8 +155,6 @@ export class WebSocketConnection {
         );
       }
     });
-
-    console.log(`[WSConnection:${this.sessionId}] emit completed for ${messageType}`);
   }
 
   // ==================== Connection Lifecycle ====================
@@ -189,28 +177,15 @@ export class WebSocketConnection {
    */
   connect(config: WebSocketSessionConfig | null = null): Promise<void> {
     return new Promise((resolve, reject) => {
-      console.log(`[WSConnection:${this.sessionId}] connect() called`);
-      console.log(`[WSConnection:${this.sessionId}] Current messageHandlers:`, {
-        error: this.messageHandlers.get('error')?.length || 0,
-        close: this.messageHandlers.get('close')?.length || 0,
-        message: this.messageHandlers.get('message')?.length || 0,
-        status: this.messageHandlers.get('status')?.length || 0,
-      });
-
-
       if (config) {
         this.sessionConfig = config;
       }
 
       const wsUrl = this.buildWebSocketUrl();
-      console.log(`[WSConnection:${this.sessionId}] Connecting to ${wsUrl}`);
 
       try {
         // Use protocols if provided, otherwise fallback to query parameters
         if (this.protocols && this.protocols.length > 0) {
-          console.log(
-            `[WSConnection:${this.sessionId}] Using WebSocket protocols for authentication`,
-          );
           this.ws = new WebSocket(wsUrl, this.protocols);
         } else {
           this.ws = new WebSocket(wsUrl);
@@ -225,20 +200,12 @@ export class WebSocketConnection {
       }
 
       this.ws.onopen = () => {
-        console.log(`[WSConnection:${this.sessionId}] Connected`);
         this.isConnected = true;
 
         // Only reset reconnectAttempts if this is NOT a reconnection attempt
         // This prevents infinite reconnection loops when connection is unstable
         if (!this.isReconnecting) {
           this.reconnectAttempts = 0;
-          console.log(
-            `[WSConnection:${this.sessionId}] Initial connection successful, reset reconnectAttempts to 0`,
-          );
-        } else {
-          console.log(
-            `[WSConnection:${this.sessionId}] Reconnection successful (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts}), keeping reconnectAttempts counter`,
-          );
         }
 
         this.lastActivity = Date.now();
@@ -293,9 +260,6 @@ export class WebSocketConnection {
       };
 
       this.ws.onclose = (event) => {
-        console.log(
-          `[WSConnection:${this.sessionId}] Disconnected, code: ${event.code}, reason: ${event.reason}`,
-        );
         this.isConnected = false;
         this.stopHeartbeat();
 
@@ -305,13 +269,11 @@ export class WebSocketConnection {
           sessionId: this.sessionId,
         });
 
-        console.log(`[WSConnection:${this.sessionId}] About to emit 'close' event`);
         this.emit('close', {
           code: event.code,
           reason: event.reason,
           sessionId: this.sessionId,
         });
-        console.log(`[WSConnection:${this.sessionId}] Finished emitting 'close' event`);
 
         this.stateSubject$.next(this.getState());
 
@@ -328,12 +290,7 @@ export class WebSocketConnection {
    */
   disconnect(): Promise<void> {
     return new Promise((resolve) => {
-      console.log(`[WSConnection:${this.sessionId}] Disconnecting...`);
-
       if (!this.ws) {
-        console.log(
-          `[WSConnection:${this.sessionId}] No WebSocket to disconnect`,
-        );
         resolve();
         return;
       }
@@ -344,9 +301,6 @@ export class WebSocketConnection {
 
       // Set up one-time close handler
       const onClose = () => {
-        console.log(
-          `[WSConnection:${this.sessionId}] Disconnected successfully`,
-        );
         this.ws = null;
         this.isConnected = false;
         this.stateSubject$.next(this.getState());
@@ -420,19 +374,9 @@ export class WebSocketConnection {
       this.reconnectDelay * Math.pow(1.5, this.reconnectAttempts - 1);
 
     this.stateSubject$.next(this.getState());
-    console.log(
-      `[WSConnection:${this.sessionId}] Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`,
-    );
 
     setTimeout(() => {
       if (this.autoReconnect) {
-        console.log(`[WSConnection:${this.sessionId}] Calling connect() for reconnection`);
-        console.log(`[WSConnection:${this.sessionId}] Current messageHandlers before reconnection:`, {
-          error: this.messageHandlers.get('error')?.length || 0,
-          close: this.messageHandlers.get('close')?.length || 0,
-          message: this.messageHandlers.get('message')?.length || 0,
-          status: this.messageHandlers.get('status')?.length || 0,
-        });
         this.connect(this.sessionConfig);
       }
     }, delay);
@@ -484,10 +428,6 @@ export class WebSocketConnection {
         this.send({ type: 'heartbeat', timestamp: new Date().getTime() });
       }
     }, this.heartbeatIntervalMs);
-
-    console.log(
-      `[WSConnection:${this.sessionId}] Heartbeat started (${this.heartbeatIntervalMs}ms)`,
-    );
   }
 
   /**
@@ -497,7 +437,6 @@ export class WebSocketConnection {
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
-      console.log(`[WSConnection:${this.sessionId}] Heartbeat stopped`);
     }
   }
 

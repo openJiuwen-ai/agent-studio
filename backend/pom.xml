@@ -66,7 +66,7 @@
         <jose4j.version>0.9.6</jose4j.version>
         <redisson.version>3.39.0</redisson.version>
         <mcp.sdk.version>0.16.0</mcp.sdk.version>
-        <tomcat-embed-core.version>10.1.57</tomcat-embed-core.version>
+        <tomcat-embed-core.version>10.1.62</tomcat-embed-core.version>
         <http.version>4.5.14</http.version>
         <org.jetbrains.version>26.0.1</org.jetbrains.version>
         <io-netty-version>4.1.137.Final</io-netty-version>
