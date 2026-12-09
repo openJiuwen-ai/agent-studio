@@ -360,6 +360,12 @@ public class AgentServiceProxyService {
         checkWorkflowPermission(projectId, workspaceId, workflowId);
         // 单节点试运行同样透传登录用户，保证调模型网关用户维度一致（#1728/#1761）
         RuntimeUserIdPropagator.applyLoginUser(httpHeaders);
+        // 请求携带的 environment_id 转发前读时回源（cache-aside）：runtime 只读 Redis
+        // 无 DB 回退，缓存缺失（TTL 过期 / 运行期清空，而不仅是服务重启）时插件/MCP
+        // URL 与模型 api_url 占位符会静默解析失败。按 (envId, 转发 workspace) 维度
+        // 收口；单节点试运行 environment_id 由画布显式选择：缺省不兜底项目默认
+        // 环境，转发行为不变（工具类内空值 no-op、稳态节流短路不查 DB）
+        environmentCacheUtil.ensureEnvironmentCache(projectId, workspaceId, environmentId);
         String url = "%s/v1/%s/workflows/%s/conversations/%s/node_execute/%s?workspace_id=%s";
         url = String.format(Locale.ROOT, url, runtimeEndpoint, projectId, workflowId, conversationId, nodeId,
             workspaceId);
@@ -1382,30 +1388,38 @@ public class AgentServiceProxyService {
      * 智能体运行 environment_id 兜底：入参非空原样返回；
      * 为空时回填项目默认环境 id（单智能体无环境选择，模型 api_url 占位符按默认环境解析）。
      * 查不到默认环境或查询异常返回 null，转发 URL 不带参，行为与不兜底时一致。
+     * 解析出的环境同时做缓存回源（见 {@link EnvironmentCacheUtil#ensureEnvironmentCache}），
+     * 回源按 (envId, 转发 workspace) 维度收口（同项目；跨项目 fail-closed）。
      *
      * @param projectId 项目 id
+     * @param workspaceId 转发给 runtime 的 workspace id
      * @param environmentId 请求携带的 environment_id，可为空
      * @return 实际使用的 environment_id，可能为 null
      */
-    public String resolveEnvironmentId(String projectId, String environmentId) {
+    public String resolveEnvironmentId(String projectId, String workspaceId, String environmentId) {
         if (StringUtils.hasText(environmentId)) {
+            environmentCacheUtil.ensureEnvironmentCache(projectId, workspaceId, environmentId);
             return environmentId;
         }
+        String resolvedEnvironmentId = null;
         try {
             List<EnvironmentManagerEntity> defaults = environmentManagerMapper
                 .findByProjectIdAndIsDefaultTrue(projectId);
-            if (defaults == null || defaults.isEmpty()) {
-                return null;
+            if (defaults != null && !defaults.isEmpty()) {
+                resolvedEnvironmentId = defaults.get(0).getId();
             }
-            return defaults.get(0).getId();
         } catch (Exception e) {
             log.error("resolve default environment failed, projectId: {}", projectId, e);
-            return null;
         }
+        // runtime 只从 Redis 读环境变量且无 DB 回退：缓存缺失（TTL 1 天 / Redis 清空）时
+        // 占位符会静默解析失败，转发前按本次运行实际使用的环境回填
+        environmentCacheUtil.ensureEnvironmentCache(projectId, workspaceId, resolvedEnvironmentId);
+        return resolvedEnvironmentId;
     }
 
     /**
-     * 单智能体运行的 environment_id 兜底：入参非空原样返回；为空且目标智能体为
+     * 单智能体运行的 environment_id 兜底：入参非空原样返回（转发前同样做缓存回源，
+     * 见 {@link EnvironmentCacheUtil#ensureEnvironmentCache}）；为空且目标智能体为
      * 归属请求项目的单智能体（t_agent.type = agent 且 project_id 一致）时回填项目
      * 默认环境 id。多智能体（controller）/高代码（agent_new）/智能体不存在/跨项目
      * 共享智能体（opSvc 归属，checkAgentPermission 允许跨项目调用发布态）/查询
@@ -1414,13 +1428,17 @@ public class AgentServiceProxyService {
      * 无环境选择的单智能体链路，不向其他类型/归属其它项目的应用注入项目默认环境变量。
      *
      * @param projectId 项目 id
+     * @param workspaceId 转发给 runtime 的 workspace id
      * @param agentId 智能体 id
      * @param environmentId 请求携带的 environment_id，可为空
      * @return 实际使用的 environment_id，可能为 null
      */
-    public String resolveEnvironmentIdForSingleAgent(String projectId, String agentId, String environmentId) {
+    public String resolveEnvironmentIdForSingleAgent(String projectId, String workspaceId, String agentId,
+        String environmentId) {
         if (StringUtils.hasText(environmentId)) {
-            return environmentId;
+            // 显式环境同样收口缓存回源：runtime 只读 Redis 无 DB 回退，缓存缺失时
+            // 占位符会静默解析失败（回源严格按调用方项目维度，跨项目 fail-closed）
+            return resolveEnvironmentId(projectId, workspaceId, environmentId);
         }
         try {
             Agent agent = agentMapper.selectById(agentId);
@@ -1436,12 +1454,28 @@ public class AgentServiceProxyService {
                     agentId, agent.getProjectId(), projectId);
                 return null;
             }
-            return resolveEnvironmentId(projectId, null);
+            return resolveEnvironmentId(projectId, workspaceId, null);
         } catch (Exception e) {
             log.error("resolve single agent default environment failed, projectId: {}, agentId: {}",
                 projectId, agentId, e);
             return null;
         }
+    }
+
+    /**
+     * 转发前对请求携带的 environment_id 做读时回源（cache-aside）：仅保证缓存存在，
+     * 不解析也不注入项目默认环境（百宝箱试用等跨项目资产链路不能注入调用方项目
+     * 默认环境变量，跨项目注入风险见 {@link #resolveEnvironmentIdForSingleAgent} 的
+     * 同类说明）。environment_id 为空时 no-op，转发行为不变；回源严格按调用方项目
+     * 维度收口（environment_id 归属其它项目时不回填，防跨项目变量注入），并带
+     * (envId, 转发 workspace) 节流短路，稳态不产生 DB 访问。
+     *
+     * @param projectId 项目 id
+     * @param workspaceId 转发给 runtime 的 workspace id
+     * @param environmentId 请求携带的 environment_id，可为空
+     */
+    public void ensureEnvironmentCache(String projectId, String workspaceId, String environmentId) {
+        environmentCacheUtil.ensureEnvironmentCache(projectId, workspaceId, environmentId);
     }
 
     public Object runWebAgent(String shortCode, String projectId, HttpHeaders httpHeaders, String workspaceId,
@@ -1527,7 +1561,9 @@ public class AgentServiceProxyService {
             log.warn("web release channel missing workspace, skip default environment, shortCode: {}", shortCode);
             return null;
         }
-        return resolveEnvironmentId(channel.getProjectId(), null);
+        // 回源按 (envId, 转发 workspace) 收口：网页短链在解析出默认环境后转发
+        // 通道 workspace（见 runWebAgent/runWebWorkflow），行回填即覆盖该键
+        return resolveEnvironmentId(channel.getProjectId(), channel.getWorkspaceId(), null);
     }
 
     public void checkToolsPermission(ToolEntity tool, String projectId, String workspaceId) {
