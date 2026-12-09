@@ -287,6 +287,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
                 task_description="",
                 opt_placeholder="",
                 sampled_error_case=json.dumps([], ensure_ascii=False),
+                skipped_rounds=context.get("skipped_rounds", 0),
             )
         self._progress_table.insert(progress)
 
@@ -518,7 +519,8 @@ class DbContextAccesser(BaseContextStoreAccesser):
         context["status"] = result.get("status")
         context["iter_num"] = result.get("iteration_round")
         context["sampled_incorrect_data"] = json.loads(result.get("sampled_error_case"))
-        context["skipped_rounds"] = result.get("skipped_rounds", 0)
+        # or 0 兼容 NULL/None（旧库存量行 ALTER ADD 后该列为 NULL），避免 None 透传给 Progress int 字段
+        context["skipped_rounds"] = result.get("skipped_rounds") or 0
 
     def _load_cases(self, context: Dict[str, Any], result: Dict[str, Any]) -> None:
         """load cases from store"""

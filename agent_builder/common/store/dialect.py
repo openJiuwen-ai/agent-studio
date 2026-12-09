@@ -122,7 +122,8 @@ class MysqlDialect(Dialect):
     def column_exists_sql(self, table_name: str, column_name: str) -> str:
         return (
             "SELECT COUNT(*) FROM information_schema.columns "
-            f"WHERE table_name = '{table_name}' AND column_name = '{column_name}'"
+            f"WHERE table_schema = DATABASE() "
+            f"AND table_name = '{table_name}' AND column_name = '{column_name}'"
         )
 
 
@@ -180,7 +181,8 @@ class GaussDBDialect(Dialect):
     def column_exists_sql(self, table_name: str, column_name: str) -> str:
         return (
             "SELECT COUNT(*) FROM information_schema.columns "
-            f"WHERE table_name = '{table_name}' AND column_name = '{column_name}'"
+            f"WHERE table_schema = current_schema() "
+            f"AND table_name = '{table_name}' AND column_name = '{column_name}'"
         )
 
 
@@ -245,7 +247,8 @@ class PostgreSQLDialect(Dialect):
     def column_exists_sql(self, table_name: str, column_name: str) -> str:
         return (
             "SELECT COUNT(*) FROM information_schema.columns "
-            f"WHERE table_name = '{table_name}' AND column_name = '{column_name}'"
+            f"WHERE table_schema = current_schema() "
+            f"AND table_name = '{table_name}' AND column_name = '{column_name}'"
         )
 
 

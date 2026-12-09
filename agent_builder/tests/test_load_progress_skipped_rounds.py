@@ -75,3 +75,10 @@ class TestLoadProgressSkippedRounds:
         del result["skipped_rounds"]
         ctx = self._load(result, 0)
         assert ctx["skipped_rounds"] == 0
+
+    def test_load_null_skipped_rounds_defaults_zero(self):
+        """store 结果 skipped_rounds=NULL（旧库 ALTER ADD 后存量行为 NULL）：or 0 兼容为 0，不透传 None 给 Progress int 字段。"""
+        result = _progress_result(skipped_rounds=0)
+        result["skipped_rounds"] = None  # 库里 NULL 回填为 None
+        ctx = self._load(result, 0)
+        assert ctx["skipped_rounds"] == 0
