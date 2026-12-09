@@ -12,7 +12,8 @@ breakFlag）互相覆盖。修复后在 SubWorkflow 边界做快照/恢复：
 1. 新执行：快照父作用域，子工作流正常结束后恢复；
 2. 恢复请求：复用 checkpoint 中保存的父快照，不把子值误当父值；
 3. 映射变量（SubWorkflow memory 映射）在恢复后重放，保持上行回写语义；
-4. 未映射同名变量恢复父值，子独有变量被删除，object 变量精确替换。
+4. 未映射同名变量恢复父值，子独有变量被删除，object 变量精确替换；
+5. 逃生开关关闭时整体退回共享池语义（见 _MEMORY_ISOLATION_ENABLED）。
 """
 
 from copy import deepcopy
@@ -20,6 +21,7 @@ from copy import deepcopy
 import pytest
 from openjiuwen.core.session.utils import get_by_schema, update_dict
 
+from jiuwen.extension.workflow_node import sub_workflow as sub_workflow_module
 from jiuwen.extension.workflow_node.sub_workflow import (
     SUB_WF_MEMORY_SCOPE_KEY,
     SubWorkflow,
@@ -289,5 +291,55 @@ async def test_invoke_restores_parent_memory_after_child_finishes():
     assert session.get_global_state("MEMORY_VARIABLE") == {
         "breakFlag": "0",
         "shared": "parent",
+    }
+    assert component._read_memory_scope(session) is None
+
+
+def test_escape_switch_off_keeps_shared_pool(monkeypatch):
+    """逃生开关关闭：不快照、不写标记、不还原，子写键留在共享池。"""
+    monkeypatch.setattr(sub_workflow_module, "_MEMORY_ISOLATION_ENABLED", False)
+    session = FakeSession({"MEMORY_VARIABLE": {"breakFlag": "0"}})
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    assert snapshot is None
+    assert component._read_memory_scope(session) is None
+
+    session.update_global_state(
+        {"MEMORY_VARIABLE.breakFlag": "1", "MEMORY_VARIABLE.childOnly": "x"}
+    )
+    component._exit_sub_memory_scope(session, snapshot, updated_memory=None)
+
+    assert session.get_global_state("MEMORY_VARIABLE.breakFlag") == "1"
+    assert session.get_global_state("MEMORY_VARIABLE.childOnly") == "x"
+
+
+@pytest.mark.asyncio
+async def test_invoke_escape_switch_off_keeps_child_writes(monkeypatch):
+    """invoke 端到端：逃生开关关闭时，子工作流写入的 memory 保留在父作用域。"""
+    monkeypatch.setattr(sub_workflow_module, "_MEMORY_ISOLATION_ENABLED", False)
+    session = _InvokeSession({"MEMORY_VARIABLE": {"breakFlag": "0"}})
+    child = _InvokeChildWorkflow(session)
+    component = SubWorkflow(
+        {
+            "node_id": "sub_node",
+            "userFields": {"inputs": [], "outputs": []},
+            "systemFields": {"inputs": [], "outputs": []},
+            "preDefineFields": {},
+            "reference": {"id": "child", "path": FILE_PATH},
+        },
+        sub_workflow=child,
+    )
+
+    result = await component.invoke(
+        {"systemFields": {"query": "hello"}, "userFields": {}, "memory": {}},
+        session,
+        None,
+    )
+
+    assert result["responseContent"] == "done"
+    assert session.get_global_state("MEMORY_VARIABLE") == {
+        "breakFlag": "1",
+        "childOnly": "x",
     }
     assert component._read_memory_scope(session) is None

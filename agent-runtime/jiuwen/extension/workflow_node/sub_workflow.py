@@ -90,6 +90,14 @@ SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS = (
     "_session_var_defs",  # Start 节点写入的会话变量定义（LoopSetVariable 读取）
 )
 
+# memory 作用域隔离的逃生开关（进程启动时读取，默认开启）。
+# 升级后若个别既有工作流依赖"子工作流写、父工作流读"的共享语义（未配
+# SubWorkflow memory 映射），可把 SUB_WORKFLOW_MEMORY_ISOLATION_ENABLED 置为
+# false 关闭隔离，退回共享池行为；此时 #1803 的问题会重新出现，属临时回退手段。
+_MEMORY_ISOLATION_ENABLED = (
+    os.getenv("SUB_WORKFLOW_MEMORY_ISOLATION_ENABLED", "true").strip().lower() == "true"
+)
+
 DEFAULT_SUB_WORKFLOW_TIMEOUT = 300
 DEFAULT_STREAM_FRAME_TIMEOUT = 120
 DEFAULT_FIRST_FRAME_TIMEOUT = 10
@@ -401,14 +409,21 @@ class SubWorkflow(WorkflowComponent):
                 snapshot[key] = None
         return snapshot
 
-    def _enter_sub_memory_scope(self, session: Session, is_resume: bool) -> dict:
+    def _enter_sub_memory_scope(
+        self, session: Session, is_resume: bool
+    ) -> Optional[dict]:
         """进入子工作流前建立 memory 作用域，返回用于还原的父快照。
 
         新执行：快照父工作流当前值并写入 session state（由 checkpoint 承载）；
         恢复请求：复用上次中断时保存的快照，避免把子工作流写入共享池的值
         误当成父值。全新执行会覆盖可能残留的旧标记，防止上一轮中断残留
         把新执行误导向恢复路径。
+
+        逃生开关关闭时返回 None：不快照、不写标记，由 _exit_sub_memory_scope
+        一并跳过还原，退回共享池语义。
         """
+        if not _MEMORY_ISOLATION_ENABLED:
+            return None
         if is_resume:
             saved = self._read_memory_scope(session)
             if saved is not None:
@@ -420,7 +435,7 @@ class SubWorkflow(WorkflowComponent):
     def _exit_sub_memory_scope(
         self,
         session: Session,
-        snapshot: dict,
+        snapshot: Optional[dict],
         updated_memory: Optional[dict],
     ) -> None:
         """还原父 memory 作用域，并按 SubWorkflow 映射写回子工作流最终值。
@@ -433,7 +448,11 @@ class SubWorkflow(WorkflowComponent):
         映射变量（SubWorkflow 节点 memory 映射声明的父变量）在恢复后重放，
         保持"子最终值回写父"的既有语义；未映射的同名变量恢复父值，子独有
         变量随子树删除，实现与旧框架一致的默认隔离。
+
+        逃生开关关闭或快照为 None（进入时已跳过）时直接返回，不做任何还原。
         """
+        if not _MEMORY_ISOLATION_ENABLED or snapshot is None:
+            return
         try:
             session.update_global_state(
                 {key: None for key in SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS}
