@@ -32,6 +32,7 @@ from typing import (
     Union,
 )
 
+from jiuwen.extension.workflow_node.flow_api import strip_internal_delta
 from jiuwen.extension.workflow_node.utils import (
     AsyncDictStreamTransformConfig,
     AsyncDictStreamTransformer,
@@ -292,13 +293,14 @@ class FlowStreamTransform(WorkflowComponent):
                 _ans = item.payload.get("answer")
                 item = _ans if _ans is not None else item.payload
             if isinstance(item, dict):
-                yield item
+                # 整帧读取时保持原有可见形状：FlowApi 的内部增量字段不进入转换输出
+                yield strip_internal_delta(item)
                 continue
 
             if hasattr(item, "data") and isinstance(getattr(item, "data", None), dict):
                 ans = item.data.get("answer")
                 if isinstance(ans, dict):
-                    yield ans
+                    yield strip_internal_delta(ans)
                     continue
                 if isinstance(ans, (str, bytes)):
                     item = ans

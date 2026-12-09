@@ -27,7 +27,7 @@ import json
 import os
 import time
 from enum import Enum
-from typing import AsyncIterator, List, Optional
+from typing import Any, AsyncIterator, List, Optional
 
 from jiuwen.common.exception import JiuWenBaseException as CommonJiuWenBaseException
 from jiuwen.extension.workflow.execution_session_ctx import (
@@ -64,6 +64,27 @@ def has_legacy_raw_output(outputs: list[dict]) -> bool:
     return {field.get("id") for field in outputs if field.get("id") is not None} == {
         OLD_IR_PLUGIN_RESPONSE
     }
+
+
+def _is_flow_api_stream_frame(frame: dict) -> bool:
+    """True when the dict has the shape FlowApi emits for a stream frame."""
+    metadata = frame.get("__stream_metadata__")
+    return isinstance(metadata, dict) and "messages_type" in metadata
+
+
+def strip_internal_delta(frame: Any) -> Any:
+    """Return a stream frame without FlowApi's internal delta field.
+
+    ``RAW_OUTPUT_DELTA`` exists only for the Message stream binding. Downstream
+    whole-frame consumers (Message rendering, StreamTransform) must keep the
+    shape they saw before the field was added, so it is removed before the frame
+    is stringified or forwarded. Only dicts shaped like a FlowApi stream frame are
+    touched; anything else is returned as is, so a business field that happens to
+    share the name is never dropped.
+    """
+    if isinstance(frame, dict) and RAW_OUTPUT_DELTA in frame and _is_flow_api_stream_frame(frame):
+        return {name: item for name, item in frame.items() if name != RAW_OUTPUT_DELTA}
+    return frame
 
 
 class FlowApiStatusCode(Enum):
