@@ -110,7 +110,8 @@ class RuntimeUserIdStreamProfileMatrixTest {
         lenient().when(workflowMapper.getWorkflowById("wf0")).thenReturn(wf);
         lenient().when(shareResourceManagerService.checkWorkspaceAuthByResourceOrNot(anyString(), anyString()))
             .thenReturn(false);
-        lenient().when(agentServiceProxyService.resolveEnvironmentId(eq("p0"), any())).thenAnswer(inv -> inv.getArgument(1));
+        lenient().when(agentServiceProxyService.resolveEnvironmentId(eq("p0"), any(), any()))
+            .thenAnswer(inv -> inv.getArgument(2));
     }
 
     @AfterEach
@@ -216,7 +217,8 @@ class RuntimeUserIdStreamProfileMatrixTest {
     /**
      * 百宝箱试用运行 — 请求携带的 environment_id 转发前读时回源（cache-aside）：
      * runtime 只读 Redis 无 DB 回退，缓存缺失（TTL 过期 / 运行期清空）时占位符会
-     * 静默解析失败；转发 environment_id 原样透传（只回源缓存，不改解析结果）
+     * 静默解析失败；回源按 (envId, 转发 workspace) 维度收口，跨项目时由工具类补写
+     * 请求 workspace 键；转发 environment_id 原样透传（只回源缓存，不改解析结果）
      */
     @org.junit.jupiter.api.Test
     void workflowAssetTrialRun_ExplicitEnvBackfillsCacheBeforeForward() {
@@ -236,7 +238,7 @@ class RuntimeUserIdStreamProfileMatrixTest {
                 new HttpHeaders());
 
             assertThat(result).isEqualTo("feign-ok");
-            verify(agentServiceProxyService).ensureEnvironmentCache("p0", "env0");
+            verify(agentServiceProxyService).ensureEnvironmentCache("p0", "ws0", "env0");
             verify(runtimeClient).runWorkflowWithConversation(eq("token"), isNull(), eq("p0"), eq("wf0"), eq("c0"),
                 eq("ws0"), eq("env0"), isNull(), eq(body));
         }
@@ -263,8 +265,8 @@ class RuntimeUserIdStreamProfileMatrixTest {
 
             controller.runAssetsWorkflow("p0", "ws0", null, "wf0", "c0", null, false, body, new HttpHeaders());
 
-            verify(agentServiceProxyService).ensureEnvironmentCache("p0", null);
-            verify(agentServiceProxyService, never()).resolveEnvironmentId(anyString(), any());
+            verify(agentServiceProxyService).ensureEnvironmentCache("p0", "ws0", null);
+            verify(agentServiceProxyService, never()).resolveEnvironmentId(anyString(), any(), any());
             verify(runtimeClient).runWorkflowWithConversation(eq("token"), isNull(), eq("p0"), eq("wf0"), eq("c0"),
                 eq("ws0"), isNull(), isNull(), eq(body));
         }
@@ -273,7 +275,8 @@ class RuntimeUserIdStreamProfileMatrixTest {
     /**
      * 百宝箱 Agent 试用运行 — 请求携带的 environment_id 转发前读时回源（cache-aside）：
      * 与 workflow 试用入口同款收口；runtime 只读 Redis 无 DB 回退，缓存缺失时发布方
-     * 智能体的占位符会静默解析失败；转发 environment_id 原样透传（只回源缓存）
+     * 智能体的占位符会静默解析失败；回源按 (envId, 转发 workspace) 维度收口；
+     * 转发 environment_id 原样透传（只回源缓存）
      */
     @org.junit.jupiter.api.Test
     void agentAssetTrialRun_ExplicitEnvBackfillsCacheBeforeForward() {
@@ -293,7 +296,7 @@ class RuntimeUserIdStreamProfileMatrixTest {
                 false, body, new HttpHeaders(), "env0");
 
             assertThat(result).isEqualTo("feign-ok");
-            verify(agentServiceProxyService).ensureEnvironmentCache("p0", "env0");
+            verify(agentServiceProxyService).ensureEnvironmentCache("p0", "ws0", "env0");
             verify(runtimeClient).runAgentWithConversation(eq("token"), any(), isNull(), eq("p0"), eq("ag0"), eq("c0"),
                 eq("ws0"), isNull(), isNull(), isNull(), eq("env0"), eq(body));
         }
@@ -321,10 +324,10 @@ class RuntimeUserIdStreamProfileMatrixTest {
             controller.runAssetsAgentWithConversation("p0", "ws0", null, "ag0", "c0", null, null, false, body,
                 new HttpHeaders(), null);
 
-            verify(agentServiceProxyService).ensureEnvironmentCache("p0", null);
-            verify(agentServiceProxyService, never()).resolveEnvironmentId(anyString(), any());
-            verify(agentServiceProxyService, never()).resolveEnvironmentIdForSingleAgent(anyString(), anyString(),
-                any());
+            verify(agentServiceProxyService).ensureEnvironmentCache("p0", "ws0", null);
+            verify(agentServiceProxyService, never()).resolveEnvironmentId(anyString(), any(), any());
+            verify(agentServiceProxyService, never()).resolveEnvironmentIdForSingleAgent(anyString(), any(),
+                anyString(), any());
             verify(runtimeClient).runAgentWithConversation(eq("token"), any(), isNull(), eq("p0"), eq("ag0"), eq("c0"),
                 eq("ws0"), isNull(), isNull(), isNull(), isNull(), eq(body));
         }

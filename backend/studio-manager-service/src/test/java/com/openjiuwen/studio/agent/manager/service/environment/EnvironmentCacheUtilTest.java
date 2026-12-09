@@ -246,7 +246,7 @@ class EnvironmentCacheUtilTest {
         when(redisClient.exists("environment:env-1:workspaceId:ws-missing")).thenReturn(false);
         when(redisClient.exists("environment:env-1:workspaceId:ws-cached")).thenReturn(true);
 
-        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1");
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-missing", "env-1");
 
         // 只回填缺失键，仍在有效期内的缓存不被覆盖
         verify(redisClient).set(eq("environment:env-1:workspaceId:ws-missing"), eq("{\"k\":\"v1\"}"),
@@ -260,16 +260,16 @@ class EnvironmentCacheUtilTest {
             .thenReturn(List.of(variable("env-1", "ws-1", "")));
         when(redisClient.exists("environment:env-1:workspaceId:ws-1")).thenReturn(false);
 
-        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1");
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1");
 
         verify(redisClient).set(eq("environment:env-1:workspaceId:ws-1"), eq("{}"), eq(Duration.ofDays(1)));
     }
 
     @Test
     void testEnsureEnvironmentCache_BlankArgsNoop() {
-        environmentCacheUtil.ensureEnvironmentCache(null, "env-1");
-        environmentCacheUtil.ensureEnvironmentCache("proj-1", " ");
-        environmentCacheUtil.ensureEnvironmentCache(null, null);
+        environmentCacheUtil.ensureEnvironmentCache(null, "ws-1", "env-1");
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", " ");
+        environmentCacheUtil.ensureEnvironmentCache(null, null, null);
 
         verify(environmentVariableMapper, never()).findByProjectIdAndEnvId(anyString(), anyString());
         verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
@@ -279,7 +279,7 @@ class EnvironmentCacheUtilTest {
     void testEnsureEnvironmentCache_NoDbRowsNoop() {
         when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1")).thenReturn(Collections.emptyList());
 
-        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1");
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", null, "env-1");
 
         verify(redisClient, never()).exists(anyString());
     }
@@ -289,7 +289,7 @@ class EnvironmentCacheUtilTest {
         when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1"))
             .thenReturn(List.of(variable("env-1", null, "{\"k\":\"v\"}")));
 
-        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1");
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", null, "env-1");
 
         verify(redisClient, never()).exists(anyString());
         verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
@@ -300,7 +300,7 @@ class EnvironmentCacheUtilTest {
         when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1"))
             .thenThrow(new RuntimeException("db down"));
 
-        assertDoesNotThrow(() -> environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1"));
+        assertDoesNotThrow(() -> environmentCacheUtil.ensureEnvironmentCache("proj-1", null, "env-1"));
 
         verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
     }
@@ -311,7 +311,49 @@ class EnvironmentCacheUtilTest {
             .thenReturn(List.of(variable("env-1", "ws-1", "{\"k\":\"v\"}")));
         when(redisClient.exists("environment:env-1:workspaceId:ws-1")).thenThrow(new RuntimeException("redis down"));
 
-        assertDoesNotThrow(() -> environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1"));
+        assertDoesNotThrow(() -> environmentCacheUtil.ensureEnvironmentCache("proj-1", null, "env-1"));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_CachedRuntimeKeySkipsDb() {
+        when(redisClient.exists("environment:env-1:workspaceId:ws-1")).thenReturn(true);
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1");
+
+        // 稳态短路：runtime 本次要读的键已在缓存，0 次 DB 访问（热路径保护）
+        verify(environmentVariableMapper, never()).findByProjectIdAndEnvId(anyString(), anyString());
+        verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_ThrottledWithinWindow() {
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1"))
+            .thenReturn(List.of(variable("env-1", "ws-1", "{\"k\":\"v\"}")));
+        when(redisClient.exists("environment:env-1:workspaceId:ws-1")).thenReturn(false);
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1");
+        // 窗口内第二次：本地节流直接返回，不重复查 DB / Redis
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1");
+
+        verify(environmentVariableMapper, times(1)).findByProjectIdAndEnvId("proj-1", "env-1");
+
+        // 窗口过期后恢复回源（测试以 0 窗口模拟窗口过期）
+        ReflectionTestUtils.setField(environmentCacheUtil, "ensureAttemptIntervalMs", 0L);
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1");
+
+        verify(environmentVariableMapper, times(2)).findByProjectIdAndEnvId("proj-1", "env-1");
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_RedisPrecheckFailureThrottled() {
+        when(redisClient.exists("environment:env-1:workspaceId:ws-1")).thenThrow(new RuntimeException("redis down"));
+
+        assertDoesNotThrow(() -> environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1"));
+        assertDoesNotThrow(() -> environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-1", "env-1"));
+
+        // 失败退避：Redis 不可用时窗口内不再逐请求重试打 Redis / DB，错误日志按窗口收敛
+        verify(redisClient, times(1)).exists(anyString());
+        verify(environmentVariableMapper, never()).findByProjectIdAndEnvId(anyString(), anyString());
     }
 
     @Test
@@ -324,14 +366,57 @@ class EnvironmentCacheUtilTest {
         env.setProjectId("proj-owner");
         when(environmentManagerMapper.findById("env-shared")).thenReturn(env);
         when(environmentVariableMapper.findByProjectIdAndEnvId("proj-owner", "env-shared"))
-            .thenReturn(List.of(variable("env-shared", "ws-1", "{\"k\":\"v\"}")));
-        when(redisClient.exists("environment:env-shared:workspaceId:ws-1")).thenReturn(false);
+            .thenReturn(List.of(variable("env-shared", "ws-owner", "{\"k\":\"v\"}")));
+        when(redisClient.exists("environment:env-shared:workspaceId:ws-owner")).thenReturn(false);
 
-        environmentCacheUtil.ensureEnvironmentCache("proj-caller", "env-shared");
+        // 转发 workspace 恰有归属项目行：行回填即覆盖 runtime 读的键，不重复写
+        environmentCacheUtil.ensureEnvironmentCache("proj-caller", "ws-owner", "env-shared");
 
         // 按 envId 反查真实归属项目回填：缺失缓存不再被调用方项目维度查空静默放过
-        verify(redisClient).set(eq("environment:env-shared:workspaceId:ws-1"), eq("{\"k\":\"v\"}"),
+        verify(redisClient, times(1)).set(eq("environment:env-shared:workspaceId:ws-owner"), eq("{\"k\":\"v\"}"),
             eq(Duration.ofDays(1)));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_CrossProjectBackfillsRuntimeWorkspaceKey() {
+        // 跨项目链路（百宝箱试用/共享智能体）：runtime 按 (envId, 请求 workspace) 读
+        // 缓存，而变量行挂在归属项目的 workspace 下——请求 workspace 无行时按归属
+        // 项目行值补写该键，保证发布方占位符解析到发布方配置
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-caller", "env-shared"))
+            .thenReturn(Collections.emptyList());
+        EnvironmentManagerEntity env = new EnvironmentManagerEntity();
+        env.setId("env-shared");
+        env.setProjectId("proj-owner");
+        when(environmentManagerMapper.findById("env-shared")).thenReturn(env);
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-owner", "env-shared"))
+            .thenReturn(List.of(variable("env-shared", "ws-owner", "{\"k\":\"v\"}")));
+        when(redisClient.exists("environment:env-shared:workspaceId:ws-owner")).thenReturn(false);
+        when(redisClient.exists("environment:env-shared:workspaceId:ws-caller")).thenReturn(false);
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-caller", "ws-caller", "env-shared");
+
+        // 归属项目行键回填
+        verify(redisClient).set(eq("environment:env-shared:workspaceId:ws-owner"), eq("{\"k\":\"v\"}"),
+            eq(Duration.ofDays(1)));
+        // runtime 实际读的键（envId + 请求 workspace）同样回填发布方行值
+        verify(redisClient).set(eq("environment:env-shared:workspaceId:ws-caller"), eq("{\"k\":\"v\"}"),
+            eq(Duration.ofDays(1)));
+    }
+
+    @Test
+    void testEnsureEnvironmentCache_SameProjectMissingRuntimeRowNoFallback() {
+        when(environmentVariableMapper.findByProjectIdAndEnvId("proj-1", "env-1"))
+            .thenReturn(List.of(variable("env-1", "ws-1", "{\"k\":\"v\"}")));
+        when(redisClient.exists("environment:env-1:workspaceId:ws-1")).thenReturn(false);
+        when(redisClient.exists("environment:env-1:workspaceId:ws-2")).thenReturn(false);
+
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", "ws-2", "env-1");
+
+        verify(redisClient).set(eq("environment:env-1:workspaceId:ws-1"), eq("{\"k\":\"v\"}"),
+            eq(Duration.ofDays(1)));
+        // 同项目缺行不兜底：变量按 workspace 维度配置是既有语义，
+        // 不向未配置变量的 workspace 复制其它 workspace 的值
+        verify(redisClient, never()).set(eq("environment:env-1:workspaceId:ws-2"), anyString(), any(Duration.class));
     }
 
     @Test
@@ -344,7 +429,7 @@ class EnvironmentCacheUtilTest {
         env.setProjectId("proj-1");
         when(environmentManagerMapper.findById("env-1")).thenReturn(env);
 
-        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-1");
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", null, "env-1");
 
         verify(environmentVariableMapper, times(1)).findByProjectIdAndEnvId("proj-1", "env-1");
         verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
@@ -356,7 +441,7 @@ class EnvironmentCacheUtilTest {
             .thenReturn(Collections.emptyList());
         when(environmentManagerMapper.findById("env-x")).thenReturn(null);
 
-        environmentCacheUtil.ensureEnvironmentCache("proj-1", "env-x");
+        environmentCacheUtil.ensureEnvironmentCache("proj-1", null, "env-x");
 
         verify(environmentVariableMapper, times(1)).findByProjectIdAndEnvId(anyString(), anyString());
         verify(redisClient, never()).set(anyString(), anyString(), any(Duration.class));
