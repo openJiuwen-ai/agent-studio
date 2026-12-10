@@ -14,6 +14,8 @@ import com.openjiuwen.studio.agent.common.exception.AgentStudioException;
 import com.openjiuwen.studio.agent.foundation.base.utils.JacksonUtils;
 import com.openjiuwen.studio.agent.manager.obs.MgObsService;
 
+import com.fasterxml.jackson.databind.JsonNode;
+
 import lombok.extern.slf4j.Slf4j;
 
 import org.apache.commons.collections4.CollectionUtils;
@@ -224,6 +226,43 @@ public class KbConnectionStorageService {
         } catch (Exception e) {
             log.error("Write openjiuwen connection to OBS failed. connectionId: {}", connectionId, e);
             throw new AgentStudioException(StudioError.OBS_FAILED);
+        }
+    }
+
+    /**
+     * 判断 OBS 上指定连接文件是否已包含有效的 OpenJiuwen model_config 参数。
+     *
+     * @param connectionId 连接ID
+     * @return 若 OBS 连接文件已存在且 params 中包含非空 model_config 则返回 true
+     */
+    public boolean hasOpenJiuwenModelConfig(String connectionId) {
+        if (StringUtils.isEmpty(connectionId)) {
+            return false;
+        }
+        try {
+            String objectKey = String.format(CONNECTION_PATH, connectionId);
+            String existingContent = mgObsService.getObjectOrNull(objectKey);
+            if (StringUtils.isEmpty(existingContent)) {
+                return false;
+            }
+            JsonNode root = JacksonUtils.readValue(existingContent, JsonNode.class);
+            JsonNode paramsNode = root != null ? root.get("params") : null;
+            if (paramsNode == null || !paramsNode.isArray()) {
+                return false;
+            }
+            for (JsonNode param : paramsNode) {
+                JsonNode codeNode = param.get("code");
+                JsonNode valueNode = param.get("value");
+                if (codeNode != null && "model_config".equals(codeNode.asText())
+                    && valueNode != null && StringUtils.isNotEmpty(valueNode.asText())) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            log.warn("Check existing OpenJiuwen model_config in OBS failed: connectionId={}, error={}",
+                connectionId, e.getMessage());
+            return false;
         }
     }
 
