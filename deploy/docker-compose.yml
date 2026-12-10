@@ -311,6 +311,8 @@ services:
       SECURITY_SANDBOX_IDLE_TTL: ${SECURITY_SANDBOX_IDLE_TTL:-600}
       SECURITY_SANDBOX_TIMEOUT: ${SECURITY_SANDBOX_TIMEOUT:-900}
       SECURITY_SANDBOX_SCOPE: ${SECURITY_SANDBOX_SCOPE:-system}
+      # 单智能体（ReAct）skill 工具执行模式：local（默认，与历史行为一致）/ sandbox（需 SECURITY_SANDBOX_SERVER）/ auto
+      REACT_SKILL_EXEC_MODE: ${REACT_SKILL_EXEC_MODE:-local}
       # 代码黑名单关键字（JSON 数组，由 flow_code._check_blacklist 的 json.loads 解析）
       CODE_BLACK_LIST: ${CODE_BLACK_LIST:-["subprocess","os.system","os.popen","os.exec","os.spawn","os.fork","os.kill","os.remove","os.unlink","os.rmdir","os.rename","os.chmod","os.chown","__import__","importlib","ctypes","socket","shutil","multiprocessing"]}
       # 是否允许本地代码执行（默认 false，仅限可信内网设为 true）

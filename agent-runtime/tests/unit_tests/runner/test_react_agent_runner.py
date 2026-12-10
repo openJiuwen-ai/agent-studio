@@ -21,7 +21,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agent_runtime.common.background_task import run_in_background
-from agent_runtime.runner.react_agent_runner import ReActAgentRunner, build_skills_prompt, register_skill_tools
+from agent_runtime.runner.react_agent_runner import (
+    ReActAgentRunner,
+    build_skills_prompt,
+    register_skill_tools,
+    resolve_skill_prompt_dir,
+)
 from jiuwen.extension.wrapper.mcp_server_loader import convert_ir_to_server_config
 
 
@@ -225,12 +230,163 @@ class TestBuildSkillsPrompt:
         }
         assert build_skills_prompt(ir_json) == ""
 
+    @staticmethod
+    def test_sandbox_mode_uses_container_path_and_hint():
+        """sandbox 模式：路径取传入的容器目录，并追加沙箱执行提示。"""
+        ir_json = {
+            "configs": {
+                "skills": {
+                    "skill_dir": "skills/agent-123",
+                    "skill_info": [
+                        {"name": "my-skill", "description": "测试"}
+                    ]
+                }
+            }
+        }
+        result = build_skills_prompt(
+            ir_json,
+            skill_work_dir="/tmp/agent-studio/react-skills/agent-123",
+            exec_mode="sandbox",
+        )
 
-class TestRegisterSkillTools:
-    """验证 register_skill_tools 正确注册 read_file/execute_code/execute_cmd 到 ability_manager"""
+        assert "/tmp/agent-studio/react-skills/agent-123/my-skill" in result
+        assert "isolated sandbox" in result
+        assert "absolute paths" in result
 
     @staticmethod
-    def test_registers_three_tools():
+    def test_local_mode_has_no_sandbox_hint():
+        """local 模式不追加沙箱提示（保持历史提示词不变）。"""
+        ir_json = {
+            "configs": {
+                "skills": {
+                    "skill_dir": "skills/agent-123",
+                    "skill_info": [
+                        {"name": "my-skill", "description": "测试"}
+                    ]
+                }
+            }
+        }
+        result = build_skills_prompt(ir_json, skill_work_dir="/opt/tmp/agent/skills/agent-123")
+
+        assert "isolated sandbox" not in result
+
+    @staticmethod
+    def test_unsafe_skill_names_are_skipped():
+        """含路径分隔符 / .. 的 skill 名不进提示词（避免引导模型越出 skill 根目录）。"""
+        ir_json = {
+            "configs": {
+                "skills": {
+                    "skill_dir": "skills/agent-123",
+                    "skill_info": [
+                        {"name": "../../etc", "description": "穿越"},
+                        {"name": "a\\b", "description": "反斜杠"},
+                        {"name": "..", "description": "上级目录"},
+                        {"name": "my-skill", "description": "正常"},
+                    ]
+                }
+            }
+        }
+        result = build_skills_prompt(ir_json, skill_work_dir="/tmp/agent-studio/react-skills/agent-123")
+
+        assert "my-skill" in result
+        assert "etc" not in result
+        assert "a\\b" not in result
+        assert "1. Skill name: my-skill" in result
+
+    @staticmethod
+    def test_only_unsafe_skill_names_returns_empty():
+        ir_json = {
+            "configs": {
+                "skills": {
+                    "skill_dir": "skills/agent-123",
+                    "skill_info": [{"name": "../x", "description": "穿越"}]
+                }
+            }
+        }
+        assert build_skills_prompt(ir_json, skill_work_dir="/opt/tmp/agent/skills/agent-123") == ""
+
+
+class TestResolveSkillPromptDir:
+    """skill 工具运行模式与提示词目录解析（_run_streaming_impl 接线）。"""
+
+    @staticmethod
+    def _settings(exec_mode, server):
+        return SimpleNamespace(
+            react_skill=SimpleNamespace(exec_mode=exec_mode),
+            security_sandbox=SimpleNamespace(server=server),
+        )
+
+    @staticmethod
+    def test_local_mode_uses_local_dir():
+        ir_json = {"agentId": "agent-1"}
+        with patch(
+            "agent_runtime.runner.react_agent_runner.settings",
+            TestResolveSkillPromptDir._settings("local", "http://127.0.0.1:8321"),
+        ):
+            mode, prompt_dir = resolve_skill_prompt_dir(
+                ir_json, "/opt/tmp/agent/skills/agent-1", [{"name": "demo"}]
+            )
+
+        assert mode == "local"
+        assert prompt_dir == "/opt/tmp/agent/skills/agent-1"
+
+    @staticmethod
+    def test_sandbox_mode_uses_container_dir():
+        ir_json = {"agentId": "agent-1"}
+        with patch(
+            "agent_runtime.runner.react_agent_runner.settings",
+            TestResolveSkillPromptDir._settings("sandbox", "http://127.0.0.1:8321"),
+        ):
+            mode, prompt_dir = resolve_skill_prompt_dir(
+                ir_json, "/opt/tmp/agent/skills/agent-1", [{"name": "demo"}]
+            )
+
+        assert mode == "sandbox"
+        assert prompt_dir == "/tmp/agent-studio/react-skills/agent-1"
+
+    @staticmethod
+    def test_auto_mode_follows_sandbox_server():
+        ir_json = {"agentId": "agent-1"}
+        with patch(
+            "agent_runtime.runner.react_agent_runner.settings",
+            TestResolveSkillPromptDir._settings("auto", ""),
+        ):
+            mode, prompt_dir = resolve_skill_prompt_dir(
+                ir_json, "/opt/tmp/agent/skills/agent-1", [{"name": "demo"}]
+            )
+
+        assert mode == "local"
+        assert prompt_dir == "/opt/tmp/agent/skills/agent-1"
+
+    @staticmethod
+    def test_no_skills_skips_mode_resolution():
+        """没有可用 skill 时不解析模式（显式 sandbox 缺服务器也不报错）。"""
+        with patch(
+            "agent_runtime.runner.react_agent_runner.settings",
+            TestResolveSkillPromptDir._settings("sandbox", ""),
+        ):
+            assert resolve_skill_prompt_dir({"agentId": "agent-1"}, "", [{"name": "demo"}]) == ("local", "")
+            assert resolve_skill_prompt_dir({"agentId": "agent-1"}, "/opt/tmp/x", []) == ("local", "")
+
+    @staticmethod
+    def test_explicit_sandbox_without_server_raises():
+        ir_json = {"agentId": "agent-1"}
+        with patch(
+            "agent_runtime.runner.react_agent_runner.settings",
+            TestResolveSkillPromptDir._settings("sandbox", ""),
+        ):
+            with pytest.raises(RuntimeError, match="SECURITY_SANDBOX_SERVER"):
+                resolve_skill_prompt_dir(
+                    ir_json, "/opt/tmp/agent/skills/agent-1", [{"name": "demo"}]
+                )
+
+
+class TestRegisterSkillTools:
+    """验证 local 模式 register_skill_tools 正确注册 read_file/execute_code/execute_cmd 到 ability_manager"""
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_registers_three_tools():
         """
         调用 register_skill_tools 后，ability_manager 应包含
         read_file、execute_code、execute_cmd 三个工具。
@@ -240,7 +396,7 @@ class TestRegisterSkillTools:
         agent_id = "test-agent-001"
         skill_work_dir = "/tmp/skill_work"
 
-        register_skill_tools(agent, agent_id, skill_work_dir)
+        await register_skill_tools(agent, agent_id, skill_work_dir, exec_mode="local")
 
         # ability_manager.add 应被调用 3 次
         assert agent.ability_manager.add.call_count == 3
@@ -256,7 +412,8 @@ class TestRegisterSkillTools:
         assert "execute_cmd" in registered_names
 
     @staticmethod
-    def test_no_duplicate_registration_on_repeated_call():
+    @pytest.mark.asyncio
+    async def test_no_duplicate_registration_on_repeated_call():
         """
         重复调用不应报错（add_sys_operation 返回 already exist 时跳过）。
         """
@@ -266,11 +423,11 @@ class TestRegisterSkillTools:
         skill_work_dir = "/tmp/skill_work"
 
         # 第一次调用
-        register_skill_tools(agent, agent_id, skill_work_dir)
+        await register_skill_tools(agent, agent_id, skill_work_dir, exec_mode="local")
         first_count = agent.ability_manager.add.call_count
 
         # 第二次调用（同一 agent_id）
-        register_skill_tools(agent, agent_id, skill_work_dir)
+        await register_skill_tools(agent, agent_id, skill_work_dir, exec_mode="local")
         second_count = agent.ability_manager.add.call_count
 
         # 两次都应成功注册 3 个工具
@@ -278,14 +435,32 @@ class TestRegisterSkillTools:
         assert second_count == 6  # 累计 6 次
 
     @staticmethod
-    def test_empty_skill_work_dir_still_registers():
+    @pytest.mark.asyncio
+    async def test_empty_skill_work_dir_still_registers():
         """skill_work_dir 为空时仍应注册工具（init_cwd 跳过但注册继续）"""
         agent = MagicMock()
         agent.ability_manager = MagicMock()
         agent_id = "test-agent-003"
 
-        register_skill_tools(agent, agent_id, "")
+        await register_skill_tools(agent, agent_id, "", exec_mode="local")
 
+        assert agent.ability_manager.add.call_count == 3
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_local_mode_does_not_read_sandbox_settings():
+        """默认 local 模式保持历史行为：不读沙箱配置、不上传（issue #1824 兼容要求）。"""
+        agent = MagicMock()
+        agent.ability_manager = MagicMock()
+        agent_id = "test-agent-004"
+
+        with patch(
+            "agent_runtime.runner.react_skill_sysop.upload_skills_to_sandbox",
+            new=AsyncMock(),
+        ) as upload:
+            await register_skill_tools(agent, agent_id, "/tmp/skill_work")
+
+        upload.assert_not_awaited()
         assert agent.ability_manager.add.call_count == 3
 
 
