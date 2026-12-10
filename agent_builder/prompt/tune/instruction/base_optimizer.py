@@ -59,7 +59,7 @@ class BasicOptimizer(ABC):
 
     @abstractmethod
     def do_optimize(
-        self, prompt: str, bad_cases: List, dataset: List
+        self, prompt: str, bad_cases: List, dataset: List, placeholder: Optional[List] = None
     ) -> OptimizeOutput:
         """do partition optimization"""
         pass

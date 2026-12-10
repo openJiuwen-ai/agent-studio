@@ -91,6 +91,8 @@ def test_do_optimize_accepts_placeholder_only_rewrite():
         content = placeholder[0].get("content", "") if placeholder else ""
         return f"full-{content}"
     setattr(opt, "_get_full_prompt", fake_get_full_prompt)
+    # 判重用 _fill_prompt（不含 examples 段），同样基于 placeholder content 区分
+    setattr(opt, "_fill_prompt", staticmethod(fake_get_full_prompt))
 
     # _process_with_placeholder 返回：指令本体不变 + placeholder content 改写
     rewritten_placeholder = [{"name": "tone", "content": "formal"}]

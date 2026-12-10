@@ -106,7 +106,7 @@ class GreedyOptimizer(BasicOptimizer):
         return instruction
 
     def do_optimize(
-        self, prompt: str, bad_cases: List, dataset: List
+        self, prompt: str, bad_cases: List, dataset: List, placeholder: Optional[List] = None
     ) -> OptimizeOutput:
         total_start = time.perf_counter()
         critique_start = time.perf_counter()
@@ -116,7 +116,12 @@ class GreedyOptimizer(BasicOptimizer):
         critique_time = time.perf_counter() - critique_start
 
         generation_start = time.perf_counter()
-        baseline_full_prompt = self._get_full_prompt(prompt, self._params.placeholder)
+        # 判重基线用传入的 placeholder（beam 父候选自带）或全局当前占位符，
+        # 避免父候选 placeholder 与全局不一致时基线错误
+        effective_placeholder = placeholder or self._params.placeholder
+        # 判重基线用 _fill_prompt（指令+placeholder，不含 examples/answer_format 共享段），
+        # 避免共享示例段抬高 ratio 误判有效候选为重复
+        baseline_full_prompt = self._fill_prompt(prompt, effective_placeholder)
         if not is_duplicate_in(baseline_full_prompt, self._seen_prompts):
             self._seen_prompts.append(baseline_full_prompt)
         if not is_duplicate_in(prompt, self._seen_instructions):
@@ -199,7 +204,8 @@ class GreedyOptimizer(BasicOptimizer):
                 )
                 prompt_update = None
                 continue
-            candidate_full_prompt = self._get_full_prompt(
+            # 判重用 _fill_prompt（不含 examples 共享段），避免共享段抬高 ratio 误判
+            candidate_full_prompt = self._fill_prompt(
                 prompt_update, placeholder_update
             )
             if not is_duplicate_in(
@@ -235,8 +241,10 @@ class GreedyOptimizer(BasicOptimizer):
             )
             return OptimizeOutput(prompt=None, placeholder=None, score=None)
         optimized_full_prompt = self._get_full_prompt(prompt_update, placeholder_update)
-        if not is_duplicate_in(optimized_full_prompt, self._seen_prompts):
-            self._seen_prompts.append(optimized_full_prompt)
+        # 判重用 _fill_prompt（不含 examples 共享段）；evaluate 用完整 optimized_full_prompt
+        optimized_dedup_prompt = self._fill_prompt(prompt_update, placeholder_update)
+        if not is_duplicate_in(optimized_dedup_prompt, self._seen_prompts):
+            self._seen_prompts.append(optimized_dedup_prompt)
         if not is_duplicate_in(prompt_update, self._seen_instructions):
             self._seen_instructions.append(prompt_update)
         eval_start = time.perf_counter()
@@ -402,7 +410,7 @@ class BeamSearchOptimizer(GreedyOptimizer):
         self._candidates = []
 
     def do_optimize(
-        self, prompt: str, bad_cases: List, dataset: List
+        self, prompt: str, bad_cases: List, dataset: List, placeholder: Optional[List] = None
     ) -> OptimizeOutput:
         """
         Generates and applies a critique to improve instruction based on errors
@@ -441,7 +449,7 @@ class BeamSearchOptimizer(GreedyOptimizer):
             # _skip_rounds，一轮 beam 多个父候选全无效会重复累加致虚高；
             # beam 循环内不让 Greedy 累加，由 valid_children==0 统一累加一次
             saved_skip_rounds = self._skip_rounds
-            opt_result = super().do_optimize(candidate[0], bad_cases, train_data)
+            opt_result = super().do_optimize(candidate[0], bad_cases, train_data, placeholder=candidate[1])
             self._skip_rounds = saved_skip_rounds
             prompt_candidate, placeholder_candidate = (
                 opt_result.prompt,
