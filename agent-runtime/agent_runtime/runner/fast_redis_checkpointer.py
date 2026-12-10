@@ -606,10 +606,8 @@ class FastRedisCheckpointer(Checkpointer):
         """
         prefix = build_key_with_namespace(
             session_id, WORKFLOW_NAMESPACE_GRAPH, workflow_id)
-        keys = [
-            key async for key in self._redis.scan_iter(
-                match=f"{prefix}*", count=_PREFIX_SCAN_COUNT)
-        ]
+        cursor = self._redis.scan_iter(match=f"{prefix}*", count=_PREFIX_SCAN_COUNT)
+        keys = [key async for key in cursor]
         deleted = 0
         for i in range(0, len(keys), _DELETE_BATCH_SIZE):
             deleted += await self._redis.delete(*keys[i:i + _DELETE_BATCH_SIZE])

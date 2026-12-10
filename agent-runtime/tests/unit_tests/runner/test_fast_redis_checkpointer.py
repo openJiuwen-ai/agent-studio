@@ -151,11 +151,13 @@ class TestPreWorkflowExecute:
 
     @pytest.mark.asyncio
     async def test_fresh_run_is_marked_and_indexed(
-        self, checkpointer, mock_redis
+        self, checkpointer, mock_delegate, mock_redis
     ):
         """非 InteractiveInput = 全新进入：写入 #indexed 标记并登记 fresh run。"""
         mock_redis.sadd = AsyncMock(return_value=1)
         mock_redis.expire = AsyncMock(return_value=True)
+        mock_redis.delete = AsyncMock(return_value=2)
+        mock_delegate.graph_store.return_value.get = AsyncMock(return_value="state")
         mock_session = MagicMock()
         mock_session.session_id = MagicMock(return_value="sess-1")
         mock_session.workflow_id = MagicMock(return_value="wf-1")
@@ -166,36 +168,47 @@ class TestPreWorkflowExecute:
             "agentBuilder:graph_ns:sess-1", "#indexed:wf-1"
         )
         mock_redis.expire.assert_any_await("agentBuilder:graph_ns:sess-1", 86400)
-        assert checkpointer.graph_store()._is_fresh_run("sess-1", "wf-1")
+        # 已登记为 fresh run：graph_store 读到的 checkpoint 被读时守卫丢弃
+        assert await checkpointer.graph_store().get("sess-1", "wf-1") is None
 
     @pytest.mark.asyncio
     async def test_resume_is_not_marked_and_clears_fresh(
-        self, checkpointer, mock_redis
+        self, checkpointer, mock_delegate, mock_redis
     ):
         """InteractiveInput = 中断恢复：不打标记，且撤销可能残留的 fresh 登记。"""
         from openjiuwen.core.session import InteractiveInput
 
         mock_redis.sadd = AsyncMock(return_value=1)
         mock_redis.expire = AsyncMock(return_value=True)
+        mock_redis.delete = AsyncMock()
+        mock_delegate.graph_store.return_value.get = AsyncMock(return_value="state")
         mock_session = MagicMock()
         mock_session.session_id = MagicMock(return_value="sess-1")
         mock_session.workflow_id = MagicMock(return_value="wf-1")
-        checkpointer._fresh_runs.add(("sess-1", "wf-1"))
+        # 先以全新输入进入（登记 fresh），再以 InteractiveInput 恢复
+        await checkpointer.pre_workflow_execute(mock_session, {"query": "hi"})
+        calls_before = len(mock_redis.sadd.await_args_list)
 
         await checkpointer.pre_workflow_execute(mock_session, InteractiveInput())
 
-        index_calls = [
-            c.args for c in mock_redis.sadd.await_args_list
-            if c.args[0] == "agentBuilder:graph_ns:sess-1"
+        # 恢复只写哨兵，不写索引标记
+        resume_calls = [
+            c.args for c in mock_redis.sadd.await_args_list[calls_before:]
         ]
-        assert index_calls == []
-        assert not checkpointer.graph_store()._is_fresh_run("sess-1", "wf-1")
+        assert resume_calls == [("agentBuilder:session_exists:sess-1", "wf-1")]
+        # fresh 登记已撤销：恢复路径正常读取 checkpoint
+        assert await checkpointer.graph_store().get("sess-1", "wf-1") == "state"
+        mock_redis.delete.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_empty_workflow_id_skips_mark(self, checkpointer, mock_redis):
+    async def test_empty_workflow_id_skips_mark(
+        self, checkpointer, mock_delegate, mock_redis
+    ):
         """workflow_id 为空：不写标记、不登记 fresh（避免波及整个会话）。"""
         mock_redis.sadd = AsyncMock(return_value=1)
         mock_redis.expire = AsyncMock(return_value=True)
+        mock_redis.delete = AsyncMock()
+        mock_delegate.graph_store.return_value.get = AsyncMock(return_value="state")
         mock_session = MagicMock()
         mock_session.session_id = MagicMock(return_value="sess-1")
         mock_session.workflow_id = MagicMock(return_value="")
@@ -207,7 +220,9 @@ class TestPreWorkflowExecute:
             if c.args[0] == "agentBuilder:graph_ns:sess-1"
         ]
         assert index_calls == []
-        assert checkpointer._fresh_runs == set()
+        # 未登记 fresh：graph_store 正常返回 checkpoint
+        assert await checkpointer.graph_store().get("sess-1", "wf-1") == "state"
+        mock_redis.delete.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_marker_write_failure_does_not_raise(
@@ -422,20 +437,23 @@ class TestPostWorkflowExecute:
 
     @pytest.mark.asyncio
     async def test_fresh_mark_cleared_when_run_ends(
-        self, checkpointer, mock_redis
+        self, checkpointer, mock_delegate, mock_redis
     ):
         """运行结束（完成 / 异常 / 中断）后 fresh 登记失效，恢复路径不受读守卫影响。"""
-        mock_redis.delete = AsyncMock(return_value=0)
-        mock_redis.srem = AsyncMock(return_value=1)
-        mock_redis.smembers = _smembers({b"#indexed:wf-1"})
+        mock_redis.sadd = AsyncMock(return_value=1)
+        mock_redis.expire = AsyncMock(return_value=True)
+        mock_redis.delete = AsyncMock()
+        mock_delegate.graph_store.return_value.get = AsyncMock(return_value="state")
         mock_session = self._make_session()
-        checkpointer._fresh_runs.add(("sess-1", "wf-1"))
-
+        # 全新进入（登记 fresh）→ 运行结束（中断）
+        await checkpointer.pre_workflow_execute(mock_session, {"query": "hi"})
         await checkpointer.post_workflow_execute(
             mock_session, {"__interrupt__": True}, None
         )
 
-        assert ("sess-1", "wf-1") not in checkpointer._fresh_runs
+        # fresh 登记已失效：后续恢复读到的 checkpoint 正常返回
+        assert await checkpointer.graph_store().get("sess-1", "wf-1") == "state"
+        mock_redis.delete.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_precise_delete_failure_falls_back_to_prefix_delete(
@@ -1128,9 +1146,23 @@ class TestFreshRunCheckpointGuard:
 
         assert await store.get("sess-1", "wf-1") is None
 
-    def test_graph_store_shares_fresh_runs(self, checkpointer):
-        """graph_store() 拿到的是 checkpointer 的同一份 fresh 集合。"""
-        assert checkpointer.graph_store()._fresh_runs is checkpointer._fresh_runs
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_graph_store_sees_checkpointer_fresh_runs(
+        checkpointer, mock_delegate, mock_redis
+    ):
+        """graph_store() 与 checkpointer 共享 fresh 集合（通过读时守卫行为验证）。"""
+        mock_redis.sadd = AsyncMock(return_value=1)
+        mock_redis.expire = AsyncMock(return_value=True)
+        mock_redis.delete = AsyncMock(return_value=2)
+        mock_delegate.graph_store.return_value.get = AsyncMock(return_value="state")
+        mock_session = MagicMock()
+        mock_session.session_id = MagicMock(return_value="sess-1")
+        mock_session.workflow_id = MagicMock(return_value="wf-1")
+
+        await checkpointer.pre_workflow_execute(mock_session, {"query": "hi"})
+
+        assert await checkpointer.graph_store().get("sess-1", "wf-1") is None
 
 
 class TestNsIndexingGraphStoreSave:
