@@ -50,9 +50,7 @@ class TuneConstant:
     DEFAULT_EVALUATION_METHOD: str = EVALUATION_METHOD_LLM
     DEFAULT_MAX_RUNNING_TASK_NUM: int = 64
     DEFAULT_PROMPT_CANDIDATES_NUM: int = 3
-    # 评估打分默认单次执行（多轮取均值会成倍增加评估耗时；
-    # 如需启用，任务创建时传 optimizeInfo.eval_execute_num=3）
-    DEFAULT_EVAL_EXECUTE_NUM: int = 1
+    DEFAULT_EVAL_EXECUTE_NUM: int = 3
     DEFAULT_TRAIN_DATASET_NUM: int = 32
     DEFAULT_STOP_SCORE: float = 1.0
 
@@ -62,8 +60,9 @@ class TuneConstant:
     PROMPT_DEDUP_SIMILARITY_THRESHOLD: float = 0.95
     # append-only 新增内容膨胀比阈值：新增内容相对原文长度的膨胀比
     # （(候选长-原文长)/原文长）>= 该阈值才判 append-only（追加大段示例/格式说明）；
-    # 补充约束/角色/边界等小膨胀不判，避免短文本一句约束误判 append-only
-    APPEND_ONLY_NEW_CONTENT_RATIO: float = 1.0
+    # 补充约束/角色/边界等小膨胀不判。阈值 3.0：新增内容 >= 3 倍原文长度
+    # 才判（短文本一句约束膨胀比 < 1.0 不判，长文本追加大段示例膨胀 >= 3.0 才判）
+    APPEND_ONLY_NEW_CONTENT_RATIO: float = 3.0
     # 示例轮避重指引中列出的近期已生成示例段数量上限（避免提示过长）
     EXAMPLE_SEEN_MEMORY_SIZE: int = 5
 

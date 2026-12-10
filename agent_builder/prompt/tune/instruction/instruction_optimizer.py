@@ -551,7 +551,9 @@ class BeamSearchOptimizer(GreedyOptimizer):
             # 但仅占位符改写的候选（指令本体未变、placeholder 实质改写）是有效候选，
             # 不应在指令本体判重这一关被误丢——与 GreedyOptimizer.do_optimize 一致，
             # 占位符有实质改写时跳过本体判重
-            placeholder_changed = any(
+            # 候选占位符与所有已保留占位符都不同才视为 placeholder_changed；
+            # any 语义会因与某个已保留不同就放行，错误放行与某已保留指令重复的候选
+            placeholder_changed = all(
                 self._placeholder_content_changed(candidate[1], kept)
                 for kept in kept_placeholders
             ) if kept_placeholders else False

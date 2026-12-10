@@ -1265,6 +1265,9 @@ class JointOptimizer:
             )
             if is_duplicated:
                 if attempt == 0:
+                    # 先把本轮重复示例纳入已见记忆，让下一轮 _build_avoid_seen_guidance
+                    # 能列出本轮失败的具体内容，避免重试仍产出相同示例后才被跳过
+                    self._seen_example_parts.append(new_example_part)
                     logger.info(
                         "Refine examples: generated examples duplicated with "
                         "deployed/seen, regenerating once with avoid-seen "
