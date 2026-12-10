@@ -84,6 +84,24 @@ def get_state_info(session: Optional[StateLike], key: Optional[str] = None) -> A
     return current
 
 
+def get_global_state_member(session: Optional[StateLike]) -> Optional[InMemoryCommitState]:
+    """取出 session 背后共享的 ``global_state`` 成员对象本身。
+
+    与 ``get_state_info(session, "global_state")``（返回成员底层 state dict 的引用）
+    不同，本函数返回 ``StateCollection`` 上的 ``global_state`` 成员对象本身，供需要
+    在其上临时包装 ``update_by_id`` 的调用方使用。
+
+    :param session: 会话对象（``node.Session`` 或 ``NodeSession``）。
+    :return: ``global_state`` 成员对象；取不到 ``StateCollection`` 或成员不是
+             ``InMemoryCommitState`` 时返回 ``None``。
+    """
+    inner_state = _get_state_collection(session)
+    if inner_state is None:
+        return None
+    member = getattr(inner_state, "_global_state", None)
+    return member if isinstance(member, InMemoryCommitState) else None
+
+
 def dump_state_info(session: Optional[StateLike]) -> dict:
     """导出 session 的完整状态信息。
 

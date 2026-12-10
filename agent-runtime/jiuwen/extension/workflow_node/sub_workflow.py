@@ -32,6 +32,7 @@ from typing import Any, AsyncIterator, Optional
 
 from agent_runtime.common.session_state_access import (
     dump_state_info,
+    get_global_state_member,
     get_state_info,
 )
 from jiuwen.extension.patches.workflow_sub_stream_patch import _interrupt_output_schema
@@ -185,9 +186,9 @@ class _ParentWriteTracker:
 def _track_parent_memory_writes(session: Session) -> None:
     """进入子工作流：开始记录父工作流节点的记忆变量写入（不支持的状态对象静默跳过）。"""
     try:
-        global_state = session._inner.state()._global_state
+        global_state = get_global_state_member(session)
         sub_id = session.get_executable_id()
-        if not isinstance(global_state, InMemoryCommitState) or not sub_id:
+        if global_state is None or not sub_id:
             return
         tracker = getattr(global_state, _PARENT_WRITE_TRACKER_ATTR, None)
         if tracker is None:
@@ -203,7 +204,7 @@ def _track_parent_memory_writes(session: Session) -> None:
 def _collect_parent_memory_writes(session: Session) -> list[dict]:
     """退出子工作流：结束记录，返回应并入父快照的父节点写入（没有记录时为空）。"""
     try:
-        global_state = session._inner.state()._global_state
+        global_state = get_global_state_member(session)
         tracker = getattr(global_state, _PARENT_WRITE_TRACKER_ATTR, None)
         if tracker is None:
             return []
