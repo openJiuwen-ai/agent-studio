@@ -1204,7 +1204,8 @@ class WorkflowWrapper:
             "node_type": data.get("node_type", ""),
             "should_interrupt": data.get("should_interrupt", False),
         }
-        for key in ("think", "output_mode", "parentNodeId", "workflow_id"):
+        # need_reply：QA 节点是否等待用户回复，控制器据此判断是否为真中断
+        for key in ("think", "output_mode", "parentNodeId", "workflow_id", "need_reply"):
             if key in data:
                 result_data[key] = data[key]
 
@@ -1303,6 +1304,7 @@ class WorkflowWrapper:
         }
         result_data.setdefault("enable_history", data.get("enable_history", True))
         for key in (
+            "need_reply",
             "origin_answer",
             "think",
             "output_mode",
