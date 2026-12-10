@@ -105,6 +105,7 @@ class OptimizeInfoValidator:
         cls._validate_example_num(optimize_info)
         cls._validate_cot_example_num(optimize_info)
         cls._validate_evaluation_method(optimize_info)
+        cls._validate_eval_execute_num(optimize_info)
         cls._validate_placeholder(optimize_info, params.get("rawTemplates", ""))
 
     @classmethod
@@ -181,6 +182,24 @@ class OptimizeInfoValidator:
                 f"llm_parallel must be in range "
                 f"[{TuneConstant.MIN_LLM_PARALLEL_DEGREE}, "
                 f"{TuneConstant.MAX_LLM_PARALLEL_DEGREE}]"
+            )
+
+    @classmethod
+    def _validate_eval_execute_num(cls, optimize_info: Dict[str, Any]) -> None:
+        """validate eval_execute_num"""
+        eval_execute_num = validate_parameter(
+            optimize_info, "eval_execute_num", int, required=False
+        )
+        if eval_execute_num is None:
+            return
+        if (
+            eval_execute_num < TuneConstant.MIN_EVAL_EXECUTE_NUM
+            or eval_execute_num > TuneConstant.MAX_EVAL_EXECUTE_NUM
+        ):
+            raise TaskParamsValidationException(
+                f"eval_execute_num must be in range "
+                f"[{TuneConstant.MIN_EVAL_EXECUTE_NUM}, "
+                f"{TuneConstant.MAX_EVAL_EXECUTE_NUM}]"
             )
 
     @classmethod

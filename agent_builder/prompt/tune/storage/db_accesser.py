@@ -249,20 +249,12 @@ class DbContextAccesser(BaseContextStoreAccesser):
                     context["sampled_incorrect_data"], ensure_ascii=False
                 ),
                 skipped_rounds=context.get("skipped_rounds", 0),
-                dedup_memory=json.dumps(
+                dedup_memory=self._truncate_dedup_memory_bytes(
                     {
-                        # 落库前裁剪到最近 N 条，避免无界累积超 MySQL TEXT 64KB
-                        "seen_example_parts": context.get("seen_example_parts", [])[
-                            -TuneConstant.DEDUP_MEMORY_MAX_SIZE:
-                        ],
-                        "seen_prompts": context.get("seen_prompts", [])[
-                            -TuneConstant.DEDUP_MEMORY_MAX_SIZE:
-                        ],
-                        "seen_instructions": context.get("seen_instructions", [])[
-                            -TuneConstant.DEDUP_MEMORY_MAX_SIZE:
-                        ],
-                    },
-                    ensure_ascii=False,
+                        "seen_example_parts": context.get("seen_example_parts", []),
+                        "seen_prompts": context.get("seen_prompts", []),
+                        "seen_instructions": context.get("seen_instructions", []),
+                    }
                 ),
             )
             iteration_round = context.get("iter_num")
@@ -377,6 +369,32 @@ class DbContextAccesser(BaseContextStoreAccesser):
             DBConstant.PROGRESS_TABLE, "dedup_memory", "TEXT"
         )
         logger.info("init db success")
+
+    @staticmethod
+    def _truncate_dedup_memory_bytes(memory: Dict[str, List], max_bytes: int = 60000) -> str:
+        """序列化 dedup_memory 并按 UTF-8 字节数裁剪到 < max_bytes。
+
+        MySQL TEXT 上限 65535 字节，ensure_ascii=False 下中文按 UTF-8 占 3 字节，
+        固定条数裁剪（如 20 条 × 2000 字 × 3 = 120KB）仍可能超限。按字节裁剪：
+        序列化后超限时从各 list 头部（最旧的）丢弃，直到 UTF-8 字节数 < max_bytes。
+        """
+        serialized = json.dumps(memory, ensure_ascii=False)
+        while len(serialized.encode("utf-8")) > max_bytes:
+            trimmed = False
+            for key in ("seen_example_parts", "seen_prompts", "seen_instructions"):
+                lst = memory.get(key, [])
+                if len(lst) > 1:
+                    memory[key] = lst[1:]  # 丢弃最旧的一条
+                    trimmed = True
+            if not trimmed:
+                # 各 list 都只剩 1 条仍超限：清空最长的（seen_example_parts 通常最长）
+                memory["seen_example_parts"] = []
+                memory["seen_prompts"] = []
+                memory["seen_instructions"] = []
+                serialized = json.dumps(memory, ensure_ascii=False)
+                break
+            serialized = json.dumps(memory, ensure_ascii=False)
+        return serialized
 
     def _ensure_column_exists(
         self, table_name: str, column_name: str, column_type: str
