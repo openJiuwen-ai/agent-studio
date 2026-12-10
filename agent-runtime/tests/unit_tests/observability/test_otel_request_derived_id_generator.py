@@ -349,6 +349,12 @@ class TestContractSamplingNotBypassed:
             receive=_recv,
         )
         # rate=0 → 归一化后上游 flags 应清成未采样(无 SAMPLED)
+        # patch 目标(#1789 review):_extract_upstream_traceparent 调
+        # resolve_explicit_parent_trace_flags(函数内 from agent_runtime.common.config
+        # import settings),故 patch agent_runtime.common.config.settings 有效;
+        # 与 L254/L598 patch agent_runtime.context.middleware.settings(测 dispatch 的
+        # enabled gate,middleware 用 from ...common.config import settings 绑定到
+        # middleware 模块)不同——两者测不同函数读不同 settings 绑定,均有效。
         with patch("agent_runtime.common.config.settings") as s:
             s.otel.sample_rate = 0.0
             ctx = _extract_upstream_traceparent(request)
@@ -382,6 +388,8 @@ class TestContractSamplingNotBypassed:
             receive=_recv,
         )
         # rate=1.0(>0)+ 上游 flags=00 → 归一化保持未采样(不改写 SAMPLED)
+        # patch 目标同 L352(见该处注释):_extract_upstream_traceparent 调
+        # resolve_explicit_parent_trace_flags(函数内 import common.config.settings)。
         with patch("agent_runtime.common.config.settings") as s:
             s.otel.sample_rate = 1.0
             ctx = _extract_upstream_traceparent(request)
