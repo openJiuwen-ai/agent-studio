@@ -72,6 +72,18 @@ _captured_entry_span_context: contextvars.ContextVar[list["SpanContext"] | None]
 # would mislead, #1789).
 _derived_id_generator_active: bool = False
 
+# Per-request mutable holder for an effective trace_id hex (a list with at
+# most one str). The middleware (parent task) sets a fresh [] before
+# ``call_next``; the QA-resume path (child task, workflow_runner) appends the
+# saved_trace_id-derived hex in place; the parent reads it when writing
+# ``X-OTel-Trace-Id`` so streaming (SSE) QA-resume responses carry the actual
+# trace_id (saved-derived), not the fallback (this-request X-Request-Id
+# derived). Non-resume streaming leaves it empty → fallback applies (and the
+# fallback == the real root trace_id, so X-OTel-Trace-Id stays correct).
+_effective_trace_id_hex: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "agent_runtime_otel_effective_trace_id_hex", default=None
+)
+
 
 def set_request_derived_trace_id(trace_id_int: int) -> contextvars.Token:
     """Bind a derived trace_id to the current context; return a reset token.
@@ -163,6 +175,42 @@ def entry_capture_scope():
         yield
     finally:
         reset_entry_capture_holder(token)
+
+
+# --- effective trace_id hex holder (QA-resume streaming, #1789 warning1) ---
+
+
+def set_effective_trace_id_holder() -> contextvars.Token:
+    """Parent task: set a fresh mutable holder before ``call_next``; return a reset token."""
+    return _effective_trace_id_hex.set([])
+
+
+def reset_effective_trace_id_holder(token: contextvars.Token | None) -> None:
+    """Parent task: reset the holder (end-of-request)."""
+    if token is not None:
+        _effective_trace_id_hex.reset(token)
+
+
+def record_effective_trace_id_hex(trace_id_hex: str) -> None:
+    """Child task (QA-resume): append the effective trace_id hex to the shared holder (in place).
+
+    Lets the streaming (SSE) QA-resume response carry the actual trace_id
+    (saved_trace_id-derived) in ``X-OTel-Trace-Id``, overriding the fallback
+    (this-request X-Request-Id derived) which differs from the real root
+    trace_id under QA resume. No-op when no holder is bound.
+    """
+    holder = _effective_trace_id_hex.get()
+    if holder is None:
+        return
+    if holder:
+        return  # already recorded (first writer wins)
+    holder.append(trace_id_hex)
+
+
+def get_effective_trace_id_hex() -> str | None:
+    """The effective trace_id hex for this request, if any (QA-resume override)."""
+    holder = _effective_trace_id_hex.get()
+    return holder[0] if holder else None
 
 
 # --- derived id generator active flag (mount verification, #1789) ---

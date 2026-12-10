@@ -48,6 +48,7 @@ try:
     from opentelemetry import trace as otel_trace
     from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
     from agent_runtime.observability.otel_trace_context import (
+        record_effective_trace_id_hex,
         reset_request_derived_trace_id,
         set_request_derived_trace_id,
     )
@@ -507,6 +508,14 @@ class WorkflowRunner:
                         # 的 saved_trace_id）。既真实根（无悬空父）又落在 saved_trace_id。
                         _derived_trace_id_token = set_request_derived_trace_id(
                             _to_otel_trace_id(saved_trace_id)
+                        )
+                        # #1789 warning1：流式（SSE）响应头在 body 消费前写入，此时根
+                        # Span 尚未创建（entry_sc 空），X-OTel-Trace-Id 走 fallback（本次
+                        # request_id 派生）≠ 实际（saved 派生）。record_effective_trace_id_hex
+                        # 把 saved 派生 hex 写入共享 holder（子→父 in-place mutate 回传），
+                        # middleware 写头时优先读它 → 流式 QA 恢复响应头 = saved 派生 = 实际。
+                        record_effective_trace_id_hex(
+                            format(_to_otel_trace_id(saved_trace_id), "032x")
                         )
                         _invalid_ambient = NonRecordingSpan(
                             SpanContext(

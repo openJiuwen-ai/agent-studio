@@ -65,10 +65,13 @@ from agent_runtime.common.config import settings
 from agent_runtime.observability.otel_parent_flags import resolve_injected_trace_flags
 from agent_runtime.observability.otel_trace_context import (
     get_captured_entry_span_context,
+    get_effective_trace_id_hex,
     is_derived_id_generator_active,
     reset_entry_capture_holder,
+    reset_effective_trace_id_holder,
     reset_request_derived_trace_id,
     set_entry_capture_holder,
+    set_effective_trace_id_holder,
     set_request_derived_trace_id,
 )
 from opentelemetry import context as otel_context, trace as otel_trace
@@ -159,29 +162,33 @@ def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
     """响应头回写 trace_id（#1754/#1789）。
 
     X-OTel-Trace-Id（可检索契约，硬保证）= 本服务首个 Span 的实际 trace_id：
+      - QA 恢复段在 call_next 子任务内 record_effective_trace_id_hex 覆盖 fallback
+        （saved 派生 ≠ 本次 request_id 派生），优先读它——流式（SSE）响应头在 body
+        消费前写入，此时 entry_sc 尚空（Span 未创建），走 fallback 会指向不存在的
+        trace（本次 request_id 派生）；effective holder 让流式 QA 恢复也带实际 trace_id。
       - 取 ``EntrySpanCaptureProcessor`` 经可变 holder 回传的入口 Span trace_id
-        （与 traceresponse 同源）。Starlette 子任务场景下，holder 经 in-place
-        mutate 回传父任务（非降级），故 entry_sc 在生产路径可用。
-      - 无捕获（采样率 0 DROP → SDK 不创建真实 Span → on_start 不触发；或
-        非采样路径）时降级回 fallback（本次 X-Request-Id 派生值 / 上游 trace_id）。
+        （与 traceresponse 同源），非流式路径可用。
+      - 无捕获（采样率 0 DROP / 流式 body 未消费 Span 未创建）时降级回 fallback
+        （本次 X-Request-Id 派生值 / 上游 trace_id）。
     此值与本服务真实根/入口 Span 的 trace_id 一致，客户端可检索到 Trace。
-    QA 恢复场景：恢复段在 call_next 内覆盖 derived ContextVar（父→子可传），
-    真实根 trace_id = saved_trace_id 派生值；entry_sc 经 holder 回传 →
-    X-OTel-Trace-Id = saved_trace_id 派生值 = 实际 trace_id（可检索，契约成立）。
 
-    traceresponse（W3C）= 本服务首个 Span 的完整上下文（trace_id + span_id +
-    trace_flags），与 X-OTel-Trace-Id 同源；仅未采样（entry_sc None）时不回写。
+    traceresponse（W3C，尽力而为，非硬契约）= 本服务首个 Span 的完整上下文
+    （trace_id + span_id + trace_flags），仅非流式路径（entry_sc 有值）回写。
+    流式（SSE）响应头在 body 消费前写入，此时 Span 尚未创建（entry_sc None），
+    traceresponse 不回写；X-OTel-Trace-Id 仍可检索（走 effective/fallback）。
     """
-    # entry_sc 经可变 holder 从子任务回传父任务（in-place mutate，非降级）。
-    # 有捕获 → X-OTel-Trace-Id 与 traceresponse 同源（实际 trace_id）；
-    # 无捕获（DROP/未采样）→ 降级 fallback（仍可检索：无上游=派生值=实际根 trace_id）。
+    # 优先级：entry_sc（非流式，同源 traceresponse）> effective（流式 QA 恢复）> fallback。
     entry_sc = get_captured_entry_span_context()
     if entry_sc is not None:
         effective_trace_id_hex = format(entry_sc.trace_id, "032x")
-    elif fallback_trace_id_hex:
-        effective_trace_id_hex = fallback_trace_id_hex
     else:
-        return
+        effective_hex = get_effective_trace_id_hex()
+        if effective_hex:
+            effective_trace_id_hex = effective_hex
+        elif fallback_trace_id_hex:
+            effective_trace_id_hex = fallback_trace_id_hex
+        else:
+            return
     response.headers["X-OTel-Trace-Id"] = effective_trace_id_hex
     if entry_sc is not None:
         response.headers["traceresponse"] = (
@@ -315,6 +322,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         _otel_token = None
         _derived_trace_id_token = None
         _entry_capture_token = None
+        _effective_trace_id_token = None
         request_token = None
         trace_token = None
         # call_next 前定格的 trace_id（无上游=X-Request-Id 派生；有上游=上游
@@ -354,6 +362,9 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # .on_start 向此 holder in-place append，父任务 call_next 后读回——
             # 子→父回传的唯一通道（ContextVar .set 在子任务不回传父任务）。
             _entry_capture_token = set_entry_capture_holder()
+            # #1789 warning1：QA 恢复段在 call_next 子任务内 record_effective_trace_id_hex
+            # 覆盖 fallback（saved 派生 ≠ 本次 request_id 派生），流式响应头能读到实际 trace_id。
+            _effective_trace_id_token = set_effective_trace_id_holder()
             request_token = _request_ctx.set(ctx)
             trace_token = set_session_id(trace_id)
 
@@ -510,3 +521,5 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                                 # 一请求。建立期未设（token None）则跳过。
                                 if _entry_capture_token is not None:
                                     reset_entry_capture_holder(_entry_capture_token)
+                                if _effective_trace_id_token is not None:
+                                    reset_effective_trace_id_holder(_effective_trace_id_token)

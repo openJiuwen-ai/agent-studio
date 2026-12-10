@@ -462,6 +462,73 @@ class TestResponseHeaderConsistencyOnQaResume:
             reset_request_derived_trace_id(token)
         provider.shutdown()
 
+    @staticmethod
+    def test_streaming_qa_resume_uses_effective_holder_not_fallback():
+        """#1789 warning1：流式(SSE)响应头在 body 消费前写入,entry_sc 空(根 Span 未创建)。
+
+        QA 恢复段 record_effective_trace_id_hex(saved 派生)写入共享 holder;middleware
+        写头时优先读它 → X-OTel-Trace-Id = saved 派生(实际),非 fallback(本次 request_id
+        派生)。traceresponse 不写(流式 entry_sc None)。模拟流式:不创建根 Span(entry_sc
+        None),只 record_effective_trace_id_hex。
+        """
+        from agent_runtime.observability.otel_trace_context import (
+            record_effective_trace_id_hex,
+            set_effective_trace_id_holder,
+            reset_effective_trace_id_holder,
+        )
+        fallback = _to_otel_trace_id("streaming-this-req")
+        saved = _to_otel_trace_id("streaming-saved-id")
+        assert fallback != saved
+        fallback_hex = format(fallback, "032x")
+
+        class _Resp:
+
+            def __init__(self):
+                self.headers = {}
+
+        # 模拟流式:entry_sc None(根 Span 未创建),effective holder 有 saved 派生
+        eff_token = set_effective_trace_id_holder()
+        try:
+            record_effective_trace_id_hex(format(saved, "032x"))
+            assert get_captured_entry_span_context() is None  # 流式:无 entry_sc
+            resp = _Resp()
+            _write_trace_response_headers(resp, fallback_hex)
+            # X-OTel-Trace-Id = saved 派生(effective holder),非 fallback
+            assert resp.headers["X-OTel-Trace-Id"] == format(saved, "032x")
+            assert resp.headers["X-OTel-Trace-Id"] != fallback_hex
+            # 流式无 entry_sc → 不写 traceresponse
+            assert "traceresponse" not in resp.headers
+        finally:
+            reset_effective_trace_id_holder(eff_token)
+
+    @staticmethod
+    def test_streaming_non_resume_falls_back_correctly():
+        """#1789 warning1：非恢复流式(无 effective holder)走 fallback,且 fallback=实际根 trace_id。
+
+        非恢复流式不 record_effective_trace_id_hex → holder 空 → 走 fallback(本次
+        request_id 派生 = 实际根 trace_id,无上游时正确)。traceresponse 不写。
+        """
+        from agent_runtime.observability.otel_trace_context import (
+            set_effective_trace_id_holder,
+            reset_effective_trace_id_holder,
+        )
+        fallback_hex = format(_to_otel_trace_id("non-resume-stream-req"), "032x")
+
+        class _Resp:
+
+            def __init__(self):
+                self.headers = {}
+
+        eff_token = set_effective_trace_id_holder()  # 空 holder,无 record
+        try:
+            assert get_captured_entry_span_context() is None
+            resp = _Resp()
+            _write_trace_response_headers(resp, fallback_hex)
+            assert resp.headers["X-OTel-Trace-Id"] == fallback_hex
+            assert "traceresponse" not in resp.headers
+        finally:
+            reset_effective_trace_id_holder(eff_token)
+
 
 class TestPostInitIdGeneratorMounting:
     """#1789 巡检测试用例。"""
