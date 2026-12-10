@@ -485,7 +485,11 @@ class BeamSearchOptimizer(GreedyOptimizer):
                 break
 
         if not is_contain_best_prompt:
+            # 保存 _skip_rounds：与主循环一致，super().do_optimize(Greedy) retry
+            # 耗尽会自增，兜底分支不让 Greedy 累加（由 valid_children==0 统一累加）
+            saved_skip_rounds = self._skip_rounds
             opt_result = super().do_optimize(prompt, bad_cases, train_data)
+            self._skip_rounds = saved_skip_rounds
             prompt_candidate, placeholder_candidate = (
                 opt_result.prompt,
                 opt_result.placeholder,
@@ -498,16 +502,20 @@ class BeamSearchOptimizer(GreedyOptimizer):
                 baseline_full_prompt = self._get_full_prompt(
                     prompt, self._params.placeholder
                 )
-                if not is_duplicate(optimized_full_prompt, baseline_full_prompt):
+                # 与基线重复的候选不计有效子代也不进候选集（与主循环一致，
+                # 否则 valid_children>0 绕过全无效跳过保护，重复候选参与评估）
+                if is_duplicate(optimized_full_prompt, baseline_full_prompt):
+                    logger.info(
+                        "Beam search: fallback child duplicated with baseline, skipped."
+                    )
+                else:
                     score, _, _ = self._evaluator.evaluate(
                         optimized_full_prompt, train_data, self._stop_event
                     )
-                else:
-                    score = None
-                valid_children += 1
-                candidate_prompts_with_score.append(
-                    (prompt_candidate, placeholder_candidate, score)
-                )
+                    valid_children += 1
+                    candidate_prompts_with_score.append(
+                        (prompt_candidate, placeholder_candidate, score)
+                    )
         sorted_candidates = sorted(
             candidate_prompts_with_score,
             key=lambda x: x[2] if x[2] is not None else -1,
