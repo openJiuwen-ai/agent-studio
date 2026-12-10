@@ -315,8 +315,8 @@ class ReActAgentRunner:
             "read_file_from_url 为兜底工具，当其他工具无法处理文件内容或者处理失败时才能使用。\n"
         )
 
+    @staticmethod
     def _build_skills_prompt(
-        self,
         ir_json: dict,
         skill_work_dir: str = "",
         exec_mode: str = EXEC_MODE_LOCAL,
@@ -602,7 +602,6 @@ class ReActAgentRunner:
 
         workflow_logger.info(f"[SkillDownload] skill_dir='{skill_dir}', skill_count={len(skill_info_list)}")
 
-        from agent_runtime.common.config import settings
         skill_storage_dir = settings.skill_storage.skill_storage_dir
 
         if skill_dir and not os.path.isabs(skill_dir):
