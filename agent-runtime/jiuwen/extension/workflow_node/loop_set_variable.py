@@ -106,6 +106,11 @@ class LoopSetVariable(LoopSetVariableComponent):
                 # Use left_ref_str (e.g. "global.is_valid") as key so update_dict
                 # stores at state["global"]["is_valid"] matching get_global path
                 root_session.state().update_global({left_ref_str: value})
+                # 写入即提交：update_global 仅暂存到 _updates，可见性依赖引擎
+                # after_step 的提交。并行汇聚（wait_for_all + 并行赋值）时，
+                # 判断节点的条件求值可能抢在该提交之前，读到上一轮的旧值。
+                # 与下方 io_state 路径 set_outputs 后显式 commit 的语义保持一致。
+                root_session.state().commit()
 
                 # MEMORY_VARIABLE refs that correspond to session vars need Redis persistence
                 var_name = left_ref_str[len(GLOBAL_REF_PREFIX):]

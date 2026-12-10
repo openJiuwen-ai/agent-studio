@@ -81,6 +81,10 @@ def _make_session_mock(
             self._globals.update(data)
 
         @staticmethod
+        def commit():
+            """真实 CommitState 的提交动作；fake 的 update_global 已即时生效。"""
+
+        @staticmethod
         def create_node_state(executable_id, parent_id):
             return FakeNodeState()
 
