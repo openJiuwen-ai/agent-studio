@@ -44,11 +44,10 @@ from agent_runtime.common.trace_compat import create_workflow_session_with_trace
 from agent_runtime.error_contract.factory import is_plugin_response_format_error
 
 try:
-    from opentelemetry import trace as otel_trace
-    from opentelemetry import context as otel_context
-    from opentelemetry.trace import SpanContext, TraceState
-    from opentelemetry.trace.span import NonRecordingSpan
-    from agent_runtime.observability.otel_parent_flags import resolve_injected_trace_flags
+    from agent_runtime.observability.otel_trace_context import (
+        reset_request_derived_trace_id,
+        set_request_derived_trace_id,
+    )
     _HAS_OTEL = True
 except ImportError:
     _HAS_OTEL = False
@@ -478,7 +477,7 @@ class WorkflowRunner:
         # Outer try/finally ensures OTel context token is always detached,
         # even if client disconnects at early yield points (start/workflow_start).
         try:
-            otel_token = None
+            _derived_trace_id_token = None
             # 恢复段 exec_id：建 session 前读取一次，inputs 构建时复用
             saved_exec_id = None
             if is_interrupted:
@@ -494,18 +493,13 @@ class WorkflowRunner:
                 if saved_trace_id:
                     # Update current OTel context to use saved_trace_id
                     if _HAS_OTEL:
-                        # 与 middleware 一致：父 TraceFlags 跟随 OTEL_SAMPLE_RATE，
-                        # 禁止硬编码 SAMPLED 绕过采样率 0（#1644/#1713）。
-                        _otel_trace_id = _to_otel_trace_id(saved_trace_id)
-                        _otel_span_ctx = SpanContext(
-                            trace_id=_otel_trace_id,
-                            span_id=int(uuid.uuid4().hex[:16], 16),
-                            is_remote=False,
-                            trace_flags=resolve_injected_trace_flags(_otel_trace_id),
-                            trace_state=TraceState(),
+                        # #1789：QA 恢复复用首段 trace_id，不再注入 NonRecordingSpan 虚拟父
+                        # （虚拟父永不导出，致链路缺根）。改为经 RequestDerivedIdGenerator
+                        # 派生注入：恢复段的真实根 Span 由 generator 沿用 saved_trace_id，根
+                        # Span 无悬空父。采样仍由 OTEL_SAMPLE_RATE 决策（ParentBased 根采样器）。
+                        _derived_trace_id_token = set_request_derived_trace_id(
+                            _to_otel_trace_id(saved_trace_id)
                         )
-                        _otel_span = NonRecordingSpan(_otel_span_ctx)
-                        otel_token = otel_context.attach(otel_trace.set_span_in_context(_otel_span))
                     session = create_workflow_session_with_trace(
                         session_id=session_id, trace_id=saved_trace_id,
                         execution_id=saved_exec_id or exec_id,
@@ -805,9 +799,9 @@ class WorkflowRunner:
                     "createdTime": int(time.time() * 1000),
                 }
         finally:
-            # Detach OTel context token if we attached one (QA resume)
-            if otel_token is not None:
-                otel_context.detach(otel_token)
+            # #1789：恢复段经 RequestDerivedIdGenerator 派生注入的 trace_id，逆序 reset
+            if _derived_trace_id_token is not None:
+                reset_request_derived_trace_id(_derived_trace_id_token)
 
     async def run_blocking(self, req: ExecutionRequest, execution_id: str | None = None) -> str:
         """执行 IR 工作流并返回完整结果"""

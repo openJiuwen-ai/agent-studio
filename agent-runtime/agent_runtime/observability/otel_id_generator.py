@@ -1,0 +1,108 @@
+#!/usr/bin/env python
+# -*- coding: UTF-8 -*-
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Request-derived OTel trace_id generator + root capture — issue #1789.
+
+Replaces the NonRecordingSpan ambient-parent injection that produced a
+dangling parent_span_id (missing root). When no upstream W3C traceparent is
+present, the OTel SDK creates a real root span with no parent;
+``RequestDerivedIdGenerator`` feeds the X-Request-Id-derived trace_id into
+that root via ``generate_trace_id()``, so the trace is retrievable by business
+request id while the root span has an empty parent_span_id.
+
+A ContextVar (in ``otel_trace_context.py``) carries the derived trace_id for
+the duration of a request (set by the middleware / runner). When unset (no
+request scope, e.g. a background task), ``generate_trace_id`` falls back to a
+random id — the SDK default — so unrelated background spans still get fresh
+trace ids.
+
+``RootSpanCaptureProcessor`` captures the first root span's context per
+request so the middleware can emit an accurate ``traceresponse`` (real
+span_id + sampled flags) without holding a provider reference.
+
+This module imports ``opentelemetry.sdk`` at module load; it is only imported
+on the OTel setup path (``tracer_otel.setup_otel_tracer``), where the SDK is
+guaranteed available (the openjiuwen tracer_otel extension requires it).
+"""
+
+from __future__ import annotations
+
+import secrets
+
+from opentelemetry import trace as _trace
+from opentelemetry.sdk.trace import SpanProcessor
+from opentelemetry.sdk.trace.id_generator import IdGenerator
+
+from agent_runtime.observability.otel_trace_context import (
+    _captured_root_span_context,
+    _request_derived_trace_id,
+)
+
+
+class RequestDerivedIdGenerator(IdGenerator):
+    """IdGenerator that honors a per-request derived trace_id for real roots.
+
+    - ``generate_trace_id()``: returns the request-derived trace_id when one
+      is bound (real root span for an HTTP/runner request); otherwise a fresh
+      random id (SDK default for background/unscoped spans).
+    - ``is_trace_id_random()``: False when a derived id is bound (deterministic
+      — no W3C random-trace-id flag), True otherwise.
+    - ``generate_span_id()``: always random — span ids are never derived.
+
+    Concurrency: the generator is a singleton on the shared tracer, but it
+    reads a ContextVar, so concurrent requests each see their own value.
+    """
+
+    def generate_trace_id(self) -> int:
+        derived = _request_derived_trace_id.get()
+        if derived is not None:
+            return derived
+        # Fallback for unscoped/background spans: fresh random id (SDK default).
+        trace_id = secrets.randbits(128)
+        return trace_id or 1  # trace_id must be non-zero (INVALID_TRACE_ID == 0)
+
+    def generate_span_id(self) -> int:
+        span_id = secrets.randbits(64)
+        while span_id == 0:  # span_id must be non-zero
+            span_id = secrets.randbits(64)
+        return span_id
+
+    def is_trace_id_random(self) -> bool:
+        # Deterministic when a derived trace_id is bound; random otherwise.
+        return _request_derived_trace_id.get() is None
+
+
+class RootSpanCaptureProcessor(SpanProcessor):
+    """Capture the first root span's context per request for response headers.
+
+    A root span has no valid parent (``parent_context`` carries an INVALID
+    span). Its context (trace_id / span_id / trace_flags) is stored in a
+    per-request ContextVar so the middleware can emit an accurate
+    ``traceresponse``. Runs on the span-creation hot path, so ``on_start``
+    MUST never raise — a failure only loses the captured context, falling back
+    to the derived trace_id for ``X-OTel-Trace-Id`` (never breaks tracing).
+    """
+
+    def on_start(self, span, parent_context=None):  # noqa: D401
+        try:
+            if _captured_root_span_context.get() is not None:
+                return  # already captured a root for this request
+            parent_span = _trace.get_current_span(parent_context)
+            parent_sc = parent_span.get_span_context()
+            if parent_sc is not None and parent_sc.is_valid:
+                return  # not a root — has a real parent
+            span_sc = span.get_span_context()
+            if span_sc is not None and span_sc.is_valid:
+                _captured_root_span_context.set(span_sc)
+        except Exception:  # noqa: BLE001 — never break span creation
+            pass
+
+    def on_end(self, span):  # noqa: D401
+        pass
+
+    def shutdown(self) -> None:
+        pass
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return True

@@ -1,0 +1,63 @@
+#!/usr/bin/env python
+# -*- coding: UTF-8 -*-
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Per-request OTel trace correlation channels — issue #1789.
+
+This module holds the request-scoped ContextVars that decouple the OTel
+trace_id control from the "real root" control:
+
+- ``_request_derived_trace_id``: the X-Request-Id-derived 128-bit trace_id,
+  bound for the duration of a request. ``RequestDerivedIdGenerator``
+  (in ``otel_id_generator.py``) reads it so a real root span created with no
+  upstream traceparent inherits the derived trace_id — retrievable by business
+  request id, while the root span has no parent.
+
+- ``_captured_root_span_context``: the first root span's SpanContext, captured
+  by ``RootSpanCaptureProcessor`` so the middleware can emit an accurate
+  ``traceresponse`` (real span_id + sampled flags).
+
+Both are ContextVars, so concurrent requests each see their own value; values
+do not leak across requests (per-coroutine scope). No ``opentelemetry.sdk``
+import here — only the base ``opentelemetry.trace`` types under TYPE_CHECKING —
+so this module is safe to import even when the SDK is not installed.
+"""
+
+from __future__ import annotations
+
+import contextvars
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from opentelemetry.trace import SpanContext
+
+# Per-request derived trace_id (128-bit int). None outside a request scope.
+_request_derived_trace_id: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "agent_runtime_otel_request_derived_trace_id", default=None
+)
+
+# Per-request captured root span context (for response headers). None until a
+# root span starts in this request scope.
+_captured_root_span_context: contextvars.ContextVar["SpanContext | None"] = contextvars.ContextVar(
+    "agent_runtime_otel_captured_root_span_context", default=None
+)
+
+
+def set_request_derived_trace_id(trace_id_int: int) -> contextvars.Token:
+    """Bind a derived trace_id to the current context; return a reset token.
+
+    The token MUST be reset (``reset_request_derived_trace_id``) in the same
+    scope's finally, restoring the caller's value (copy-on-write semantics).
+    """
+    return _request_derived_trace_id.set(trace_id_int)
+
+
+def reset_request_derived_trace_id(token: contextvars.Token | None) -> None:
+    """Reset the derived trace_id; pass the token from ``set_request_derived_trace_id``."""
+    if token is not None:
+        _request_derived_trace_id.reset(token)
+
+
+def get_captured_root_span_context() -> "SpanContext | None":
+    """The root span context captured for this request, if any (for response headers)."""
+    return _captured_root_span_context.get()

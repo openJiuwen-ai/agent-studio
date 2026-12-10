@@ -92,6 +92,21 @@ def setup_otel_tracer() -> None:
 
     otel_tracer = init_otel_tracer(config)
 
+    # #1789：用 RequestDerivedIdGenerator 替换 SDK 默认随机 id_generator——
+    # 无上游 traceparent 时，真实根 Span 的 trace_id 由 X-Request-Id 派生（可按
+    # 业务请求 ID 检索），根 Span 无悬空父（不再注入 NonRecordingSpan 虚拟父）。
+    # RootSpanCaptureProcessor 捕获真实根 Span 上下文，供响应头 traceresponse 回写。
+    try:
+        from agent_runtime.observability.otel_id_generator import (
+            RequestDerivedIdGenerator,
+            RootSpanCaptureProcessor,
+        )
+
+        otel_tracer.id_generator = RequestDerivedIdGenerator()
+        otel_tracer.span_processor.add_span_processor(RootSpanCaptureProcessor())
+    except Exception as idgen_exc:  # noqa: BLE001 — 不阻断 OTel 启动
+        logger.warning("otel request-derived id generator install failed: %s", idgen_exc)
+
     TracerHandlerRegistry.register_handler(
         "otel_agent", OtelAgentHandler(otel_tracer, config)
     )
