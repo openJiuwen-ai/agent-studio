@@ -162,16 +162,20 @@ def _extract_upstream_traceparent(request: Request):
     normalized_flags = resolve_explicit_parent_trace_flags(
         span_context.trace_id, upstream_flags_hex
     )
-    if int(normalized_flags) == int(span_context.trace_flags):
-        return ctx  # flags 未变，直接返回原 ctx
-    normalized_sc = SpanContext(
+    # #1789 review Low:两条分支均基于当前 context 构造,保留 baggage 等其它 OTel 键
+    # (flags 未变分支原返回基于空 Context 的提取结果 ctx,attach 后丢弃当前 context
+    # 的 baggage;flags 变化分支用 set_span_in_context 默认当前 context 保留 baggage。
+    # 统一基于当前 context,语义一致)。
+    final_sc = SpanContext(
         trace_id=span_context.trace_id,
         span_id=span_context.span_id,
         is_remote=True,
         trace_flags=normalized_flags,
         trace_state=span_context.trace_state,
     )
-    return otel_trace.set_span_in_context(NonRecordingSpan(normalized_sc))
+    return otel_trace.set_span_in_context(
+        NonRecordingSpan(final_sc), context=otel_context.get_current()
+    )
 
 
 def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
