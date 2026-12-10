@@ -61,3 +61,19 @@ def reset_request_derived_trace_id(token: contextvars.Token | None) -> None:
 def get_captured_root_span_context() -> "SpanContext | None":
     """The root span context captured for this request, if any (for response headers)."""
     return _captured_root_span_context.get()
+
+
+def clear_captured_root_span_context() -> None:
+    """Clear the captured root span context (end-of-request cleanup, #1789).
+
+    ``RootSpanCaptureProcessor`` sets this per request but does not reset it
+    (the processor has no request boundary signal). The middleware / runner
+    MUST call this in their finally so a captured root never leaks into the
+    next request sharing the same async task — without it, a reused task's
+    second request would emit the first request's root in ``traceresponse``.
+
+    Unlike the derived-trace_id reset, this is a plain ``set(None)`` (not
+    token-based): the captured root has no producer token to restore, and the
+    desired post-request state is unconditionally empty.
+    """
+    _captured_root_span_context.set(None)

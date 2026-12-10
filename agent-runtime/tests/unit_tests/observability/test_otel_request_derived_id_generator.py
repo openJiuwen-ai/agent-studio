@@ -25,7 +25,7 @@ from opentelemetry.sdk.trace.sampling import ParentBasedTraceIdRatio
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from agent_runtime.context.middleware import _to_otel_trace_id
+from agent_runtime.context.middleware import _to_otel_trace_id, _write_trace_response_headers
 from agent_runtime.observability.otel_id_generator import (
     RequestDerivedIdGenerator,
     RootSpanCaptureProcessor,
@@ -33,6 +33,7 @@ from agent_runtime.observability.otel_id_generator import (
 from agent_runtime.observability.otel_trace_context import (
     _captured_root_span_context,
     _request_derived_trace_id,
+    clear_captured_root_span_context,
     get_captured_root_span_context,
     reset_request_derived_trace_id,
     set_request_derived_trace_id,
@@ -273,3 +274,141 @@ class TestRootSpanCaptureProcessor:
         finally:
             reset_request_derived_trace_id(token)
         provider.shutdown()
+
+
+class TestResponseHeaderConsistencyOnQaResume:
+    """#1789 巡检 P1：QA 恢复覆盖派生 trace_id 后，响应头与实际根 trace_id 一致。
+
+    复刻真实时序：middleware 在 call_next 前用本次 request_id 派生值定格
+    fallback；call_next 内 QA 恢复用 saved_trace_id 覆盖 ContextVar；真实根
+    Span 的 trace_id 由覆盖后的 ContextVar（saved_trace_id）决定。响应头
+    X-OTel-Trace-Id 必须取实际根 trace_id（与 traceresponse 同源），而非
+    call_next 前定格的 fallback——否则客户端拿 X-OTel-Trace-Id 检索不到 trace。
+    """
+
+    @staticmethod
+    def test_response_header_matches_captured_root_not_fallback():
+        clear_captured_root_span_context()  # 干净起点（防前测残留）
+        provider = _provider(rate=1.0, capture=True)
+        tracer = provider.get_tracer("test")
+        # 本次请求的 fallback（middleware call_next 前定格）
+        fallback = _to_otel_trace_id("this-request-id")
+        # QA 恢复在 call_next 内覆盖：复用上一次的 trace_id
+        saved = _to_otel_trace_id("previous-saved-trace-id")
+        assert fallback != saved  # 两者不同才有意义
+
+        fallback_hex = format(fallback, "032x")
+
+        class _Resp:
+            def __init__(self):
+                self.headers = {}
+
+        # 模拟 middleware call_next 前先绑定 fallback（本请求派生值）
+        fb_token = set_request_derived_trace_id(fallback)
+        try:
+            # call_next 内：QA 恢复覆盖 ContextVar 为 saved_trace_id
+            resume_token = set_request_derived_trace_id(saved)
+            try:
+                with tracer.start_as_current_span("root"):
+                    root_sc = get_captured_root_span_context()
+                    assert root_sc is not None
+                    assert root_sc.trace_id == saved  # 实际根 = 覆盖后的值
+                    # call_next 后写响应头：以捕获的根为准，而非 fallback
+                    resp = _Resp()
+                    _write_trace_response_headers(resp, fallback_hex)
+                    # X-OTel-Trace-Id = 实际根 trace_id（saved），不是 fallback
+                    assert resp.headers["X-OTel-Trace-Id"] == format(saved, "032x")
+                    assert resp.headers["X-OTel-Trace-Id"] != fallback_hex
+                    # traceresponse 与 X-OTel-Trace-Id 同源（同一 trace_id）
+                    assert resp.headers["traceresponse"].startswith(
+                        f"00-{format(saved, '032x')}-"
+                    )
+            finally:
+                reset_request_derived_trace_id(resume_token)
+        finally:
+            reset_request_derived_trace_id(fb_token)
+            clear_captured_root_span_context()  # 末尾清理，防泄漏给后续测试
+        provider.shutdown()
+
+    @staticmethod
+    def test_response_header_falls_back_when_no_captured_root():
+        """无捕获根（未采样/无根 Span）时降级回 fallback，响应头总有值。"""
+        clear_captured_root_span_context()  # 干净起点：无任何捕获根
+        fallback_hex = format(_to_otel_trace_id("no-capture-req"), "032x")
+        # 无捕获根（未创建任何根 Span）
+        assert get_captured_root_span_context() is None
+
+        class _Resp:
+            def __init__(self):
+                self.headers = {}
+
+        resp = _Resp()
+        _write_trace_response_headers(resp, fallback_hex)
+        assert resp.headers["X-OTel-Trace-Id"] == fallback_hex
+        assert "traceresponse" not in resp.headers  # 无真实根，不写 traceresponse
+
+    @staticmethod
+    def test_clear_prevents_cross_request_leak():
+        """#1789 巡检 P4：clear 防捕获根泄漏给复用同一 task 的下一个请求。
+
+        processor 在 call_next 内 set 但无请求边界信号；middleware finally 须
+        clear，否则复用同一 async task 的下一请求的 traceresponse 会回写上一
+        请求的根 Span。
+        """
+        clear_captured_root_span_context()
+        provider = _provider(rate=1.0, capture=True)
+        tracer = provider.get_tracer("test")
+        token = set_request_derived_trace_id(_to_otel_trace_id("leak-req1"))
+        try:
+            with tracer.start_as_current_span("req1-root"):
+                assert get_captured_root_span_context() is not None  # req1 捕获了根
+            # req1 结束但未 clear → 泄漏（复现 bug）
+            assert get_captured_root_span_context() is not None
+            # 模拟 middleware finally 的 clear：req2 不应再看到 req1 的根
+            clear_captured_root_span_context()
+            assert get_captured_root_span_context() is None  # 清理后干净
+        finally:
+            reset_request_derived_trace_id(token)
+            clear_captured_root_span_context()
+        provider.shutdown()
+
+
+class TestPostInitIdGeneratorMounting:
+    """#1789 巡检 P2：生产用 post-init 赋值挂载 id_generator（tracer.id_generator=...），
+    与测试默认的 provider 级构造参数挂载等价——start_span 实时读 tracer.id_generator。
+    本类直接复刻生产挂载路径，防 SDK 未来把 id_generator 改为 provider 级 property 时
+    生产静默失效而测试仍绿。"""
+
+    @staticmethod
+    def test_post_init_mount_takes_effect_for_root_span():
+        # provider 不带 id_generator（用 SDK 默认 Random），事后挂到 tracer 实例
+        provider = TracerProvider(sampler=ParentBasedTraceIdRatio(rate=1.0))
+        tracer = provider.get_tracer("test")
+        # 生产路径：post-init 赋值
+        tracer.id_generator = RequestDerivedIdGenerator()
+
+        derived = _to_otel_trace_id("postinit-mount-req")
+        token = set_request_derived_trace_id(derived)
+        try:
+            with tracer.start_as_current_span("root") as span:
+                sc = span.get_span_context()
+                assert sc.trace_id == derived  # 挂载生效
+                assert getattr(span, "parent", "UNSET") is None  # 真实根
+        finally:
+            reset_request_derived_trace_id(token)
+        provider.shutdown()
+
+
+class TestDerivedTraceIdZeroGuard:
+    """#1789 巡检 P3：generate_trace_id 派生分支与随机分支防御 0 值一致
+    （INVALID_TRACE_ID == 0）。"""
+
+    @staticmethod
+    def test_derived_zero_falls_back_to_nonzero():
+        # 直接塞 0 进 ContextVar（模拟未来 _to_otel_trace_id 改动引入 0 值）
+        token = set_request_derived_trace_id(0)
+        try:
+            tid = RequestDerivedIdGenerator().generate_trace_id()
+            assert tid != 0  # 不得返回 INVALID_TRACE_ID
+        finally:
+            reset_request_derived_trace_id(token)

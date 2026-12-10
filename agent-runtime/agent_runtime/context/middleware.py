@@ -63,6 +63,7 @@ except ImportError:
         pass
 from agent_runtime.common.config import settings
 from agent_runtime.observability.otel_trace_context import (
+    clear_captured_root_span_context,
     get_captured_root_span_context,
     reset_request_derived_trace_id,
     set_request_derived_trace_id,
@@ -126,20 +127,32 @@ def _extract_upstream_traceparent(request: Request):
     return ctx
 
 
-def _write_trace_response_headers(response, effective_trace_id_hex: str) -> None:
+def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
     """响应头回写实际 trace_id（#1754/#1789）。
 
-    X-OTel-Trace-Id = 实际 trace_id（无上游 = X-Request-Id 派生值；有上游 = 上游
-    trace_id），与可检索值一致。traceresponse（W3C）= 真实根 Span 上下文（采样
-    时由 RootSpanCaptureProcessor 捕获）；未采样/无根 Span 时不回写（无真实根）。
+    X-OTel-Trace-Id = 实际 trace_id，必须与真实根 Span 一致以便客户端按业务
+    请求 ID 检索。优先取 ``RootSpanCaptureProcessor`` 捕获的根 Span trace_id
+    （与 traceresponse 同源，#1789 QA 恢复在 call_next 内覆盖派生 trace_id
+    ContextVar，真实根 trace_id 由 saved_trace_id 决定，非 call_next 前定格的
+    fallback）。无捕获根（未采样/无根 Span）时降级回 fallback（本次请求派生值
+    或上游 trace_id），保证响应头总有值。
+    traceresponse（W3C）= 真实根 Span 上下文（采样时由 RootSpanCaptureProcessor
+    捕获）；未采样/无根 Span 时不回写（无真实根）。
     """
-    if not effective_trace_id_hex:
-        return
-    response.headers["X-OTel-Trace-Id"] = effective_trace_id_hex
+    # 实际 trace_id：优先取捕获的根（与 traceresponse 同源），降级回 fallback。
+    # 不得用 call_next 前定格的 fallback 作 X-OTel-Trace-Id——QA 恢复会在
+    # call_next 内覆盖 ContextVar，真实根 trace_id 与 fallback 不同（#1789）。
     root_sc = get_captured_root_span_context()
     if root_sc is not None:
+        effective_trace_id_hex = format(root_sc.trace_id, "032x")
+    elif fallback_trace_id_hex:
+        effective_trace_id_hex = fallback_trace_id_hex
+    else:
+        return
+    response.headers["X-OTel-Trace-Id"] = effective_trace_id_hex
+    if root_sc is not None:
         response.headers["traceresponse"] = (
-            f"00-{format(root_sc.trace_id, '032x')}"
+            f"00-{effective_trace_id_hex}"
             f"-{format(root_sc.span_id, '016x')}"
             f"-{format(int(root_sc.trace_flags), '02x')}"
         )
@@ -270,7 +283,10 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         _derived_trace_id_token = None
         request_token = None
         trace_token = None
-        _effective_trace_id_hex = ""
+        # call_next 前定格的 trace_id（无上游=X-Request-Id 派生；有上游=上游
+        # trace_id）。仅作响应头 fallback——真实根 trace_id 可能被 call_next 内
+        # QA 恢复覆盖，响应头以捕获的根为准（#1789）。
+        _fallback_trace_id_hex = ""
         try:
             _jiuwen_ctx_token = _jiuwen_request_ctx.set({})
             set_x_request_id(request_id)
@@ -288,7 +304,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             _upstream_ctx = _extract_upstream_traceparent(request)
             if _upstream_ctx is not None:
                 _otel_token = otel_context.attach(_upstream_ctx)
-                _effective_trace_id_hex = format(
+                _fallback_trace_id_hex = format(
                     otel_trace.get_current_span(_upstream_ctx)
                     .get_span_context()
                     .trace_id,
@@ -297,7 +313,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             else:
                 _derived_trace_id_int = _to_otel_trace_id(request_id)
                 _derived_trace_id_token = set_request_derived_trace_id(_derived_trace_id_int)
-                _effective_trace_id_hex = format(_derived_trace_id_int, "032x")
+                _fallback_trace_id_hex = format(_derived_trace_id_int, "032x")
             request_token = _request_ctx.set(ctx)
             trace_token = set_session_id(trace_id)
 
@@ -409,7 +425,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # COM-05: 响应回写本次 X-Request-Id（成功/404/校验/业务响应统一）
             response.headers[X_REQUEST_ID] = request_id
             if settings.otel.enabled:
-                _write_trace_response_headers(response, _effective_trace_id_hex)
+                _write_trace_response_headers(response, _fallback_trace_id_hex)
             return response
         except JiuWenBaseException:
             # 框架业务异常透传至 server.py 的 i18n handler（保 error_code），
@@ -422,7 +438,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             err_response = build_unhandled_error_response(request, exc)
             err_response.headers[X_REQUEST_ID] = request_id
             if settings.otel.enabled:
-                _write_trace_response_headers(err_response, _effective_trace_id_hex)
+                _write_trace_response_headers(err_response, _fallback_trace_id_hex)
             return err_response
         finally:
             # LIFO 逆序、条件 reset：建立期任一 set 抛错时，已得 token 仍尝试恢复
@@ -444,5 +460,12 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                             if _derived_trace_id_token is not None:
                                 reset_request_derived_trace_id(_derived_trace_id_token)
                         finally:
-                            if _jiuwen_ctx_token is not None:
-                                _jiuwen_request_ctx.reset(_jiuwen_ctx_token)
+                            try:
+                                if _jiuwen_ctx_token is not None:
+                                    _jiuwen_request_ctx.reset(_jiuwen_ctx_token)
+                            finally:
+                                # #1789：清理本请求捕获的根 Span 上下文——processor
+                                # 在 call_next 内 set 但无请求边界信号，不清理会泄漏给复用
+                                # 同一 async task 的下一个请求（其 traceresponse 会回写
+                                # 上一请求的根）。set(None) 不抛，放最末无条件执行。
+                                clear_captured_root_span_context()

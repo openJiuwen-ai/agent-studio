@@ -57,7 +57,11 @@ class RequestDerivedIdGenerator(IdGenerator):
     def generate_trace_id(self) -> int:
         derived = _request_derived_trace_id.get()
         if derived is not None:
-            return derived
+            # trace_id must be non-zero (INVALID_TRACE_ID == 0). _to_otel_trace_id
+            # already guards 0, but defend here too so a future caller change can't
+            # produce an INVALID trace_id via the derived branch (parity with the
+            # random branch's `or 1`).
+            return derived or 1
         # Fallback for unscoped/background spans: fresh random id (SDK default).
         trace_id = secrets.randbits(128)
         return trace_id or 1  # trace_id must be non-zero (INVALID_TRACE_ID == 0)
