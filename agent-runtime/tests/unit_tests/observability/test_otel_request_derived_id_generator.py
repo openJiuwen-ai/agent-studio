@@ -20,7 +20,7 @@ import hashlib
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import ParentBasedTraceIdRatio
-from starlette.responses import Response
+from starlette.responses import Response, StreamingResponse
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
 
 from agent_runtime.context.middleware import (
@@ -566,8 +566,6 @@ class TestResponseHeaderConsistencyOnQaResume:
 
         async def call_next(request):
             # 真实 ASGI 下游:跑 stream_handler(返回 StreamingResponse)
-            from starlette.responses import StreamingResponse
-
             async def _recv():
                 return {"type": "http.request", "body": b"{}", "more_body": False}
 
@@ -596,6 +594,10 @@ class TestResponseHeaderConsistencyOnQaResume:
                 return response
 
         response = asyncio.run(_run())
+        # 未走异常收口(确为 StreamingResponse,非 err_response)
+        assert isinstance(response, StreamingResponse), (
+            f"走异常收口了(假绿),response={type(response).__name__}"
+        )
         # 真实时序:X-OTel-Trace-Id = saved 派生(record 在第一个 yield 前,holder 有值)
         assert response.headers["X-OTel-Trace-Id"] == saved_hex
         assert response.headers["X-OTel-Trace-Id"] != fallback
