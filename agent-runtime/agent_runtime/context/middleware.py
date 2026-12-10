@@ -62,6 +62,7 @@ except ImportError:
     def reset_session_id(_token):
         pass
 from agent_runtime.common.config import settings
+from agent_runtime.observability.otel_parent_flags import resolve_injected_trace_flags
 from agent_runtime.observability.otel_trace_context import (
     get_captured_entry_span_context,
     is_derived_id_generator_active,
@@ -71,6 +72,7 @@ from agent_runtime.observability.otel_trace_context import (
     set_request_derived_trace_id,
 )
 from opentelemetry import context as otel_context, trace as otel_trace
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceState
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -134,7 +136,23 @@ def _extract_upstream_traceparent(request: Request):
     span_context = otel_trace.get_current_span(ctx).get_span_context()
     if span_context is None or not span_context.is_valid:
         return None
-    return ctx
+    # #1789 评论2：上游 traceparent 的 trace_flags 按 OTEL_SAMPLE_RATE 归一化——
+    # SDK ParentBased 对 remote parent 用 remote_parent_sampled(默认 ALWAYS_ON)，
+    # 不经过 root TraceIdRatioBased(rate)；若直接 attach 上游 flags(sampled=01)，
+    # rate=0 被绕过（#1644/#1713 契约④回退）。rate<=0 时清成未采样，rate>0 时按
+    # rate 对上游 trace_id 决策（保留上游采样意图但受本地 rate 约束），采样开关
+    # 控制权留在运维侧，不交给请求方。
+    normalized_flags = resolve_injected_trace_flags(span_context.trace_id)
+    if int(normalized_flags) == int(span_context.trace_flags):
+        return ctx  # flags 未变，直接返回原 ctx
+    normalized_sc = SpanContext(
+        trace_id=span_context.trace_id,
+        span_id=span_context.span_id,
+        is_remote=True,
+        trace_flags=normalized_flags,
+        trace_state=span_context.trace_state,
+    )
+    return otel_trace.set_span_in_context(NonRecordingSpan(normalized_sc))
 
 
 def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
@@ -315,8 +333,10 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # ② 无 traceparent：不注入父，SDK 以 INVALID ambient 创建真实根 Span
             #    （parent_span_id 为空），trace_id 由 RequestDerivedIdGenerator 从
             #    X-Request-Id 派生（32 hex 直接用，否则 md5），可按业务请求 ID 检索。
-            # 采样 flags 仍由 OTEL_SAMPLE_RATE 决策：真实根走 ParentBased 根采样器
-            # （TraceIdRatioBased），不被注入父 flags 绕过（#1644/#1713 不回退）。
+            # 采样 flags 仍由 OTEL_SAMPLE_RATE 决策：有上游 traceparent 时在
+            # _extract_upstream_traceparent 内按 rate 归一化 flags(rate<=0 清未采样)，
+            # 无 traceparent 时真实根走 ParentBased 根采样器(TraceIdRatioBased)，
+            # 两种分支均不被父 flags 绕过(#1644/#1713 契约④不回退)。
             _upstream_ctx = _extract_upstream_traceparent(request)
             if _upstream_ctx is not None:
                 _otel_token = otel_context.attach(_upstream_ctx)

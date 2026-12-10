@@ -25,6 +25,7 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, Trace
 
 from agent_runtime.context.middleware import (
     RequestContextMiddleware,
+    _extract_upstream_traceparent,
     _to_otel_trace_id,
     _write_trace_response_headers,
 )
@@ -176,6 +177,58 @@ class TestContractRootAndDerivedId:
         provider.shutdown()
 
 
+class TestQaResumeOverridesUpstreamAmbient:
+    """#1789 评论1:QA 恢复段显式覆盖上游 ambient,落在 saved_trace_id(真实根)。"""
+
+    @staticmethod
+    def test_qa_resume_invalid_ambient_override_lands_on_saved_trace_id():
+        """#1789 评论1:有上游有效 ambient + set derived + attach INVALID ambient → 真实根(parent=None)+ trace_id=saved。
+
+        若请求带合法 traceparent,middleware attach 上游有效 ambient;workflow_runner 的
+        set_request_derived_trace_id 不生效(SDK 继承父 trace_id 不调 generator)。修复:
+        attach INVALID NonRecordingSpan 覆盖上游 ambient(is_valid=False → SDK 视为无父
+        → 真实根 parent=None + generate_trace_id() → generator 取 saved)。验证:真实根
+        (parent=None)+ trace_id=saved(非上游 trace_id)。
+        """
+        from opentelemetry import context as otel_context
+
+        provider = _provider(rate=1.0)
+        tracer = provider.get_tracer("test")
+        # 上游有效 ambient(middleware 带合法 traceparent 时 attach 的)
+        upstream_tid = int("ffeeddccbbaa99887766554433221100", 16)
+        upstream_sid = int("1122334455667788", 16)
+        upstream_sc = SpanContext(
+            trace_id=upstream_tid, span_id=upstream_sid, is_remote=True,
+            trace_flags=TraceFlags(TraceFlags.SAMPLED), trace_state=TraceState(),
+        )
+        upstream_token = otel_context.attach(
+            otel_trace.set_span_in_context(NonRecordingSpan(upstream_sc))
+        )
+        saved = _to_otel_trace_id("qa-resume-saved-id")
+        derived_token = set_request_derived_trace_id(saved)
+        # 评论1 修复:attach INVALID NonRecordingSpan 覆盖上游有效 ambient
+        invalid_ambient = NonRecordingSpan(
+            SpanContext(trace_id=0, span_id=0, is_remote=False,
+                        trace_flags=TraceFlags(0), trace_state=TraceState())
+        )
+        override_token = otel_context.attach(
+            otel_trace.set_span_in_context(invalid_ambient)
+        )
+        try:
+            with tracer.start_as_current_span("resume-root") as span:
+                sc = span.get_span_context()
+                # 真实根:parent=None(INVALID ambient → SDK 视为无父,无悬空父)
+                assert getattr(span, "parent", "UNSET") is None
+                # trace_id 落在 saved(非上游 upstream_tid)
+                assert sc.trace_id == saved
+                assert sc.trace_id != upstream_tid
+        finally:
+            otel_context.detach(override_token)
+            reset_request_derived_trace_id(derived_token)
+            otel_context.detach(upstream_token)
+        provider.shutdown()
+
+
 class TestContractUpstreamTraceparent:
     """契约 ③:有合法 traceparent 时沿用上游 trace_id 与父关系。"""
 
@@ -230,8 +283,44 @@ class TestContractSamplingNotBypassed:
             reset_request_derived_trace_id(token)
         provider.shutdown()
 
+    @staticmethod
+    def test_contract4_upstream_sampled_bypasses_not_when_rate_zero():
+        """#1789 评论2:有上游 traceparent(sampled=01)+ rate=0 → 归一化后未采样。
 
-class TestEntrySpanCaptureProcessor:
+        SDK ParentBased 对 remote parent 用 remote_parent_sampled(默认 ALWAYS_ON),
+        不经过 root TraceIdRatioBased(rate);若直接 attach 上游 flags(sampled=01),
+        rate=0 被绕过。middleware 在 attach 前按 OTEL_SAMPLE_RATE 归一化上游 flags
+        (rate<=0 清未采样),保证 rate=0 不被上游 flags 绕过(#1644/#1713 契约④)。
+        """
+        from unittest.mock import patch
+        from starlette.requests import Request
+
+        upstream_tid = "ffeeddccbbaa99887766554433221100"
+        upstream_sid = "1122334455667788"
+        # traceparent: sampled=01
+        tp = f"00-{upstream_tid}-{upstream_sid}-01"
+
+        async def _recv():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/orchestration/ir/execute",
+                "headers": [(b"traceparent", tp.encode())],
+            },
+            receive=_recv,
+        )
+        # rate=0 → 归一化后上游 flags 应清成未采样(无 SAMPLED)
+        with patch("agent_runtime.common.config.settings") as s:
+            s.otel.sample_rate = 0.0
+            ctx = _extract_upstream_traceparent(request)
+        assert ctx is not None
+        sc = otel_trace.get_current_span(ctx).get_span_context()
+        # 归一化后 trace_id 仍是上游(可检索),但 flags 无 SAMPLED(rate=0 不被绕过)
+        assert sc.trace_id == int(upstream_tid, 16)
+        assert int(sc.trace_flags) & TraceFlags.SAMPLED == 0
     """EntrySpanCaptureProcessor 捕获本服务首个 Span 上下文(供响应头)。"""
 
     @staticmethod

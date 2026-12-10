@@ -44,6 +44,9 @@ from agent_runtime.common.trace_compat import create_workflow_session_with_trace
 from agent_runtime.error_contract.factory import is_plugin_response_format_error
 
 try:
+    from opentelemetry import context as otel_context
+    from opentelemetry import trace as otel_trace
+    from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
     from agent_runtime.observability.otel_trace_context import (
         reset_request_derived_trace_id,
         set_request_derived_trace_id,
@@ -478,6 +481,7 @@ class WorkflowRunner:
         # even if client disconnects at early yield points (start/workflow_start).
         try:
             _derived_trace_id_token = None
+            _otel_ambient_override_token = None
             # 恢复段 exec_id：建 session 前读取一次，inputs 构建时复用
             saved_exec_id = None
             if is_interrupted:
@@ -493,12 +497,28 @@ class WorkflowRunner:
                 if saved_trace_id:
                     # Update current OTel context to use saved_trace_id
                     if _HAS_OTEL:
-                        # #1789：QA 恢复复用首段 trace_id，不再注入 NonRecordingSpan 虚拟父
-                        # （虚拟父永不导出，致链路缺根）。改为经 RequestDerivedIdGenerator
-                        # 派生注入：恢复段的真实根 Span 由 generator 沿用 saved_trace_id，根
-                        # Span 无悬空父。采样仍由 OTEL_SAMPLE_RATE 决策（ParentBased 根采样器）。
+                        # #1789 评论1：QA 恢复段须显式落在 saved_trace_id，不能依赖
+                        # 「ambient 无效」这一隐含前提。若请求带合法上游 traceparent，
+                        # middleware 已 attach 上游 ambient（is_valid=True）→ SDK start_span
+                        # 继承父 trace_id 不调 generator → set_request_derived_trace_id 不
+                        # 生效 → 恢复段与段1断成两条 Trace。改为 attach 一个 INVALID 的
+                        # NonRecordingSpan 覆盖上游 ambient（is_valid=False → SDK 视为无父
+                        # → 真实根 parent=None + generate_trace_id() → generator 取 ContextVar
+                        # 的 saved_trace_id）。既真实根（无悬空父）又落在 saved_trace_id。
                         _derived_trace_id_token = set_request_derived_trace_id(
                             _to_otel_trace_id(saved_trace_id)
+                        )
+                        _invalid_ambient = NonRecordingSpan(
+                            SpanContext(
+                                trace_id=0,
+                                span_id=0,
+                                is_remote=False,
+                                trace_flags=TraceFlags(0),
+                                trace_state=TraceState(),
+                            )
+                        )
+                        _otel_ambient_override_token = otel_context.attach(
+                            otel_trace.set_span_in_context(_invalid_ambient)
                         )
                     session = create_workflow_session_with_trace(
                         session_id=session_id, trace_id=saved_trace_id,
@@ -805,6 +825,8 @@ class WorkflowRunner:
             # 此段无需也无法清理 holder（避免子任务清理影响父任务读）。
             if _derived_trace_id_token is not None:
                 reset_request_derived_trace_id(_derived_trace_id_token)
+            if _otel_ambient_override_token is not None:
+                otel_context.detach(_otel_ambient_override_token)
 
     async def run_blocking(self, req: ExecutionRequest, execution_id: str | None = None) -> str:
         """执行 IR 工作流并返回完整结果"""
