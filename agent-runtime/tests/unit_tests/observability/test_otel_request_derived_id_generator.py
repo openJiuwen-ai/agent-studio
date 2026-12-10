@@ -286,13 +286,7 @@ class TestEntrySpanCaptureProcessor:
 
 
 class TestResponseHeaderConsistencyOnQaResume:
-    """#1789：QA 恢复覆盖派生 trace_id 后，响应头取实际根 trace_id（可检索）。
-
-    时序：call_next 前定格 fallback（本次 request_id 派生）；call_next 内 QA 恢复
-    覆盖 derived ContextVar 为 saved_trace_id；根 Span trace_id = saved。捕获经
-    可变 holder 回传，X-OTel-Trace-Id 取捕获值（saved），非 fallback——客户端按
-    此头可检索恢复段 Trace（硬检索契约成立）。
-    """
+    """#1789：QA 恢复覆盖派生 trace_id 后，响应头取实际根 trace_id（可检索）。 时序：call_next 前定格 fallback（本次 request_id 派生）；call_next 内 QA 恢复 覆盖 derived ContextVar 为 saved_trace_id；根 Span trace_id = saved。捕获经 可变 holder 回传，X-OTel-Trace-Id 取捕获值（saved），非 fallback——客户端按 此头可检索恢复段 Trace（硬检索契约成立）。"""
 
     @staticmethod
     def test_response_header_matches_captured_root_not_fallback():
@@ -375,10 +369,7 @@ class TestResponseHeaderConsistencyOnQaResume:
 
 
 class TestPostInitIdGeneratorMounting:
-    """#1789 巡检 P2：生产用 post-init 赋值挂载 id_generator（tracer.id_generator=...），
-    与测试默认的 provider 级构造参数挂载等价——start_span 实时读 tracer.id_generator。
-    本类直接复刻生产挂载路径，防 SDK 未来把 id_generator 改为 provider 级 property 时
-    生产静默失效而测试仍绿。"""
+    """#1789 巡检 P2：生产用 post-init 赋值挂载 id_generator（tracer.id_generator=...）， 与测试默认的 provider 级构造参数挂载等价——start_span 实时读 tracer.id_generator。 本类直接复刻生产挂载路径，防 SDK 未来把 id_generator 改为 provider 级 property 时 生产静默失效而测试仍绿。"""
 
     @staticmethod
     def test_post_init_mount_takes_effect_for_root_span():
@@ -401,8 +392,7 @@ class TestPostInitIdGeneratorMounting:
 
 
 class TestDerivedTraceIdZeroGuard:
-    """#1789 巡检 P3：generate_trace_id 派生分支与随机分支防御 0 值一致
-    （INVALID_TRACE_ID == 0）。"""
+    """#1789 巡检 P3：generate_trace_id 派生分支与随机分支防御 0 值一致 （INVALID_TRACE_ID == 0）。"""
 
     @staticmethod
     def test_derived_zero_falls_back_to_nonzero():
@@ -416,11 +406,7 @@ class TestDerivedTraceIdZeroGuard:
 
 
 class TestProductionSpanProcessorMounting:
-    """#1789 巡检：生产用 tracer 级挂载（otel_tracer.span_processor.add_span_processor），
-    与测试默认的 provider 级（provider.add_span_processor）等价——get_tracer 把 provider 的
-    _active_span_processor 透传给 Tracer.span_processor，二者同一对象。本类直接复刻生产
-    挂载路径，验证 EntrySpanCaptureProcessor 真实挂载且 on_start 真实触发（反驳
-    "span_processor 单数属性不存在导致永不挂载"的误判）。"""
+    """#1789 巡检：生产用 tracer 级挂载（otel_tracer.span_processor.add_span_processor）， 与测试默认的 provider 级（provider.add_span_processor）等价——get_tracer 把 provider 的 _active_span_processor 透传给 Tracer.span_processor，二者同一对象。本类直接复刻生产 挂载路径，验证 EntrySpanCaptureProcessor 真实挂载且 on_start 真实触发（反驳 "span_processor 单数属性不存在导致永不挂载"的误判）。"""
 
     @staticmethod
     def test_tracer_level_mount_triggers_on_start():
@@ -451,9 +437,7 @@ class TestProductionSpanProcessorMounting:
 
 
 class TestEntrySpanCaptureWithUpstream:
-    """#1789：有上游 traceparent 时本服务首个 Span 是入口子 Span（父在上游，非悬空），
-    EntrySpanCaptureProcessor 须捕获它——旧逻辑（parent valid 即跳过）致有上游时不捕获。
-    捕获经可变 holder 回传，响应头 traceresponse + X-OTel-Trace-Id 回写入口子 Span 上下文。"""
+    """#1789：有上游 traceparent 时本服务首个 Span 是入口子 Span（父在上游，非悬空）， EntrySpanCaptureProcessor 须捕获它——旧逻辑（parent valid 即跳过）致有上游时不捕获。 捕获经可变 holder 回传，响应头 traceresponse + X-OTel-Trace-Id 回写入口子 Span 上下文。"""
 
     @staticmethod
     def test_captures_entry_child_span_with_upstream_traceparent():
@@ -503,13 +487,7 @@ class TestEntrySpanCaptureWithUpstream:
 
 
 class TestChildTaskCapturePropagatesToParent:
-    """#1789：可变 holder 让子任务捕获回传父任务（Starlette BaseHTTPMiddleware 子任务模型）。
-
-    父任务（middleware）call_next 前 set holder；子任务（app）on_start 向 holder
-    in-place append；父任务 call_next 后读 holder → traceresponse + X-OTel-Trace-Id
-    取实际根 trace_id（可检索）。这是子→父回传的唯一通道（ContextVar .set 在子任务
-    不回传，in-place mutate 共享对象才回传）。
-    """
+    """#1789：可变 holder 让子任务捕获回传父任务（Starlette BaseHTTPMiddleware 子任务模型）。 父任务（middleware）call_next 前 set holder；子任务（app）on_start 向 holder in-place append；父任务 call_next 后读 holder → traceresponse + X-OTel-Trace-Id 取实际根 trace_id（可检索）。这是子→父回传的唯一通道（ContextVar .set 在子任务 不回传，in-place mutate 共享对象才回传）。"""
 
     @staticmethod
     def test_child_task_capture_propagates_to_parent_headers():
@@ -577,8 +555,7 @@ class TestChildTaskCapturePropagatesToParent:
 
 
 class TestUpstreamTracestatePreserved:
-    """#1789 巡检（跨服务传播完整性）：_extract_upstream_traceparent 须一并携带
-    tracestate，否则上游 vendor 采样/传播状态被丢弃。"""
+    """#1789 巡检（跨服务传播完整性）：_extract_upstream_traceparent 须一并携带 tracestate，否则上游 vendor 采样/传播状态被丢弃。"""
 
     @staticmethod
     def _make_request(traceparent: str, tracestate: str | None):
@@ -631,8 +608,7 @@ def _mock_request(headers: dict[str, str]):
 
 
 class TestUpstreamTraceparentMalformedDegrades:
-    """#1789 巡检（降级边界）：_extract_upstream_traceparent 对非法/截断/格式错误
-    的 traceparent 须降级返回 None（走 X-Request-Id 派生根），不抛、不误用。"""
+    """#1789 巡检（降级边界）：_extract_upstream_traceparent 对非法/截断/格式错误 的 traceparent 须降级返回 None（走 X-Request-Id 派生根），不抛、不误用。"""
 
     @staticmethod
     def _extract(tp: str | None):
@@ -674,8 +650,7 @@ class TestUpstreamTraceparentMalformedDegrades:
 
 
 class TestWriteTraceHeadersEmptyFallback:
-    """#1789 巡检（降级边界）：_write_trace_response_headers 在 fallback 为空且
-    无捕获入口 Span 时不写任何头（不报错）。"""
+    """#1789 巡检（降级边界）：_write_trace_response_headers 在 fallback 为空且 无捕获入口 Span 时不写任何头（不报错）。"""
 
     @staticmethod
     def test_empty_fallback_no_capture_writes_nothing():
@@ -721,9 +696,7 @@ class TestWriteTraceHeadersEmptyFallback:
 
 
 class TestMiddlewareExceptionPathHeaders:
-    """#1789 巡检（异常路径）：middleware dispatch 的 except Exception 分支也须
-    回写响应头（err_response），与成功路径一致。call_next 抛普通异常，验证收口
-    返回的 err_response 带 X-Request-Id + X-OTel-Trace-Id 头（OTel 启用时）。"""
+    """#1789 巡检（异常路径）：middleware dispatch 的 except Exception 分支也须 回写响应头（err_response），与成功路径一致。call_next 抛普通异常，验证收口 返回的 err_response 带 X-Request-Id + X-OTel-Trace-Id 头（OTel 启用时）。"""
 
     @staticmethod
     def test_exception_path_writes_x_request_id_and_trace_headers():
@@ -790,9 +763,7 @@ def _empty_body_receiver():
 
 
 class TestDerivedIdGeneratorActiveFlag:
-    """#1789 巡检（挂载验证）：middleware 按 is_derived_id_generator_active() gate
-    X-OTel-Trace-Id。挂载失败（flag False）→ 根 Span 用随机 trace_id → 抑制 header
-    （不写误导值，提供失败信号）；挂载成功（flag True）→ 写头。"""
+    """#1789 巡检（挂载验证）：middleware 按 is_derived_id_generator_active() gate X-OTel-Trace-Id。挂载失败（flag False）→ 根 Span 用随机 trace_id → 抑制 header （不写误导值，提供失败信号）；挂载成功（flag True）→ 写头。"""
 
     @staticmethod
     def test_flag_false_suppresses_trace_headers():
