@@ -273,8 +273,15 @@ class PlanExecuteMode(BaseMode):
         else:
             yield self._create_task_complete_stream_data(plan)
             yield self._create_statistic_data_stream_data()
-            latest_msg = self.context_manager.get_latest_assistant_message()
-            summary_content = latest_msg.content if latest_msg and latest_msg.content else "任务执行完成"
+            if getattr(self, "_final_content", None):
+                summary_content = self._final_content
+            else:
+                latest_msg = self.context_manager.get_latest_assistant_message()
+                summary_content = (
+                    latest_msg.content
+                    if latest_msg and latest_msg.content
+                    else "任务执行完成"
+                )
             yield self._create_summary_response_stream_data(summary_content)
 
     async def _iterate_steps(self) -> AsyncGenerator:
@@ -355,6 +362,29 @@ class PlanExecuteMode(BaseMode):
                 llm_result = await self._call_llm_with_hint(
                     hint_message, ctx["filtered_tools"]
                 )
+                if llm_result.get("error"):
+                    # 模型调用异常（400 schema 拒绝、鉴权失败、超时等确定性错误）：
+                    # 标记步骤 FAILED 并终止计划执行，不再当作"未完成"空转重试。
+                    # 错误文本截断后再入库，避免 schema/负载等敏感信息进入会话历史
+                    error_summary = llm_result["error"][:300]
+                    logger.error(
+                        f"task_id: {self.task_id}| Step {step.step_idx} "
+                        f"LLM call failed, marking step failed: {error_summary}"
+                    )
+                    self.task_planner.plan_tracker.mark_step_failed(
+                        step.step_idx, error=error_summary
+                    )
+                    self.context_manager.add_function_message(
+                        name=last_tool_name or "unknown",
+                        intent=last_tool_name or "unknown",
+                        content=f"模型调用失败，步骤终止。错误：{error_summary}",
+                        tool_call_id="llm_call_failed",
+                    )
+                    self._final_content = (
+                        f"任务执行失败，模型调用失败：{error_summary}"
+                    )
+                    self.terminate = True
+                    break
 
             # 工具未找到标记：_execute_tool_call 未命中插件/工作流时 yield
             # msg="tool_not_found" 事件（全文件唯一站点），此处截获——未解析
@@ -442,7 +472,27 @@ class PlanExecuteMode(BaseMode):
                     llm_result = await self._call_llm_with_hint(
                         hint_message, ctx["filtered_tools"]
                     )
-                    
+                    if llm_result.get("error"):
+                        error_summary = llm_result["error"][:300]
+                        logger.error(
+                            f"task_id: {self.task_id}| Step {step.step_idx} "
+                            f"LLM call failed, marking step failed: {error_summary}"
+                        )
+                        self.task_planner.plan_tracker.mark_step_failed(
+                            step.step_idx, error=error_summary
+                        )
+                        self.context_manager.add_function_message(
+                            name=last_tool_name or "unknown",
+                            intent=last_tool_name or "unknown",
+                            content=f"模型调用失败，步骤终止。错误：{error_summary}",
+                            tool_call_id="llm_call_failed",
+                        )
+                        self._final_content = (
+                            f"任务执行失败，模型调用失败：{error_summary}"
+                        )
+                        self.terminate = True
+                        break
+
                     async for item in self._process_llm_result(
                         llm_result, step, step_iteration, ctx["plan"]
                     ):
@@ -685,6 +735,15 @@ class PlanExecuteMode(BaseMode):
         """处理无工具调用的LLM响应"""
         content = llm_result.get("content", "")
 
+        if llm_result.get("error"):
+            # 模型调用异常：显式记录并按未完成返回（上层主循环检测到
+            # llm_result["error"] 会直接终止本步骤，不再空转重试）
+            logger.error(
+                f"task_id: {self.task_id}| Step {step.step_idx} "
+                f"LLM call failed: {llm_result['error']}"
+            )
+            return False, content
+
         if self._is_step_completed_by_llm(content, step):
             return self._mark_step_done(step, content)
 
@@ -750,7 +809,16 @@ class PlanExecuteMode(BaseMode):
             ctx = self._step_exec_ctx
             final_hint = ctx["hint_builder"].build_hint_incomplete(ctx["plan"])
             final_result = await self._call_llm_with_hint(final_hint, ctx["filtered_tools"])
-            self._final_content = (final_result or {"content": "任务执行未完成，请稍后重试"}).get("content", "任务执行未完成，请稍后重试")
+            if final_result.get("error"):
+                logger.error(
+                    f"task_id: {self.task_id}| [Finalize] LLM call failed: "
+                    f"{final_result['error']}"
+                )
+                self._final_content = (
+                    f"任务执行未完成，模型调用失败：{final_result['error']}"
+                )
+            else:
+                self._final_content = (final_result or {"content": "任务执行未完成，请稍后重试"}).get("content", "任务执行未完成，请稍后重试")
             self.context_manager.set_result_message(self._final_content)
             return
 
@@ -759,7 +827,16 @@ class PlanExecuteMode(BaseMode):
         finalize_tools = ctx["filtered_tools"] if len(ctx["plan"].steps) == 0 else []
 
         final_result = await self._call_llm_with_hint(final_hint, finalize_tools)
-        self._final_content = (final_result or {"content": "任务执行完成"}).get("content", "任务执行完成")
+        if final_result.get("error"):
+            logger.error(
+                f"task_id: {self.task_id}| [Finalize] LLM call failed: "
+                f"{final_result['error']}"
+            )
+            self._final_content = (
+                f"结果汇总生成失败，模型调用失败：{final_result['error']}"
+            )
+        else:
+            self._final_content = (final_result or {"content": "任务执行完成"}).get("content", "任务执行完成")
         self.context_manager.set_result_message(self._final_content)
 
     def _get_filtered_tools(self, plan: ExecutionPlan) -> List:
@@ -931,6 +1008,7 @@ class PlanExecuteMode(BaseMode):
             "content": llm_output.get("content", ""),
             "has_tool_calls": has_tool_calls,
             "tool_calls": tool_calls,
+            "error": llm_output.get("error"),
         }
 
 
@@ -995,7 +1073,7 @@ class PlanExecuteMode(BaseMode):
                 f"task_id: {self.task_id}| [StepExecute] LLM call failed: {e}"
             )
             llm_output["content"] = ""
-            llm_output["error"] = str(e)
+            llm_output["error"] = str(e) or type(e).__name__
 
         self._log_llm_output(llm_output)
         return llm_output
@@ -1951,12 +2029,15 @@ class PlanExecuteMode(BaseMode):
         completed_steps = [
             step for step in plan.steps if step.status == StepStatus.COMPLETED
         ]
+        failed_steps = [step for step in plan.steps if step.status == StepStatus.FAILED]
 
         data = {
-            "status": "success",
+            "status": "failed" if failed_steps else "success",
             "total_steps": len(plan.steps),
             "completed_steps": len(completed_steps),
-            "final_result": "任务执行完成",
+            "final_result": (
+                failed_steps[0].result if failed_steps else "任务执行完成"
+            ),
         }
         return StreamData(
             code=StreamCode.PE_TASK_COMPLETE.value,
