@@ -22,7 +22,11 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import ParentBasedTraceIdRatio
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
 
-from agent_runtime.context.middleware import _to_otel_trace_id, _write_trace_response_headers
+from agent_runtime.context.middleware import (
+    RequestContextMiddleware,
+    _to_otel_trace_id,
+    _write_trace_response_headers,
+)
 from agent_runtime.observability.otel_id_generator import (
     RequestDerivedIdGenerator,
     EntrySpanCaptureProcessor,
@@ -251,7 +255,8 @@ class TestEntrySpanCaptureProcessor:
         proc = EntrySpanCaptureProcessor()
 
         class _BadSpan:
-            def get_span_context(self):
+            @staticmethod
+            def get_span_context():
                 raise RuntimeError("boom")
 
         # 不应抛出
@@ -494,6 +499,7 @@ class TestEntrySpanCaptureWithUpstream:
                 assert captured.trace_id == upstream_trace_id
                 assert captured.span_id == span.get_span_context().span_id
             # 响应头回写：有上游也写 traceresponse（与 X-OTel-Trace-Id 同 trace_id）
+
             class _Resp:
                 def __init__(self):
                     self.headers = {}
@@ -554,6 +560,7 @@ class TestTraceresponseBestEffortUnderChildTask:
                 # 子任务结束后，父任务读 captured（模拟 _write_trace_response_headers）
                 captured["parent_captured"] = get_captured_entry_span_context()
                 # 写响应头（用 other 作 fallback，模拟本次 request_id 派生）
+
                 class _Resp:
                     def __init__(self):
                         self.headers = {}
@@ -621,3 +628,169 @@ class TestUpstreamTracestatePreserved:
         sc = otel_trace.get_current_span(ctx).get_span_context()
         assert sc.is_valid
         assert len(list(sc.trace_state)) == 0  # 无 tracestate，空 trace_state
+
+
+def _mock_request(headers: dict[str, str]):
+    """构造 headers.get 走 dict 的最小 Request mock。"""
+    from unittest.mock import MagicMock
+
+    req = MagicMock()
+    req.headers = headers
+    return req
+
+
+class TestUpstreamTraceparentMalformedDegrades:
+    """#1789 巡检（降级边界）：_extract_upstream_traceparent 对非法/截断/格式错误
+    的 traceparent 须降级返回 None（走 X-Request-Id 派生根），不抛、不误用。"""
+
+    @staticmethod
+    def _extract(tp: str | None):
+        from agent_runtime.context.middleware import _extract_upstream_traceparent
+
+        headers = {}
+        if tp is not None:
+            headers["traceparent"] = tp
+        return _extract_upstream_traceparent(_mock_request(headers))
+
+    @staticmethod
+    def test_missing_traceparent_returns_none():
+        assert TestUpstreamTraceparentMalformedDegrades._extract(None) is None
+
+    @staticmethod
+    def test_empty_traceparent_returns_none():
+        assert TestUpstreamTraceparentMalformedDegrades._extract("") is None
+
+    @staticmethod
+    def test_truncated_traceparent_returns_none():
+        # 缺字段（不足 4 段）→ 传播器解析出 INVALID → 降级 None
+        assert TestUpstreamTraceparentMalformedDegrades._extract(
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331"
+        ) is None
+
+    @staticmethod
+    def test_extra_segments_returns_none():
+        # 多余字段（5 段，W3C 只允许 4 段）→ 传播器解析出 INVALID → 降级 None
+        assert TestUpstreamTraceparentMalformedDegrades._extract(
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra"
+        ) is None
+
+    @staticmethod
+    def test_all_zero_span_id_returns_none():
+        # span_id 全 0 = INVALID_SPAN_ID → is_valid False → 降级 None
+        assert TestUpstreamTraceparentMalformedDegrades._extract(
+            "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01"
+        ) is None
+
+
+class TestWriteTraceHeadersEmptyFallback:
+    """#1789 巡检（降级边界）：_write_trace_response_headers 在 fallback 为空且
+    无捕获入口 Span 时不写任何头（不报错）。"""
+
+    @staticmethod
+    def test_empty_fallback_no_capture_writes_nothing():
+        clear_captured_entry_span_context()
+        assert get_captured_entry_span_context() is None
+
+        class _Resp:
+            def __init__(self):
+                self.headers = {}
+
+        resp = _Resp()
+        # fallback 空字符串 + entry_sc None → 直接 return，不写任何头
+        _write_trace_response_headers(resp, "")
+        assert resp.headers == {}
+
+    @staticmethod
+    def test_empty_fallback_with_capture_writes_traceresponse():
+        # 有捕获入口 Span 时，即使 fallback 空，也用捕获值写头
+        provider = TracerProvider(
+            sampler=ParentBasedTraceIdRatio(rate=1.0),
+            id_generator=RequestDerivedIdGenerator(),
+        )
+        provider.add_span_processor(EntrySpanCaptureProcessor())
+        tracer = provider.get_tracer("test")
+        derived = _to_otel_trace_id("empty-fb-with-capture")
+        clear_captured_entry_span_context()
+        token = set_request_derived_trace_id(derived)
+        try:
+
+            class _Resp:
+                def __init__(self):
+                    self.headers = {}
+
+            with tracer.start_as_current_span("root"):
+                # 此时 EntrySpanCaptureProcessor.on_start 已捕获入口 Span
+                resp = _Resp()
+                _write_trace_response_headers(resp, "")  # fallback 空
+                # 用捕获值写头（非空 fallback）
+                assert resp.headers["X-OTel-Trace-Id"] == format(derived, "032x")
+                assert "traceresponse" in resp.headers
+        finally:
+            reset_request_derived_trace_id(token)
+            clear_captured_entry_span_context()
+        provider.shutdown()
+
+
+class TestMiddlewareExceptionPathHeaders:
+    """#1789 巡检（异常路径）：middleware dispatch 的 except Exception 分支也须
+    回写响应头（err_response），与成功路径一致。call_next 抛普通异常，验证收口
+    返回的 err_response 带 X-Request-Id + X-OTel-Trace-Id 头（OTel 启用时）。"""
+
+    @staticmethod
+    def test_exception_path_writes_x_request_id_and_trace_headers():
+        import asyncio
+
+        from agent_runtime.common.config import settings
+        from starlette.requests import Request
+
+        middleware = RequestContextMiddleware(app=lambda scope, receive, send: None)
+        hex_trace_id = "11223344556677889900aabbccddeeff"
+
+        async def call_next(request):
+            # 模拟下游抛普通异常（触发 except Exception 收口）
+            raise RuntimeError("downstream boom")
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/orchestration/ir/execute",
+                "headers": [
+                    (b"x-request-id", hex_trace_id.encode()),
+                ],
+            },
+            # body receiver：dispatch 对 POST 会 await request.body()
+            receive=_empty_body_receiver(),
+        )
+
+        # 开启 OTel 让异常路径的 _write_trace_response_headers 也执行（验证 OTel 头回写）
+        prev_enabled = settings.otel.enabled
+        settings.otel.enabled = True
+        try:
+            async def _run():
+                return await middleware.dispatch(request, call_next)
+
+            # dispatch 捕获 RuntimeError → 返回 err_response（不向外抛）
+            err_response = asyncio.run(_run())
+        finally:
+            settings.otel.enabled = prev_enabled
+        # 异常路径也回写 X-Request-Id（与成功路径一致）
+        assert err_response.headers.get("X-Request-Id") == hex_trace_id
+        # OTel 启用时 X-OTel-Trace-Id 也回写（走 fallback = X-Request-Id 派生值，
+        # hex_trace_id 是 32 hex → 派生值即其 int，可检索）
+        assert err_response.headers.get("X-OTel-Trace-Id") == format(
+            _to_otel_trace_id(hex_trace_id), "032x"
+        )
+
+
+def _empty_body_receiver():
+    """ASGI receive callable returning an empty body then disconnect."""
+    sent = {"body": False}
+
+    async def receive():
+        if not sent["body"]:
+            sent["body"] = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.disconnect"}
+
+    return receive
