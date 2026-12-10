@@ -344,6 +344,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         # （DEF-03 §3.2：set 与 try 之间零操作——sets 本身即 try 的首段。）
         _jiuwen_ctx_token = None
         _otel_token = None
+        _upstream_ctx = None  # #1789 review:声明前置,防 except 读未定义变量 NameError
         _derived_trace_id_token = None
         _entry_capture_token = None
         _effective_trace_id_token = None
