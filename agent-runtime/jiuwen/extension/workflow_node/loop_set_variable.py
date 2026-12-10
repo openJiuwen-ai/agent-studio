@@ -22,6 +22,7 @@ import json
 
 from agent_runtime.common.config import settings
 from common_utils.redis_manager import get_redis_client
+from jiuwen.extension.workflow_node.session_var_store import get_session_var_lock
 from jiuwen.extension.workflow_node.utils import get_workflow_param
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -255,28 +256,31 @@ class LoopSetVariable(LoopSetVariableComponent):
                 var_value = output_data.get(var_name, output_data)
             save_data = {var_name: var_value}
 
-            # 读取 Redis 中现有的值
-            existing_data = await redis_client.get(store_key)
-            if existing_data:
-                try:
-                    # 处理 Redis 返回的 bytes 或 str 类型
-                    if isinstance(existing_data, bytes):
-                        existing_data = existing_data.decode("utf-8")
-                    merged_data = json.loads(existing_data)
-                    if isinstance(merged_data, dict):
-                        merged_data.update(save_data)
-                    else:
+            # 读取 → 合并 → 写入必须串行：并行赋值节点并发持久化同一 blob 时，
+            # 非原子的读改写会丢失更新（后写者用旧值覆盖先写者字段）。
+            async with get_session_var_lock(store_key):
+                # 读取 Redis 中现有的值
+                existing_data = await redis_client.get(store_key)
+                if existing_data:
+                    try:
+                        # 处理 Redis 返回的 bytes 或 str 类型
+                        if isinstance(existing_data, bytes):
+                            existing_data = existing_data.decode("utf-8")
+                        merged_data = json.loads(existing_data)
+                        if isinstance(merged_data, dict):
+                            merged_data.update(save_data)
+                        else:
+                            merged_data = save_data
+                    except (json.JSONDecodeError, TypeError):
                         merged_data = save_data
-                except (json.JSONDecodeError, TypeError):
+                else:
                     merged_data = save_data
-            else:
-                merged_data = save_data
 
-            # 写入 Redis
-            await redis_client.set(
-                store_key, json.dumps(merged_data, ensure_ascii=False),
-                ex=_DEFAULT_CONVERSATION_VARIABLE_TTL,
-            )
+                # 写入 Redis
+                await redis_client.set(
+                    store_key, json.dumps(merged_data, ensure_ascii=False),
+                    ex=_DEFAULT_CONVERSATION_VARIABLE_TTL,
+                )
         except Exception as e:
             workflow_logger.error(
                 f"Failed to save memory vars to redis: {e}", exc_info=True
