@@ -195,7 +195,7 @@ class TestQaResumeOverridesUpstreamAmbient:
         (set_request_derived_trace_id + INVALID ambient attach),未直接调
         WorkflowRunner.run_streaming(需 mock Redis TraceIdStore/ExecutionIdStore + IR
         加载 + workflow 实例 + session,单测成本高)。复刻逻辑与生产 workflow_runner.py
-        509-531 行一一对应,用真实 dispatch(带 traceparent)验证 middleware 路径;
+        509-535 行一一对应,用真实 dispatch(带 traceparent)验证 middleware 路径;
         真正 workflow_runner 端到端走集成测试覆盖(本地起 Runtime 端到端验证,见
         05-regression.md 人工验证步骤)。
         """
@@ -220,7 +220,7 @@ class TestQaResumeOverridesUpstreamAmbient:
             # call_next 内:复刻 workflow_runner QA 恢复段生产逻辑
             # set_request_derived_trace_id(saved)(生产:workflow_runner.py:509)
             derived_token = set_request_derived_trace_id(saved)
-            # attach INVALID NonRecordingSpan 覆盖上游有效 ambient(生产:workflow_runner.py:520-531)
+            # attach INVALID NonRecordingSpan 覆盖上游有效 ambient(生产:workflow_runner.py:524-535)
             invalid_ambient = NonRecordingSpan(
                 SpanContext(trace_id=0, span_id=0, is_remote=False,
                             trace_flags=TraceFlags(0), trace_state=TraceState())
