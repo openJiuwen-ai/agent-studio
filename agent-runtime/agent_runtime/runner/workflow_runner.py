@@ -45,7 +45,6 @@ from agent_runtime.error_contract.factory import is_plugin_response_format_error
 
 try:
     from agent_runtime.observability.otel_trace_context import (
-        clear_captured_entry_span_context,
         reset_request_derived_trace_id,
         set_request_derived_trace_id,
     )
@@ -801,11 +800,11 @@ class WorkflowRunner:
                 }
         finally:
             # #1789：恢复段经 RequestDerivedIdGenerator 派生注入的 trace_id，逆序 reset。
-            # 清理本段捕获的入口 Span 上下文——processor 在段内 set 但无边界信号，不清理
-            # 会泄漏给复用同一 async task 的下一段（非 middleware 上下文/后台执行时尤甚）。
+            # 入口 Span 捕获 holder 由 middleware 管理（父任务 set/reset），此处不清理——
+            # QA 恢复在 call_next 子任务内，holder 经 in-place mutate 回传父任务供响应头，
+            # 此段无需也无法清理 holder（避免子任务清理影响父任务读）。
             if _derived_trace_id_token is not None:
                 reset_request_derived_trace_id(_derived_trace_id_token)
-            clear_captured_entry_span_context()
 
     async def run_blocking(self, req: ExecutionRequest, execution_id: str | None = None) -> str:
         """执行 IR 工作流并返回完整结果"""

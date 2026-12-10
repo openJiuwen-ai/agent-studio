@@ -20,6 +20,7 @@ import hashlib
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import ParentBasedTraceIdRatio
+from starlette.responses import Response
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
 
 from agent_runtime.context.middleware import (
@@ -32,11 +33,15 @@ from agent_runtime.observability.otel_id_generator import (
     EntrySpanCaptureProcessor,
 )
 from agent_runtime.observability.otel_trace_context import (
-    _captured_entry_span_context,
     _request_derived_trace_id,
     clear_captured_entry_span_context,
+    entry_capture_scope,
     get_captured_entry_span_context,
+    is_derived_id_generator_active,
+    reset_entry_capture_holder,
     reset_request_derived_trace_id,
+    set_derived_id_generator_active,
+    set_entry_capture_holder,
     set_request_derived_trace_id,
 )
 
@@ -234,19 +239,18 @@ class TestEntrySpanCaptureProcessor:
         provider = _provider(rate=1.0, capture=True)
         tracer = provider.get_tracer("test")
         derived = _to_otel_trace_id("capture-root-req")
-        clear_captured_entry_span_context()
-        assert get_captured_entry_span_context() is None
         token = set_request_derived_trace_id(derived)
         try:
-            with tracer.start_as_current_span("root"):
-                captured = get_captured_entry_span_context()
-                assert captured is not None
-                assert captured.trace_id == derived
-            # 捕获后 contextvar 仍持有入口上下文(供响应头读取)
-            assert get_captured_entry_span_context() is not None
+            with entry_capture_scope():  # on_start 需 holder 才能 record
+                assert get_captured_entry_span_context() is None
+                with tracer.start_as_current_span("root"):
+                    captured = get_captured_entry_span_context()
+                    assert captured is not None
+                    assert captured.trace_id == derived
+                # 捕获后 holder 仍持有入口上下文(供响应头读取)
+                assert get_captured_entry_span_context() is not None
         finally:
             reset_request_derived_trace_id(token)
-            clear_captured_entry_span_context()
         provider.shutdown()
 
     @staticmethod
@@ -268,38 +272,30 @@ class TestEntrySpanCaptureProcessor:
         provider = _provider(rate=1.0, capture=True)
         tracer = provider.get_tracer("test")
         derived = _to_otel_trace_id("skip-non-root")
-        clear_captured_entry_span_context()
         token = set_request_derived_trace_id(derived)
         try:
-            with tracer.start_as_current_span("root"):
-                first = get_captured_entry_span_context()
-                # 已捕获首个入口 Span 后,嵌套子 Span 不覆盖
-                with tracer.start_as_current_span("child"):
-                    assert get_captured_entry_span_context() is first
+            with entry_capture_scope():
+                with tracer.start_as_current_span("root"):
+                    first = get_captured_entry_span_context()
+                    # 已捕获首个入口 Span 后,嵌套子 Span 不覆盖
+                    with tracer.start_as_current_span("child"):
+                        assert get_captured_entry_span_context() is first
         finally:
             reset_request_derived_trace_id(token)
-            clear_captured_entry_span_context()
         provider.shutdown()
 
 
 class TestResponseHeaderConsistencyOnQaResume:
-    """#1789 巡检 P1（同任务能力）：QA 恢复覆盖派生 trace_id 后，同任务内捕获的
-    入口 Span 与响应头一致。
-
-    ⚠️ 此为「同任务」能力测试——在同任务内创建根 Span 并立即写响应头，验证
-    ``EntrySpanCaptureProcessor`` 同任务可捕获 + ``_write_trace_response_headers``
-    取捕获值。生产 Starlette ``BaseHTTPMiddleware`` 把 app 跑在子任务，捕获不回传
-    父任务，生产降级走 fallback（见 ``TestTraceresponseBestEffortUnderChildTask``）。
-    本类不复刻生产降级，仅断言同任务路径正确。
+    """#1789：QA 恢复覆盖派生 trace_id 后，响应头取实际根 trace_id（可检索）。
 
     时序：call_next 前定格 fallback（本次 request_id 派生）；call_next 内 QA 恢复
-    覆盖 ContextVar 为 saved_trace_id；同任务内根 Span trace_id = saved。同任务写
-    头取捕获值（saved），非 fallback。
+    覆盖 derived ContextVar 为 saved_trace_id；根 Span trace_id = saved。捕获经
+    可变 holder 回传，X-OTel-Trace-Id 取捕获值（saved），非 fallback——客户端按
+    此头可检索恢复段 Trace（硬检索契约成立）。
     """
 
     @staticmethod
     def test_response_header_matches_captured_root_not_fallback():
-        clear_captured_entry_span_context()  # 干净起点（防前测残留）
         provider = _provider(rate=1.0, capture=True)
         tracer = provider.get_tracer("test")
         # 本次请求的 fallback（middleware call_next 前定格）
@@ -320,33 +316,32 @@ class TestResponseHeaderConsistencyOnQaResume:
             # call_next 内：QA 恢复覆盖 ContextVar 为 saved_trace_id
             resume_token = set_request_derived_trace_id(saved)
             try:
-                with tracer.start_as_current_span("root"):
-                    root_sc = get_captured_entry_span_context()
-                    assert root_sc is not None
-                    assert root_sc.trace_id == saved  # 同任务根 = 覆盖后的值
-                    # 同任务写头：取捕获值（saved），非 fallback
-                    resp = _Resp()
-                    _write_trace_response_headers(resp, fallback_hex)
-                    # 同任务 X-OTel-Trace-Id = 实际根 trace_id（saved）
-                    assert resp.headers["X-OTel-Trace-Id"] == format(saved, "032x")
-                    assert resp.headers["X-OTel-Trace-Id"] != fallback_hex
-                    # traceresponse 与 X-OTel-Trace-Id 同源（同一 trace_id）
-                    assert resp.headers["traceresponse"].startswith(
-                        f"00-{format(saved, '032x')}-"
-                    )
+                with entry_capture_scope():  # 捕获经 holder 回传
+                    with tracer.start_as_current_span("root"):
+                        root_sc = get_captured_entry_span_context()
+                        assert root_sc is not None
+                        assert root_sc.trace_id == saved  # 根 = 覆盖后的值
+                        # 写头：取捕获值（saved），非 fallback
+                        resp = _Resp()
+                        _write_trace_response_headers(resp, fallback_hex)
+                        # X-OTel-Trace-Id = 实际根 trace_id（saved），可检索
+                        assert resp.headers["X-OTel-Trace-Id"] == format(saved, "032x")
+                        assert resp.headers["X-OTel-Trace-Id"] != fallback_hex
+                        # traceresponse 与 X-OTel-Trace-Id 同源（同一 trace_id）
+                        assert resp.headers["traceresponse"].startswith(
+                            f"00-{format(saved, '032x')}-"
+                        )
             finally:
                 reset_request_derived_trace_id(resume_token)
         finally:
             reset_request_derived_trace_id(fb_token)
-            clear_captured_entry_span_context()  # 末尾清理，防泄漏给后续测试
         provider.shutdown()
 
     @staticmethod
     def test_response_header_falls_back_when_no_captured_root():
         """无捕获根（未采样/无根 Span）时降级回 fallback，响应头总有值。"""
-        clear_captured_entry_span_context()  # 干净起点：无任何捕获根
         fallback_hex = format(_to_otel_trace_id("no-capture-req"), "032x")
-        # 无捕获根（未创建任何根 Span）
+        # 无捕获（未创建任何根 Span，无 holder）→ get 返回 None
         assert get_captured_entry_span_context() is None
 
         class _Resp:
@@ -359,28 +354,23 @@ class TestResponseHeaderConsistencyOnQaResume:
         assert "traceresponse" not in resp.headers  # 无真实根，不写 traceresponse
 
     @staticmethod
-    def test_clear_prevents_cross_request_leak():
-        """#1789 巡检 P4：clear 防捕获根泄漏给复用同一 task 的下一个请求。
+    def test_holder_reset_prevents_cross_request_leak():
+        """#1789：holder token reset 防捕获泄漏给复用同一 task 的下一个请求。
 
-        processor 在 call_next 内 set 但无请求边界信号；middleware finally 须
-        clear，否则复用同一 async task 的下一请求的 traceresponse 会回写上一
-        请求的根 Span。
+        middleware 每个 request set 一个新 holder（token），finally reset 回 None；
+        下一请求 get 不到上一请求的捕获。entry_capture_scope 复刻此生命周期。
         """
-        clear_captured_entry_span_context()
         provider = _provider(rate=1.0, capture=True)
         tracer = provider.get_tracer("test")
         token = set_request_derived_trace_id(_to_otel_trace_id("leak-req1"))
         try:
-            with tracer.start_as_current_span("req1-root"):
-                assert get_captured_entry_span_context() is not None  # req1 捕获了根
-            # req1 结束但未 clear → 泄漏（复现 bug）
-            assert get_captured_entry_span_context() is not None
-            # 模拟 middleware finally 的 clear：req2 不应再看到 req1 的根
-            clear_captured_entry_span_context()
-            assert get_captured_entry_span_context() is None  # 清理后干净
+            with entry_capture_scope():  # req1 holder
+                with tracer.start_as_current_span("req1-root"):
+                    assert get_captured_entry_span_context() is not None  # req1 捕获了根
+            # req1 scope 退出 → holder reset 回 None（不泄漏给 req2）
+            assert get_captured_entry_span_context() is None
         finally:
             reset_request_derived_trace_id(token)
-            clear_captured_entry_span_context()
         provider.shutdown()
 
 
@@ -445,29 +435,25 @@ class TestProductionSpanProcessorMounting:
         tracer.id_generator = RequestDerivedIdGenerator()
         tracer.span_processor.add_span_processor(EntrySpanCaptureProcessor())
 
-        clear_captured_entry_span_context()
         derived = _to_otel_trace_id("tracer-level-mount")
         token = set_request_derived_trace_id(derived)
         try:
-            assert get_captured_entry_span_context() is None  # 挂载前未捕获
-            with tracer.start_as_current_span("root"):
-                # on_start 真实触发：入口 span 被捕获（反驳"永不挂载"）
-                captured = get_captured_entry_span_context()
-                assert captured is not None
-                assert captured.trace_id == derived
+            with entry_capture_scope():  # on_start 需 holder 才能 record
+                assert get_captured_entry_span_context() is None  # 挂载前未捕获
+                with tracer.start_as_current_span("root"):
+                    # on_start 真实触发：入口 span 被捕获（反驳"永不挂载"）
+                    captured = get_captured_entry_span_context()
+                    assert captured is not None
+                    assert captured.trace_id == derived
         finally:
             reset_request_derived_trace_id(token)
-            clear_captured_entry_span_context()
         provider.shutdown()
 
 
 class TestEntrySpanCaptureWithUpstream:
-    """#1789 巡检（同任务能力）：有上游 traceparent 时本服务首个 Span 是入口子 Span
-    （父在上游，非悬空），EntrySpanCaptureProcessor 须捕获它——旧逻辑（parent valid
-    即跳过）致有上游时不捕获。
-
-    ⚠️ 同任务能力测试（同任务内捕获 + 写头），非生产行为。生产 Starlette 子任务场景
-    捕获不回传父任务，traceresponse 尽力而为（见 TestTraceresponseBestEffortUnderChildTask）。"""
+    """#1789：有上游 traceparent 时本服务首个 Span 是入口子 Span（父在上游，非悬空），
+    EntrySpanCaptureProcessor 须捕获它——旧逻辑（parent valid 即跳过）致有上游时不捕获。
+    捕获经可变 holder 回传，响应头 traceresponse + X-OTel-Trace-Id 回写入口子 Span 上下文。"""
 
     @staticmethod
     def test_captures_entry_child_span_with_upstream_traceparent():
@@ -489,41 +475,44 @@ class TestEntrySpanCaptureWithUpstream:
         )
         upstream_ctx = otel_trace.set_span_in_context(NonRecordingSpan(upstream_sc))
 
-        clear_captured_entry_span_context()
         try:
-            with tracer.start_as_current_span("entry", context=upstream_ctx) as span:
-                captured = get_captured_entry_span_context()
-                # 有上游：入口子 Span 被捕获（不再因 parent valid 跳过）
-                assert captured is not None
-                # 捕获的是本服务入口 Span（trace_id 沿用上游），非上游 NonRecordingSpan
-                assert captured.trace_id == upstream_trace_id
-                assert captured.span_id == span.get_span_context().span_id
-            # 响应头回写：有上游也写 traceresponse（与 X-OTel-Trace-Id 同 trace_id）
+            with entry_capture_scope():
+                with tracer.start_as_current_span("entry", context=upstream_ctx) as span:
+                    captured = get_captured_entry_span_context()
+                    # 有上游：入口子 Span 被捕获（不再因 parent valid 跳过）
+                    assert captured is not None
+                    # 捕获的是本服务入口 Span（trace_id 沿用上游），非上游 NonRecordingSpan
+                    assert captured.trace_id == upstream_trace_id
+                    assert captured.span_id == span.get_span_context().span_id
+                # 响应头回写：有上游也写 traceresponse（与 X-OTel-Trace-Id 同 trace_id）
 
-            class _Resp:
-                def __init__(self):
-                    self.headers = {}
+                class _Resp:
+                    def __init__(self):
+                        self.headers = {}
 
-            resp = _Resp()
-            _write_trace_response_headers(resp, format(upstream_trace_id, "032x"))
-            assert resp.headers["X-OTel-Trace-Id"] == format(upstream_trace_id, "032x")
-            assert "traceresponse" in resp.headers  # 有上游也回写 traceresponse
-            assert resp.headers["traceresponse"].startswith(
-                f"00-{format(upstream_trace_id, '032x')}-"
-            )
+                resp = _Resp()
+                _write_trace_response_headers(resp, format(upstream_trace_id, "032x"))
+                assert resp.headers["X-OTel-Trace-Id"] == format(upstream_trace_id, "032x")
+                assert "traceresponse" in resp.headers  # 有上游也回写 traceresponse
+                assert resp.headers["traceresponse"].startswith(
+                    f"00-{format(upstream_trace_id, '032x')}-"
+                )
         finally:
-            clear_captured_entry_span_context()
+            pass
         provider.shutdown()
 
 
-class TestTraceresponseBestEffortUnderChildTask:
-    """#1789 巡检（降级契约）：Starlette BaseHTTPMiddleware 在独立子任务里跑 app，
-    EntrySpanCaptureProcessor.on_start 在子任务 set 的 _captured_entry_span_context
-    不会回传到父任务（写响应头处）→ traceresponse 不回写，但 X-OTel-Trace-Id 走
-    fallback（derived）仍可检索。本类复刻子任务/父任务边界验证降级不抛、可检索仍有效。"""
+class TestChildTaskCapturePropagatesToParent:
+    """#1789：可变 holder 让子任务捕获回传父任务（Starlette BaseHTTPMiddleware 子任务模型）。
+
+    父任务（middleware）call_next 前 set holder；子任务（app）on_start 向 holder
+    in-place append；父任务 call_next 后读 holder → traceresponse + X-OTel-Trace-Id
+    取实际根 trace_id（可检索）。这是子→父回传的唯一通道（ContextVar .set 在子任务
+    不回传，in-place mutate 共享对象才回传）。
+    """
 
     @staticmethod
-    def test_child_task_capture_does_not_propagate_to_parent_headers():
+    def test_child_task_capture_propagates_to_parent_headers():
         import anyio
 
         provider = TracerProvider(
@@ -533,18 +522,18 @@ class TestTraceresponseBestEffortUnderChildTask:
         provider.add_span_processor(EntrySpanCaptureProcessor())
         tracer = provider.get_tracer("test")
 
-        derived = _to_otel_trace_id("child-task-resume")
-        fallback_hex = format(derived, "032x")
-        # fallback 用另一派生值，证明 X-OTel-Trace-Id 走 fallback 而非子任务的 captured
-        other = _to_otel_trace_id("this-request-id")
-        assert other != derived
-        other_hex = format(other, "032x")
+        # 子任务（QA 恢复）覆盖 derived 为 saved；根 span trace_id = saved
+        saved = _to_otel_trace_id("child-task-resume")
+        # 父任务 fallback（本次 request_id 派生），与 saved 不同
+        fallback = _to_otel_trace_id("this-request-id")
+        assert fallback != saved
+        fallback_hex = format(fallback, "032x")
 
         captured = {}
 
         async def child():
-            # 子任务：模拟 app（openjiuwen handler）在 call_next 子任务内创建根 span
-            token = set_request_derived_trace_id(derived)
+            # 子任务：模拟 app（openjiuwen handler）在 call_next 子任务内覆盖 derived + 创建根 span
+            token = set_request_derived_trace_id(saved)
             try:
                 with tracer.start_as_current_span("root"):
                     captured["child_captured"] = get_captured_entry_span_context()
@@ -552,37 +541,39 @@ class TestTraceresponseBestEffortUnderChildTask:
                 reset_request_derived_trace_id(token)
 
         async def parent():
-            # 父任务：模拟 middleware call_next 前绑定 fallback（本次 request_id 派生）
-            fb_token = set_request_derived_trace_id(other)
+            # 父任务：模拟 middleware call_next 前 set holder + 绑定 fallback
+            fb_token = set_request_derived_trace_id(fallback)
+            holder_token = set_entry_capture_holder()
             try:
                 async with anyio.create_task_group() as tg:
                     tg.start_soon(child)
-                # 子任务结束后，父任务读 captured（模拟 _write_trace_response_headers）
+                # 子任务结束后，父任务读 holder（经 in-place mutate 回传）
                 captured["parent_captured"] = get_captured_entry_span_context()
-                # 写响应头（用 other 作 fallback，模拟本次 request_id 派生）
-
+                # 写响应头（用 fallback 作降级值，但应被 captured 覆盖）
                 class _Resp:
                     def __init__(self):
                         self.headers = {}
 
                 resp = _Resp()
-                _write_trace_response_headers(resp, other_hex)
+                _write_trace_response_headers(resp, fallback_hex)
                 captured["x_otel_trace_id"] = resp.headers.get("X-OTel-Trace-Id")
                 captured["has_traceresponse"] = "traceresponse" in resp.headers
             finally:
+                reset_entry_capture_holder(holder_token)
                 reset_request_derived_trace_id(fb_token)
 
-        clear_captured_entry_span_context()
         anyio.run(parent)
         provider.shutdown()
-        # 子任务内确实捕获了（同任务可见）
+        # 子任务内捕获了（同任务可见）
         assert captured["child_captured"] is not None
-        # 父任务读不到子任务的捕获（ContextVar 子→父不回传）—— 复刻生产降级
-        assert captured["parent_captured"] is None
-        # traceresponse 不回写（尽力而为，子任务场景降级）
-        assert captured["has_traceresponse"] is False
-        # X-OTel-Trace-Id 仍可检索：走 fallback（other，本次 request_id 派生）
-        assert captured["x_otel_trace_id"] == other_hex
+        # 父任务经可变 holder 读到子任务的捕获（in-place mutate 回传，非降级）
+        assert captured["parent_captured"] is not None
+        assert captured["parent_captured"].trace_id == saved
+        # traceresponse 回写（捕获回传，非 None）
+        assert captured["has_traceresponse"] is True
+        # X-OTel-Trace-Id = 实际根 trace_id（saved），非 fallback——硬检索契约成立
+        assert captured["x_otel_trace_id"] == format(saved, "032x")
+        assert captured["x_otel_trace_id"] != fallback_hex
 
 
 class TestUpstreamTracestatePreserved:
@@ -710,24 +701,22 @@ class TestWriteTraceHeadersEmptyFallback:
         provider.add_span_processor(EntrySpanCaptureProcessor())
         tracer = provider.get_tracer("test")
         derived = _to_otel_trace_id("empty-fb-with-capture")
-        clear_captured_entry_span_context()
         token = set_request_derived_trace_id(derived)
         try:
-
             class _Resp:
                 def __init__(self):
                     self.headers = {}
 
-            with tracer.start_as_current_span("root"):
-                # 此时 EntrySpanCaptureProcessor.on_start 已捕获入口 Span
-                resp = _Resp()
-                _write_trace_response_headers(resp, "")  # fallback 空
-                # 用捕获值写头（非空 fallback）
-                assert resp.headers["X-OTel-Trace-Id"] == format(derived, "032x")
-                assert "traceresponse" in resp.headers
+            with entry_capture_scope():  # on_start 需 holder 才能 record
+                with tracer.start_as_current_span("root"):
+                    # 此时 EntrySpanCaptureProcessor.on_start 已捕获入口 Span
+                    resp = _Resp()
+                    _write_trace_response_headers(resp, "")  # fallback 空
+                    # 用捕获值写头（非空 fallback）
+                    assert resp.headers["X-OTel-Trace-Id"] == format(derived, "032x")
+                    assert "traceresponse" in resp.headers
         finally:
             reset_request_derived_trace_id(token)
-            clear_captured_entry_span_context()
         provider.shutdown()
 
 
@@ -763,9 +752,12 @@ class TestMiddlewareExceptionPathHeaders:
             receive=_empty_body_receiver(),
         )
 
-        # 开启 OTel 让异常路径的 _write_trace_response_headers 也执行（验证 OTel 头回写）
+        # 开启 OTel + 置 derived-id-generator-active flag，让异常路径的
+        # _write_trace_response_headers 也执行（middleware gate: enabled && active）
         prev_enabled = settings.otel.enabled
+        prev_active = is_derived_id_generator_active()
         settings.otel.enabled = True
+        set_derived_id_generator_active(True)
         try:
             async def _run():
                 return await middleware.dispatch(request, call_next)
@@ -774,10 +766,11 @@ class TestMiddlewareExceptionPathHeaders:
             err_response = asyncio.run(_run())
         finally:
             settings.otel.enabled = prev_enabled
+            set_derived_id_generator_active(prev_active)
         # 异常路径也回写 X-Request-Id（与成功路径一致）
         assert err_response.headers.get("X-Request-Id") == hex_trace_id
         # OTel 启用时 X-OTel-Trace-Id 也回写（走 fallback = X-Request-Id 派生值，
-        # hex_trace_id 是 32 hex → 派生值即其 int，可检索）
+        # hex_trace_id 是 32 hex → 派生值即其 int，可检索；异常路径无捕获→fallback）
         assert err_response.headers.get("X-OTel-Trace-Id") == format(
             _to_otel_trace_id(hex_trace_id), "032x"
         )
@@ -794,3 +787,50 @@ def _empty_body_receiver():
         return {"type": "http.disconnect"}
 
     return receive
+
+
+class TestDerivedIdGeneratorActiveFlag:
+    """#1789 巡检（挂载验证）：middleware 按 is_derived_id_generator_active() gate
+    X-OTel-Trace-Id。挂载失败（flag False）→ 根 Span 用随机 trace_id → 抑制 header
+    （不写误导值，提供失败信号）；挂载成功（flag True）→ 写头。"""
+
+    @staticmethod
+    def test_flag_false_suppresses_trace_headers():
+        import asyncio
+
+        from agent_runtime.common.config import settings
+        from starlette.requests import Request
+
+        middleware = RequestContextMiddleware(app=lambda scope, receive, send: None)
+        hex_trace_id = "aabbccdd11223344556677889900ff00"
+
+        async def call_next(request):
+            return Response("ok")
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/orchestration/ir/execute",
+                "headers": [(b"x-request-id", hex_trace_id.encode())],
+            },
+            receive=_empty_body_receiver(),
+        )
+
+        # OTel enabled 但 id_generator 未挂载（flag False）→ 抑制 X-OTel-Trace-Id
+        prev_enabled = settings.otel.enabled
+        prev_active = is_derived_id_generator_active()
+        settings.otel.enabled = True
+        set_derived_id_generator_active(False)
+        try:
+            async def _run():
+                return await middleware.dispatch(request, call_next)
+
+            response = asyncio.run(_run())
+        finally:
+            settings.otel.enabled = prev_enabled
+            set_derived_id_generator_active(prev_active)
+        # X-Request-Id 仍回写（与 OTel 挂载无关）
+        assert response.headers.get("X-Request-Id") == hex_trace_id
+        # flag False → 抑制 X-OTel-Trace-Id（不写误导的派生值；真实根用随机 trace_id）
+        assert "X-OTel-Trace-Id" not in response.headers

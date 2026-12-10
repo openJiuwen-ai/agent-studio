@@ -96,17 +96,31 @@ def setup_otel_tracer() -> None:
     # 无上游 traceparent 时，真实根 Span 的 trace_id 由 X-Request-Id 派生（可按
     # 业务请求 ID 检索），根 Span 无悬空父（不再注入 NonRecordingSpan 虚拟父）。
     # EntrySpanCaptureProcessor 捕获本服务首个 Span 上下文（无上游=真实根，有上游
-    # =入口子 Span，父在上游非悬空），供响应头 traceresponse 回写（尽力而为——
-    # Starlette BaseHTTPMiddleware 子任务 ContextVar 不回传父任务，子任务/流式/
-    # 未采样时不回写；X-OTel-Trace-Id 走 fallback 仍可检索）。
+    # =入口子 Span，父在上游非悬空），经可变 holder 回传父任务，供响应头
+    # traceresponse + X-OTel-Trace-Id 回写（与实际 trace_id 一致，可检索）。
+    # 挂载后置 derived-id-generator-active flag——middleware 据此判断 X-OTel-Trace-Id
+    # 是否可信（挂载失败则根 Span 用随机 trace_id，header 会误导，须抑制，#1789）。
     try:
         from agent_runtime.observability.otel_id_generator import (
             EntrySpanCaptureProcessor,
             RequestDerivedIdGenerator,
         )
+        from agent_runtime.observability.otel_trace_context import (
+            set_derived_id_generator_active,
+        )
 
         otel_tracer.id_generator = RequestDerivedIdGenerator()
         otel_tracer.span_processor.add_span_processor(EntrySpanCaptureProcessor())
+        # 验证挂载确实生效（防 otel_tracer 非标准 SDK Tracer / 属性赋值被忽略）：
+        # id_generator 未替换 → 根 Span 用随机 trace_id → X-OTel-Trace-Id 会误导。
+        if isinstance(otel_tracer.id_generator, RequestDerivedIdGenerator):
+            set_derived_id_generator_active(True)
+        else:
+            logger.error(
+                "otel request-derived id generator mount verification failed: "
+                "id_generator not replaced (type=%s); X-OTel-Trace-Id headers suppressed",
+                type(otel_tracer.id_generator).__name__,
+            )
     except Exception as idgen_exc:  # noqa: BLE001 — 不阻断 OTel 启动
         logger.warning("otel request-derived id generator install failed: %s", idgen_exc)
 

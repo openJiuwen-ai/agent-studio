@@ -63,9 +63,11 @@ except ImportError:
         pass
 from agent_runtime.common.config import settings
 from agent_runtime.observability.otel_trace_context import (
-    clear_captured_entry_span_context,
     get_captured_entry_span_context,
+    is_derived_id_generator_active,
+    reset_entry_capture_holder,
     reset_request_derived_trace_id,
+    set_entry_capture_holder,
     set_request_derived_trace_id,
 )
 from opentelemetry import context as otel_context, trace as otel_trace
@@ -138,30 +140,23 @@ def _extract_upstream_traceparent(request: Request):
 def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
     """响应头回写 trace_id（#1754/#1789）。
 
-    X-OTel-Trace-Id（可检索契约，硬保证）= fallback trace_id：
-      - 无上游 traceparent = X-Request-Id 派生值（真实根 Span 由
-        RequestDerivedIdGenerator 沿用此 trace_id，父→子 ContextVar 可传）
-      - 有上游 traceparent = 上游 trace_id（SDK 真实根沿用上游 trace_id）
-    此值与本服务真实根 Span 的 trace_id 一致，客户端按 X-Request-Id /
-    上游 trace_id 可检索到 Trace。
+    X-OTel-Trace-Id（可检索契约，硬保证）= 本服务首个 Span 的实际 trace_id：
+      - 取 ``EntrySpanCaptureProcessor`` 经可变 holder 回传的入口 Span trace_id
+        （与 traceresponse 同源）。Starlette 子任务场景下，holder 经 in-place
+        mutate 回传父任务（非降级），故 entry_sc 在生产路径可用。
+      - 无捕获（采样率 0 DROP → SDK 不创建真实 Span → on_start 不触发；或
+        非采样路径）时降级回 fallback（本次 X-Request-Id 派生值 / 上游 trace_id）。
+    此值与本服务真实根/入口 Span 的 trace_id 一致，客户端可检索到 Trace。
+    QA 恢复场景：恢复段在 call_next 内覆盖 derived ContextVar（父→子可传），
+    真实根 trace_id = saved_trace_id 派生值；entry_sc 经 holder 回传 →
+    X-OTel-Trace-Id = saved_trace_id 派生值 = 实际 trace_id（可检索，契约成立）。
 
-    traceresponse（W3C，尽力而为，非硬契约）= 本服务首个 Span 的完整上下文
-    （trace_id + span_id + trace_flags），取 ``EntrySpanCaptureProcessor`` 捕获值。
-    降级情形下不回写（无 traceresponse 头，不报错）：
-      - Starlette ``BaseHTTPMiddleware`` 在独立子任务里跑 app（call_next），
-        ``EntrySpanCaptureProcessor.on_start`` 在子任务里 set 的捕获 ContextVar
-        不会回传到父任务（本函数所在任务）→ 子任务场景 ``entry_sc`` 恒 None。
-      - 流式（StreamingResponse）路径：根 Span 在 body 被消费时才创建，
-        写头（call_next 返回后）时 Span 尚不存在 → 捕获不到。
-      - 采样率 0（DROP）：SDK 不创建真实 Span，``on_start`` 不触发。
-    这些情形下 X-OTel-Trace-Id 仍可检索（走 fallback），traceresponse 缺失
-    不影响检索——仅无法回传本服务首个 Span 的精确 span_id/采样 flags。
+    traceresponse（W3C）= 本服务首个 Span 的完整上下文（trace_id + span_id +
+    trace_flags），与 X-OTel-Trace-Id 同源；仅未采样（entry_sc None）时不回写。
     """
-    # X-OTel-Trace-Id（可检索）：子任务场景 entry_sc 恒 None → 用 fallback
-    # （derived/上游 trace_id，与真实根一致）。QA 恢复在 call_next 内覆盖
-    # derived ContextVar（父→子可传），真实根 trace_id 由 saved_trace_id 决定，
-    # 但 captured 子→父不回传 → 仍走 fallback（本次 request_id 派生），
-    # QA 场景此头与实际 trace_id 不同——已知限制，traceresponse 同样不回写。
+    # entry_sc 经可变 holder 从子任务回传父任务（in-place mutate，非降级）。
+    # 有捕获 → X-OTel-Trace-Id 与 traceresponse 同源（实际 trace_id）；
+    # 无捕获（DROP/未采样）→ 降级 fallback（仍可检索：无上游=派生值=实际根 trace_id）。
     entry_sc = get_captured_entry_span_context()
     if entry_sc is not None:
         effective_trace_id_hex = format(entry_sc.trace_id, "032x")
@@ -170,8 +165,6 @@ def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
     else:
         return
     response.headers["X-OTel-Trace-Id"] = effective_trace_id_hex
-    # traceresponse（尽力而为）：仅同任务捕获到入口 Span 时回写；子任务/流式/
-    # 未采样时 entry_sc 为 None，不回写（不抛、不影响 X-OTel-Trace-Id）。
     if entry_sc is not None:
         response.headers["traceresponse"] = (
             f"00-{effective_trace_id_hex}"
@@ -303,12 +296,12 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         _jiuwen_ctx_token = None
         _otel_token = None
         _derived_trace_id_token = None
+        _entry_capture_token = None
         request_token = None
         trace_token = None
         # call_next 前定格的 trace_id（无上游=X-Request-Id 派生；有上游=上游
-        # trace_id）。作响应头 X-OTel-Trace-Id 的 fallback——Starlette 子任务场景
-        # 下 EntrySpanCaptureProcessor 的捕获不回传父任务，X-OTel-Trace-Id 走此
-        # fallback（与本服务真实根 trace_id 一致，可检索）。traceresponse 尽力而为。
+        # trace_id）。作响应头 X-OTel-Trace-Id 的 fallback——未采样（entry_sc None）
+        # 时用此值；已采样时 entry_sc 经可变 holder 回传，X-OTel-Trace-Id 取实际值。
         _fallback_trace_id_hex = ""
         try:
             _jiuwen_ctx_token = _jiuwen_request_ctx.set({})
@@ -337,6 +330,10 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                 _derived_trace_id_int = _to_otel_trace_id(request_id)
                 _derived_trace_id_token = set_request_derived_trace_id(_derived_trace_id_int)
                 _fallback_trace_id_hex = format(_derived_trace_id_int, "032x")
+            # 设可变 holder（#1789）：call_next 子任务里 EntrySpanCaptureProcessor
+            # .on_start 向此 holder in-place append，父任务 call_next 后读回——
+            # 子→父回传的唯一通道（ContextVar .set 在子任务不回传父任务）。
+            _entry_capture_token = set_entry_capture_holder()
             request_token = _request_ctx.set(ctx)
             trace_token = set_session_id(trace_id)
 
@@ -447,7 +444,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             response = await call_next(request)
             # COM-05: 响应回写本次 X-Request-Id（成功/404/校验/业务响应统一）
             response.headers[X_REQUEST_ID] = request_id
-            if settings.otel.enabled:
+            if settings.otel.enabled and is_derived_id_generator_active():
                 _write_trace_response_headers(response, _fallback_trace_id_hex)
             return response
         except JiuWenBaseException:
@@ -460,7 +457,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # ContextVar 注入（而非仅拼进 message）；finally 仍逆序 reset
             err_response = build_unhandled_error_response(request, exc)
             err_response.headers[X_REQUEST_ID] = request_id
-            if settings.otel.enabled:
+            if settings.otel.enabled and is_derived_id_generator_active():
                 _write_trace_response_headers(err_response, _fallback_trace_id_hex)
             return err_response
         finally:
@@ -487,8 +484,9 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                                 if _jiuwen_ctx_token is not None:
                                     _jiuwen_request_ctx.reset(_jiuwen_ctx_token)
                             finally:
-                                # #1789：清理本请求捕获的入口 Span 上下文——processor
-                                # 在 call_next 内 set 但无请求边界信号，不清理会泄漏给复用
-                                # 同一 async task 的下一个请求（其 traceresponse 会回写
-                                # 上一请求的入口 Span）。set(None) 不抛，放最末无条件执行。
-                                clear_captured_entry_span_context()
+                                # #1789：reset 入口 Span 捕获 holder（token-based，恢复
+                                # 为 None）——holder 由本 middleware 在 call_next 前设，
+                                # call_next 后已读；reset 防泄漏给复用同一 async task 的下
+                                # 一请求。建立期未设（token None）则跳过。
+                                if _entry_capture_token is not None:
+                                    reset_entry_capture_holder(_entry_capture_token)
