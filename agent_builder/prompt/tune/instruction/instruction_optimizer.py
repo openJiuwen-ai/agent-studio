@@ -212,7 +212,6 @@ class GreedyOptimizer(BasicOptimizer):
             if not is_duplicate_in(
                 candidate_full_prompt,
                 [
-                    baseline_full_prompt,
                     *rejected_full_prompts,
                     *self._seen_prompts,
                 ],
@@ -253,6 +252,10 @@ class GreedyOptimizer(BasicOptimizer):
             optimized_full_prompt, dataset, self._stop_event
         )
         eval_time = time.perf_counter() - eval_start
+        # 裁剪去重记忆到最近 N 条，避免无界累积（O(n²) 全量比对 CPU 退化 +
+        # dedup_memory JSON 超 MySQL TEXT 64KB）；只保留最近 DEDUP_MEMORY_MAX_SIZE 条
+        self._seen_prompts = self._seen_prompts[-TuneConstant.DEDUP_MEMORY_MAX_SIZE:]
+        self._seen_instructions = self._seen_instructions[-TuneConstant.DEDUP_MEMORY_MAX_SIZE:]
         logger.info(
             f"Greedy optimize finished: critique_time={critique_time:.2f}s, "
             f"generation_time={generation_time:.2f}s "

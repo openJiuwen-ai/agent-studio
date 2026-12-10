@@ -12,6 +12,7 @@ from agent_builder.common.logging.base import logger
 from agent_builder.common.store.db import DBUtil, DBTable
 from agent_builder.prompt.mmapo.utils import ApoParams, JNT_MODE
 from agent_builder.prompt.tune.base.case import Case
+from agent_builder.prompt.tune.base.constant import TuneConstant
 from agent_builder.prompt.tune.base.context import History
 from agent_builder.prompt.tune.base.utils import (
     OptimizeInfo,
@@ -91,7 +92,7 @@ class DBConstant:
         DBTable.Field(name="opt_placeholder", type="TEXT"),
         DBTable.Field(name="sampled_error_case", type="TEXT"),
         DBTable.Field(name="skipped_rounds", type="INT"),
-        DBTable.Field(name="dedup_memory", type="TEXT"),
+        DBTable.Field(name="dedup_memory", type="MEDIUMTEXT"),
     ]
 
     HISTORY_COLUMNS: List[DBTable.Field] = [
@@ -248,9 +249,16 @@ class DbContextAccesser(BaseContextStoreAccesser):
                 skipped_rounds=context.get("skipped_rounds", 0),
                 dedup_memory=json.dumps(
                     {
-                        "seen_example_parts": context.get("seen_example_parts", []),
-                        "seen_prompts": context.get("seen_prompts", []),
-                        "seen_instructions": context.get("seen_instructions", []),
+                        # 落库前裁剪到最近 N 条，避免无界累积超 MySQL TEXT 64KB
+                        "seen_example_parts": context.get("seen_example_parts", [])[
+                            -TuneConstant.DEDUP_MEMORY_MAX_SIZE:
+                        ],
+                        "seen_prompts": context.get("seen_prompts", [])[
+                            -TuneConstant.DEDUP_MEMORY_MAX_SIZE:
+                        ],
+                        "seen_instructions": context.get("seen_instructions", [])[
+                            -TuneConstant.DEDUP_MEMORY_MAX_SIZE:
+                        ],
                     },
                     ensure_ascii=False,
                 ),
@@ -364,7 +372,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
             DBConstant.PROGRESS_TABLE, "skipped_rounds", "INT"
         )
         self._ensure_column_exists(
-            DBConstant.PROGRESS_TABLE, "dedup_memory", "TEXT"
+            DBConstant.PROGRESS_TABLE, "dedup_memory", "MEDIUMTEXT"
         )
         logger.info("init db success")
 

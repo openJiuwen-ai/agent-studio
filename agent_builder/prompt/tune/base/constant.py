@@ -65,6 +65,9 @@ class TuneConstant:
     APPEND_ONLY_NEW_CONTENT_RATIO: float = 3.0
     # 示例轮避重指引中列出的近期已生成示例段数量上限（避免提示过长）
     EXAMPLE_SEEN_MEMORY_SIZE: int = 5
+    # 去重记忆窗口：seen_prompts/seen_instructions 只保留最近 N 条，避免无界累积
+    # （20轮中文提示词累积超 MySQL TEXT 64KB + O(n²) 全量比对 CPU 退化）
+    DEDUP_MEMORY_MAX_SIZE: int = 50
 
     """ 优化器生成调用温度预设（仅候选生成，不影响评估/推理模型） """
     DEFAULT_OPTIMIZE_GEN_TEMPERATURE: float = 0.7
