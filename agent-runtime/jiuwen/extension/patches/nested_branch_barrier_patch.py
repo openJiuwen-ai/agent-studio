@@ -296,6 +296,42 @@ def _classify_coexec(
     return "latch" if needs_latch else "standalone"
 
 
+def _build_or_groups(
+    cond_bucket: dict[tuple[str, str], set[str]],
+    remove_preds: set[str],
+) -> list[set[str]]:
+    """按分支节点组装 OR-group（互斥备选：任一到达即满足该组）。
+
+    只有**同一分支节点**的不同条件才互斥，其条件桶下的前驱合并为一个
+    OR-group。不能把 root 名下所有分支节点的条件桶一并合并：root 下还会
+    hoist 上下游串联的其他分支节点的条件（一条路径上依次经过），这些条件
+    对前驱没有区分度、并不互斥，按 root 合并会把共行的前驱（如并行车道的
+    done 节点）变成"任一到达即放行"，导致汇聚节点提前触发。
+    嵌套分支与其父分支的条件桶有公共成员时并为一组，保留嵌套互斥备选的
+    OR 语义（只走一条分支路径时汇聚节点才能触发）。
+    """
+    buckets_by_bn: dict[str, list[set[str]]] = defaultdict(list)
+    for (bn, _cond_id), preds in cond_bucket.items():
+        bucket = preds - remove_preds
+        if bucket:
+            buckets_by_bn[bn].append(bucket)
+    or_groups: list[set[str]] = []
+    for bn in sorted(buckets_by_bn):
+        buckets = buckets_by_bn[bn]
+        if len(buckets) < 2:
+            continue
+        merged = set().union(*buckets)
+        disjoint_groups: list[set[str]] = []
+        for group in or_groups:
+            if group & merged:
+                merged |= group
+            else:
+                disjoint_groups.append(group)
+        or_groups = disjoint_groups
+        or_groups.append(merged)
+    return or_groups
+
+
 def _resolve_barrier_groups_nested_patched(
     self, target_id: str, source_list: list[set[str]]
 ) -> list[set[str]]:
@@ -329,6 +365,12 @@ def _resolve_barrier_groups_nested_patched(
       make a predecessor look reachable from every condition while only one
       path runs it, and pruning would bypass the cycle guard in
       ``_always_executes`` (latch on an exclusive predecessor => deadlock).
+    - OR-group scope: only condition buckets of the SAME branch node are
+      merged (see ``_build_or_groups``). The root also owns conditions of
+      serially stacked branch nodes lying on one path; they do not
+      distinguish the predecessors, so merging by root turned co-executing
+      lane-done nodes into one OR-group and the join fired after the first
+      lane finished.
     """
     if not self.branch_targets or not source_list:
         return source_list
@@ -400,6 +442,7 @@ def _resolve_barrier_groups_nested_patched(
             cond_owned[p] = keep
     # Level 2 fix: len(co) >= 1 (not just == 1)
     cond_bucket: dict[tuple[str, str], set[str]] = defaultdict(set)
+    cond_preds: set[str] = set()
     legacy_bucket: dict[str, set[str]] = defaultdict(set)
     standalone: list[set[str]] = []
     coexec_candidates: set[str] = set()  # 共行前驱候选，待 root_cond 合并后分类
@@ -409,6 +452,7 @@ def _resolve_barrier_groups_nested_patched(
         if co and not lo:
             if _always_executes(self, co, branch_all_conds):
                 coexec_candidates.add(p)
+            cond_preds.add(p)
             for (bn, cond_id) in co:
                 cond_bucket[(bn, cond_id)].add(p)
         elif lo and not co:
@@ -417,7 +461,8 @@ def _resolve_barrier_groups_nested_patched(
         else:
             standalone.append({p})
 
-    # Level 3 fix: hoist nested branches to root via reachability
+    # Level 3 fix: hoist nested branches to root via reachability.
+    # root_cond 只用于共行前驱分类；OR-group 的合并范围见 _build_or_groups。
     root_cond: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     for (bn, cond_id), preds in cond_bucket.items():
         root = self._branch_root(bn, branch_parent)
@@ -438,21 +483,13 @@ def _resolve_barrier_groups_nested_patched(
             remove_preds.add(p)
 
     result: list[set[str]] = []
-    for _root, cond_map in root_cond.items():
-        if len(cond_map) == 1:
-            # Single condition: co-executing siblings stay as separate AND-groups
-            for p in next(iter(cond_map.values())):
-                result.append({p})
-        else:
-            # Multiple conditions of same branch: merge into one OR-group,
-            # excluding standalone-classified co-executing predecessors.
-            merged: set[str] = set()
-            for preds in cond_map.values():
-                for p in preds:
-                    if p not in remove_preds:
-                        merged.add(p)
-            if merged:
-                result.append(merged)
+    in_or_group: set[str] = set()
+    for group in _build_or_groups(cond_bucket, remove_preds):
+        result.append(group)
+        in_or_group |= group
+    # 未落入任何 OR-group 的条件前驱（含共行兄弟）：各自成 AND-group
+    for p in sorted(cond_preds - in_or_group - remove_preds):
+        result.append({p})
     for _root, preds in root_legacy.items():
         if preds:
             result.append(preds)
