@@ -305,6 +305,7 @@ class TestResponseHeaderConsistencyOnQaResume:
         fallback_hex = format(fallback, "032x")
 
         class _Resp:
+
             def __init__(self):
                 self.headers = {}
 
@@ -343,6 +344,7 @@ class TestResponseHeaderConsistencyOnQaResume:
         assert get_captured_entry_span_context() is None
 
         class _Resp:
+
             def __init__(self):
                 self.headers = {}
 
@@ -485,6 +487,7 @@ class TestEntrySpanCaptureWithUpstream:
                 # 响应头回写：有上游也写 traceresponse（与 X-OTel-Trace-Id 同 trace_id）
 
                 class _Resp:
+
                     def __init__(self):
                         self.headers = {}
 
@@ -547,6 +550,7 @@ class TestChildTaskCapturePropagatesToParent:
                 captured["parent_captured"] = get_captured_entry_span_context()
                 # 写响应头（用 fallback 作降级值，但应被 captured 覆盖）
                 class _Resp:
+
                     def __init__(self):
                         self.headers = {}
 
@@ -682,6 +686,7 @@ class TestWriteTraceHeadersEmptyFallback:
         assert get_captured_entry_span_context() is None
 
         class _Resp:
+
             def __init__(self):
                 self.headers = {}
 
@@ -702,7 +707,9 @@ class TestWriteTraceHeadersEmptyFallback:
         derived = _to_otel_trace_id("empty-fb-with-capture")
         token = set_request_derived_trace_id(derived)
         try:
+
             class _Resp:
+
                 def __init__(self):
                     self.headers = {}
 
