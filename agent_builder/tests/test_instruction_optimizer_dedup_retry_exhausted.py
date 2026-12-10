@@ -28,6 +28,8 @@ def _make_optimizer():
     setattr(opt, "_seen_prompts", [])
     setattr(opt, "_seen_instructions", [])
     setattr(opt, "_skip_rounds", 0)
+    import threading
+    setattr(opt, "_stop_event", threading.Event())
     setattr(opt, "_prompt_pool", {
         "critique_refine_template_normal": "INS={{PROMPT_META_TEMPLATE}}",
         "append_retry_guidance": "guidance-append",

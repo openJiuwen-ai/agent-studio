@@ -441,6 +441,8 @@ class BeamSearchOptimizer(GreedyOptimizer):
 
         for candidate in self._candidates:
             full_prompt = self._get_full_prompt(candidate[0], candidate[1])
+            # 判重基线用 _fill_prompt（不含 examples 共享段），与 Greedy 口径一致
+            full_dedup_prompt = self._fill_prompt(candidate[0], candidate[1])
             score, _, _ = self._evaluator.evaluate(
                 full_prompt, train_data, self._stop_event
             )
@@ -467,16 +469,21 @@ class BeamSearchOptimizer(GreedyOptimizer):
                     "Beam search: append-only rewrite of parent, child skipped."
                 )
                 continue
-            optimized_full_prompt = self._get_full_prompt(
+            # 判重用 _fill_prompt（不含 examples 共享段），与 Greedy 口径一致
+            optimized_full_prompt = self._fill_prompt(
                 prompt_candidate, placeholder_candidate
             )
             # 与父代重复的子代实质相同，不计为有效子代也不进候选集
             # （否则 valid_children 永远 >0，"全无效跳过本轮"保护形同虚设）
-            if is_duplicate(optimized_full_prompt, full_prompt):
+            if is_duplicate(optimized_full_prompt, full_dedup_prompt):
                 logger.info(
                     "Beam search: child duplicated with parent, skipped."
                 )
                 continue
+            # evaluate 用完整提示词（含 examples 段），判重用 _fill_prompt（不含）
+            optimized_full_prompt = self._get_full_prompt(
+                prompt_candidate, placeholder_candidate
+            )
             score, _, _ = self._evaluator.evaluate(
                 optimized_full_prompt, train_data, self._stop_event
             )
