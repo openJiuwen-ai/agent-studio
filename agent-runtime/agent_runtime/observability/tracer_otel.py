@@ -144,6 +144,9 @@ def _create_otel_tracer() -> Optional[Any]:
         if _probe_ok:
             set_derived_id_generator_active(True)
         else:
+            # #1789 review：挂载验证失败时显式复位 flag（防前次成功置位后本次失败残留
+            # True，致 middleware 误信派生生效而回写错误的 X-OTel-Trace-Id）。
+            set_derived_id_generator_active(False)
             logger.error(
                 "otel request-derived id generator mount verification failed: "
                 "generate_trace_id did not return derived value (type=%s); "

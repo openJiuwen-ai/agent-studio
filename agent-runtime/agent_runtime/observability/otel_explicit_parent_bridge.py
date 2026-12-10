@@ -50,15 +50,22 @@ def resolve_explicit_parent_trace_flags(
 def build_explicit_parent_context(instance_info: dict | None):
     """Studio 版 ``_explicit_parent_context``：不强制缺省 SAMPLED。"""
     info = instance_info or {}
-    trace_hex = str(info.get("parent_trace_id") or "")
-    span_hex = str(info.get("parent_span_id") or "")
-    try:
-        trace_id = int(trace_hex, 16)
-        span_id = int(span_hex, 16)
-    except ValueError:
+    # #1789 review：严格校验 parent_trace_id/parent_span_id 为固定宽度小写 hex
+    # （trace_id 32 位 / span_id 16 位，非 0），不匹配返回 None + warning。原 str() 强转
+    # 整数会被 int(..., 16) 当十六进制误解析得到错误但数值在范围内的 id；截断/补错的
+    # hex 只要能解析就通过校验，会构造不存在的父 → 悬空 parent_span_id（#1789/#1685 要
+    # 消除的链路缺根症状）。固定宽度校验让数值/宽度错误显式失败，不静默通过。
+    trace_hex = info.get("parent_trace_id")
+    span_hex = info.get("parent_span_id")
+    if not _is_valid_hex_id(trace_hex, 32) or not _is_valid_hex_id(span_hex, 16):
+        logger.warning(
+            "otel explicit-parent bridge skipped: invalid parent_trace_id/parent_span_id "
+            "(trace_id=%r, span_id=%r); expected 32/16 lowercase hex, non-zero",
+            trace_hex, span_hex,
+        )
         return None
-    if not (0 < span_id < 2**64 and 0 < trace_id < 2**128):
-        return None
+    trace_id = int(trace_hex, 16)
+    span_id = int(span_hex, 16)
 
     flags = resolve_explicit_parent_trace_flags(
         trace_id, info.get("parent_trace_flags")
@@ -70,6 +77,23 @@ def build_explicit_parent_context(instance_info: dict | None):
         trace_flags=flags,
     )
     return trace.set_span_in_context(NonRecordingSpan(ctx))
+
+
+def _is_valid_hex_id(value, width: int) -> bool:
+    """校验 value 为固定宽度小写 hex 字符串且数值非 0（#1789 review）。
+
+    拒绝非字符串（整数序列化值）、长度不符、含非 hex 字符、全 0 的值，避免
+    ``int(..., 16)`` 把十进制字面量或截断 hex 静默解析为错误但范围内的 id。
+    """
+    if not isinstance(value, str):
+        return False
+    if len(value) != width:
+        return False
+    try:
+        num = int(value, 16)
+    except ValueError:
+        return False
+    return num != 0
 
 
 def install_explicit_parent_bridge() -> bool:
