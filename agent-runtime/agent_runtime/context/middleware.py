@@ -63,8 +63,8 @@ except ImportError:
         pass
 from agent_runtime.common.config import settings
 from agent_runtime.observability.otel_trace_context import (
-    clear_captured_root_span_context,
-    get_captured_root_span_context,
+    clear_captured_entry_span_context,
+    get_captured_entry_span_context,
     reset_request_derived_trace_id,
     set_request_derived_trace_id,
 )
@@ -108,17 +108,25 @@ def _to_otel_trace_id(trace_id_str: str) -> int:
 
 
 def _extract_upstream_traceparent(request: Request):
-    """提取 W3C traceparent 为 OTel 上下文；缺失/非法返回 None（#1789 契约③）。
+    """提取 W3C traceparent（+ tracestate）为 OTel 上下文；缺失/非法返回 None（#1789 契约③）。
 
     有合法上游 traceparent 时作 ambient，SDK 创建的真实根 Span 沿用上游
     trace_id 与父关系（父 Span 存在于上游，非悬空），保持跨服务链路贯通。
     非法/缺失回退到无上游路径（X-Request-Id 派生根）。
+
+    tracestate 一并携带（W3C）：传播器 extract 只读 carrier 里给定的键，
+    只传 traceparent 会丢弃上游 vendor 采样/传播状态，跨服务传播不完整。
     """
-    raw = request.headers.get("traceparent")
-    if not raw:
+    raw_traceparent = request.headers.get("traceparent")
+    if not raw_traceparent:
         return None
+    # tracestate 可选；W3C 规范允许缺失。仅传实际存在的键，避免传播器收到空值。
+    carrier = {"traceparent": raw_traceparent}
+    raw_tracestate = request.headers.get("tracestate")
+    if raw_tracestate:
+        carrier["tracestate"] = raw_tracestate
     try:
-        ctx = TraceContextTextMapPropagator().extract({"traceparent": raw})
+        ctx = TraceContextTextMapPropagator().extract(carrier)
     except Exception:  # noqa: BLE001 — 传播器解析边界，非法值降级为无上游
         return None
     span_context = otel_trace.get_current_span(ctx).get_span_context()
@@ -128,33 +136,47 @@ def _extract_upstream_traceparent(request: Request):
 
 
 def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
-    """响应头回写实际 trace_id（#1754/#1789）。
+    """响应头回写 trace_id（#1754/#1789）。
 
-    X-OTel-Trace-Id = 实际 trace_id，必须与真实根 Span 一致以便客户端按业务
-    请求 ID 检索。优先取 ``RootSpanCaptureProcessor`` 捕获的根 Span trace_id
-    （与 traceresponse 同源，#1789 QA 恢复在 call_next 内覆盖派生 trace_id
-    ContextVar，真实根 trace_id 由 saved_trace_id 决定，非 call_next 前定格的
-    fallback）。无捕获根（未采样/无根 Span）时降级回 fallback（本次请求派生值
-    或上游 trace_id），保证响应头总有值。
-    traceresponse（W3C）= 真实根 Span 上下文（采样时由 RootSpanCaptureProcessor
-    捕获）；未采样/无根 Span 时不回写（无真实根）。
+    X-OTel-Trace-Id（可检索契约，硬保证）= fallback trace_id：
+      - 无上游 traceparent = X-Request-Id 派生值（真实根 Span 由
+        RequestDerivedIdGenerator 沿用此 trace_id，父→子 ContextVar 可传）
+      - 有上游 traceparent = 上游 trace_id（SDK 真实根沿用上游 trace_id）
+    此值与本服务真实根 Span 的 trace_id 一致，客户端按 X-Request-Id /
+    上游 trace_id 可检索到 Trace。
+
+    traceresponse（W3C，尽力而为，非硬契约）= 本服务首个 Span 的完整上下文
+    （trace_id + span_id + trace_flags），取 ``EntrySpanCaptureProcessor`` 捕获值。
+    降级情形下不回写（无 traceresponse 头，不报错）：
+      - Starlette ``BaseHTTPMiddleware`` 在独立子任务里跑 app（call_next），
+        ``EntrySpanCaptureProcessor.on_start`` 在子任务里 set 的捕获 ContextVar
+        不会回传到父任务（本函数所在任务）→ 子任务场景 ``entry_sc`` 恒 None。
+      - 流式（StreamingResponse）路径：根 Span 在 body 被消费时才创建，
+        写头（call_next 返回后）时 Span 尚不存在 → 捕获不到。
+      - 采样率 0（DROP）：SDK 不创建真实 Span，``on_start`` 不触发。
+    这些情形下 X-OTel-Trace-Id 仍可检索（走 fallback），traceresponse 缺失
+    不影响检索——仅无法回传本服务首个 Span 的精确 span_id/采样 flags。
     """
-    # 实际 trace_id：优先取捕获的根（与 traceresponse 同源），降级回 fallback。
-    # 不得用 call_next 前定格的 fallback 作 X-OTel-Trace-Id——QA 恢复会在
-    # call_next 内覆盖 ContextVar，真实根 trace_id 与 fallback 不同（#1789）。
-    root_sc = get_captured_root_span_context()
-    if root_sc is not None:
-        effective_trace_id_hex = format(root_sc.trace_id, "032x")
+    # X-OTel-Trace-Id（可检索）：子任务场景 entry_sc 恒 None → 用 fallback
+    # （derived/上游 trace_id，与真实根一致）。QA 恢复在 call_next 内覆盖
+    # derived ContextVar（父→子可传），真实根 trace_id 由 saved_trace_id 决定，
+    # 但 captured 子→父不回传 → 仍走 fallback（本次 request_id 派生），
+    # QA 场景此头与实际 trace_id 不同——已知限制，traceresponse 同样不回写。
+    entry_sc = get_captured_entry_span_context()
+    if entry_sc is not None:
+        effective_trace_id_hex = format(entry_sc.trace_id, "032x")
     elif fallback_trace_id_hex:
         effective_trace_id_hex = fallback_trace_id_hex
     else:
         return
     response.headers["X-OTel-Trace-Id"] = effective_trace_id_hex
-    if root_sc is not None:
+    # traceresponse（尽力而为）：仅同任务捕获到入口 Span 时回写；子任务/流式/
+    # 未采样时 entry_sc 为 None，不回写（不抛、不影响 X-OTel-Trace-Id）。
+    if entry_sc is not None:
         response.headers["traceresponse"] = (
             f"00-{effective_trace_id_hex}"
-            f"-{format(root_sc.span_id, '016x')}"
-            f"-{format(int(root_sc.trace_flags), '02x')}"
+            f"-{format(entry_sc.span_id, '016x')}"
+            f"-{format(int(entry_sc.trace_flags), '02x')}"
         )
 
 
@@ -284,8 +306,9 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         request_token = None
         trace_token = None
         # call_next 前定格的 trace_id（无上游=X-Request-Id 派生；有上游=上游
-        # trace_id）。仅作响应头 fallback——真实根 trace_id 可能被 call_next 内
-        # QA 恢复覆盖，响应头以捕获的根为准（#1789）。
+        # trace_id）。作响应头 X-OTel-Trace-Id 的 fallback——Starlette 子任务场景
+        # 下 EntrySpanCaptureProcessor 的捕获不回传父任务，X-OTel-Trace-Id 走此
+        # fallback（与本服务真实根 trace_id 一致，可检索）。traceresponse 尽力而为。
         _fallback_trace_id_hex = ""
         try:
             _jiuwen_ctx_token = _jiuwen_request_ctx.set({})
@@ -464,8 +487,8 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                                 if _jiuwen_ctx_token is not None:
                                     _jiuwen_request_ctx.reset(_jiuwen_ctx_token)
                             finally:
-                                # #1789：清理本请求捕获的根 Span 上下文——processor
+                                # #1789：清理本请求捕获的入口 Span 上下文——processor
                                 # 在 call_next 内 set 但无请求边界信号，不清理会泄漏给复用
                                 # 同一 async task 的下一个请求（其 traceresponse 会回写
-                                # 上一请求的根）。set(None) 不抛，放最末无条件执行。
-                                clear_captured_root_span_context()
+                                # 上一请求的入口 Span）。set(None) 不抛，放最末无条件执行。
+                                clear_captured_entry_span_context()

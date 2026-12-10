@@ -17,9 +17,14 @@ request scope, e.g. a background task), ``generate_trace_id`` falls back to a
 random id — the SDK default — so unrelated background spans still get fresh
 trace ids.
 
-``RootSpanCaptureProcessor`` captures the first root span's context per
-request so the middleware can emit an accurate ``traceresponse`` (real
-span_id + sampled flags) without holding a provider reference.
+``EntrySpanCaptureProcessor`` captures the first span this service creates per
+request (a real root when no upstream traceparent is present, else the entry
+child of the upstream) so the middleware can emit a ``traceresponse`` (real
+span_id + sampled flags) **on a best-effort basis** (Starlette
+``BaseHTTPMiddleware`` runs the app in a child task whose ContextVar writes
+do not propagate back to the parent task that writes response headers, so in
+the production path ``traceresponse`` is often absent; ``X-OTel-Trace-Id``
+still works via the derived trace_id fallback).
 
 This module imports ``opentelemetry.sdk`` at module load; it is only imported
 on the OTel setup path (``tracer_otel.setup_otel_tracer``), where the SDK is
@@ -30,12 +35,11 @@ from __future__ import annotations
 
 import secrets
 
-from opentelemetry import trace as _trace
 from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.sdk.trace.id_generator import IdGenerator
 
 from agent_runtime.observability.otel_trace_context import (
-    _captured_root_span_context,
+    _captured_entry_span_context,
     _request_derived_trace_id,
 )
 
@@ -77,28 +81,52 @@ class RequestDerivedIdGenerator(IdGenerator):
         return _request_derived_trace_id.get() is None
 
 
-class RootSpanCaptureProcessor(SpanProcessor):
-    """Capture the first root span's context per request for response headers.
+class EntrySpanCaptureProcessor(SpanProcessor):
+    """Capture the first span this service creates per request (for response headers).
 
-    A root span has no valid parent (``parent_context`` carries an INVALID
-    span). Its context (trace_id / span_id / trace_flags) is stored in a
-    per-request ContextVar so the middleware can emit an accurate
-    ``traceresponse``. Runs on the span-creation hot path, so ``on_start``
-    MUST never raise — a failure only loses the captured context, falling back
-    to the derived trace_id for ``X-OTel-Trace-Id`` (never breaks tracing).
+    Captures the first span whose ``on_start`` fires in a request scope — that
+    is the entry span this service creates:
+
+    - No upstream ``traceparent``: the SDK creates a real root (no valid
+      parent) → this captures that root's context.
+    - Upstream ``traceparent`` present: the SDK creates the entry span as a
+      child of the upstream → this captures that child's context (the parent
+      lives upstream, so the relationship is never dangling).
+
+    The captured context lets the middleware emit a ``traceresponse`` (real
+    span_id + sampled flags) **as a best-effort header, not a hard contract**
+    (see middleware ``_write_trace_response_headers``): the capture is a
+    ContextVar ``set`` in ``on_start``, which runs in Starlette
+    ``BaseHTTPMiddleware``'s child task (the app runs in a separate task from
+    the parent that writes response headers). ContextVar writes in a child
+    task do not propagate back to the parent task, so in the Starlette
+    production path the parent task reads ``None`` and ``traceresponse`` is
+    not written. Streaming responses compound this: the root span is created
+    only when the response body is consumed, after headers are written. In all
+    these degraded cases ``X-OTel-Trace-Id`` still works (it falls back to the
+    derived/derived-or-upstream trace_id, retrievable by business request id),
+    only the precise span_id/flags in ``traceresponse`` are absent.
+
+    Runs on the span-creation hot path, so ``on_start`` MUST never raise — a
+    failure only loses the captured context, never breaks tracing.
+
+    Note: by capturing the *first* span seen, nested child spans created in the
+    same request do not overwrite the entry span. Concurrency relies on the
+    ContextVar: concurrent requests each see their own (None until their entry
+    span starts).
     """
 
     def on_start(self, span, parent_context=None):  # noqa: D401
         try:
-            if _captured_root_span_context.get() is not None:
-                return  # already captured a root for this request
-            parent_span = _trace.get_current_span(parent_context)
-            parent_sc = parent_span.get_span_context()
-            if parent_sc is not None and parent_sc.is_valid:
-                return  # not a root — has a real parent
+            if _captured_entry_span_context.get() is not None:
+                return  # already captured this request's entry span
+            # Capture the first span this service creates — do NOT skip on a
+            # valid parent. With an upstream traceparent the entry span is a
+            # child of the upstream (parent lives upstream, not dangling), and
+            # its context is exactly what ``traceresponse`` should return.
             span_sc = span.get_span_context()
             if span_sc is not None and span_sc.is_valid:
-                _captured_root_span_context.set(span_sc)
+                _captured_entry_span_context.set(span_sc)
         except Exception:  # noqa: BLE001 — never break span creation
             pass
 

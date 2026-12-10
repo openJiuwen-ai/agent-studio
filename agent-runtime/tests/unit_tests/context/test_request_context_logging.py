@@ -9,7 +9,7 @@ from agent_runtime.context.request_context import _request_ctx
 from agent_runtime.context.middleware import RequestContextMiddleware, _to_otel_trace_id
 from agent_runtime.observability.otel_trace_context import (
     _request_derived_trace_id,
-    get_captured_root_span_context,
+    get_captured_entry_span_context,
 )
 from agent_runtime.common.logging_context import (
     COMMON_LOG_FORMAT,
