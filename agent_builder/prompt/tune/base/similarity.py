@@ -60,9 +60,9 @@ def is_append_only_rewrite(candidate: str, base: str) -> bool:
     避免相等候选被双重判定。实质性改写（保留部分原文但修改了后文）不会
     命中子串检查，不会误伤。
 
-    仅当新增内容占比超过 APPEND_ONLY_NEW_CONTENT_RATIO（默认 0.5，即追加大段
-    示例/格式说明）才判 append-only；补充约束/角色/边界等小占比实质改写不判，
-    避免误拒有效候选。
+    仅当新增内容膨胀比 >= APPEND_ONLY_NEW_CONTENT_RATIO（默认 3.0，即新增内容
+    >= 3 倍原文长度，追加大段示例/格式说明）才判 append-only；补充约束/角色/
+    边界等小膨胀实质改写不判，避免误拒有效候选。
     """
     norm_candidate = normalize_text(candidate)
     norm_base = normalize_text(base)
@@ -71,8 +71,8 @@ def is_append_only_rewrite(candidate: str, base: str) -> bool:
     if len(norm_candidate) <= len(norm_base) or norm_base not in norm_candidate:
         return False
     # 新增内容相对原文的膨胀比 = (候选长 - 原文长) / 原文长；仅当新增内容 >=
-    # 原文长度（追加大段示例/格式说明，膨胀比 >= 1.0）才判 append-only；
-    # 补充约束/角色/边界等小膨胀（相对原文占比小）不判，避免短文本误判
+    # 3 倍原文长度（追加大段示例/格式说明，膨胀比 >= 3.0）才判 append-only；
+    # 补充约束/角色/边界等小膨胀不判，避免短文本一句约束误判
     new_content_ratio = (len(norm_candidate) - len(norm_base)) / len(norm_base)
     return new_content_ratio >= TuneConstant.APPEND_ONLY_NEW_CONTENT_RATIO
 

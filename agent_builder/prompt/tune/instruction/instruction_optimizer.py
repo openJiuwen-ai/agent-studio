@@ -514,19 +514,24 @@ class BeamSearchOptimizer(GreedyOptimizer):
             )
             # 重写无效或仅追加式改写时跳过，不进入候选集
             if prompt_candidate and not is_append_only_rewrite(prompt_candidate, prompt):
-                optimized_full_prompt = self._get_full_prompt(
+                # 判重用 _fill_prompt（不含 examples 共享段），与主循环/Greedy 口径一致
+                optimized_dedup_prompt = self._fill_prompt(
                     prompt_candidate, placeholder_candidate
                 )
-                baseline_full_prompt = self._get_full_prompt(
+                baseline_dedup_prompt = self._fill_prompt(
                     prompt, self._params.placeholder
                 )
                 # 与基线重复的候选不计有效子代也不进候选集（与主循环一致，
                 # 否则 valid_children>0 绕过全无效跳过保护，重复候选参与评估）
-                if is_duplicate(optimized_full_prompt, baseline_full_prompt):
+                if is_duplicate(optimized_dedup_prompt, baseline_dedup_prompt):
                     logger.info(
                         "Beam search: fallback child duplicated with baseline, skipped."
                     )
                 else:
+                    # evaluate 用完整提示词（含 examples 段），判重用 _fill_prompt（不含）
+                    optimized_full_prompt = self._get_full_prompt(
+                        prompt_candidate, placeholder_candidate
+                    )
                     score, _, _ = self._evaluator.evaluate(
                         optimized_full_prompt, train_data, self._stop_event
                     )
@@ -544,7 +549,8 @@ class BeamSearchOptimizer(GreedyOptimizer):
         kept_instructions = []
         kept_placeholders = []
         for candidate in sorted_candidates:
-            candidate_full_prompt = self._get_full_prompt(candidate[0], candidate[1])
+            # 判重用 _fill_prompt（不含 examples 共享段），与主循环/Greedy 口径一致
+            candidate_full_prompt = self._fill_prompt(candidate[0], candidate[1])
             if is_duplicate_in(candidate_full_prompt, kept_full_prompts):
                 continue
             # 指令本体级判重：完整提示词含示例段会稀释相似度导致漏判。
