@@ -57,20 +57,22 @@
 | `agent-builder:agent:metadata:{id}:latest` | manager | 发布元数据缓存（TTL 10 天）；缺失时回退 `metadata/{id}/{id}_latest.json` 并回填 |
 | `environment:{environmentId}:workspaceId:{workspaceId}` | manager | 环境变量（JSON 数组；`secret=true` 的值为密文） |
 | `project:{projectId}:default_environment` | manager | 项目默认环境；直连未传 `environment_id` 时兜底 |
-| `release_web_rel_{shortCode}` | manager | 网页发布短链信息（仅 `/v1/agents/chat/{short_code}` 等入口使用） |
+| `release_web_rel_{shortCode}` | 运行态（`POST /v1/{project_id}/releases`，manager 通过 Feign 触发） | 网页发布短链信息（仅 `/v1/agents/chat/{short_code}` 等入口使用）；**无存储回退**，缺失即 404 |
 
 会话历史、执行状态、checkpoint 由运行态自己写入，不需要从开发态同步。
+
+四类 key 中只有 `environment:{envId}:workspaceId:{wsId}` 是硬依赖（缺失时静默降级为不加载变量）；`project:{projectId}:default_environment` 可由调用方显式传 `environment_id` 绕开；`agent-builder:agent:metadata:{id}:latest` 可回退存储；`release_web_rel_{shortCode}` 只影响网页短链入口。共享存储 + 独立 Redis 时各类 key 的处理方式见 3.4。
 
 ### 2.4 环境变量解析顺序
 
 1. 请求 query 传 `environment_id` / `workspace_id`：直接使用。
 2. 缺省时：`environment_id` 取 Redis `project:{projectId}:default_environment`，`workspace_id` 取 IR `metadata.workspaceId`。
 3. Redis 读不到：不加载变量，IR / 模型 apiUrl 中的 `${_env.plugin_url_params.VAR}` 占位符解析失败报错。
-4. 请求体 `environment`：仅在 Redis 未加载到变量时作为兜底。
+4. 请求体 `environment`：仅在 Redis 未加载到变量时作为兜底，且**只覆盖工作流节点 / MCP URL 的 `_env`**——结构必须是 `{"plugin_url_params": {...}}`（平铺的 `{"KEY": "value"}` 不会被解析）。**模型 `apiUrl` 中的占位符不读请求体**，只读 Redis 加载结果（`StudioModelClient` 取请求上下文的 `env_variables`），因此模型 apiUrl 用了占位符时必须同步 `environment:` key。
 
-## 3. 两种分离形态
+## 3. 三种分离形态
 
-### 形态 A：共享存储 + 共享 Redis（改动最小）
+### 3.1 形态 A：共享存储 + 共享 Redis（改动最小）
 
 开发态与运行态指向同一套 OBS 与 Redis，只是进程 / 集群 / 网络分开。
 
@@ -78,12 +80,47 @@
 - 缺点：运行态可读开发态全部资产；共享 Redis 意味着会话与执行状态互通；隔离不彻底。
 - 适用：开发 / 测试环境，或运行态与开发态在同一安全域内的生产。
 
-### 形态 B：独立存储 + 独立 Redis（完全隔离）
+### 3.2 形态 B：独立存储 + 独立 Redis（完全隔离）
 
 运行态使用自己的 OBS 桶（或 LOCAL 目录）与自己的 Redis，资产由发布流水线从开发态存储同步到运行态存储。
 
 - 优点：生命周期与数据完全隔离，运行态可离线、可多中心。
-- 缺点：需要自建同步流程（见第 5 节）；环境变量需同步 Redis key 或由调用方传 `environment`。
+- 缺点：需要自建同步流程（见第 5 节）；环境变量需同步 Redis key（或由调用方传 `environment`，覆盖范围见 2.4）。
+
+### 3.3 形态 C：共享存储 + 独立 Redis（推荐的生产折中）
+
+运行态与开发态共用同一套 OBS，但运行态使用自己的 Redis（全部运行态副本共用这一套）。
+
+- 优点：发布即生效，无需同步任何对象；运行态的会话、执行状态、checkpoint、长期记忆与开发态隔离；运行态 Redis 可按线上容量与高可用要求独立规划。
+- 缺点：环境变量等 4 类 key 需处理（见 3.4）；开发态 UI 看不到运行态会话历史。
+- 适用：资产无需隔离，但希望隔离会话 / 执行状态 / 记忆的生产环境。
+
+> 运行态对对象存储只有读操作（`get_content` / `download_to_file` / `get_object_bytes`），共享存储不存在写冲突。这种形态的隔离边界只有 Redis：草稿 IR 等开发态资产仍可被运行态读到（如 `agent/ir/{id}/{id}.json`）。
+
+### 3.4 形态 C 的 Redis 同步清单
+
+**与开发态耦合的 4 类 key**
+
+| key | 独立 Redis 下的后果 | 处理方式 |
+|-----|--------------------|----------|
+| `environment:{envId}:workspaceId:{wsId}` | **硬依赖**。读不到返回 `{}` 且不报错，`${_env.plugin_url_params.X}` 占位符解析失败 | 必须同步。manager 侧 TTL 1 天且每天 01:30 从 DB 刷新，一次性拷贝不够，需持续同步（按前缀同步 key，或从 manager DB 定时导出，DB 是权威源） |
+| `project:{projectId}:default_environment` | 未传 `environment_id` 时兜底失败，不加载变量 | 调用方每次显式传 `environment_id`；或同步 |
+| `agent-builder:agent:metadata:{id}:latest` | `version=latest` 解析 | 无需处理：共享存储下自动回退 `metadata/{id}/{id}_latest.json` 并回填运行态 Redis；或直接传明确版本号 |
+| `release_web_rel_{shortCode}` | 网页短链入口 404（无存储回退） | 发布时让 manager 的 `runtimeEndpoint` 指向这套运行态（写读同一 Redis）；或改用带 `project_id` 的直连接口 |
+
+**运行态自己写入的数据**（与开发态无关，但全部运行态副本必须共用同一套 Redis）：checkpoint（会话状态 / 中断恢复）、`exec:{conv}` / `suspend:{conv}` / `cancel:{conv}` 与 `runtime:cancel` 广播、会话变量、questioner 状态、KB 图片 access_key 缓存、IR 二级缓存、长期记忆。
+
+**反向影响**（管理面读运行态写入的数据）：
+
+- 会话历史 `{conversationId}_{resourceId}_{userId}[_{versionId}]`：运行态写入，manager 直接读自己的 Redis。拆开后开发态 UI 看不到运行态会话历史、删除无效；运行态"追问"读不到开发态历史。调用方可在 body 带 `messages` / `histories`，带了就跳过 Redis 读取。
+- 长期记忆两边互不可见。
+
+> 建议开发态保留自己那套 runtime（共享 Redis）跑试运行，独立 Redis 的这套只承接线上流量；否则开发态试运行的历史在 UI 中为空。
+
+**配置要点**
+
+- 指向独立 Redis：`REDIS_MODE` / `REDIS_HOST` / `REDIS_PORT` / `REDIS_DATABASE` / `REDIS_PASSWORD`；集群 `REDIS_CLUSTER_NODES`，哨兵 `REDIS_SENTINEL_NODES` + `REDIS_SENTINEL_MASTER`。
+- `secret=true` 的环境变量在 Redis 中是密文，运行态负责解密，两端加解密配置必须一致（见 5.3）。
 
 ## 4. 部署运行态
 
@@ -187,11 +224,11 @@ volumes:
 >
 > `deploy/deploy.sh` 的 `start` / `all` 会拉起全部服务；只起运行态请直接用 `docker compose up -d studio-runtime`。
 
-## 5. 资产同步（形态 B）
+## 5. 资产同步（形态 B；形态 C 只需处理第 7 项）
 
 ### 5.1 同步范围
 
-以"一个要上线的应用"为单位：
+以"一个要上线的应用"为单位（形态 C 共享存储，1–6 项无需同步，只需按 3.4 处理第 7 项的 Redis key）：
 
 1. 根 IR：`agent/ir/{id}/` 或 `workflow/ir/{id}/`（发布版本 `{id}_{version}.json`；草稿 `{id}.json` 按需）。
 2. 子资源：父 IR 内嵌 `ir_path` 指向的子智能体 / 子工作流 IR。
@@ -199,7 +236,7 @@ volumes:
 4. 模型：`model-service/ir/{modelServiceId}.json` + `model-auth/auth/{projectId}/{providerId}/`（ID 来自 IR 节点 `configs.modelConfig.modelName` 与 `extension.authId`）。
 5. 知识库：`kb-connection/ir/connection/`、`kb-connection/ir/knowledge-base/`（IR 知识检索节点引用的库）。
 6. 技能：IR `configs.skills.skill_info[].skill_path` 指向的 ZIP。
-7. Redis：`environment:{envId}:workspaceId:{wsId}`（或调用时传 `environment`）。
+7. Redis：`environment:{envId}:workspaceId:{wsId}`（模型 apiUrl 含占位符时必须同步；仅工作流 / MCP 的 `_env` 可改由调用方传 `environment` 兜底）、`project:{projectId}:default_environment`（或调用方显式传 `environment_id`）、`release_web_rel_{shortCode}`（使用网页短链入口时）。
 
 ### 5.2 同步方式
 
@@ -270,7 +307,7 @@ curl -N -X POST "http://<RUNTIME_HOST>:31014/v1/<project_id>/agents/<agent_id>/c
 | `workspace_id` | query | 工作空间 ID；不传则用 IR `metadata.workspaceId` |
 | `stream` | header | `true`（默认，SSE）/ `false`（JSON） |
 | `inputs` / `query` | body | 工作流用 `inputs.query`；智能体用 `query` |
-| `environment` | body | Redis 未加载到环境变量时的兜底 |
+| `environment` | body | Redis 未加载到环境变量时的兜底；仅覆盖工作流 / MCP 的 `_env`，需 `{"plugin_url_params": {...}}` 结构，模型 apiUrl 占位符不生效（见 2.4） |
 | `messages` / `histories` | body | 携带会话历史时跳过 Redis 读取 |
 | `userId` | body | 未带 `X-Auth-Token` 时的用户标识（默认 `testUser`） |
 
@@ -292,6 +329,7 @@ runtime **不校验** token：`X-Auth-Token`（格式 `userId|projectId`）或 `
 | 项目权限 | 403 且日志 `Project permission denied`： `project_id` 与 IR `metadata.projectId` 不一致 |
 | 模型可用 | LLM 节点成功；失败时确认 `model-service/ir`、`model-auth/auth` 已同步且缓存已过期或已重启 |
 | 环境变量 | IR / 模型 URL 含 `${_env.plugin_url_params.X}` 时能解析；否则确认 Redis `environment:{envId}:workspaceId:{wsId}` |
+| 形态 C 独立 Redis | 运行态 Redis 中存在 `environment:*`、`project:*:default_environment`；会话历史在运行态 Redis 可读（`{conversationId}_{resourceId}_{userId}`），并已确认接受开发态 UI 看不到运行态历史 |
 | 技能 | 含 Skill 的智能体首次运行日志出现 `[SkillDownload] Downloaded <name>` |
 | SQL 节点 | 未部署 manager 时应报友好错误（`AGENT_MANAGER_ENDPOINT` 为空） |
 
@@ -305,7 +343,8 @@ runtime **不校验** token：`X-Auth-Token`（格式 `userId|projectId`）或 `
 - **技能目录**：`SKILL_STORAGE_DIR` 需可写；多副本各实例独立下载解压。
 - **代码节点**：未配置 `SECURITY_SANDBOX_SERVER` 时回退本地执行；`LOCAL_CODE_EXEC_MODE=inprocess`（默认）无隔离。
 - **模型凭证定位**：本分支 runtime 的请求上下文只保留 `X-Auth-Token` / `Cookie` / `x-language` / `accept-language`，因此模型凭证解析的调用方 projectId 固定回退为 `0`、workspace 为空；平台模型的凭证需位于 `model-auth/auth/0/{providerId}/` 下。
-- **网页发布短链**：`/v1/agents/chat/{short_code}` 依赖 Redis `release_web_rel_{shortCode}`，独立运行态需同步该 key，或改用带 `project_id` 的直连接口。
+- **网页发布短链**：`/v1/agents/chat/{short_code}` 依赖 Redis `release_web_rel_{shortCode}`（由运行态 `POST /v1/{project_id}/releases` 写入，无存储回退）。独立 Redis 时需保证发布时 manager 的 `runtimeEndpoint` 指向该运行态，使写入与读取落在同一 Redis；或改用带 `project_id` 的直连接口。
+- **独立 Redis（形态 C）**：会话历史、长期记忆与开发态隔离，开发态 UI 看不到运行态会话历史，详见 3.4。
 
 ## 9. 升级提示（与 studio-2.0-dev 的差异）
 
