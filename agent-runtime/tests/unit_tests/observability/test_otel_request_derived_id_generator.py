@@ -357,6 +357,19 @@ class TestContractSamplingNotBypassed:
         # middleware 模块)不同——两者测不同函数读不同 settings 绑定,均有效。
         with patch("agent_runtime.common.config.settings") as s:
             s.otel.sample_rate = 0.0
+            # 直接验证 patch 对 resolve_explicit_parent_trace_flags 生效(非假绿):
+            # resolve 函数内 from agent_runtime.common.config import settings,
+            # patch common.config.settings 后 resolve 读到 patch 值。
+            from agent_runtime.observability.otel_explicit_parent_bridge import (
+                resolve_explicit_parent_trace_flags,
+            )
+
+            direct_flags = resolve_explicit_parent_trace_flags(
+                int(upstream_tid, 16), "01"
+            )
+            assert int(direct_flags) & TraceFlags.SAMPLED == 0, (
+                "patch common.config.settings 对 resolve 无效(假绿)"
+            )
             ctx = _extract_upstream_traceparent(request)
         assert ctx is not None
         sc = otel_trace.get_current_span(ctx).get_span_context()
@@ -392,6 +405,18 @@ class TestContractSamplingNotBypassed:
         # resolve_explicit_parent_trace_flags(函数内 import common.config.settings)。
         with patch("agent_runtime.common.config.settings") as s:
             s.otel.sample_rate = 1.0
+            # 直接验证 patch 对 resolve_explicit_parent_trace_flags 生效(非假绿):
+            # rate=1.0 + 上游 flags=00 → resolve 透传未采样(尊重上游决策)。
+            from agent_runtime.observability.otel_explicit_parent_bridge import (
+                resolve_explicit_parent_trace_flags,
+            )
+
+            direct_flags = resolve_explicit_parent_trace_flags(
+                int(upstream_tid, 16), "00"
+            )
+            assert int(direct_flags) & TraceFlags.SAMPLED == 0, (
+                "patch common.config.settings 对 resolve 无效(假绿)"
+            )
             ctx = _extract_upstream_traceparent(request)
         assert ctx is not None
         sc = otel_trace.get_current_span(ctx).get_span_context()
