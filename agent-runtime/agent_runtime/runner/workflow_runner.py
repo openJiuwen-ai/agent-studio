@@ -62,8 +62,8 @@ def _to_otel_trace_id(trace_id_str: str) -> int:
     OTel trace_id must be 32 hex chars (128-bit). If the input is already
     32 hex, use it directly; otherwise hash with md5 to get 32 hex chars.
     """
-    _HEX_CHARS = set("0123456789abcdefABCDEF")
-    if len(trace_id_str) == 32 and all(ch in _HEX_CHARS for ch in trace_id_str):
+    _hex_chars = set("0123456789abcdefABCDEF")
+    if len(trace_id_str) == 32 and all(ch in _hex_chars for ch in trace_id_str):
         val = int(trace_id_str, 16)
         if val != 0:
             return val
