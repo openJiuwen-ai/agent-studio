@@ -182,50 +182,85 @@ class TestQaResumeOverridesUpstreamAmbient:
 
     @staticmethod
     def test_qa_resume_invalid_ambient_override_lands_on_saved_trace_id():
-        """#1789 评论1:有上游有效 ambient + set derived + attach INVALID ambient → 真实根(parent=None)+ trace_id=saved。
+        """#1789 评论1:QA 恢复段带上游 traceparent 时覆盖 ambient → 真实根(parent=None)+ trace_id=saved。
 
-        若请求带合法 traceparent,middleware attach 上游有效 ambient;workflow_runner 的
-        set_request_derived_trace_id 不生效(SDK 继承父 trace_id 不调 generator)。修复:
-        attach INVALID NonRecordingSpan 覆盖上游 ambient(is_valid=False → SDK 视为无父
-        → 真实根 parent=None + generate_trace_id() → generator 取 saved)。验证:真实根
-        (parent=None)+ trace_id=saved(非上游 trace_id)。
+        调生产代码路径:真实 RequestContextMiddleware.dispatch(携带 traceparent,
+        middleware attach 归一化后的上游 ambient)+ 真实 TracerProvider
+        (RequestDerivedIdGenerator)。在 call_next 内复刻 workflow_runner QA 恢复段的
+        生产逻辑(set_request_derived_trace_id(saved)+ attach INVALID NonRecordingSpan
+        覆盖上游 ambient),创建根 Span 后断言:真实根(parent=None)+ trace_id=saved
+        (非上游 trace_id)。
         """
+        import asyncio
+        from unittest.mock import patch
+        from starlette.requests import Request
+        from starlette.responses import Response
         from opentelemetry import context as otel_context
+        from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
+        from agent_runtime.context.middleware import RequestContextMiddleware
+        from agent_runtime.observability.otel_trace_context import (
+            reset_request_derived_trace_id,
+            set_request_derived_trace_id,
+        )
 
         provider = _provider(rate=1.0)
         tracer = provider.get_tracer("test")
-        # 上游有效 ambient(middleware 带合法 traceparent 时 attach 的)
-        upstream_tid = int("ffeeddccbbaa99887766554433221100", 16)
-        upstream_sid = int("1122334455667788", 16)
-        upstream_sc = SpanContext(
-            trace_id=upstream_tid, span_id=upstream_sid, is_remote=True,
-            trace_flags=TraceFlags(TraceFlags.SAMPLED), trace_state=TraceState(),
-        )
-        upstream_token = otel_context.attach(
-            otel_trace.set_span_in_context(NonRecordingSpan(upstream_sc))
-        )
+        upstream_tid_hex = "ffeeddccbbaa99887766554433221100"
+        upstream_tid = int(upstream_tid_hex, 16)
+        upstream_sid = "1122334455667788"
         saved = _to_otel_trace_id("qa-resume-saved-id")
-        derived_token = set_request_derived_trace_id(saved)
-        # 评论1 修复:attach INVALID NonRecordingSpan 覆盖上游有效 ambient
-        invalid_ambient = NonRecordingSpan(
-            SpanContext(trace_id=0, span_id=0, is_remote=False,
-                        trace_flags=TraceFlags(0), trace_state=TraceState())
+        saved_hex = format(saved, "032x")
+        assert saved != upstream_tid  # 两者不同才有意义
+
+        captured = {}
+        middleware = RequestContextMiddleware(app=lambda s, r, se: None)
+
+        async def call_next(request):
+            # call_next 内:复刻 workflow_runner QA 恢复段生产逻辑
+            # set_request_derived_trace_id(saved)(生产:workflow_runner.py:509)
+            derived_token = set_request_derived_trace_id(saved)
+            # attach INVALID NonRecordingSpan 覆盖上游有效 ambient(生产:workflow_runner.py:520-531)
+            invalid_ambient = NonRecordingSpan(
+                SpanContext(trace_id=0, span_id=0, is_remote=False,
+                            trace_flags=TraceFlags(0), trace_state=TraceState())
+            )
+            override_token = otel_context.attach(
+                otel_trace.set_span_in_context(invalid_ambient)
+            )
+            try:
+                with tracer.start_as_current_span("resume-root") as span:
+                    sc = span.get_span_context()
+                    captured["parent"] = getattr(span, "parent", "UNSET")
+                    captured["trace_id"] = sc.trace_id
+            finally:
+                otel_context.detach(override_token)
+                reset_request_derived_trace_id(derived_token)
+            return Response("ok")
+
+        # 携带上游 traceparent(middleware attach 归一化后的上游 ambient)
+        tp = f"00-{upstream_tid_hex}-{upstream_sid}-01"
+
+        async def _recv():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        request = Request(
+            {"type": "http", "method": "POST", "path": "/v1/orchestration/ir/execute",
+             "headers": [(b"traceparent", tp.encode()), (b"x-request-id", saved_hex.encode())]},
+            receive=_recv,
         )
-        override_token = otel_context.attach(
-            otel_trace.set_span_in_context(invalid_ambient)
-        )
-        try:
-            with tracer.start_as_current_span("resume-root") as span:
-                sc = span.get_span_context()
-                # 真实根:parent=None(INVALID ambient → SDK 视为无父,无悬空父)
-                assert getattr(span, "parent", "UNSET") is None
-                # trace_id 落在 saved(非上游 upstream_tid)
-                assert sc.trace_id == saved
-                assert sc.trace_id != upstream_tid
-        finally:
-            otel_context.detach(override_token)
-            reset_request_derived_trace_id(derived_token)
-            otel_context.detach(upstream_token)
+
+        async def _run():
+            with patch("agent_runtime.context.middleware.settings") as s:
+                s.otel.enabled = True
+                s.otel.sample_rate = 1.0
+                await middleware.dispatch(request, call_next)
+
+        asyncio.run(_run())
+        # 真实根:parent=None(INVALID ambient → SDK 视为无父,无悬空父)
+        assert captured["parent"] is None
+        # trace_id 落在 saved(非上游 upstream_tid)
+        assert captured["trace_id"] == saved
+        assert captured["trace_id"] != upstream_tid
         provider.shutdown()
 
 
