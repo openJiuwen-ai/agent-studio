@@ -57,25 +57,29 @@ class TestLLMSettingsStreamTimeout:
         assert llm.stream_first_chunk_timeout == 300.0
         assert llm.stream_idle_timeout == 300.0
 
-    def test_env_override(self, monkeypatch):
+    @staticmethod
+    def test_env_override(monkeypatch):
         monkeypatch.setenv("STREAM_FIRST_CHUNK_TIMEOUT", "45.5")
         monkeypatch.setenv("STREAM_IDLE_TIMEOUT", "120")
         llm = LLMSettings()
         assert llm.stream_first_chunk_timeout == 45.5
         assert llm.stream_idle_timeout == 120.0
 
-    def test_zero_disables_timeout(self, monkeypatch):
+    @staticmethod
+    def test_zero_disables_timeout(monkeypatch):
         monkeypatch.setenv("STREAM_IDLE_TIMEOUT", "0")
         assert LLMSettings().stream_idle_timeout is None
 
-    def test_empty_string_falls_back_to_default(self, monkeypatch):
+    @staticmethod
+    def test_empty_string_falls_back_to_default(monkeypatch):
         monkeypatch.setenv("STREAM_FIRST_CHUNK_TIMEOUT", "")
         monkeypatch.setenv("STREAM_IDLE_TIMEOUT", "  ")
         llm = LLMSettings()
         assert llm.stream_first_chunk_timeout == 300.0
         assert llm.stream_idle_timeout == 300.0
 
-    def test_negative_rejected(self, monkeypatch):
+    @staticmethod
+    def test_negative_rejected(monkeypatch):
         monkeypatch.setenv("STREAM_IDLE_TIMEOUT", "-1")
         with pytest.raises(ValidationError):
             LLMSettings()
@@ -84,50 +88,62 @@ class TestLLMSettingsStreamTimeout:
 class TestModelBridgePassthrough:
     """model_bridge 的 7 个 ModelClientConfig 构造点。"""
 
-    def test_studio_client_config(self, stream_timeouts):
-        cfg = model_bridge._build_studio_client_config(_ModelInfo("msid", {"auth_id": "a1"}))
+    @staticmethod
+    def test_studio_client_config(stream_timeouts):
+        # 白盒单测：直接验证模块级私有 helper 的透传（仓库既有惯例）
+        cfg = model_bridge._build_studio_client_config(  # pylint: disable=protected-access
+            _ModelInfo("msid", {"auth_id": "a1"})
+        )
         _assert_stream_timeouts(cfg)
 
-    def test_env_var_provider(self, stream_timeouts, monkeypatch):
+    @staticmethod
+    def test_env_var_provider(stream_timeouts, monkeypatch):
         monkeypatch.setattr(settings.llm, "api_base", "https://env.example.com/v1")
         cfg = model_bridge.EnvVarModelConfigProvider().get_llm_config({})
         _assert_stream_timeouts(cfg.model_client_config)
 
-    def test_nl2_ir(self, stream_timeouts, monkeypatch):
+    @staticmethod
+    def test_nl2_ir(stream_timeouts, monkeypatch):
         monkeypatch.setattr(settings.llm, "model_config_strategy", ModelConfigStrategyType.IR)
         monkeypatch.setattr(settings.llm, "api_base", "http://model-gateway:8080/v1/agent-builder")
         cfg = model_bridge.Nl2ModelConfigProvider.get_llm_config(_ModelInfo("msid", {"auth_id": "a1"}))
         _assert_stream_timeouts(cfg.model_client_config)
 
-    def test_nl2_obs(self, stream_timeouts, monkeypatch):
+    @staticmethod
+    def test_nl2_obs(stream_timeouts, monkeypatch):
         monkeypatch.setattr(settings.llm, "model_config_strategy", ModelConfigStrategyType.OBS)
         cfg = model_bridge.Nl2ModelConfigProvider.get_llm_config(_ModelInfo("msid", {"auth_id": "a1"}))
         _assert_stream_timeouts(cfg.model_client_config)
 
-    def test_nl2_env(self, stream_timeouts, monkeypatch):
+    @staticmethod
+    def test_nl2_env(stream_timeouts, monkeypatch):
         monkeypatch.setattr(settings.llm, "model_config_strategy", ModelConfigStrategyType.ENV)
         monkeypatch.setenv("IR_LLM_API_BASE", "https://env.example.com")
         cfg = model_bridge.Nl2ModelConfigProvider.get_llm_config(_ModelInfo("my-model", {}))
         _assert_stream_timeouts(cfg.model_client_config)
 
-    def test_prompt_optimize_ir(self, stream_timeouts, monkeypatch):
+    @staticmethod
+    def test_prompt_optimize_ir(stream_timeouts, monkeypatch):
         monkeypatch.setattr(settings.llm, "model_config_strategy", ModelConfigStrategyType.IR)
         monkeypatch.setattr(settings.llm, "api_base", "http://model-gateway:8080/v1/agent-builder")
         cfg = model_bridge.PromptOptimizeModelProvider.get_llm_config(_ModelInfo("msid", {"auth_id": "a1"}))
         _assert_stream_timeouts(cfg.model_client_config)
 
-    def test_prompt_optimize_obs(self, stream_timeouts, monkeypatch):
+    @staticmethod
+    def test_prompt_optimize_obs(stream_timeouts, monkeypatch):
         monkeypatch.setattr(settings.llm, "model_config_strategy", ModelConfigStrategyType.OBS)
         cfg = model_bridge.PromptOptimizeModelProvider.get_llm_config(_ModelInfo("msid", {"auth_id": "a1"}))
         _assert_stream_timeouts(cfg.model_client_config)
 
-    def test_prompt_optimize_env(self, stream_timeouts, monkeypatch):
+    @staticmethod
+    def test_prompt_optimize_env(stream_timeouts, monkeypatch):
         monkeypatch.setattr(settings.llm, "model_config_strategy", ModelConfigStrategyType.ENV)
         monkeypatch.setenv("IR_LLM_API_BASE", "https://env.example.com")
         cfg = model_bridge.PromptOptimizeModelProvider.get_llm_config(_ModelInfo("my-model", {}))
         _assert_stream_timeouts(cfg.model_client_config)
 
-    def test_ir_provider(self, stream_timeouts, monkeypatch):
+    @staticmethod
+    def test_ir_provider(stream_timeouts, monkeypatch):
         monkeypatch.setattr(settings.llm, "api_base", "https://env.example.com/v1")
         ir_node = {
             "configs": {
@@ -141,7 +157,8 @@ class TestModelBridgePassthrough:
         cfg = model_bridge.IRModelConfigProvider().get_llm_config(ir_node)
         _assert_stream_timeouts(cfg.model_client_config)
 
-    def test_disabled_timeout_passed_as_none(self, monkeypatch):
+    @staticmethod
+    def test_disabled_timeout_passed_as_none(monkeypatch):
         monkeypatch.setattr(settings.llm, "api_base", "https://env.example.com/v1")
         monkeypatch.setattr(settings.llm, "stream_first_chunk_timeout", FIRST_CHUNK)
         monkeypatch.setattr(settings.llm, "stream_idle_timeout", None)

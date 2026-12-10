@@ -93,19 +93,22 @@ class TestLLMSettingsStreamTimeout:
         assert settings.stream_first_chunk_timeout == 300.0
         assert settings.stream_idle_timeout == 300.0
 
-    def test_env_override(self, monkeypatch):
+    @staticmethod
+    def test_env_override(monkeypatch):
         monkeypatch.setenv("STREAM_FIRST_CHUNK_TIMEOUT", "45.5")
         monkeypatch.setenv("STREAM_IDLE_TIMEOUT", "120")
         settings = LLMSettings()
         assert settings.stream_first_chunk_timeout == 45.5
         assert settings.stream_idle_timeout == 120.0
 
-    def test_zero_disables_timeout(self, monkeypatch):
+    @staticmethod
+    def test_zero_disables_timeout(monkeypatch):
         monkeypatch.setenv("STREAM_IDLE_TIMEOUT", "0")
         settings = LLMSettings()
         assert settings.stream_idle_timeout is None
 
-    def test_empty_string_falls_back_to_default(self, monkeypatch):
+    @staticmethod
+    def test_empty_string_falls_back_to_default(monkeypatch):
         """K8s YAML 里空字符串 value: '' 不应导致启动失败。"""
         monkeypatch.setenv("STREAM_FIRST_CHUNK_TIMEOUT", "")
         monkeypatch.setenv("STREAM_IDLE_TIMEOUT", "  ")
@@ -113,7 +116,8 @@ class TestLLMSettingsStreamTimeout:
         assert settings.stream_first_chunk_timeout == 300.0
         assert settings.stream_idle_timeout == 300.0
 
-    def test_negative_rejected(self, monkeypatch):
+    @staticmethod
+    def test_negative_rejected(monkeypatch):
         """负值若漏到 ModelClientConfig（gt=0）会在首次建模时才炸，这里提前拦住。"""
         monkeypatch.setenv("STREAM_IDLE_TIMEOUT", "-1")
         with pytest.raises(ValidationError):
@@ -176,7 +180,8 @@ class TestModelProviders:
 class TestIrConfigModelConfig:
     """agent_runtime.ir_config.model_config 的 2 个构造点。"""
 
-    def test_env_var_provider(self, monkeypatch):
+    @staticmethod
+    def test_env_var_provider(monkeypatch):
         from agent_runtime.ir_config import model_config as mc
 
         monkeypatch.setenv("IR_LLM_API_KEY", "sk-test")
@@ -184,7 +189,8 @@ class TestIrConfigModelConfig:
             cfg = asyncio.run(mc.EnvVarModelConfigProvider().get_llm_config({}))
         _assert_stream_timeouts(cfg.model_client_config)
 
-    def test_ir_provider(self):
+    @staticmethod
+    def test_ir_provider():
         from agent_runtime.ir_config import model_config as mc
 
         ctx = MagicMock()
@@ -197,7 +203,8 @@ class TestIrConfigModelConfig:
 class TestAdditionalQuestionsModelInvoker:
     """追问模型调用器（client_provider="studio" 薄配置）。"""
 
-    def test_stream_timeouts_passed(self):
+    @staticmethod
+    def test_stream_timeouts_passed():
         from agent_runtime.additional_questions import model_invoker as mi
 
         model_config = SimpleNamespace(model_service_id="svc-1", auth_id="auth-1")
@@ -231,7 +238,8 @@ class TestLtmManager:
         settings_stub = SimpleNamespace(llm=_llm_stub(), memory=mem)
         with patch.object(ltm_manager, "settings", settings_stub):
             scope_cfg = ltm_manager.build_scope_config()
-            engine_cfg = ltm_manager._build_engine_config(mem)
+            # 白盒单测：直接验证模块级私有 helper 的透传（仓库既有惯例）
+            engine_cfg = ltm_manager._build_engine_config(mem)  # pylint: disable=protected-access
         _assert_stream_timeouts(scope_cfg.model_client_cfg)
         _assert_stream_timeouts(engine_cfg.default_model_client_cfg)
 
@@ -255,7 +263,8 @@ class TestFlowExtractor:
         with patch.object(fe, "settings", settings_stub), patch.object(fe, "Model", model_cls), \
                 patch("agent_runtime.common.trace_compat.build_traced_model", lambda model, **kw: model), \
                 patch("agent_runtime.common.trace_compat.resolve_trace_identity", lambda *a, **kw: {}):
-            extractor._create_llm_instance(model_map=model_map)
+            # 白盒单测：直接调用内部方法验证 ModelClientConfig 构造（仓库既有惯例）
+            extractor._create_llm_instance(model_map=model_map)  # pylint: disable=protected-access
         return model_cls.call_args.args[0]
 
     def test_extension_path(self):
@@ -308,7 +317,9 @@ class TestFlowAgent:
             )
         )
         with patch.object(fa, "settings", settings_stub):
-            return fa.FlowAgent._build_react_config(stub).model_client_config
+            # 白盒单测：直接调用内部方法验证 ModelClientConfig 构造（仓库既有惯例）
+            react_config = fa.FlowAgent._build_react_config(stub)  # pylint: disable=protected-access
+            return react_config.model_client_config
 
     def test_defaults_from_settings(self):
         client_config = self._build(
