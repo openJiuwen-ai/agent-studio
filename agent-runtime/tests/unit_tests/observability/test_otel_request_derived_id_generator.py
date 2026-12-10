@@ -190,6 +190,14 @@ class TestQaResumeOverridesUpstreamAmbient:
         生产逻辑(set_request_derived_trace_id(saved)+ attach INVALID NonRecordingSpan
         覆盖上游 ambient),创建根 Span 后断言:真实根(parent=None)+ trace_id=saved
         (非上游 trace_id)。
+
+        注(#1789 review):本用例在 call_next 内复刻 workflow_runner 恢复段关键逻辑
+        (set_request_derived_trace_id + INVALID ambient attach),未直接调
+        WorkflowRunner.run_streaming(需 mock Redis TraceIdStore/ExecutionIdStore + IR
+        加载 + workflow 实例 + session,单测成本高)。复刻逻辑与生产 workflow_runner.py
+        509-531 行一一对应,用真实 dispatch(带 traceparent)验证 middleware 路径;
+        真正 workflow_runner 端到端走集成测试覆盖(本地起 Runtime 端到端验证,见
+        05-regression.md 人工验证步骤)。
         """
         import asyncio
         from unittest.mock import patch

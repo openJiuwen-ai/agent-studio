@@ -105,18 +105,30 @@ def setup_otel_tracer() -> None:
             RequestDerivedIdGenerator,
         )
         from agent_runtime.observability.otel_trace_context import (
+            _request_derived_trace_id,
             set_derived_id_generator_active,
         )
 
         otel_tracer.id_generator = RequestDerivedIdGenerator()
-        # 验证挂载确实生效（防 otel_tracer 非标准 SDK Tracer / 属性赋值被忽略）：
-        # id_generator 未替换 → 根 Span 用随机 trace_id → X-OTel-Trace-Id 会误导。
-        if isinstance(otel_tracer.id_generator, RequestDerivedIdGenerator):
+        # 验证挂载确实生效（#1789 review）：isinstance 仅能确认赋值被接受，无法
+        # 证明派生 trace_id 真生效（otel_tracer.id_generator 若为 read-only property
+        # 静默忽略赋值，isinstance 会读到原 RandomIdGenerator → False）。改为实际
+        # 调 generate_trace_id 验证：先设 ContextVar 派生值，调 generate_trace_id，
+        # 返回派生值才算真生效（防 property 静默忽略 + id_generator 接口变更）。
+        _probe_token = _request_derived_trace_id.set(0xABCD)
+        try:
+            _probe_ok = (
+                otel_tracer.id_generator.generate_trace_id() == 0xABCD
+            )
+        finally:
+            _request_derived_trace_id.reset(_probe_token)
+        if _probe_ok:
             set_derived_id_generator_active(True)
         else:
             logger.error(
                 "otel request-derived id generator mount verification failed: "
-                "id_generator not replaced (type=%s); X-OTel-Trace-Id headers suppressed",
+                "generate_trace_id did not return derived value (type=%s); "
+                "X-OTel-Trace-Id headers suppressed",
                 type(otel_tracer.id_generator).__name__,
             )
     except Exception as idgen_exc:  # noqa: BLE001 — 不阻断 OTel 启动
@@ -129,7 +141,18 @@ def setup_otel_tracer() -> None:
             EntrySpanCaptureProcessor,
         )
 
-        otel_tracer.span_processor.add_span_processor(EntrySpanCaptureProcessor())
+        # hasattr 防御（#1789 review）：otel_tracer.span_processor 在上游 SDK 变更
+        # （改名/返回非 SynchronousMultiSpanProcessor）时可能无 add_span_processor，
+        # 直接调会 AttributeError 被吞致捕获静默失效。hasattr 检查后调,失败显式告警。
+        _span_processor = getattr(otel_tracer, "span_processor", None)
+        if _span_processor is not None and hasattr(_span_processor, "add_span_processor"):
+            _span_processor.add_span_processor(EntrySpanCaptureProcessor())
+        else:
+            logger.warning(
+                "otel entry span capture processor skipped: "
+                "tracer.span_processor lacks add_span_processor (type=%s)",
+                type(_span_processor).__name__ if _span_processor else "None",
+            )
     except Exception as proc_exc:  # noqa: BLE001 — 捕获处理器失败不阻断 OTel 启动
         logger.warning("otel entry span capture processor install failed: %s", proc_exc)
 
