@@ -549,6 +549,7 @@ class TestChildTaskCapturePropagatesToParent:
                 # 子任务结束后，父任务读 holder（经 in-place mutate 回传）
                 captured["parent_captured"] = get_captured_entry_span_context()
                 # 写响应头（用 fallback 作降级值，但应被 captured 覆盖）
+
                 class _Resp:
 
                     def __init__(self):
@@ -766,6 +767,7 @@ class TestMiddlewareExceptionPathHeaders:
         settings.otel.enabled = True
         set_derived_id_generator_active(True)
         try:
+
             async def _run():
                 return await middleware.dispatch(request, call_next)
 
@@ -830,6 +832,7 @@ class TestDerivedIdGeneratorActiveFlag:
         settings.otel.enabled = True
         set_derived_id_generator_active(False)
         try:
+
             async def _run():
                 return await middleware.dispatch(request, call_next)
 
