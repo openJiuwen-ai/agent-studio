@@ -79,6 +79,17 @@ def _create_otel_tracer() -> Optional[Any]:
         logger.info("OpenTelemetry tracer handlers already registered, skipping")
         return _otel_tracer
 
+    # #1713：覆写上游 _explicit_parent_context 缺省 SAMPLED，使 manager
+    # embedded refs 在 OTEL_SAMPLE_RATE=0 时不再静默绕过采样开关。
+    try:
+        from agent_runtime.observability.otel_explicit_parent_bridge import (
+            install_explicit_parent_bridge,
+        )
+
+        install_explicit_parent_bridge()
+    except Exception as bridge_exc:  # noqa: BLE001 — 桥接失败不阻断 OTel 启动
+        logger.warning("otel explicit-parent bridge install failed: %s", bridge_exc)
+
     otel_settings = settings.otel
 
     config = OtelTracerConfig(
@@ -99,6 +110,38 @@ def _create_otel_tracer() -> Optional[Any]:
     )
 
     otel_tracer = init_otel_tracer(config)
+
+    # #1789：用 RequestDerivedIdGenerator 替换 SDK 默认随机 id_generator——
+    # 无上游 traceparent 时，真实根 Span 的 trace_id 由 X-Request-Id 派生（可按
+    # 业务请求 ID 检索），根 Span 无悬空父（不再注入 NonRecordingSpan 虚拟父）。
+    # EntrySpanCaptureProcessor 捕获本服务首个 Span 上下文（无上游=真实根，有上游
+    # =入口子 Span，父在上游非悬空），经可变 holder 回传父任务，供响应头
+    # traceresponse + X-OTel-Trace-Id 回写（与实际 trace_id 一致，可检索）。
+    # 挂载后置 derived-id-generator-active flag——middleware 据此判断 X-OTel-Trace-Id
+    # 是否可信（挂载失败则根 Span 用随机 trace_id，header 会误导，须抑制，#1789）。
+    try:
+        from agent_runtime.observability.otel_id_generator import (
+            EntrySpanCaptureProcessor,
+            RequestDerivedIdGenerator,
+        )
+        from agent_runtime.observability.otel_trace_context import (
+            set_derived_id_generator_active,
+        )
+
+        otel_tracer.id_generator = RequestDerivedIdGenerator()
+        otel_tracer.span_processor.add_span_processor(EntrySpanCaptureProcessor())
+        # 验证挂载确实生效（防 otel_tracer 非标准 SDK Tracer / 属性赋值被忽略）：
+        # id_generator 未替换 → 根 Span 用随机 trace_id → X-OTel-Trace-Id 会误导。
+        if isinstance(otel_tracer.id_generator, RequestDerivedIdGenerator):
+            set_derived_id_generator_active(True)
+        else:
+            logger.error(
+                "otel request-derived id generator mount verification failed: "
+                "id_generator not replaced (type=%s); X-OTel-Trace-Id headers suppressed",
+                type(otel_tracer.id_generator).__name__,
+            )
+    except Exception as idgen_exc:  # noqa: BLE001 — 不阻断 OTel 启动
+        logger.warning("otel request-derived id generator install failed: %s", idgen_exc)
 
     TracerHandlerRegistry.register_handler(
         "otel_agent", OtelAgentHandler(otel_tracer, config)

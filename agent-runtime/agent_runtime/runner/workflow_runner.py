@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import time
@@ -43,9 +44,30 @@ from agent_runtime.error_contract.factory import is_plugin_response_format_error
 
 try:
     from opentelemetry import context as otel_context
+    from opentelemetry import trace as otel_trace
+    from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
+    from agent_runtime.observability.otel_trace_context import (
+        record_effective_trace_id_hex,
+        reset_request_derived_trace_id,
+        set_request_derived_trace_id,
+    )
     _HAS_OTEL = True
 except ImportError:
     _HAS_OTEL = False
+
+
+def _to_otel_trace_id(trace_id_str: str) -> int:
+    """Convert a string to a valid OTel 128-bit trace_id.
+
+    OTel trace_id must be 32 hex chars (128-bit). If the input is already
+    32 hex, use it directly; otherwise hash with md5 to get 32 hex chars.
+    """
+    _HEX_CHARS = set("0123456789abcdefABCDEF")
+    if len(trace_id_str) == 32 and all(ch in _HEX_CHARS for ch in trace_id_str):
+        val = int(trace_id_str, 16)
+        if val != 0:
+            return val
+    return int(hashlib.md5(trace_id_str.encode()).hexdigest(), 16)
 
 
 from agent_runtime.common.logging_context import apply_template_masking_patch
@@ -457,19 +479,51 @@ class WorkflowRunner:
         t_session = time.perf_counter()
         # Outer try/finally ensures OTel context token is always detached,
         # even if client disconnects at early yield points (start/workflow_start).
-        otel_token = None
         try:
-            # Scope SDK context changes to this generator, including early close.
-            # A business trace ID alone is not an OTel parent SpanContext.
-            otel_token = (
-                otel_context.attach(otel_context.get_current()) if _HAS_OTEL else None
-            )
+            _derived_trace_id_token = None
+            _otel_ambient_override_token = None
+            # 恢复段 exec_id：建 session 前读取一次，inputs 构建时复用
+            saved_exec_id = None
             if is_interrupted:
                 # QA resume: reuse the trace_id from the first execution of this
                 # round so the OTel handler keeps the cached root context.
                 saved_trace_id = await TraceIdStore.get(workflow_id, session_id)
                 # 恢复段复用首段的 exec_id，保证同一次执行的 execution_id 一致
                 saved_exec_id = await ExecutionIdStore.get(workflow_id, session_id)
+                if saved_trace_id:
+                    # Update current OTel context to use saved_trace_id
+                    if _HAS_OTEL:
+                        # #1789 评论1：QA 恢复段须显式落在 saved_trace_id，不能依赖
+                        # 「ambient 无效」这一隐含前提。若请求带合法上游 traceparent，
+                        # middleware 已 attach 上游 ambient（is_valid=True）→ SDK start_span
+                        # 继承父 trace_id 不调 generator → set_request_derived_trace_id 不
+                        # 生效 → 恢复段与段1断成两条 Trace。改为 attach 一个 INVALID 的
+                        # NonRecordingSpan 覆盖上游 ambient（is_valid=False → SDK 视为无父
+                        # → 真实根 parent=None + generate_trace_id() → generator 取 ContextVar
+                        # 的 saved_trace_id）。既真实根（无悬空父）又落在 saved_trace_id。
+                        _derived_trace_id_token = set_request_derived_trace_id(
+                            _to_otel_trace_id(saved_trace_id)
+                        )
+                        # #1789 warning1：流式（SSE）响应头在 body 消费前写入，此时根
+                        # Span 尚未创建（entry_sc 空），X-OTel-Trace-Id 走 fallback（本次
+                        # request_id 派生）≠ 实际（saved 派生）。record_effective_trace_id_hex
+                        # 把 saved 派生 hex 写入共享 holder（子→父 in-place mutate 回传），
+                        # middleware 写头时优先读它 → 流式 QA 恢复响应头 = saved 派生 = 实际。
+                        record_effective_trace_id_hex(
+                            format(_to_otel_trace_id(saved_trace_id), "032x")
+                        )
+                        _invalid_ambient = NonRecordingSpan(
+                            SpanContext(
+                                trace_id=0,
+                                span_id=0,
+                                is_remote=False,
+                                trace_flags=TraceFlags(0),
+                                trace_state=TraceState(),
+                            )
+                        )
+                        _otel_ambient_override_token = otel_context.attach(
+                            otel_trace.set_span_in_context(_invalid_ambient)
+                        )
                 session = create_workflow_session_with_trace(
                     session_id=session_id,
                     trace_id=saved_trace_id,
@@ -774,9 +828,14 @@ class WorkflowRunner:
                     "createdTime": int(time.time() * 1000),
                 }
         finally:
-            # Restore the incoming context, including on generator close.
-            if otel_token is not None:
-                otel_context.detach(otel_token)
+            # #1789：恢复段经 RequestDerivedIdGenerator 派生注入的 trace_id，逆序 reset。
+            # 入口 Span 捕获 holder 由 middleware 管理（父任务 set/reset），此处不清理——
+            # QA 恢复在 call_next 子任务内，holder 经 in-place mutate 回传父任务供响应头，
+            # 此段无需也无法清理 holder（避免子任务清理影响父任务读）。
+            if _derived_trace_id_token is not None:
+                reset_request_derived_trace_id(_derived_trace_id_token)
+            if _otel_ambient_override_token is not None:
+                otel_context.detach(_otel_ambient_override_token)
 
     async def run_blocking(self, req: ExecutionRequest, env_scope: dict | None = None) -> str:
         """执行 IR 工作流并返回完整结果"""
