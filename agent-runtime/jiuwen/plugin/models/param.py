@@ -118,16 +118,24 @@ class Param:
             if ValueTypeEnum.is_object(param_type):
                 properties[param.name] = {}
                 properties[param.name]["description"] = param.description
+                nested_props = Param.format_functions_for_complex(
+                    param.schema or [], {}
+                )
+                nested_required = nested_props.pop("required", [])
                 if ValueTypeEnum.is_nested_array(param_type):
                     properties[param.name]["type"] = "array"
-                    properties[param.name]["items"] = (
-                        Param.format_functions_for_complex(param.schema, {})
-                    )
+                    item_schema = {
+                        "type": "object",
+                        "properties": nested_props,
+                    }
+                    if nested_required:
+                        item_schema["required"] = nested_required
+                    properties[param.name]["items"] = item_schema
                 else:
                     properties[param.name]["type"] = "object"
-                    properties[param.name]["properties"] = (
-                        Param.format_functions_for_complex(param.schema, {})
-                    )
+                    properties[param.name]["properties"] = nested_props
+                    if nested_required:
+                        properties[param.name]["required"] = nested_required
             elif ValueTypeEnum.is_nested_array(param_type):
                 properties[param.name] = {}
                 properties[param.name]["description"] = param.description
