@@ -349,8 +349,27 @@ class TestContractSamplingNotBypassed:
             receive=_recv,
         )
         # rate=0 → 归一化后上游 flags 应清成未采样(无 SAMPLED)
+        # patch 目标(#1789 review):_extract_upstream_traceparent 调
+        # resolve_explicit_parent_trace_flags(函数内 from agent_runtime.common.config
+        # import settings),故 patch agent_runtime.common.config.settings 有效;
+        # 与 L254/L598 patch agent_runtime.context.middleware.settings(测 dispatch 的
+        # enabled gate,middleware 用 from ...common.config import settings 绑定到
+        # middleware 模块)不同——两者测不同函数读不同 settings 绑定,均有效。
         with patch("agent_runtime.common.config.settings") as s:
             s.otel.sample_rate = 0.0
+            # 直接验证 patch 对 resolve_explicit_parent_trace_flags 生效(非假绿):
+            # resolve 函数内 from agent_runtime.common.config import settings,
+            # patch common.config.settings 后 resolve 读到 patch 值。
+            from agent_runtime.observability.otel_explicit_parent_bridge import (
+                resolve_explicit_parent_trace_flags,
+            )
+
+            direct_flags = resolve_explicit_parent_trace_flags(
+                int(upstream_tid, 16), "01"
+            )
+            assert int(direct_flags) & TraceFlags.SAMPLED == 0, (
+                "patch common.config.settings 对 resolve 无效(假绿)"
+            )
             ctx = _extract_upstream_traceparent(request)
         assert ctx is not None
         sc = otel_trace.get_current_span(ctx).get_span_context()
@@ -382,8 +401,22 @@ class TestContractSamplingNotBypassed:
             receive=_recv,
         )
         # rate=1.0(>0)+ 上游 flags=00 → 归一化保持未采样(不改写 SAMPLED)
+        # patch 目标同 L352(见该处注释):_extract_upstream_traceparent 调
+        # resolve_explicit_parent_trace_flags(函数内 import common.config.settings)。
         with patch("agent_runtime.common.config.settings") as s:
             s.otel.sample_rate = 1.0
+            # 直接验证 patch 对 resolve_explicit_parent_trace_flags 生效(非假绿):
+            # rate=1.0 + 上游 flags=00 → resolve 透传未采样(尊重上游决策)。
+            from agent_runtime.observability.otel_explicit_parent_bridge import (
+                resolve_explicit_parent_trace_flags,
+            )
+
+            direct_flags = resolve_explicit_parent_trace_flags(
+                int(upstream_tid, 16), "00"
+            )
+            assert int(direct_flags) & TraceFlags.SAMPLED == 0, (
+                "patch common.config.settings 对 resolve 无效(假绿)"
+            )
             ctx = _extract_upstream_traceparent(request)
         assert ctx is not None
         sc = otel_trace.get_current_span(ctx).get_span_context()
@@ -536,15 +569,22 @@ class TestResponseHeaderConsistencyOnQaResume:
         provider.shutdown()
 
     @staticmethod
-    def test_streaming_qa_resume_uses_effective_holder_not_fallback():
-        """#1789 warning1：流式(SSE)真实时序——X-OTel-Trace-Id = saved 派生(非 fallback)。
+    def test_streaming_qa_resume_known_limitation_uses_fallback():
+        """#1789:流式(SSE)QA 恢复 X-OTel-Trace-Id 走 fallback(已知 Starlette 时序限制)。
 
-        真实 RequestContextMiddleware.dispatch + StreamingResponse,在生成器体内
-        record_effective_trace_id_hex(saved 派生)(模拟 workflow_runner QA 恢复段 L517)。
-        Starlette BaseHTTPMiddleware 在 call_next 返回前执行生成器到第一个 yield,record
-        在第一个 yield 之前 → holder 有值 → middleware 写头时读 holder → X-OTel-Trace-Id =
-        saved 派生(实际),非 fallback(本次 request_id 派生)。traceresponse 不写(流式
-        entry_sc None,根 Span 在 body 消费时才创建)。
+        生产时序:record_effective_trace_id_hex(saved)在 run_streaming 生成器体内
+        (workflow_runner.py:517),第一个 yield 前;但 StreamingResponse 的 body 是
+        该生成器,Starlette BaseHTTPMiddleware 在 call_next 返回后(写头时)body 尚未
+        消费,生成器未执行 → holder 空 → X-OTel-Trace-Id 走 fallback(本次 X-Request-Id
+        派生),非 saved 派生。这是 Starlette BaseHTTPMiddleware + StreamingResponse 的
+        固有时序限制(body 消费在响应头写出之后),holder 机制对非流式(run_blocking
+        body 在 call_next 内消费)有效,对流式(QA 恢复段 record 在生成器体内)无效。
+
+        已知限制:流式 QA 恢复的 X-OTel-Trace-Id 指向 fallback(本次 request_id 派生),
+        非实际 saved 派生;按此头检索恢复段 Trace 为 0 条。非流式 QA 恢复不受影响(holder
+        有效,X-OTel-Trace-Id = saved)。彻底修复需把 saved 读取 + record 提前到
+        StreamingResponse 返回前(重构 server.py get_stream_result + workflow_runner),
+        超出本 PR 范围。
         """
         import asyncio
         from unittest.mock import patch
@@ -561,10 +601,10 @@ class TestResponseHeaderConsistencyOnQaResume:
         saved_hex = "ffeeddccbbaa99887766554433221100"  # saved 派生 hex
 
         async def stream_handler(request):
-            # 模拟 workflow_runner QA 恢复段:在第一个 yield 前 record(生成器体内)
-            record_effective_trace_id_hex(saved_hex)
-
+            # 真复刻生产时序:record 在生成器 gen() 体内(第一个 yield 前),
+            # 对应 workflow_runner.run_streaming 生成器体内 L517。
             async def gen():
+                record_effective_trace_id_hex(saved_hex)
                 yield b"chunk1"
                 yield b"chunk2"
 
@@ -573,7 +613,6 @@ class TestResponseHeaderConsistencyOnQaResume:
         middleware = RequestContextMiddleware(app=lambda s, r, se: None)
 
         async def call_next(request):
-            # 真实 ASGI 下游:跑 stream_handler(返回 StreamingResponse)
             async def _recv():
                 return {"type": "http.request", "body": b"{}", "more_body": False}
 
@@ -604,11 +643,12 @@ class TestResponseHeaderConsistencyOnQaResume:
         response = asyncio.run(_run())
         # 未走异常收口(确为 StreamingResponse,非 err_response)
         assert isinstance(response, StreamingResponse), (
-            f"走异常收口了(假绿),response={type(response).__name__}"
+            f"走异常收口了,response={type(response).__name__}"
         )
-        # 真实时序:X-OTel-Trace-Id = saved 派生(record 在第一个 yield 前,holder 有值)
-        assert response.headers["X-OTel-Trace-Id"] == saved_hex
-        assert response.headers["X-OTel-Trace-Id"] != fallback
+        # 流式已知限制:X-OTel-Trace-Id = fallback(record 在 gen() 体内,body 消费时
+        # 才执行,头已写完,holder 空)。非 saved 派生。
+        assert response.headers["X-OTel-Trace-Id"] == fallback
+        assert response.headers["X-OTel-Trace-Id"] != saved_hex
         # 流式 entry_sc None → 不写 traceresponse
         assert "traceresponse" not in response.headers
         provider.shutdown()
