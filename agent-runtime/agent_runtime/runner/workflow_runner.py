@@ -509,11 +509,15 @@ class WorkflowRunner:
                         _derived_trace_id_token = set_request_derived_trace_id(
                             _to_otel_trace_id(saved_trace_id)
                         )
-                        # #1789 warning1：流式（SSE）响应头在 body 消费前写入，此时根
-                        # Span 尚未创建（entry_sc 空），X-OTel-Trace-Id 走 fallback（本次
-                        # request_id 派生）≠ 实际（saved 派生）。record_effective_trace_id_hex
-                        # 把 saved 派生 hex 写入共享 holder（子→父 in-place mutate 回传），
-                        # middleware 写头时优先读它 → 流式 QA 恢复响应头 = saved 派生 = 实际。
+                        # #1789 warning1：record_effective_trace_id_hex 把 saved 派生
+                        # hex 写入共享 holder。注意流式时序限制：StreamingResponse 的 body
+                        # 是 run_streaming 生成器，Starlette BaseHTTPMiddleware 在 call_next
+                        # 返回后写头时 body 尚未消费，生成器未执行 → 此 record 在生成器体内
+                        # 第一个 yield 前执行，但此时响应头已写完，holder 空 → 流式 QA 恢复
+                        # X-OTel-Trace-Id 走 fallback（本次 request_id 派生），非 saved 派生
+                        # （非流式 run_blocking body 在 call_next 内消费，holder 有效）。
+                        # 此 record 对非流式有效；流式保留作未来修复（需提前到 StreamingResponse
+                        # 返回前，重构 server.py get_stream_result + workflow_runner）。
                         record_effective_trace_id_hex(
                             format(_to_otel_trace_id(saved_trace_id), "032x")
                         )

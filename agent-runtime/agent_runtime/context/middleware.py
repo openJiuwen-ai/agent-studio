@@ -362,6 +362,11 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # ② 无 traceparent：不注入父，SDK 以 INVALID ambient 创建真实根 Span
             #    （parent_span_id 为空），trace_id 由 RequestDerivedIdGenerator 从
             #    X-Request-Id 派生（32 hex 直接用，否则 md5），可按业务请求 ID 检索。
+            #    已知权衡（#1789 Low）：不注入 ambient 覆盖，若外层已有合法 OTel span
+            #    （未来接入 ASGI instrumentation / 其它中间件），本服务首个 Span 成该
+            #    外层 span 的子 Span，trace_id 不再由 X-Request-Id 派生（契约②失效）。
+            #    旧实现注入 NonRecordingSpan 显式覆盖外层 ambient，但导致缺根（#1789
+            #    修复目标）。本仓库已 grep 确认无外层 OTel 插桩依赖；未来接入时需评估。
             # 采样 flags 仍由 OTEL_SAMPLE_RATE 决策：有上游 traceparent 时在
             # _extract_upstream_traceparent 内按 rate 归一化 flags(rate<=0 清未采样)，
             # 无 traceparent 时真实根走 ParentBased 根采样器(TraceIdRatioBased)，
@@ -384,7 +389,11 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # 子→父回传的唯一通道（ContextVar .set 在子任务不回传父任务）。
             _entry_capture_token = set_entry_capture_holder()
             # #1789 warning1：QA 恢复段在 call_next 子任务内 record_effective_trace_id_hex
-            # 覆盖 fallback（saved 派生 ≠ 本次 request_id 派生），流式响应头能读到实际 trace_id。
+            # 覆盖 fallback（saved 派生 ≠ 本次 request_id 派生）。注意：仅非流式
+            # （run_blocking body 在 call_next 内消费）holder 有效，X-OTel-Trace-Id =
+            # saved 派生；流式（SSE body 在 call_next 返回后才消费）record 在生成器
+            # 体内执行，写头时 holder 空，走 fallback（本次 request_id 派生），非 saved
+            # 派生——Starlette BaseHTTPMiddleware+StreamingResponse 固有时序限制。
             _effective_trace_id_token = set_effective_trace_id_holder()
             request_token = _request_ctx.set(ctx)
             trace_token = set_session_id(trace_id)
@@ -496,7 +505,12 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             response = await call_next(request)
             # COM-05: 响应回写本次 X-Request-Id（成功/404/校验/业务响应统一）
             response.headers[X_REQUEST_ID] = request_id
-            if settings.otel.enabled and is_derived_id_generator_active():
+            # #1789 Low：有上游 traceparent 时真实 trace_id 来自上游（不需 id_generator
+            # 派生），fallback=上游 trace_id=实际，即使 generator 挂载失败也应写头；
+            # 无上游时 trace_id 依赖 generator 派生，generator 失败则头误导须抑制。
+            if settings.otel.enabled and (
+                is_derived_id_generator_active() or _upstream_ctx is not None
+            ):
                 _write_trace_response_headers(response, _fallback_trace_id_hex)
             return response
         except JiuWenBaseException:
@@ -511,7 +525,9 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # ContextVar 注入（而非仅拼进 message）；finally 仍逆序 reset
             err_response = build_unhandled_error_response(request, exc)
             err_response.headers[X_REQUEST_ID] = request_id
-            if settings.otel.enabled and is_derived_id_generator_active():
+            if settings.otel.enabled and (
+                is_derived_id_generator_active() or _upstream_ctx is not None
+            ):
                 _write_trace_response_headers(err_response, _fallback_trace_id_hex)
             return err_response
         finally:
