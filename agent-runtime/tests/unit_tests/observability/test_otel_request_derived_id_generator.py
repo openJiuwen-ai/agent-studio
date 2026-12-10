@@ -194,14 +194,7 @@ class TestQaResumeOverridesUpstreamAmbient:
         import asyncio
         from unittest.mock import patch
         from starlette.requests import Request
-        from starlette.responses import Response
         from opentelemetry import context as otel_context
-        from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
-        from agent_runtime.context.middleware import RequestContextMiddleware
-        from agent_runtime.observability.otel_trace_context import (
-            reset_request_derived_trace_id,
-            set_request_derived_trace_id,
-        )
 
         provider = _provider(rate=1.0)
         tracer = provider.get_tracer("test")
@@ -787,7 +780,6 @@ class TestUpstreamTracestatePreserved:
 
     @staticmethod
     def test_tracestate_carried_into_extracted_context():
-        from agent_runtime.context.middleware import _extract_upstream_traceparent
 
         tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
         ts = "vendor1=value1,vendor2=value2"
@@ -802,7 +794,6 @@ class TestUpstreamTracestatePreserved:
 
     @staticmethod
     def test_absent_tracestate_still_extracts_traceparent():
-        from agent_runtime.context.middleware import _extract_upstream_traceparent
 
         tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
         # 无 tracestate 头（W3C 允许缺失）
@@ -830,7 +821,6 @@ class TestUpstreamTraceparentMalformedDegrades:
 
     @staticmethod
     def _extract(tp: str | None):
-        from agent_runtime.context.middleware import _extract_upstream_traceparent
 
         headers = {}
         if tp is not None:
