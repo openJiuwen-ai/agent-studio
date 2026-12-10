@@ -135,11 +135,19 @@ def _extract_upstream_traceparent(request: Request):
     if raw_tracestate:
         carrier["tracestate"] = raw_tracestate
     try:
-        ctx = TraceContextTextMapPropagator().extract(carrier)
+        # 传入空 Context（#1789 review）：传播器默认用当前 ambient context 作基底，
+        # 非法/截断/多余段 traceparent 时原样返回该 ambient（而非 INVALID），若外层已有
+        # 有效 ambient span 会误判为合法上游。传入空 Context 使基底无 span，提取失败
+        # 时返回空 Context（get_current_span 为 INVALID），与下游 is_valid 校验一致。
+        ctx = TraceContextTextMapPropagator().extract(carrier, context=otel_context.Context())
     except Exception:  # noqa: BLE001 — 传播器解析边界，非法值降级为无上游
         return None
     span_context = otel_trace.get_current_span(ctx).get_span_context()
     if span_context is None or not span_context.is_valid:
+        return None
+    # 校验提取结果确为 remote span（#1789 review）：传播器返回的合法上游 traceparent
+    # 解析出的 SpanContext 是 is_remote=True；非 remote（本地 ambient 误入）不算上游。
+    if not span_context.is_remote:
         return None
     # #1789 评论2 + Medium：上游 traceparent 的 trace_flags 按 OTEL_SAMPLE_RATE 归一化——
     # SDK ParentBased 对 remote parent 用 remote_parent_sampled(默认 ALWAYS_ON)，

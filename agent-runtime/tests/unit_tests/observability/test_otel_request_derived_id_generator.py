@@ -529,42 +529,79 @@ class TestResponseHeaderConsistencyOnQaResume:
 
     @staticmethod
     def test_streaming_qa_resume_uses_effective_holder_not_fallback():
-        """#1789 warning1：流式(SSE)响应头在 body 消费前写入,entry_sc 空(根 Span 未创建)。
+        """#1789 warning1：流式(SSE)真实时序——X-OTel-Trace-Id = saved 派生(非 fallback)。
 
-        QA 恢复段 record_effective_trace_id_hex(saved 派生)写入共享 holder;middleware
-        写头时优先读它 → X-OTel-Trace-Id = saved 派生(实际),非 fallback(本次 request_id
-        派生)。traceresponse 不写(流式 entry_sc None)。模拟流式:不创建根 Span(entry_sc
-        None),只 record_effective_trace_id_hex。
+        真实 RequestContextMiddleware.dispatch + StreamingResponse,在生成器体内
+        record_effective_trace_id_hex(saved 派生)(模拟 workflow_runner QA 恢复段 L517)。
+        Starlette BaseHTTPMiddleware 在 call_next 返回前执行生成器到第一个 yield,record
+        在第一个 yield 之前 → holder 有值 → middleware 写头时读 holder → X-OTel-Trace-Id =
+        saved 派生(实际),非 fallback(本次 request_id 派生)。traceresponse 不写(流式
+        entry_sc None,根 Span 在 body 消费时才创建)。
         """
+        import asyncio
+        from unittest.mock import patch
+        from starlette.requests import Request
         from agent_runtime.observability.otel_trace_context import (
             record_effective_trace_id_hex,
-            set_effective_trace_id_holder,
-            reset_effective_trace_id_holder,
         )
-        fallback = _to_otel_trace_id("streaming-this-req")
-        saved = _to_otel_trace_id("streaming-saved-id")
-        assert fallback != saved
-        fallback_hex = format(fallback, "032x")
 
-        class _Resp:
+        provider = _provider(rate=1.0, capture=True)
+        provider.get_tracer("test")
+        set_derived_id_generator_active(True)
 
-            def __init__(self):
-                self.headers = {}
+        fallback = "aabbccdd11223344556677889900ff00"  # 本次 x-request-id(32hex 直用)
+        saved_hex = "ffeeddccbbaa99887766554433221100"  # saved 派生 hex
 
-        # 模拟流式:entry_sc None(根 Span 未创建),effective holder 有 saved 派生
-        eff_token = set_effective_trace_id_holder()
-        try:
-            record_effective_trace_id_hex(format(saved, "032x"))
-            assert get_captured_entry_span_context() is None  # 流式:无 entry_sc
-            resp = _Resp()
-            _write_trace_response_headers(resp, fallback_hex)
-            # X-OTel-Trace-Id = saved 派生(effective holder),非 fallback
-            assert resp.headers["X-OTel-Trace-Id"] == format(saved, "032x")
-            assert resp.headers["X-OTel-Trace-Id"] != fallback_hex
-            # 流式无 entry_sc → 不写 traceresponse
-            assert "traceresponse" not in resp.headers
-        finally:
-            reset_effective_trace_id_holder(eff_token)
+        async def stream_handler(request):
+            # 模拟 workflow_runner QA 恢复段:在第一个 yield 前 record(生成器体内)
+            record_effective_trace_id_hex(saved_hex)
+
+            async def gen():
+                yield b"chunk1"
+                yield b"chunk2"
+
+            return StreamingResponse(gen())
+
+        middleware = RequestContextMiddleware(app=lambda s, r, se: None)
+
+        async def call_next(request):
+            # 真实 ASGI 下游:跑 stream_handler(返回 StreamingResponse)
+            from starlette.responses import StreamingResponse
+
+            async def _recv():
+                return {"type": "http.request", "body": b"{}", "more_body": False}
+
+            inner = Request(
+                {"type": "http", "method": "POST",
+                 "path": "/v1/orchestration/ir/execute",
+                 "headers": [(b"x-request-id", fallback.encode())]},
+                receive=_recv,
+            )
+            return await stream_handler(inner)
+
+        async def _recv():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        request = Request(
+            {"type": "http", "method": "POST", "path": "/v1/orchestration/ir/execute",
+             "headers": [(b"x-request-id", fallback.encode())]},
+            receive=_recv,
+        )
+
+        async def _run():
+            with patch("agent_runtime.context.middleware.settings") as s:
+                s.otel.enabled = True
+                s.otel.sample_rate = 1.0
+                response = await middleware.dispatch(request, call_next)
+                return response
+
+        response = asyncio.run(_run())
+        # 真实时序:X-OTel-Trace-Id = saved 派生(record 在第一个 yield 前,holder 有值)
+        assert response.headers["X-OTel-Trace-Id"] == saved_hex
+        assert response.headers["X-OTel-Trace-Id"] != fallback
+        # 流式 entry_sc None → 不写 traceresponse
+        assert "traceresponse" not in response.headers
+        provider.shutdown()
 
     @staticmethod
     def test_streaming_non_resume_falls_back_correctly():
