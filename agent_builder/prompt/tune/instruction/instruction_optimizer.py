@@ -437,7 +437,12 @@ class BeamSearchOptimizer(GreedyOptimizer):
                 full_prompt, train_data, self._stop_event
             )
             candidate_prompts_with_score.append((candidate[0], candidate[1], score))
+            # 保存 _skip_rounds：super().do_optimize(Greedy) retry 耗尽会自增
+            # _skip_rounds，一轮 beam 多个父候选全无效会重复累加致虚高；
+            # beam 循环内不让 Greedy 累加，由 valid_children==0 统一累加一次
+            saved_skip_rounds = self._skip_rounds
             opt_result = super().do_optimize(candidate[0], bad_cases, train_data)
+            self._skip_rounds = saved_skip_rounds
             prompt_candidate, placeholder_candidate = (
                 opt_result.prompt,
                 opt_result.placeholder,
@@ -539,9 +544,9 @@ class BeamSearchOptimizer(GreedyOptimizer):
         # 全部子代被判重复/append-only 跳过：无有效子代，返回 None 跳过本轮，
         # 不评估基线登记重复版本（评估噪声可能将基线当作提升）
         if valid_children == 0:
-            # 不重复累加 _skip_rounds：每个父候选的 super().do_optimize（Greedy）
-            # 在重试耗尽时已累加过（行 224），此处再累加会导致单轮被重复计数、
-            # skipped_rounds 失真；只保留 warning 供观测
+            # 本轮 beam 所有父候选的子代都无效：累加一次 _skip_rounds
+            # （super().do_optimize 的累加已在上文保存/恢复屏蔽，避免重复计数）
+            self._skip_rounds += 1
             logger.warning(
                 f"Beam search: no valid child candidate (all skipped as "
                 f"duplicate/append-only, cumulative_skip_rounds={self._skip_rounds}); "

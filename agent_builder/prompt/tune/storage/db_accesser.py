@@ -91,6 +91,7 @@ class DBConstant:
         DBTable.Field(name="opt_placeholder", type="TEXT"),
         DBTable.Field(name="sampled_error_case", type="TEXT"),
         DBTable.Field(name="skipped_rounds", type="INT"),
+        DBTable.Field(name="dedup_memory", type="TEXT"),
     ]
 
     HISTORY_COLUMNS: List[DBTable.Field] = [
@@ -245,6 +246,14 @@ class DbContextAccesser(BaseContextStoreAccesser):
                     context["sampled_incorrect_data"], ensure_ascii=False
                 ),
                 skipped_rounds=context.get("skipped_rounds", 0),
+                dedup_memory=json.dumps(
+                    {
+                        "seen_example_parts": context.get("seen_example_parts", []),
+                        "seen_prompts": context.get("seen_prompts", []),
+                        "seen_instructions": context.get("seen_instructions", []),
+                    },
+                    ensure_ascii=False,
+                ),
             )
             iteration_round = context.get("iter_num")
             history = context.get("history")
@@ -289,6 +298,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
                 opt_placeholder="",
                 sampled_error_case=json.dumps([], ensure_ascii=False),
                 skipped_rounds=context.get("skipped_rounds", 0),
+                dedup_memory=json.dumps({}, ensure_ascii=False),
             )
         self._progress_table.insert(progress)
 
@@ -349,9 +359,12 @@ class DbContextAccesser(BaseContextStoreAccesser):
         self._cases_table.create()
         self._progress_table.create()
         self._history_table.create()
-        # 存量兼容：progress 表若缺 skipped_rounds 列（旧库无该列），ALTER ADD
+        # 存量兼容：progress 表若缺 skipped_rounds/dedup_memory 列（旧库无该列），ALTER ADD
         self._ensure_column_exists(
             DBConstant.PROGRESS_TABLE, "skipped_rounds", "INT"
+        )
+        self._ensure_column_exists(
+            DBConstant.PROGRESS_TABLE, "dedup_memory", "TEXT"
         )
         logger.info("init db success")
 
@@ -522,6 +535,11 @@ class DbContextAccesser(BaseContextStoreAccesser):
         context["sampled_incorrect_data"] = json.loads(result.get("sampled_error_case"))
         # or 0 兼容 NULL/None（旧库存量行 ALTER ADD 后该列为 NULL），避免 None 透传给 Progress int 字段
         context["skipped_rounds"] = result.get("skipped_rounds") or 0
+        # 去重记忆持久化回填：跨进程续跑恢复，避免去重防作弊在续跑场景静默失效
+        dedup_memory = json.loads(result.get("dedup_memory") or "{}")
+        context["seen_example_parts"] = dedup_memory.get("seen_example_parts", [])
+        context["seen_prompts"] = dedup_memory.get("seen_prompts", [])
+        context["seen_instructions"] = dedup_memory.get("seen_instructions", [])
 
     def _load_cases(self, context: Dict[str, Any], result: Dict[str, Any]) -> None:
         """load cases from store"""

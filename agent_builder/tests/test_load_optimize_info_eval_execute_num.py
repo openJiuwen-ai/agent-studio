@@ -27,7 +27,10 @@ def _result_with_extra(extra_data_dict):
     }
 
 
-def _base_extra(eval_execute_num=None):
+_UNSET = object()
+
+
+def _base_extra(eval_execute_num=_UNSET):
     extra = {
         "user_compare_rules": "",
         "user_compare_options": "objective",
@@ -35,7 +38,8 @@ def _base_extra(eval_execute_num=None):
         "optimize_algo": "greedy",
         "external_knowledge": None,
     }
-    if eval_execute_num is not None:
+    # 仅当显式传入（含 None）时写入该键：区分"键缺失"与"键存在值为 None"
+    if eval_execute_num is not _UNSET:
         extra["eval_execute_num"] = eval_execute_num
     return extra
 
