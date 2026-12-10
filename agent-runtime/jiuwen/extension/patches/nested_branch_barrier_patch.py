@@ -324,7 +324,11 @@ def _resolve_barrier_groups_nested_patched(
       that branch's conditions is dropped before hoisting. Otherwise the
       root's condition count is inflated and co-executing predecessors merge
       into one OR-group, letting the join fire after only one lane finished.
-      Root branches keep their ownership (case C latch semantics unchanged).
+      Root branches keep their ownership (case C latch semantics unchanged),
+      and a nested branch on a cycle keeps its ownership too: a back edge can
+      make a predecessor look reachable from every condition while only one
+      path runs it, and pruning would bypass the cycle guard in
+      ``_always_executes`` (latch on an exclusive predecessor => deadlock).
     """
     if not self.branch_targets or not source_list:
         return source_list
@@ -366,20 +370,32 @@ def _resolve_barrier_groups_nested_patched(
     # 会使 root 名下的条件数虚增为多个（与条件名是否重名无关），进而把本应
     # 各自成 AND-group 的共行前驱误合并为 OR-group。
     # 仅剪枝嵌套分支（根分支保持不变，兼容 case C 闩锁语义），且剪枝后必须仍有归属。
+    # 环上的嵌套分支不参与剪枝：回边会让前驱看起来从该分支的全部条件可达，实际
+    # 只有一条路径会执行它。剪掉归属后 _always_executes 看不到环上的分支，环保护
+    # 失效，互斥前驱会被误判为共行前驱并追加闩锁，导致 join 永不触发。
     branch_parent = _build_branch_parent_patched(self)
+    cyclic_nodes: set[str] | None = None  # 仅在出现剪枝候选时按需计算
     for p in all_predecessors:
         co = cond_owned.get(p, set())
         conds_by_bn: dict[str, set[str]] = defaultdict(set)
         for bn, cond_id in co:
             conds_by_bn[bn].add(cond_id)
-        keep = {
-            (bn, cond_id)
-            for bn, cond_id in co
-            if not (
-                self._branch_root(bn, branch_parent) != bn
-                and branch_all_conds.get(bn, set()) <= conds_by_bn[bn]
-            )
-        }
+        pruned: set[str] = set()
+        for bn, conds in conds_by_bn.items():
+            # G.EXP.04：判断条件较多，用显式循环代替推导式
+            if self._branch_root(bn, branch_parent) == bn:
+                continue
+            if not branch_all_conds.get(bn, set()) <= conds:
+                continue
+            pruned.add(bn)
+        if not pruned:
+            continue
+        if cyclic_nodes is None:
+            cyclic_nodes = _get_cyclic_nodes(self)
+        pruned -= cyclic_nodes
+        if not pruned:
+            continue
+        keep = {(bn, cond_id) for bn, cond_id in co if bn not in pruned}
         if keep:
             cond_owned[p] = keep
     # Level 2 fix: len(co) >= 1 (not just == 1)

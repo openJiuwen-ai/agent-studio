@@ -593,3 +593,47 @@ def test_nested_branch_full_coverage_keeps_and_groups(prefixed):
     assert not barrier.is_ready(), "join fired before lane B finished"
     barrier.accept(BarrierMessage(sender="doneB", target=barrier.key))
     assert barrier.is_ready()
+
+
+def test_cyclic_nested_branch_is_not_pruned():
+    """Regression (PR review): the nested branch itself sits on a cycle.
+
+    Topology: fork if->T1 / default->T2, both -> merge -> bhost. bhost
+    if->domain->doneB, default->agg->doneX. Back edge domain->bhost makes
+    doneX reachable from bhost's if-path as well, although only the default
+    path executes it. doneB and doneX are mutually exclusive.
+
+    The cycle-polluted ownership must NOT be pruned. Otherwise the cyclic
+    bhost disappears from doneX's ownership, _always_executes no longer sees
+    a branch on a cycle, doneX is taken for a co-executing predecessor and
+    gets a singleton latch: the join then never fires on the if-path.
+    """
+    g = _make_graph(
+        ["fork", "T1", "T2", "merge", "bhost", "domain", "agg",
+         "doneB", "doneX", "JOIN"],
+        wait_for_all_ids={"JOIN"},
+    )
+    root = BranchRouter()
+    root.add_branch("True", ["T1"], branch_id="fork-if")
+    root.add_branch("False", ["T2"], branch_id="fork-default")
+    g.add_conditional_edges("fork", root)
+    g.register_branch_targets("fork", {"T1", "T2"})
+    inner = BranchRouter()
+    inner.add_branch("True", ["domain"], branch_id="bhost-if")
+    inner.add_branch("False", ["agg"], branch_id="bhost-default")
+    g.add_conditional_edges("bhost", inner)
+    g.register_branch_targets("bhost", {"domain", "agg"})
+    for src, tgt in [("T1", "merge"), ("T2", "merge"), ("merge", "bhost"),
+                     ("domain", "doneB"), ("agg", "doneX"),
+                     ("domain", "bhost"),  # Loop back edge into the branch
+                     ("doneB", "JOIN"), ("doneX", "JOIN")]:
+        g.add_edge(src, tgt)
+
+    resolved = g._resolve_barrier_groups("JOIN", [{"doneB"}, {"doneX"}])
+    assert _groups_as_sets(resolved) == [frozenset({"doneB", "doneX"})]
+
+    # Either exclusive path alone must satisfy the barrier (no latch).
+    for sender in ("doneB", "doneX"):
+        barrier = BarrierChannel("JOIN", expected_groups=[set(grp) for grp in resolved])
+        barrier.accept(BarrierMessage(sender=sender, target=barrier.key))
+        assert barrier.is_ready(), f"single-path {sender} deadlocked"
