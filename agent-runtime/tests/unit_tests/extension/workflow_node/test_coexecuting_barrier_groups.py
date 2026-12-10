@@ -542,3 +542,54 @@ def test_cycle_topology_no_spurious_coexec_latch():
         barrier = BarrierChannel("JOIN", expected_groups=[set(grp) for grp in resolved])
         barrier.accept(BarrierMessage(sender=sender, target=barrier.key))
         assert barrier.is_ready(), f"single-path {sender} deadlocked"
+
+
+@pytest.mark.parametrize("prefixed", [False, True])
+def test_nested_branch_full_coverage_keeps_and_groups(prefixed):
+    """Regression (customer "基金汇聚"): an inner branch sits inside one
+    parallel lane and EVERY condition of it reaches that lane's done node.
+
+    Topology: fork if->codeA / codeB1 (two lanes), default->END. Lane B:
+    codeB1 -> bhost (inner branch) if->domain / default->agg, both converge
+    into doneB. doneA and doneB feed JOIN.
+
+    doneB is owned by the inner branch's if AND default. Hoisting that
+    ownership to the root inflated the root's condition count to 2, merging
+    doneA and doneB into one OR-group: the join fired as soon as the faster
+    lane (doneA) arrived, before agg (变量聚合) ran. Both predecessors only
+    run on the root's if-path, so they must stay separate AND-groups.
+    Unique per-branch condition ids (prefixed) do not avoid the merge.
+    """
+    suffix = "bhost-" if prefixed else ""
+    g = _make_graph(
+        ["fork", "codeA", "doneA", "codeB1", "bhost", "domain", "agg",
+         "doneB", "JOIN", "END"],
+        wait_for_all_ids={"JOIN"},
+    )
+    outer = BranchRouter()
+    outer.add_branch("has_fund", ["codeA", "codeB1"], branch_id="fork-if")
+    outer.add_branch("True", ["END"], branch_id="fork-default")
+    g.add_conditional_edges("fork", outer)
+    g.register_branch_targets("fork", {"codeA", "codeB1", "END"})
+    inner = BranchRouter()
+    inner.add_branch("host_flag", ["domain"], branch_id=f"{suffix}if")
+    inner.add_branch("True", ["agg"], branch_id=f"{suffix}default")
+    g.add_conditional_edges("bhost", inner)
+    g.register_branch_targets("bhost", {"domain", "agg"})
+    g.add_edge("codeA", "doneA")
+    g.add_edge("codeB1", "bhost")
+    g.add_edge("domain", "agg")
+    g.add_edge("agg", "doneB")
+    g.add_edge("doneA", "JOIN")
+    g.add_edge("doneB", "JOIN")
+
+    resolved = g._resolve_barrier_groups("JOIN", [{"doneA"}, {"doneB"}])
+    assert _groups_as_sets(resolved) == [frozenset({"doneA"}), frozenset({"doneB"})]
+
+    # Ready only after BOTH lanes arrive: the faster lane must not fire the
+    # join while lane B is still inside its inner branch.
+    barrier = BarrierChannel("JOIN", expected_groups=[set(grp) for grp in resolved])
+    barrier.accept(BarrierMessage(sender="doneA", target=barrier.key))
+    assert not barrier.is_ready(), "join fired before lane B finished"
+    barrier.accept(BarrierMessage(sender="doneB", target=barrier.key))
+    assert barrier.is_ready()

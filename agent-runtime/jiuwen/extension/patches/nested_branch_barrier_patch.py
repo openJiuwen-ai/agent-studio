@@ -319,6 +319,12 @@ def _resolve_barrier_groups_nested_patched(
       as exclusive (OR-group only), avoiding spurious latches that deadlock
       single-path executions. Serial branches in a DAG do not trigger this
       guard merely because they are reachable from upstream condition targets.
+    - Nested-branch pruning: a predecessor reachable from ALL conditions of a
+      nested branch runs whichever condition is taken, so its ownership of
+      that branch's conditions is dropped before hoisting. Otherwise the
+      root's condition count is inflated and co-executing predecessors merge
+      into one OR-group, letting the join fire after only one lane finished.
+      Root branches keep their ownership (case C latch semantics unchanged).
     """
     if not self.branch_targets or not source_list:
         return source_list
@@ -355,6 +361,27 @@ def _resolve_barrier_groups_nested_patched(
     branch_all_conds: dict[str, set[str]] = {
         bn: set(cond_map.keys()) for bn, cond_map in cond_targets.items()
     }
+    # 嵌套分支剪枝：前驱若被某个嵌套分支的全部条件覆盖，说明无论该分支走哪个
+    # 条件前驱都会执行，该分支的条件对前驱没有区分度。若保留，hoist 到 root 后
+    # 会使 root 名下的条件数虚增为多个（与条件名是否重名无关），进而把本应
+    # 各自成 AND-group 的共行前驱误合并为 OR-group。
+    # 仅剪枝嵌套分支（根分支保持不变，兼容 case C 闩锁语义），且剪枝后必须仍有归属。
+    branch_parent = _build_branch_parent_patched(self)
+    for p in all_predecessors:
+        co = cond_owned.get(p, set())
+        conds_by_bn: dict[str, set[str]] = defaultdict(set)
+        for bn, cond_id in co:
+            conds_by_bn[bn].add(cond_id)
+        keep = {
+            (bn, cond_id)
+            for bn, cond_id in co
+            if not (
+                self._branch_root(bn, branch_parent) != bn
+                and branch_all_conds.get(bn, set()) <= conds_by_bn[bn]
+            )
+        }
+        if keep:
+            cond_owned[p] = keep
     # Level 2 fix: len(co) >= 1 (not just == 1)
     cond_bucket: dict[tuple[str, str], set[str]] = defaultdict(set)
     legacy_bucket: dict[str, set[str]] = defaultdict(set)
@@ -375,7 +402,6 @@ def _resolve_barrier_groups_nested_patched(
             standalone.append({p})
 
     # Level 3 fix: hoist nested branches to root via reachability
-    branch_parent = _build_branch_parent_patched(self)
     root_cond: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     for (bn, cond_id), preds in cond_bucket.items():
         root = self._branch_root(bn, branch_parent)
