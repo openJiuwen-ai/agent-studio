@@ -113,6 +113,12 @@ class EntrySpanCaptureProcessor(SpanProcessor):
 
     def on_start(self, span, parent_context=None):  # noqa: D401
         try:
+            # #1789 review:仅捕获 recording span。SDK 对 DROP 采样(rate=0/比例未命中)
+            # 创建 NonRecordingSpan 不调 start(不触发 on_start),但加 is_recording 防御
+            # SDK 版本差异 + 确保 traceresponse 只指向真实导出的 Span(不写永不导出的
+            # 非 recording Span 的 span_id,避免误导下游以不存在的父续链)。
+            if not span.is_recording():
+                return
             # Capture the first span this service creates — do NOT skip on a
             # valid parent. With an upstream traceparent the entry span is a
             # child of the upstream (parent lives upstream, not dangling), and
