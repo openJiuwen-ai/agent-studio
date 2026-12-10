@@ -62,7 +62,9 @@ except ImportError:
     def reset_session_id(_token):
         pass
 from agent_runtime.common.config import settings
-from agent_runtime.observability.otel_parent_flags import resolve_injected_trace_flags
+from agent_runtime.observability.otel_explicit_parent_bridge import (
+    resolve_explicit_parent_trace_flags,
+)
 from agent_runtime.observability.otel_trace_context import (
     get_captured_entry_span_context,
     get_effective_trace_id_hex,
@@ -139,13 +141,19 @@ def _extract_upstream_traceparent(request: Request):
     span_context = otel_trace.get_current_span(ctx).get_span_context()
     if span_context is None or not span_context.is_valid:
         return None
-    # #1789 评论2：上游 traceparent 的 trace_flags 按 OTEL_SAMPLE_RATE 归一化——
+    # #1789 评论2 + Medium：上游 traceparent 的 trace_flags 按 OTEL_SAMPLE_RATE 归一化——
     # SDK ParentBased 对 remote parent 用 remote_parent_sampled(默认 ALWAYS_ON)，
     # 不经过 root TraceIdRatioBased(rate)；若直接 attach 上游 flags(sampled=01)，
-    # rate=0 被绕过（#1644/#1713 契约④回退）。rate<=0 时清成未采样，rate>0 时按
-    # rate 对上游 trace_id 决策（保留上游采样意图但受本地 rate 约束），采样开关
-    # 控制权留在运维侧，不交给请求方。
-    normalized_flags = resolve_injected_trace_flags(span_context.trace_id)
+    # rate=0 被绕过（#1644/#1713 契约④回退）。归一化规则（与
+    # otel_explicit_parent_bridge.resolve_explicit_parent_trace_flags 一致）：
+    # ① rate<=0 → 未采样（防绕过，采样开关控制权留运维侧）；
+    # ② 上游显式未采样(flags=00) → 保持未采样（尊重上游决策，不违背 ParentBased
+    #    remote_parent_not_sampled=ALWAYS_OFF 语义，避免上游明确未采样的 Trace 被导出）；
+    # ③ 上游采样(flags=01)且 rate>0 → 透传采样（rate=0 已被①覆盖为未采样）。
+    upstream_flags_hex = format(int(span_context.trace_flags), "02x")
+    normalized_flags = resolve_explicit_parent_trace_flags(
+        span_context.trace_id, upstream_flags_hex
+    )
     if int(normalized_flags) == int(span_context.trace_flags):
         return ctx  # flags 未变，直接返回原 ctx
     normalized_sc = SpanContext(
@@ -170,7 +178,8 @@ def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
         （与 traceresponse 同源），非流式路径可用。
       - 无捕获（采样率 0 DROP / 流式 body 未消费 Span 未创建）时降级回 fallback
         （本次 X-Request-Id 派生值 / 上游 trace_id）。
-    此值与本服务真实根/入口 Span 的 trace_id 一致，客户端可检索到 Trace。
+    采样导出（rate>0 且命中）时可检索；rate=0 或比例采样 DROP 时根 Span 不导出，
+    后端无此 trace，按 X-OTel-Trace-Id 检索为 0 条（OTel 采样固有特性，非契约违背）。
 
     traceresponse（W3C，尽力而为，非硬契约）= 本服务首个 Span 的完整上下文
     （trace_id + span_id + trace_flags），仅非流式路径（entry_sc 有值）回写。

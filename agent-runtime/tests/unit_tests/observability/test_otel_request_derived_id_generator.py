@@ -349,7 +349,44 @@ class TestContractSamplingNotBypassed:
         # 归一化后 trace_id 仍是上游(可检索),但 flags 无 SAMPLED(rate=0 不被绕过)
         assert sc.trace_id == int(upstream_tid, 16)
         assert int(sc.trace_flags) & TraceFlags.SAMPLED == 0
-    """EntrySpanCaptureProcessor 捕获本服务首个 Span 上下文(供响应头)。"""
+
+    @staticmethod
+    def test_upstream_unsampled_preserved_not_overwritten_to_sampled():
+        """#1789 Medium:上游 flags=00(未采样)+ rate>0 → 保持未采样,不改写 SAMPLED。
+
+        违背 ParentBased remote_parent_not_sampled=ALWAYS_OFF 语义:上游明确未采样的
+        Trace 不应被本地改写为 SAMPLED 导出。归一化用 resolve_explicit_parent_trace_flags:
+        上游显式 flags=00 → 透传未采样(rate>0 时不强制清,尊重上游决策)。
+        """
+        from unittest.mock import patch
+        from starlette.requests import Request
+
+        upstream_tid = "ffeeddccbbaa99887766554433221100"
+        upstream_sid = "1122334455667788"
+        tp = f"00-{upstream_tid}-{upstream_sid}-00"  # flags=00(未采样)
+
+        async def _recv():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        request = Request(
+            {"type": "http", "method": "POST", "path": "/v1/orchestration/ir/execute",
+             "headers": [(b"traceparent", tp.encode())]},
+            receive=_recv,
+        )
+        # rate=1.0(>0)+ 上游 flags=00 → 归一化保持未采样(不改写 SAMPLED)
+        with patch("agent_runtime.common.config.settings") as s:
+            s.otel.sample_rate = 1.0
+            ctx = _extract_upstream_traceparent(request)
+        assert ctx is not None
+        sc = otel_trace.get_current_span(ctx).get_span_context()
+        assert sc.trace_id == int(upstream_tid, 16)
+        # 上游未采样 → 保持未采样(不被本地 rate 改写为 SAMPLED)
+        assert int(sc.trace_flags) & TraceFlags.SAMPLED == 0
+
+
+class TestEntrySpanCaptureProcessor:
+    """#1789 巡检测试用例。"""
+    # EntrySpanCaptureProcessor 捕获本服务首个 Span 上下文(供响应头)。
 
     @staticmethod
     def test_captures_first_root_span_context():
