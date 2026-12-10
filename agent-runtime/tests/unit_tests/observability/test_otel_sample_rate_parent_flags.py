@@ -88,12 +88,16 @@ class TestParentBasedHonorsInjectedFlags:
         assert decision == Decision.DROP
 
 
-def test_middleware_rate_zero_injects_unsampled_parent():
-    """#1789:rate=0 时 middleware 不注入采样的 ambient 父(ambient 无效,不绕过采样)。
+def test_middleware_rate_zero_no_ambient_parent_not_bypassed():
+    """#1789:rate=0 时无 traceparent 不注入 ambient 父,真实根走 ParentBased 根采样器不被绕过。
 
     旧实现注入 NonRecordingSpan 作 ambient 父;现改为不再注入(真实根由 SDK 创建,
     走 ParentBased 根采样器)。无 traceparent 时 ambient 保持 INVALID,其 trace_flags
     无 SAMPLED —— rate=0 不被注入父 flags 绕过(#1644/#1713 不回退)。
+
+    #1789 review:显式 patch settings 打开 otel.enabled=True、设 sample_rate=0.0,
+    使断言依赖真实 OTel 分支(否则 OTEL_ENABLED 默认 false 时整段 OTel 逻辑被跳过,
+    get_current_span() 自然 INVALID → 两条断言恒真,假绿无法拦截回归)。
     """
     import asyncio
 
@@ -126,11 +130,117 @@ def test_middleware_rate_zero_injects_unsampled_parent():
     )
 
     async def _run():
-        # #1789:middleware 不再注入 ambient 父(无需 patch resolve_injected_trace_flags,
-        # 该函数已不在 middleware 调用链;真实根走 ParentBased 根采样器)
-        await middleware.dispatch(request, call_next)
+        # #1789 review:显式打开 otel.enabled + 设 rate=0,使断言依赖真实 OTel 分支
+        with patch("agent_runtime.context.middleware.settings") as s:
+            s.otel.enabled = True
+            s.otel.sample_rate = 0.0
+            await middleware.dispatch(request, call_next)
 
     asyncio.run(_run())
     # 不注入 ambient 父 → ambient INVALID → 无 SAMPLED(rate=0 不被绕过)
     assert captured.get("sampled") == 0
     assert captured.get("ambient_valid") is False
+
+
+class TestResolveExplicitParentTraceFlags:
+    """#1789 review:测生产入口 resolve_explicit_parent_trace_flags 三条分支。
+
+    middleware 采样归一化已改用此函数(评论2 Medium 修复);原 TestResolveInjected
+    TraceFlags 测的是其内部依赖 resolve_injected_trace_flags(缺省/非法 flags 降级
+    分支),未覆盖生产入口。补三条分支:rate<=0→未采样;上游 flags=00→透传未采样;
+    上游 flags=01+rate>0→透传采样。
+    """
+
+    @staticmethod
+    def test_rate_zero_unsampled_regardless_of_upstream_flags():
+        """分支①:rate<=0 → 未采样(防绕过,采样开关控制权留运维侧)。"""
+        from agent_runtime.observability.otel_explicit_parent_bridge import (
+            resolve_explicit_parent_trace_flags,
+        )
+
+        # 上游 flags=01 + rate=0 → 未采样(不被上游 sampled 绕过)
+        flags = resolve_explicit_parent_trace_flags(0xABC123, "01", sample_rate=0.0)
+        assert int(flags) & TraceFlags.SAMPLED == 0
+
+    @staticmethod
+    def test_upstream_unsampled_preserved_when_rate_positive():
+        """分支②:上游 flags=00 + rate>0 → 透传未采样(尊重上游决策,不违背 ALWAYS_OFF)。"""
+        from agent_runtime.observability.otel_explicit_parent_bridge import (
+            resolve_explicit_parent_trace_flags,
+        )
+
+        flags = resolve_explicit_parent_trace_flags(0xABC123, "00", sample_rate=1.0)
+        assert int(flags) & TraceFlags.SAMPLED == 0
+
+    @staticmethod
+    def test_upstream_sampled_passed_through_when_rate_positive():
+        """分支③:上游 flags=01 + rate>0 → 透传采样(rate=0 已被分支①覆盖为未采样)。"""
+        from agent_runtime.observability.otel_explicit_parent_bridge import (
+            resolve_explicit_parent_trace_flags,
+        )
+
+        flags = resolve_explicit_parent_trace_flags(0xABC123, "01", sample_rate=1.0)
+        assert int(flags) & TraceFlags.SAMPLED == TraceFlags.SAMPLED
+
+
+class TestBuildExplicitParentContext:
+    """#1789 review:bridge 模块 build_explicit_parent_context 父 flags/宽度校验。"""
+
+    @staticmethod
+    def test_valid_32_16_hex_builds_remote_parent():
+        """合法 32/16 位 hex → 构造 remote 父 SpanContext(trace_id/span_id 正确)。"""
+        from agent_runtime.observability.otel_explicit_parent_bridge import (
+            build_explicit_parent_context,
+        )
+        from opentelemetry import trace as otel_trace
+
+        trace_hex = "ffeeddccbbaa99887766554433221100"
+        span_hex = "1122334455667788"
+        ctx = build_explicit_parent_context(
+            {"parent_trace_id": trace_hex, "parent_span_id": span_hex}
+        )
+        assert ctx is not None
+        sc = otel_trace.get_current_span(ctx).get_span_context()
+        assert sc.is_valid
+        assert sc.is_remote
+        assert sc.trace_id == int(trace_hex, 16)
+        assert sc.span_id == int(span_hex, 16)
+
+    @staticmethod
+    def test_integer_id_rejected_not_misparsed_as_hex():
+        """整数序列化值(如 123456789)不得被 int(...,16) 误解析为错误 hex。"""
+        from agent_runtime.observability.otel_explicit_parent_bridge import (
+            build_explicit_parent_context,
+        )
+
+        # 整数而非 hex 字符串 → 拒绝(不 str() 强转后当十六进制误解析)
+        ctx = build_explicit_parent_context(
+            {"parent_trace_id": 123456789, "parent_span_id": "1122334455667788"}
+        )
+        assert ctx is None
+
+    @staticmethod
+    def test_wrong_width_hex_rejected():
+        """截断/补错的 hex(宽度不符 32/16)→ 拒绝 + None。"""
+        from agent_runtime.observability.otel_explicit_parent_bridge import (
+            build_explicit_parent_context,
+        )
+
+        # trace_id 31 位(截断)→ 拒绝
+        ctx = build_explicit_parent_context(
+            {"parent_trace_id": "ffeeddccbbaa9988776655443322110",
+             "parent_span_id": "1122334455667788"}
+        )
+        assert ctx is None
+
+    @staticmethod
+    def test_all_zero_hex_rejected():
+        """全 0 的 hex → 拒绝(INVALID_TRACE_ID/SPAN_ID)。"""
+        from agent_runtime.observability.otel_explicit_parent_bridge import (
+            build_explicit_parent_context,
+        )
+
+        ctx = build_explicit_parent_context(
+            {"parent_trace_id": "0" * 32, "parent_span_id": "0" * 16}
+        )
+        assert ctx is None
