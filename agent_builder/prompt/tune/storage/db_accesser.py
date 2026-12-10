@@ -92,7 +92,9 @@ class DBConstant:
         DBTable.Field(name="opt_placeholder", type="TEXT"),
         DBTable.Field(name="sampled_error_case", type="TEXT"),
         DBTable.Field(name="skipped_rounds", type="INT"),
-        DBTable.Field(name="dedup_memory", type="MEDIUMTEXT"),
+        # TEXT 跨三方言(MySQL/GaussDB/PostgreSQL)都支持;MEDIUMTEXT 是 MySQL 专属
+        # 不跨方言。大小由落库前裁剪 DEDUP_MEMORY_MAX_SIZE 控制(< 64KB)
+        DBTable.Field(name="dedup_memory", type="TEXT"),
     ]
 
     HISTORY_COLUMNS: List[DBTable.Field] = [
@@ -372,7 +374,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
             DBConstant.PROGRESS_TABLE, "skipped_rounds", "INT"
         )
         self._ensure_column_exists(
-            DBConstant.PROGRESS_TABLE, "dedup_memory", "MEDIUMTEXT"
+            DBConstant.PROGRESS_TABLE, "dedup_memory", "TEXT"
         )
         logger.info("init db success")
 
