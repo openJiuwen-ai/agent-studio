@@ -87,17 +87,22 @@
 - 优点：生命周期与数据完全隔离，运行态可离线、可多中心。
 - 缺点：需要自建同步流程（见第 5 节）；环境变量需同步 Redis key（或由调用方传 `environment`，覆盖范围见 2.4）。
 
-### 3.3 形态 C：共享存储 + 独立 Redis（推荐的生产折中）
+### 3.3 形态 C：共享存储 + 独立 Redis（推荐的生产形态）
 
-运行态与开发态共用同一套 OBS，但运行态使用自己的 Redis（全部运行态副本共用这一套）。
+部署**两套 runtime**，共用同一套 OBS：
 
-- 优点：发布即生效，无需同步任何对象；运行态的会话、执行状态、checkpoint、长期记忆与开发态隔离；运行态 Redis 可按线上容量与高可用要求独立规划。
-- 缺点：环境变量等 4 类 key 需处理（见 3.4）；开发态 UI 看不到运行态会话历史。
-- 适用：资产无需隔离，但希望隔离会话 / 执行状态 / 记忆的生产环境。
+- **开发态 runtime**：与 manager 共用 Redis（即 3.1 的形态 A）。manager 的 `agent_runtime_endpoint` 指向它，承接 manager 侧发起的调用（画布试运行、调试、定时触发、发布信息写入）。
+- **线上 runtime**：使用自己的 Redis（全部线上副本共用这一套），只承接线上流量，由调用方直连（不经 manager）。
 
-> 运行态对对象存储只有读操作（`get_content` / `download_to_file` / `get_object_bytes`），共享存储不存在写冲突。这种形态的隔离边界只有 Redis：草稿 IR 等开发态资产仍可被运行态读到（如 `agent/ir/{id}/{id}.json`）。
+- 优点：发布即生效，无需同步任何对象；试运行链路与 3.1 完全一致，环境变量、会话历史、发布元数据天然可用；线上会话、执行状态、checkpoint、长期记忆与开发态隔离，线上 Redis 可按容量与高可用要求独立规划。
+- 缺点：多维护一套 runtime；线上 runtime 的 4 类 key 需处理（见 3.4）；线上流量不经 manager，鉴权与限流需在网关侧自建（见 6.4）。
+- 适用：资产无需隔离，但希望隔离线上会话 / 执行状态 / 记忆的生产环境。
 
-### 3.4 形态 C 的 Redis 同步清单
+> 运行态对对象存储只有读操作（`get_content` / `download_to_file` / `get_object_bytes`），共享存储不存在写冲突。这种形态的隔离边界只有 Redis：草稿 IR 等开发态资产仍可被线上 runtime 读到（如 `agent/ir/{id}/{id}.json`）。
+
+### 3.4 形态 C 线上 runtime 的 Redis 同步清单
+
+以下只针对**线上 runtime**；开发态 runtime 与 manager 共用 Redis，不受本清单影响。
 
 **与开发态耦合的 4 类 key**
 
@@ -105,17 +110,17 @@
 |-----|--------------------|----------|
 | `environment:{envId}:workspaceId:{wsId}` | **硬依赖**。读不到返回 `{}` 且不报错，`${_env.plugin_url_params.X}` 占位符解析失败 | 必须同步。manager 侧 TTL 1 天且每天 01:30 从 DB 刷新，一次性拷贝不够，需持续同步（按前缀同步 key，或从 manager DB 定时导出，DB 是权威源） |
 | `project:{projectId}:default_environment` | 未传 `environment_id` 时兜底失败，不加载变量 | 调用方每次显式传 `environment_id`；或同步 |
-| `agent-builder:agent:metadata:{id}:latest` | `version=latest` 解析 | 无需处理：共享存储下自动回退 `metadata/{id}/{id}_latest.json` 并回填运行态 Redis；或直接传明确版本号 |
-| `release_web_rel_{shortCode}` | 网页短链入口 404（无存储回退） | 发布时让 manager 的 `runtimeEndpoint` 指向这套运行态（写读同一 Redis）；或改用带 `project_id` 的直连接口 |
+| `agent-builder:agent:metadata:{id}:latest` | `version=latest` 解析 | 无需处理：共享存储下自动回退 `metadata/{id}/{id}_latest.json` 并回填线上 Redis；或直接传明确版本号 |
+| `release_web_rel_{shortCode}` | 线上短链入口 404（无存储回退）。manager 的 `agent_runtime_endpoint` 指向开发态 runtime，发布信息写入开发态 Redis | 发布 / 下线时把该 key 同步到线上 Redis；或线上改用带 `project_id` 的直连接口 |
 
-**运行态自己写入的数据**（与开发态无关，但全部运行态副本必须共用同一套 Redis）：checkpoint（会话状态 / 中断恢复）、`exec:{conv}` / `suspend:{conv}` / `cancel:{conv}` 与 `runtime:cancel` 广播、会话变量、questioner 状态、KB 图片 access_key 缓存、IR 二级缓存、长期记忆。
+**线上 runtime 自己写入的数据**（与开发态无关，但全部线上副本必须共用同一套 Redis）：checkpoint（会话状态 / 中断恢复）、`exec:{conv}` / `suspend:{conv}` / `cancel:{conv}` 与 `runtime:cancel` 广播、会话变量、questioner 状态、KB 图片 access_key 缓存、IR 二级缓存、长期记忆。
 
-**反向影响**（管理面读运行态写入的数据）：
+**反向影响**（管理面读 runtime 写入的数据）：
 
-- 会话历史 `{conversationId}_{resourceId}_{userId}[_{versionId}]`：运行态写入，manager 直接读自己的 Redis。拆开后开发态 UI 看不到运行态会话历史、删除无效；运行态"追问"读不到开发态历史。调用方可在 body 带 `messages` / `histories`，带了就跳过 Redis 读取。
+- 会话历史 `{conversationId}_{resourceId}_{userId}[_{versionId}]`：runtime 写入各自的 Redis，manager 直接读开发态 Redis。开发态 UI 只能看到试运行会话，看不到线上会话（删除也无效）；线上"追问"读线上 Redis。调用方可在 body 带 `messages` / `histories`，带了就跳过 Redis 读取。
 - 长期记忆两边互不可见。
 
-> 建议开发态保留自己那套 runtime（共享 Redis）跑试运行，独立 Redis 的这套只承接线上流量；否则开发态试运行的历史在 UI 中为空。
+> 线上流量直连线上 runtime：调用方需自行传 `project_id`、`version`、`environment_id`，鉴权与限流在网关侧自建（runtime 不校验 token，见 6.4）。
 
 **配置要点**
 
@@ -329,7 +334,7 @@ runtime **不校验** token：`X-Auth-Token`（格式 `userId|projectId`）或 `
 | 项目权限 | 403 且日志 `Project permission denied`： `project_id` 与 IR `metadata.projectId` 不一致 |
 | 模型可用 | LLM 节点成功；失败时确认 `model-service/ir`、`model-auth/auth` 已同步且缓存已过期或已重启 |
 | 环境变量 | IR / 模型 URL 含 `${_env.plugin_url_params.X}` 时能解析；否则确认 Redis `environment:{envId}:workspaceId:{wsId}` |
-| 形态 C 独立 Redis | 运行态 Redis 中存在 `environment:*`、`project:*:default_environment`；会话历史在运行态 Redis 可读（`{conversationId}_{resourceId}_{userId}`），并已确认接受开发态 UI 看不到运行态历史 |
+| 形态 C 线上 Redis | 线上 runtime 的 Redis 中存在 `environment:*`、`project:*:default_environment`；线上会话历史在 Redis 可读（`{conversationId}_{resourceId}_{userId}`）；manager 的 `agent_runtime_endpoint` 仍指向开发态 runtime |
 | 技能 | 含 Skill 的智能体首次运行日志出现 `[SkillDownload] Downloaded <name>` |
 | SQL 节点 | 未部署 manager 时应报友好错误（`AGENT_MANAGER_ENDPOINT` 为空） |
 
@@ -343,8 +348,8 @@ runtime **不校验** token：`X-Auth-Token`（格式 `userId|projectId`）或 `
 - **技能目录**：`SKILL_STORAGE_DIR` 需可写；多副本各实例独立下载解压。
 - **代码节点**：未配置 `SECURITY_SANDBOX_SERVER` 时回退本地执行；`LOCAL_CODE_EXEC_MODE=inprocess`（默认）无隔离。
 - **模型凭证定位**：本分支 runtime 的请求上下文只保留 `X-Auth-Token` / `Cookie` / `x-language` / `accept-language`，因此模型凭证解析的调用方 projectId 固定回退为 `0`、workspace 为空；平台模型的凭证需位于 `model-auth/auth/0/{providerId}/` 下。
-- **网页发布短链**：`/v1/agents/chat/{short_code}` 依赖 Redis `release_web_rel_{shortCode}`（由运行态 `POST /v1/{project_id}/releases` 写入，无存储回退）。独立 Redis 时需保证发布时 manager 的 `runtimeEndpoint` 指向该运行态，使写入与读取落在同一 Redis；或改用带 `project_id` 的直连接口。
-- **独立 Redis（形态 C）**：会话历史、长期记忆与开发态隔离，开发态 UI 看不到运行态会话历史，详见 3.4。
+- **网页发布短链**：`/v1/agents/chat/{short_code}` 依赖 Redis `release_web_rel_{shortCode}`（由运行态 `POST /v1/{project_id}/releases` 写入，无存储回退）。形态 C 下 manager 的 `agent_runtime_endpoint` 指向开发态 runtime，发布信息写入开发态 Redis，线上短链入口需同步该 key 到线上 Redis；或改用带 `project_id` 的直连接口。
+- **独立 Redis（形态 C）**：线上 runtime 的会话历史、长期记忆与开发态隔离；开发态 UI 只能看到试运行会话，看不到线上会话，详见 3.4。
 
 ## 9. 升级提示（与 studio-2.0-dev 的差异）
 
