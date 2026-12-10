@@ -12,7 +12,10 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterable, Callable, Iterable
 
 from jiuwen.common.llm_service.language_model.base import InputType, LanguageModelOutput
-from jiuwen.extension.wrapper.model_wrapper import ModelWrapper
+from jiuwen.extension.wrapper.model_wrapper import (
+    ModelWrapper,
+    strip_model_cache_suffix,
+)
 
 
 @dataclass
@@ -75,16 +78,31 @@ class AgentCoreModelLayer:
 
         Older controller/planner modules read ``model.model_name`` for prompt
         template selection and for passing ``model_id`` into mocked model calls.
-        The layer's model identity is the normalized openjiuwen model id.
+        Strip internal config-cache suffix (``::cfg_<hash>``) so template
+        matching and display fallbacks always see the original model identifier.
         """
-        return self.default_model_id or str(
+        raw_id = self.default_model_id or str(
             getattr(self.runtime, "model_name", "") or ""
         )
+        return strip_model_cache_suffix(raw_id)
 
     @model_name.setter
     def model_name(self, value: str) -> None:
         """Keep assignment-compatible behavior for tests and legacy code."""
-        self.default_model_id = value or ""
+        new_value = value or ""
+        if self.default_model_id and new_value == strip_model_cache_suffix(
+            self.default_model_id
+        ):
+            return
+        self.default_model_id = new_value
+
+    def _resolve_registered_model_id(self, candidate: str) -> str:
+        """Map raw model_id back to the config-scoped cache key when matching default_model_id."""
+        if self.default_model_id and candidate == strip_model_cache_suffix(
+            self.default_model_id
+        ):
+            return self.default_model_id
+        return candidate
 
     def invoke(
         self,
@@ -205,8 +223,18 @@ class AgentCoreModelLayer:
                 yield item
             return
 
+        mapped_runtime_data = runtime_data
+        if isinstance(runtime_data, dict):
+            mapped_runtime_data = dict(runtime_data)
+            for key in ("model_id", "modelId"):
+                raw_val = mapped_runtime_data.get(key)
+                if isinstance(raw_val, str) and raw_val:
+                    mapped_runtime_data[key] = self._resolve_registered_model_id(
+                        raw_val
+                    )
+
         async for item in self.runtime.stream_function_call(
-            messages, functions, runtime_data
+            messages, functions, mapped_runtime_data
         ):
             yield item
 
@@ -216,8 +244,10 @@ class AgentCoreModelLayer:
         functions: Any,
         runtime_data: dict[str, Any],
     ) -> AsyncIterable[dict[str, Any]]:
-        model_id = self._resolve_runtime_value(
-            runtime_data, "model_id", "modelId", default_attr="model_id"
+        model_id = self._resolve_registered_model_id(
+            self._resolve_runtime_value(
+                runtime_data, "model_id", "modelId", default_attr="model_id"
+            )
         )
         session_id = self._resolve_runtime_value(
             runtime_data,
@@ -312,15 +342,17 @@ class AgentCoreModelLayer:
                     normalized_extra.setdefault(key, value)
 
         runtime_data = normalized_extra.get("runtime_data")
-        normalized_model_id = self._resolve_identifier(
-            normalized_model_id,
-            normalized_extra,
-            runtime_data,
-            normalized_context,
-            "model_id",
-            "modelId",
-            default_value=self.default_model_id
-            or getattr(self.runtime, "model_id", ""),
+        normalized_model_id = self._resolve_registered_model_id(
+            self._resolve_identifier(
+                normalized_model_id,
+                normalized_extra,
+                runtime_data,
+                normalized_context,
+                "model_id",
+                "modelId",
+                default_value=self.default_model_id
+                or getattr(self.runtime, "model_id", ""),
+            )
         )
         normalized_session_id = self._resolve_identifier(
             normalized_session_id,

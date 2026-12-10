@@ -33,6 +33,22 @@ from agent_runtime.common.trace_compat import (
 )
 
 BJ_TZ = datetime.timezone(datetime.timedelta(hours=8), name="Asia/Beijing")
+AGENT_CORE_MODEL_CACHE_SEP = "::cfg_"
+_AGENT_CORE_MODEL_CACHE_DIGEST_LEN = 12
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def strip_model_cache_suffix(model_id: str) -> str:
+    """仅当末尾匹配 ::cfg_<12位十六进制摘要> 时剥离缓存后缀，避免误截断自带分隔符的原始 ID。"""
+    if not isinstance(model_id, str) or AGENT_CORE_MODEL_CACHE_SEP not in model_id:
+        return model_id
+    prefix, suffix = model_id.rsplit(AGENT_CORE_MODEL_CACHE_SEP, 1)
+    if (
+        len(suffix) == _AGENT_CORE_MODEL_CACHE_DIGEST_LEN
+        and set(suffix).issubset(_HEX_CHARS)
+    ):
+        return prefix
+    return model_id
 
 
 class ModelWrapper:
@@ -427,7 +443,7 @@ class ModelWrapper:
         try:
             from model_service import query_model_display_name
 
-            return await query_model_display_name(model_id)
+            return await query_model_display_name(strip_model_cache_suffix(model_id))
         except Exception:  # noqa: BLE001 - 显示名缺失不影响模型调用
             return ""
 
