@@ -12,15 +12,21 @@ breakFlag）互相覆盖。修复后在 SubWorkflow 边界做快照/恢复：
 1. 新执行：快照父作用域，子工作流正常结束后恢复；
 2. 恢复请求：复用 checkpoint 中保存的父快照，不把子值误当父值；
 3. 映射变量（SubWorkflow memory 映射）在恢复后重放，保持上行回写语义；
-4. 未映射同名变量恢复父值，子独有变量被删除，object 变量精确替换。
+4. 未映射同名变量恢复父值，子独有变量被删除，object 变量精确替换；
+5. 父工作流并行分支在子工作流运行期间写入的记忆变量并入父快照，不被还原抹掉。
 """
 
 from copy import deepcopy
 
 import pytest
+from openjiuwen.core.session import NodeSession, SubWorkflowSession, WorkflowSession
+from openjiuwen.core.session.node import Session
+from openjiuwen.core.session.state.base import InMemoryCommitState
+from openjiuwen.core.session.state.workflow_state import InMemoryState
 from openjiuwen.core.session.utils import get_by_schema, update_dict
 
 from jiuwen.extension.workflow_node.sub_workflow import (
+    _PARENT_WRITE_TRACKER_ATTR,
     SUB_WF_MEMORY_SCOPE_KEY,
     SubWorkflow,
 )
@@ -291,3 +297,260 @@ async def test_invoke_restores_parent_memory_after_child_finishes():
         "shared": "parent",
     }
     assert component._read_memory_scope(session) is None
+
+
+# ---------------------------------------------------------------------------
+# 以下使用真实的 openjiuwen state：父工作流并行分支（SetVariable 等）的写入经根会话
+# 暂存在 global_state，子工作流 superstep 的 commit() 会把它们一并提交。
+# ---------------------------------------------------------------------------
+
+
+def _real_workflow_session(global_state=None) -> WorkflowSession:
+    """真实 openjiuwen 会话：父 Start 写入 global_state 并提交后返回。"""
+    workflow_session = WorkflowSession(workflow_id="main_wf", parent=None)
+    workflow_session._state = InMemoryState()
+    if global_state:
+        start = NodeSession(workflow_session, "node_start")
+        start.state().update_global(global_state)
+        start.state().commit()
+    return workflow_session
+
+
+def _sub_session(workflow_session: WorkflowSession, node_id: str = "sub_node") -> Session:
+    """SubWorkflow 节点的 Session（与引擎传给组件的一致）。"""
+    return Session(NodeSession(workflow_session, node_id))
+
+
+def _child_node_session(sub_session: Session, node_id: str = "node_start") -> NodeSession:
+    """子工作流内部节点会话：executable_id 带 SubWorkflow 节点前缀。"""
+    return NodeSession(SubWorkflowSession(sub_session._inner, "child_wf"), node_id)
+
+
+def _sibling_write(workflow_session: WorkflowSession, data: dict) -> None:
+    """父工作流并行分支节点的写入：经父工作流会话暂存（与 LoopSetVariable 一致）。"""
+    workflow_session.state().update_global(data)
+
+
+def _global_state(session: Session) -> InMemoryCommitState:
+    return session._inner.state()._global_state
+
+
+PARENT_MEMORY = {
+    "MEMORY_VARIABLE": {"breakFlag": "0", "shared": "parent", "obj": {"a": 1}},
+    "start_user_fields": {"q": "parent"},
+}
+
+
+def _write_child_memory(sub_session: Session) -> None:
+    """子工作流 Start / SetVariable 写共享池。"""
+    _child_node_session(sub_session).state().update_global(
+        {
+            "MEMORY_VARIABLE.breakFlag": "1",
+            "MEMORY_VARIABLE.childOnly": "x",
+            "MEMORY_VARIABLE.obj.b": 2,
+            "start_user_fields": {"q": "child"},
+        }
+    )
+
+
+def test_parallel_sibling_memory_writes_are_kept():
+    """并行分支写入的记忆变量保留（无论早于还是晚于进入子工作流），子工作流写入回滚。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    session = _sub_session(workflow_session)
+    component = _build_component()
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE.early": "before-entry"})
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    _sibling_write(
+        workflow_session,
+        {
+            "MEMORY_VARIABLE.sibling": "sibling_val",
+            "MEMORY_VARIABLE.shared": "sibling",
+            "MEMORY_VARIABLE.obj.c": 3,
+        },
+    )
+    _write_child_memory(session)
+    workflow_session.state().commit()  # 子工作流 superstep 结束
+
+    component._exit_sub_memory_scope(session, snapshot, updated_memory=None)
+
+    assert workflow_session.state().get_global("MEMORY_VARIABLE") == {
+        "breakFlag": "0",
+        "shared": "sibling",
+        "obj": {"a": 1, "c": 3},
+        "early": "before-entry",
+        "sibling": "sibling_val",
+    }
+    assert workflow_session.state().get_global("start_user_fields") == {"q": "parent"}
+    assert "update_by_id" not in vars(_global_state(session))  # 记录已卸载
+    assert _global_state(session).get_updates() == {}
+
+
+def test_mapped_memory_wins_over_parallel_sibling_write():
+    """同一变量被并行分支和映射的子工作流同时写入时，子最终值回写父（与串行执行一致）。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE.breakFlag": "from_sibling"})
+    _write_child_memory(session)
+    workflow_session.state().commit()
+
+    component._exit_sub_memory_scope(
+        session, snapshot, updated_memory={"breakFlag": "1"}
+    )
+
+    assert (
+        workflow_session.state().get_global("MEMORY_VARIABLE.breakFlag") == "1"
+    )
+
+
+def test_parent_writes_unrelated_to_memory_are_not_affected():
+    """与记忆变量无关的父节点写入（如 has_interaction）照常被子工作流的提交提交。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    _sibling_write(
+        workflow_session, {"has_interaction": True, "MEMORY_VARIABLE.s": "v"}
+    )
+    workflow_session.state().commit()
+    assert workflow_session.state().get_global("has_interaction") is True
+
+    component._exit_sub_memory_scope(session, snapshot, updated_memory=None)
+
+    assert workflow_session.state().get_global("has_interaction") is True
+    assert workflow_session.state().get_global("MEMORY_VARIABLE.s") == "v"
+
+
+def test_parallel_sibling_write_is_readable_before_sub_workflow_exits():
+    """并行分支写入的提交时机不变：提交后即可读取（与修复前一致），退出后仍然保留。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE.s": "v"})
+    workflow_session.state().commit()
+    assert workflow_session.state().get_global("MEMORY_VARIABLE.s") == "v"
+
+    component._exit_sub_memory_scope(session, snapshot, updated_memory=None)
+
+    assert workflow_session.state().get_global("MEMORY_VARIABLE.s") == "v"
+
+
+def test_unmapped_child_write_does_not_override_parallel_sibling_write():
+    """同一变量被并行分支写入、又被子工作流（未映射）改写：回滚子工作流写入后是父节点的值。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE.breakFlag": "from_sibling"})
+    _write_child_memory(session)
+    workflow_session.state().commit()
+
+    component._exit_sub_memory_scope(session, snapshot, updated_memory=None)
+
+    assert (
+        workflow_session.state().get_global("MEMORY_VARIABLE.breakFlag")
+        == "from_sibling"
+    )
+
+
+def test_interrupt_keeps_parallel_sibling_writes_for_resume():
+    """中断恢复：并行分支的写入并入标记里的父快照，下一请求还原后仍然保留。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    first_session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(first_session, is_resume=False)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE.sibling": "sibling_val"})
+    _write_child_memory(first_session)
+    workflow_session.state().commit()
+    # 交互中断：结束记录，父快照（已并入并行分支写入）留在标记里由 checkpoint 承载；
+    # 中断退出后引擎不再提交，标记必须在此立即提交
+    component._release_sub_memory_scope(first_session, snapshot)
+    marker = first_session.get_state(SUB_WF_MEMORY_SCOPE_KEY)
+    assert marker["MEMORY_VARIABLE"]["sibling"] == "sibling_val"
+
+    # 下一请求：恢复执行后退出，并行分支的写入保留，子工作流写入回滚
+    resumed_session = _sub_session(workflow_session)
+    resumed = component._enter_sub_memory_scope(resumed_session, is_resume=True)
+    component._exit_sub_memory_scope(resumed_session, resumed, updated_memory=None)
+
+    memory = workflow_session.state().get_global("MEMORY_VARIABLE")
+    assert memory["sibling"] == "sibling_val"
+    assert memory["breakFlag"] == "0"
+    assert "childOnly" not in memory
+
+
+def test_parallel_sub_workflows_keep_sibling_writes_and_uninstall_tracker():
+    """同一 superstep 的两个 SubWorkflow：各自退出后父值正确，全部退出后记录器卸载。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    first = _sub_session(workflow_session, "sub_a")
+    second = _sub_session(workflow_session, "sub_b")
+    component = _build_component()
+
+    snapshot_a = component._enter_sub_memory_scope(first, is_resume=False)
+    snapshot_b = component._enter_sub_memory_scope(second, is_resume=False)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE.sibling": "sibling_val"})
+    _child_node_session(first).state().update_global({"MEMORY_VARIABLE.a_only": "a"})
+    _child_node_session(second).state().update_global({"MEMORY_VARIABLE.b_only": "b"})
+    workflow_session.state().commit()
+
+    component._exit_sub_memory_scope(first, snapshot_a, updated_memory=None)
+    component._exit_sub_memory_scope(second, snapshot_b, updated_memory=None)
+
+    assert workflow_session.state().get_global("MEMORY_VARIABLE") == {
+        **PARENT_MEMORY["MEMORY_VARIABLE"],
+        "sibling": "sibling_val",
+    }
+    assert not hasattr(_global_state(first), _PARENT_WRITE_TRACKER_ATTR)
+
+
+class _RealChildWorkflow:
+    """子工作流替身：经子工作流内部节点会话写共享池，并提交（模拟子图 superstep 结束）。"""
+
+    def __init__(self, session: Session):
+        self._session = session
+        self._workflow = session._inner.parent()
+
+    async def invoke(self, **kwargs):
+        _write_child_memory(self._session)
+        self._workflow.state().commit()
+        return {"answer": "done", "user_fields": {}}
+
+
+@pytest.mark.asyncio
+async def test_invoke_with_real_state_keeps_parallel_sibling_writes():
+    """invoke 端到端（真实 state）：并行分支写入保留，子工作流写入回滚。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    session = _sub_session(workflow_session)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE.sibling": "sibling_val"})
+    component = SubWorkflow(
+        {
+            "node_id": "sub_node",
+            "userFields": {"inputs": [], "outputs": []},
+            "systemFields": {"inputs": [], "outputs": []},
+            "preDefineFields": {},
+            "reference": {"id": "child", "path": FILE_PATH},
+        },
+        sub_workflow=_RealChildWorkflow(session),
+    )
+
+    result = await component.invoke(
+        {"systemFields": {"query": "hello"}, "userFields": {}, "memory": {}},
+        session,
+        None,
+    )
+
+    assert result["responseContent"] == "done"
+    assert workflow_session.state().get_global("MEMORY_VARIABLE") == {
+        **PARENT_MEMORY["MEMORY_VARIABLE"],
+        "sibling": "sibling_val",
+    }
+    assert component._read_memory_scope(session) is None
+    assert not hasattr(_global_state(session), _PARENT_WRITE_TRACKER_ATTR)

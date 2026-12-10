@@ -56,6 +56,7 @@ from openjiuwen.core.session import (
 )
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.node import Session
+from openjiuwen.core.session.state.base import InMemoryCommitState
 from openjiuwen.core.session.stream.base import CustomSchema
 from openjiuwen.core.session.stream.base import OutputSchema
 from openjiuwen.core.workflow.components.component import WorkflowComponent
@@ -90,6 +91,161 @@ SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS = (
     "_session_var_defs",  # Start 节点写入的会话变量定义（LoopSetVariable 读取）
 )
 
+# 父工作流并行分支的记忆变量写入保护。
+# 父节点的写入先暂存在 global_state，由父工作流 superstep 结束时提交；但子工作流
+# 每个 superstep 的 commit() 会把这些暂存写入一并提交，随后被 _exit_sub_memory_scope
+# 的整枝还原抹掉。子工作流运行期间记录父节点的记忆变量写入（不改变提交时机），
+# 退出时并入父快照一起还原；中断时并入标记里的父快照，由 checkpoint 带到下一请求。
+_PARENT_WRITE_TRACKER_ATTR = "_sub_workflow_parent_write_tracker"
+
+
+def _is_sub_workflow_write(node_id: str, sub_id: str) -> bool:
+    """写入是否属于 sub_id（SubWorkflow 节点本身及其子工作流内的节点）。"""
+    return node_id == sub_id or node_id.startswith(f"{sub_id}.")
+
+
+def _memory_scope_root(key: str) -> Optional[str]:
+    """写入键所属的 memory 作用域根键，如 ``MEMORY_VARIABLE.obj.a`` → ``MEMORY_VARIABLE``。"""
+    root = key.partition(".")[0].partition("[")[0]
+    return root if root in SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS else None
+
+
+def _memory_part(data: Any) -> dict:
+    """一次写入中属于 memory 作用域的部分；与记忆变量无关的键（如 has_interaction）不在其中。"""
+    if not isinstance(data, dict):
+        return {}
+    return {
+        key: value
+        for key, value in data.items()
+        if _memory_scope_root(key) is not None
+    }
+
+
+class _ParentWriteTracker:
+    """记录子工作流运行期间父工作流其他节点的记忆变量写入。
+
+    只记录、不改变提交时机：挂在共享的 global_state 对象上，每次 update_by_id 后把
+    不属于本 SubWorkflow（及其子工作流内节点）的记忆变量写入按暂存顺序记下来。
+    同一 global_state 上并行 / 嵌套的多个 SubWorkflow 共用一份，全部退出后卸载。
+    """
+
+    def __init__(self, global_state: InMemoryCommitState) -> None:
+        self._state = global_state
+        self._update_by_id = global_state.update_by_id
+        self._had_instance_attr = "update_by_id" in vars(global_state)
+        self.records: dict[str, list[dict]] = {}  # sub_id -> 父节点写入（按暂存顺序）
+        global_state.update_by_id = self._update_by_id_tracked
+
+    def _belongs_to_parallel(self, node_id: str, sub_id: str) -> bool:
+        """写入是否属于与 sub_id 并行（既非其外层也非其内层）的其他 SubWorkflow。"""
+        return any(
+            _is_sub_workflow_write(node_id, other)
+            for other in self.records
+            if other != sub_id and not sub_id.startswith(f"{other}.")
+        )
+
+    def begin(self, sub_id: str) -> None:
+        record = self.records[sub_id] = []
+        # 进入子工作流前已暂存的父节点写入，同样会被子工作流的提交顺带提交
+        staged = self._state.get_updates()
+        for owner in staged:
+            if not _is_sub_workflow_write(owner, sub_id) and not self._belongs_to_parallel(owner, sub_id):
+                record.extend(part for part in map(_memory_part, staged[owner]) if part)
+
+    def _update_by_id_tracked(self, node_id: str, data: dict):
+        result = self._update_by_id(node_id, data)
+        part = _memory_part(data)
+        if part:
+            try:
+                for sub_id, record in self.records.items():
+                    if (
+                        not _is_sub_workflow_write(node_id, sub_id)
+                        and not self._belongs_to_parallel(node_id, sub_id)
+                    ):
+                        record.append(deepcopy(part))
+            except Exception:
+                # 记录失败只影响并行分支写入的保留，不影响写入本身
+                workflow_logger.debug(
+                    "Failed to record parent memory write of sub-workflow",
+                    exc_info=True,
+                )
+        return result
+
+    def finish(self, sub_id: str) -> list[dict]:
+        """结束 sub_id 的记录，返回应并入其父快照的父节点写入。"""
+        return self.records.pop(sub_id, [])
+
+    def uninstall(self) -> None:
+        if self._had_instance_attr:
+            self._state.update_by_id = self._update_by_id
+        else:
+            del self._state.update_by_id
+
+
+def _track_parent_memory_writes(session: Session) -> None:
+    """进入子工作流：开始记录父工作流节点的记忆变量写入（不支持的状态对象静默跳过）。"""
+    try:
+        global_state = session._inner.state()._global_state
+        sub_id = session.get_executable_id()
+        if not isinstance(global_state, InMemoryCommitState) or not sub_id:
+            return
+        tracker = getattr(global_state, _PARENT_WRITE_TRACKER_ATTR, None)
+        if tracker is None:
+            tracker = _ParentWriteTracker(global_state)
+            setattr(global_state, _PARENT_WRITE_TRACKER_ATTR, tracker)
+        tracker.begin(sub_id)
+    except Exception:
+        workflow_logger.debug(
+            "Failed to track parent memory writes for sub-workflow", exc_info=True
+        )
+
+
+def _collect_parent_memory_writes(session: Session) -> list[dict]:
+    """退出子工作流：结束记录，返回应并入父快照的父节点写入（没有记录时为空）。"""
+    try:
+        global_state = session._inner.state()._global_state
+        tracker = getattr(global_state, _PARENT_WRITE_TRACKER_ATTR, None)
+        if tracker is None:
+            return []
+        try:
+            return tracker.finish(session.get_executable_id())
+        finally:
+            # 最后一个 SubWorkflow 退出后必须卸载，恢复 global_state 的原始 update_by_id
+            if not tracker.records:
+                tracker.uninstall()
+                delattr(global_state, _PARENT_WRITE_TRACKER_ATTR)
+    except Exception:
+        workflow_logger.debug(
+            "Failed to collect parent memory writes of sub-workflow", exc_info=True
+        )
+        return []
+
+
+def _merge_parent_memory_writes(snapshot: dict, writes: list[dict]) -> None:
+    """把父工作流节点的记忆变量写入按 update_dict 语义（None 删除、dict 合并）并入父快照。"""
+    for data in writes:
+        for key, value in data.items():
+            try:
+                root = _memory_scope_root(key)
+                if root is None:
+                    continue
+                if not isinstance(snapshot.get(root), dict):
+                    if value is None:
+                        continue  # 父快照里没有该作用域，无需并入删除
+                    snapshot[root] = {}
+                sub_key = key[len(root):].lstrip(".")
+                if sub_key:
+                    update_dict({sub_key: deepcopy(value)}, snapshot[root])
+                else:
+                    snapshot[root] = deepcopy(value)
+            except Exception:
+                # 单条并入失败只影响该条写入，不阻断下面的父值还原
+                workflow_logger.debug(
+                    "Failed to merge parent memory write %s of sub-workflow",
+                    key,
+                    exc_info=True,
+                )
+
 DEFAULT_SUB_WORKFLOW_TIMEOUT = 300
 DEFAULT_STREAM_FRAME_TIMEOUT = 120
 DEFAULT_FIRST_FRAME_TIMEOUT = 10
@@ -107,7 +263,7 @@ CHILD_INTERRUPT_STATE_KEYS: tuple[str, ...] = (
     FLOW_QA_STATE_KEY,
     FLOW_INPUT_STATE_KEY,
 )
-from openjiuwen.core.session.utils import is_ref_path, extract_origin_key
+from openjiuwen.core.session.utils import is_ref_path, extract_origin_key, update_dict
 GLOBAL_REF_PREFIX = "MEMORY_VARIABLE."
 
 class ExecutionStatus(str, Enum):
@@ -412,9 +568,11 @@ class SubWorkflow(WorkflowComponent):
         if is_resume:
             saved = self._read_memory_scope(session)
             if saved is not None:
+                _track_parent_memory_writes(session)
                 return saved
         snapshot = self._snapshot_memory_scope(session)
         self._write_session_exec_state(session, SUB_WF_MEMORY_SCOPE_KEY, snapshot)
+        _track_parent_memory_writes(session)
         return snapshot
 
     def _exit_sub_memory_scope(
@@ -435,6 +593,11 @@ class SubWorkflow(WorkflowComponent):
         变量随子树删除，实现与旧框架一致的默认隔离。
         """
         try:
+            # 父工作流并行分支在子工作流运行期间的记忆变量写入并入父快照，
+            # 随下面的还原一起保留（否则会被整枝还原抹掉）
+            _merge_parent_memory_writes(
+                snapshot, _collect_parent_memory_writes(session)
+            )
             session.update_global_state(
                 {key: None for key in SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS}
             )
@@ -460,6 +623,29 @@ class SubWorkflow(WorkflowComponent):
         except Exception as exc:
             workflow_logger.warning(
                 f"Failed to restore sub-workflow memory scope: {exc}",
+                event_type=LogEventType.WORKFLOW_COMPONENT_ERROR,
+                component_type_str="SubWorkflow",
+                metadata={"node_id": self._node_id},
+            )
+
+    def _release_sub_memory_scope(self, session: Session, snapshot: Optional[dict]) -> None:
+        """中断 / 超时 / 提前退出：结束写入记录，父节点的记忆变量写入并入标记里的父快照。"""
+        if snapshot is None:
+            return
+        writes = _collect_parent_memory_writes(session)
+        if not writes:
+            return
+        try:
+            _merge_parent_memory_writes(snapshot, writes)
+            self._write_session_exec_state(session, SUB_WF_MEMORY_SCOPE_KEY, snapshot)
+            # 立即提交本节点的 session state：中断退出后没有再提交的机会，
+            # 更新后的标记要随 checkpoint 带到下一请求
+            inner_session = getattr(session, "_inner", None)
+            if inner_session is not None:
+                inner_session.state().commit_cmp()
+        except Exception as exc:
+            workflow_logger.warning(
+                f"Failed to keep parent memory writes for sub-workflow resume: {exc}",
                 event_type=LogEventType.WORKFLOW_COMPONENT_ERROR,
                 component_type_str="SubWorkflow",
                 metadata={"node_id": self._node_id},
@@ -1316,6 +1502,8 @@ class SubWorkflow(WorkflowComponent):
             if scope_active:
                 self._exit_sub_request_scope(session, parent_request_snapshot)
                 scope_active = False
+            # 中断 / 超时 / 提前退出：结束父节点写入记录（正常退出时已结束，此处为空操作）
+            self._release_sub_memory_scope(session, memory_scope_snapshot)
 
     async def stream(
         self, inputs: Input, session: Session, context: ModelContext
@@ -1580,6 +1768,8 @@ class SubWorkflow(WorkflowComponent):
             if scope_active:
                 self._exit_sub_request_scope(session, parent_request_snapshot)
                 scope_active = False
+            # 中断 / 超时 / 提前退出：结束父节点写入记录（正常退出时已结束，此处为空操作）
+            self._release_sub_memory_scope(session, memory_scope_snapshot)
 
     async def _process_stream_chunk(
         self,
