@@ -99,7 +99,7 @@ def test_do_optimize_accepts_placeholder_only_rewrite():
     setattr(
         opt,
         "_process_with_placeholder",
-        lambda instruction, example_string, critique_text, tools, extra_guidance=None: (
+        lambda instruction, example_string, critique_text, tools, extra_guidance=None, placeholder=None: (
             "baseline-instruction",  # 指令本体未变
             rewritten_placeholder,     # placeholder content 实质改写
         ),

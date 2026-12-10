@@ -378,8 +378,9 @@ class DbContextAccesser(BaseContextStoreAccesser):
         try:
             check_sql = d.column_exists_sql(table_name, column_name)
             result = DBUtil.execute(check_sql)
-            # information_schema COUNT(*) 返回 0 表示列不存在
-            exists = bool(result and result[0][0] > 0) if result else False
+            # information_schema COUNT(*) 返回 0 表示列不存在；
+            # GaussDB 文本模式可能返回字符串 '1'/'0'，int() 归一化避免 TypeError
+            exists = bool(result and int(result[0][0]) > 0) if result else False
             if not exists:
                 add_sql = d.add_column_sql(table_name, column_name, column_type)
                 DBUtil.execute(add_sql)

@@ -70,8 +70,10 @@ def is_append_only_rewrite(candidate: str, base: str) -> bool:
         return False
     if len(norm_candidate) <= len(norm_base) or norm_base not in norm_candidate:
         return False
-    # 新增内容占比 = (候选长 - 原文长) / 候选长；仅大占比追加才判 append-only
-    new_content_ratio = (len(norm_candidate) - len(norm_base)) / len(norm_candidate)
+    # 新增内容相对原文的膨胀比 = (候选长 - 原文长) / 原文长；仅当新增内容 >=
+    # 原文长度（追加大段示例/格式说明，膨胀比 >= 1.0）才判 append-only；
+    # 补充约束/角色/边界等小膨胀（相对原文占比小）不判，避免短文本误判
+    new_content_ratio = (len(norm_candidate) - len(norm_base)) / len(norm_base)
     return new_content_ratio >= TuneConstant.APPEND_ONLY_NEW_CONTENT_RATIO
 
 

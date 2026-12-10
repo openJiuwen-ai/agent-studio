@@ -144,7 +144,7 @@ class GreedyOptimizer(BasicOptimizer):
                 else None
             )
             attempt_start = time.perf_counter()
-            if not self._params.placeholder:
+            if not effective_placeholder:
                 prompt_update = self._process_without_placeholder(
                     prompt,
                     error_example_string,
@@ -160,6 +160,7 @@ class GreedyOptimizer(BasicOptimizer):
                     textual_gradient,
                     self._tools,
                     extra_guidance=extra_guidance,
+                    placeholder=effective_placeholder,
                 )
             attempt_time = time.perf_counter() - attempt_start
             # 仅接受非空（strip 后非空白）的候选；空白内容（<PROMPT_OPTIMIZED>
@@ -178,7 +179,7 @@ class GreedyOptimizer(BasicOptimizer):
             # 不应在指令本体判重这一关被误拒——仅当占位符未实质改写时才判本体重复，
             # 占位符有变化时留给后续完整提示词判重（行 192，含 placeholder 变化）决定
             placeholder_changed = self._placeholder_content_changed(
-                placeholder_update, self._params.placeholder
+                placeholder_update, effective_placeholder
             )
             if not placeholder_changed and is_duplicate_in(
                 prompt_update, [prompt, *self._seen_instructions]
@@ -296,15 +297,17 @@ class GreedyOptimizer(BasicOptimizer):
 
     def _process_with_placeholder(
         self, instruction, error_example_string, textual_gradient, tools,
-        extra_guidance=None,
+        extra_guidance=None, placeholder=None,
     ):
         """处理有占位符的情况"""
+        # 用传入的 placeholder（beam 父候选自带）或全局当前占位符
+        effective_placeholder = placeholder if placeholder is not None else self._params.placeholder
         self._params.opt_placeholder = "\n".join(
             "{{{}}}".format(p) for p in self._params.opt_schema if p
         )
         placeholder_contents = "".join(
             f"<{p['name']}>\n{p['content']}\n</{p['name']}>\n"
-            for p in self._params.placeholder
+            for p in effective_placeholder
         )
 
         opt_prompt_meta = self._prepare_critique_prompt(
@@ -324,16 +327,16 @@ class GreedyOptimizer(BasicOptimizer):
 
         # 更新占位符
         schema_update_res = None
-        optimized_placeholders = copy.deepcopy(self._params.placeholder)
+        optimized_placeholders = copy.deepcopy(effective_placeholder)
         if self._params.opt_schema:
             fixed_placeholders = [
                 p
-                for p in self._params.placeholder
+                for p in effective_placeholder
                 if p.get("name") not in self._params.opt_schema
             ]
             opt_placeholders = [
                 p
-                for p in self._params.placeholder
+                for p in effective_placeholder
                 if p.get("name") in self._params.opt_schema
             ]
             instruction = self._fill_prompt(instruction, fixed_placeholders)
