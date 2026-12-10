@@ -52,10 +52,10 @@ dev = [
     "fakeredis==2.41.0",
 ]
 tracer-otel = [
-    "opentelemetry-api>=1.20.0",
-    "opentelemetry-sdk>=1.20.0",
-    "opentelemetry-exporter-otlp-proto-grpc>=1.20.0",
-    "opentelemetry-exporter-otlp-proto-http>=1.20.0",
+    "opentelemetry-api>=1.42.0",
+    "opentelemetry-sdk>=1.42.0",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.42.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.42.0",
 ]
 kerberos = [
     # Kerberos/SPNEGO 认证支持（仅用于 LakeSearch Kerberos 认证部署）

@@ -482,6 +482,8 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # 框架业务异常透传至 server.py 的 i18n handler（保 error_code），
             # 不在此收口——其响应契约由 server.py JiuWenBaseException handler 处理。
             # finally 仍逆序 reset；handler 读 request.state（非 ContextVar）不受影响。
+            # X-OTel-Trace-Id / traceresponse 响应头不在本分支写（响应由 server.py handler
+            # 构造）；如需业务异常响应带 trace 头，须在 server.py handler 补写（#1789 review 建议）。
             raise
         except Exception as exc:  # 请求级异常边界，需收口全部未处理异常
             # COM-05: token 有效期内收口未处理异常——固定外层关联字段由当前
