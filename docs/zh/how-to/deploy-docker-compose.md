@@ -75,7 +75,7 @@ cp .env.template .env
 先探测镜像是否已发布到 GHCR 公共仓库：
 
 ```bash
-docker pull ghcr.io/openjiuwen/openjiuwen_agent_studio/studio-console:latest
+docker pull ghcr.io/openjiuwen-ai/agent-studio/studio-console:latest
 ```
 
 > 探测用 `:latest` 标签（CI 每次构建都会推送此标签），与 Release 页面的离线包版本号无关。能拉取成功说明镜像已发布，可使用方式一在线拉取；若报 403/404，说明尚未发布，请使用方式二离线导入。
@@ -97,7 +97,7 @@ vi .env
 ```bash
 IMAGE_SOURCE=ghcr
 IMAGE_TAG=latest
-GHCR_IMAGE_REPOSITORY=ghcr.io/openjiuwen/openjiuwen_agent_studio
+GHCR_IMAGE_REPOSITORY=ghcr.io/openjiuwen-ai/agent-studio
 GHCR_USERNAME=
 GHCR_TOKEN=
 ```
