@@ -13,7 +13,7 @@ from agent_builder.prompt.tune.base.context_manager import ContextManager
 
 
 def _minimal_context(skipped_rounds):
-    """构造最小可用 context dict，含 _generate_task_info_from_context 必需字段。"""
+    """构造最小可用 context dict，含 generate_task_info_from_context 必需字段。"""
     optimize_info = SimpleNamespace(
         num_iter=3,
         placeholder=[],
@@ -49,23 +49,26 @@ def _minimal_context(skipped_rounds):
 class TestSkippedRoundsVisibleInResult:
     """skipped_rounds 在任务结果（progress）端到端可见。"""
 
-    def test_skipped_rounds_zero_default(self):
+    @staticmethod
+    def test_skipped_rounds_zero_default():
         """skipped_rounds=0：任务结果 progress.skipped_rounds == 0。"""
-        result = ContextManager._generate_task_info_from_context(
+        result = ContextManager.generate_task_info_from_context(
             "job1", _minimal_context(0)
         )
         assert result["progress"]["skipped_rounds"] == 0
 
-    def test_skipped_rounds_positive_visible(self):
+    @staticmethod
+    def test_skipped_rounds_positive_visible():
         """skipped_rounds=2：任务结果 progress.skipped_rounds == 2（用户侧可见）。"""
-        result = ContextManager._generate_task_info_from_context(
+        result = ContextManager.generate_task_info_from_context(
             "job1", _minimal_context(2)
         )
         assert result["progress"]["skipped_rounds"] == 2
 
-    def test_skipped_rounds_missing_defaults_zero(self):
+    @staticmethod
+    def test_skipped_rounds_missing_defaults_zero():
         """context 无 skipped_rounds：默认 0（不抛 KeyError）。"""
         ctx = _minimal_context(0)
         del ctx["skipped_rounds"]
-        result = ContextManager._generate_task_info_from_context("job1", ctx)
+        result = ContextManager.generate_task_info_from_context("job1", ctx)
         assert result["progress"]["skipped_rounds"] == 0

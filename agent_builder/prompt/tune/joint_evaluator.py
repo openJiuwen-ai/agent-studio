@@ -225,7 +225,7 @@ class JointEvaluatorWithRef:
         return example_evaluation, res_compare, reason
 
     @staticmethod
-    def _merge_example_runs(run_results):
+    def merge_example_runs(run_results):
         """合并同一样本多次执行的结果：得分取均值，预测与理由优先取失败run"""
         if not run_results:
             # 所有 run 因取消/异常缺失时，返回带默认 score 的空评估，
@@ -292,7 +292,7 @@ class JointEvaluatorWithRef:
         res_evaluation = []
         score_result = []
         for example_idx in sorted(run_results):
-            merged_evaluation = self._merge_example_runs(run_results[example_idx])
+            merged_evaluation = self.merge_example_runs(run_results[example_idx])
             res_evaluation.append(merged_evaluation)
             score_result.append(merged_evaluation.get("score", 0))
 

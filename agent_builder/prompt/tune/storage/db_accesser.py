@@ -249,7 +249,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
                     context["sampled_incorrect_data"], ensure_ascii=False
                 ),
                 skipped_rounds=context.get("skipped_rounds", 0),
-                dedup_memory=self._truncate_dedup_memory_bytes(
+                dedup_memory=self.truncate_dedup_memory_bytes(
                     {
                         "seen_example_parts": context.get("seen_example_parts", []),
                         "seen_prompts": context.get("seen_prompts", []),
@@ -314,14 +314,14 @@ class DbContextAccesser(BaseContextStoreAccesser):
             self._load_job_info(context, result)
 
             result = self._optimize_info_table.query(id=ctx_id)
-            self._load_optimize_info(context, result)
+            self.load_optimize_info(context, result)
 
             if load_all:
                 result = self._cases_table.query(id=ctx_id)
                 self._load_cases(context, result)
 
             result = self._progress_table.query(id=ctx_id)
-            self._load_progress(context, result, mode)
+            self.load_progress(context, result, mode)
 
             results = self._history_table.batch_query(id=ctx_id)
             self._load_history_table(context, results)
@@ -362,16 +362,16 @@ class DbContextAccesser(BaseContextStoreAccesser):
         self._progress_table.create()
         self._history_table.create()
         # 存量兼容：progress 表若缺 skipped_rounds/dedup_memory 列（旧库无该列），ALTER ADD
-        self._ensure_column_exists(
+        self.ensure_column_exists(
             DBConstant.PROGRESS_TABLE, "skipped_rounds", "INT"
         )
-        self._ensure_column_exists(
+        self.ensure_column_exists(
             DBConstant.PROGRESS_TABLE, "dedup_memory", "TEXT"
         )
         logger.info("init db success")
 
     @staticmethod
-    def _truncate_dedup_memory_bytes(memory: Dict[str, List], max_bytes: int = 60000) -> str:
+    def truncate_dedup_memory_bytes(memory: Dict[str, List], max_bytes: int = 60000) -> str:
         """序列化 dedup_memory 并按 UTF-8 字节数裁剪到 < max_bytes。
 
         MySQL TEXT 上限 65535 字节，ensure_ascii=False 下中文按 UTF-8 占 3 字节，
@@ -396,7 +396,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
             serialized = json.dumps(memory, ensure_ascii=False)
         return serialized
 
-    def _ensure_column_exists(
+    def ensure_column_exists(
         self, table_name: str, column_name: str, column_type: str
     ) -> None:
         """存量兼容：检查列是否存在，不存在则 ALTER ADD COLUMN（不抛错中断启动）。"""
@@ -520,7 +520,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
 
         context["history"] = history_list
 
-    def _load_progress(
+    def load_progress(
         self, context: Dict[str, Any], result: Dict[str, Any], mode: str = JNT_MODE
     ) -> None:
         """load progress from store"""
@@ -586,7 +586,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
         ]
         opt_info.cases = cases
 
-    def _load_optimize_info(
+    def load_optimize_info(
         self, context: Dict[str, Any], result: Dict[str, Any]
     ) -> None:
         """load optimize info from store"""

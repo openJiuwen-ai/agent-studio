@@ -47,7 +47,7 @@ from agent_builder.adapter.task_info import TaskInfo
 CANCEL_EVENT = "cancel_event"
 
 
-def _get_history_field(item, field_name, default=None):
+def get_history_field(item, field_name, default=None):
     """读取 history 元素字段，兼容 History(BaseModel) 对象与 dict 两种形态。"""
     if isinstance(item, dict):
         return item.get(field_name, default)
@@ -1014,10 +1014,10 @@ class JointOptimizer:
                 # 去重兜底：候选文本与评分完全相同的记录不重复登记，
                 # 覆盖指令精炼轮模型原样返回仍被登记的残留场景
                 duplicated = any(
-                    _get_history_field(item, "filled_prompt")
+                    get_history_field(item, "filled_prompt")
                     == history_record.filled_prompt
                     and math.isclose(
-                        _get_history_field(item, "success_rate") or 0,
+                        get_history_field(item, "success_rate") or 0,
                         history_record.success_rate or 0,
                     )
                     for item in progress_info["history"]

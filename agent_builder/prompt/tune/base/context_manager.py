@@ -80,7 +80,7 @@ class ContextManager(metaclass=Singleton):
         return int(n_max_running_tasks)
 
     @staticmethod
-    def _generate_task_info_from_context(
+    def generate_task_info_from_context(
         ctx_id: str, context: Dict[str, Any]
     ) -> Dict[str, Any]:
         """generate task info from cache"""
@@ -339,7 +339,7 @@ class ContextManager(metaclass=Singleton):
     def get_task_info(self, ctx_id: str, cur_status: str) -> Dict[str, Any]:
         """get context info from cache"""
         if ctx_id in self._cache:
-            task_info = self._generate_task_info_from_context(
+            task_info = self.generate_task_info_from_context(
                 ctx_id, self.get_checkpoint(ctx_id)
             )
             task_info["progress"]["status"] = cur_status
@@ -406,7 +406,7 @@ class ContextManager(metaclass=Singleton):
                 ),
             )
         context = self._store.load_context(ctx_id)
-        return self._generate_task_info_from_context(ctx_id, context)
+        return self.generate_task_info_from_context(ctx_id, context)
 
     def _generate_task_detail_from_check_point(self, ctx_id: str) -> JobDetail:
         """generate task detail from checkpoint"""

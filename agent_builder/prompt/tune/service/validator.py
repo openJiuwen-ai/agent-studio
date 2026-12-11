@@ -99,7 +99,7 @@ class OptimizeInfoValidator:
             raise TaskParamsValidationException("'optimizeInfo' must be json-type")
         cls._validate_cases(optimize_info)
         cls._validate_iteration_num(optimize_info)
-        cls._validate_early_stop_score(optimize_info)
+        cls.validate_early_stop_score(optimize_info)
         cls._validate_llm_parallel(optimize_info)
         cls._validate_optimize_method(optimize_info)
         cls._validate_example_num(optimize_info)
@@ -128,7 +128,7 @@ class OptimizeInfoValidator:
             )
 
     @classmethod
-    def _validate_early_stop_score(cls, optimize_info: Dict[str, Any]) -> None:
+    def validate_early_stop_score(cls, optimize_info: Dict[str, Any]) -> None:
         """validate early_stop_score"""
         # JSON 整数（0/1）解码为 int，isinstance(int, float) 为 False，
         # 共享的 validate_parameter(float) 会误拒合法整数值；此处手写取值

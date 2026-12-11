@@ -179,7 +179,7 @@ class GreedyOptimizer(BasicOptimizer):
             # 但仅优化占位符的候选（指令本体未变、placeholder 实质改写）是有效候选，
             # 不应在指令本体判重这一关被误拒——仅当占位符未实质改写时才判本体重复，
             # 占位符有变化时留给后续完整提示词判重（行 192，含 placeholder 变化）决定
-            placeholder_changed = self._placeholder_content_changed(
+            placeholder_changed = self.placeholder_content_changed(
                 placeholder_update, effective_placeholder
             )
             if not placeholder_changed and is_duplicate_in(
@@ -275,7 +275,7 @@ class GreedyOptimizer(BasicOptimizer):
         )
 
     @staticmethod
-    def _placeholder_content_changed(new_placeholders, original_placeholders) -> bool:
+    def placeholder_content_changed(new_placeholders, original_placeholders) -> bool:
         """判断占位符内容是否发生实质改写。
 
         仅优化占位符的候选（指令本体未变、placeholder content 改写）是有效候选，
@@ -564,7 +564,7 @@ class BeamSearchOptimizer(GreedyOptimizer):
             # 候选占位符与所有已保留占位符都不同才视为 placeholder_changed；
             # any 语义会因与某个已保留不同就放行，错误放行与某已保留指令重复的候选
             placeholder_changed = all(
-                self._placeholder_content_changed(candidate[1], kept)
+                self.placeholder_content_changed(candidate[1], kept)
                 for kept in kept_placeholders
             ) if kept_placeholders else False
             if (

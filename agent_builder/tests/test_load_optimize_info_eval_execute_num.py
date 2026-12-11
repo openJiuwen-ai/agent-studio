@@ -1,8 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
-"""_load_optimize_info 回填 eval_execute_num 单测（巡检 #3 持久化闭环）。
+"""load_optimize_info 回填 eval_execute_num 单测（巡检 #3 持久化闭环）。
 
 eval_execute_num 是 OptimizeInfo 新字段，控制评估每样本执行次数。
-store_context extra_data 存、_load_optimize_info 回填，保证断点续跑后
+store_context extra_data 存、load_optimize_info 回填，保证断点续跑后
 execute_num 与任务创建时一致（不静默回落为默认 1）。
 """
 
@@ -13,7 +13,7 @@ from agent_builder.prompt.tune.storage.db_accesser import DbContextAccesser
 
 
 def _result_with_extra(extra_data_dict):
-    """构造 _load_optimize_info 的 result dict（store 查询回的 optimize_info 行）。"""
+    """构造 load_optimize_info 的 result dict（store 查询回的 optimize_info 行）。"""
     return {
         "num_iter": 3,
         "llm_parallel": 1,
@@ -45,26 +45,32 @@ def _base_extra(eval_execute_num=_UNSET):
 
 
 class TestLoadOptimizeInfoEvalExecuteNum:
-    """_load_optimize_info 从 extra_data 回填 eval_execute_num。"""
+    """load_optimize_info 从 extra_data 回填 eval_execute_num。"""
+
+def _load(result):
+    accesser = object.__new__(DbContextAccesser)
+    context = {}
+    DbContextAccesser.load_optimize_info(accesser, context, result)
+    return context["optimize_info"]
+
+
+class TestLoadOptimizeInfoEvalExecuteNum:
+    """load_optimize_info 从 extra_data 回填 eval_execute_num。"""
 
     @staticmethod
-    def _load(result):
-        accesser = object.__new__(DbContextAccesser)
-        context = {}
-        DbContextAccesser._load_optimize_info(accesser, context, result)
-        return context["optimize_info"]
-
-    def test_load_explicit_value(self):
+    def test_load_explicit_value():
         """extra_data eval_execute_num=5：回填 opt_info.eval_execute_num==5。"""
-        opt_info = self._load(_result_with_extra(_base_extra(5)))
+        opt_info = _load(_result_with_extra(_base_extra(5)))
         assert opt_info.eval_execute_num == 5
 
-    def test_load_missing_keeps_default(self):
+    @staticmethod
+    def test_load_missing_keeps_default():
         """extra_data 无 eval_execute_num（旧库）：保持 OptimizeInfo 默认值，不回落为 None。"""
-        opt_info = self._load(_result_with_extra(_base_extra()))
+        opt_info = _load(_result_with_extra(_base_extra()))
         assert opt_info.eval_execute_num == TuneConstant.DEFAULT_EVAL_EXECUTE_NUM
 
-    def test_load_none_keeps_default(self):
+    @staticmethod
+    def test_load_none_keeps_default():
         """extra_data eval_execute_num=None（旧库 NULL）：or 默认值，不透传 None。"""
-        opt_info = self._load(_result_with_extra(_base_extra(None)))
+        opt_info = _load(_result_with_extra(_base_extra(None)))
         assert opt_info.eval_execute_num == TuneConstant.DEFAULT_EVAL_EXECUTE_NUM
