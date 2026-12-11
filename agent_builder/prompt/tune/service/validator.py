@@ -99,12 +99,13 @@ class OptimizeInfoValidator:
             raise TaskParamsValidationException("'optimizeInfo' must be json-type")
         cls._validate_cases(optimize_info)
         cls._validate_iteration_num(optimize_info)
-        cls._validate_early_stop_score(optimize_info)
+        cls.validate_early_stop_score(optimize_info)
         cls._validate_llm_parallel(optimize_info)
         cls._validate_optimize_method(optimize_info)
         cls._validate_example_num(optimize_info)
         cls._validate_cot_example_num(optimize_info)
         cls._validate_evaluation_method(optimize_info)
+        cls._validate_eval_execute_num(optimize_info)
         cls._validate_placeholder(optimize_info, params.get("rawTemplates", ""))
 
     @classmethod
@@ -127,7 +128,7 @@ class OptimizeInfoValidator:
             )
 
     @classmethod
-    def _validate_early_stop_score(cls, optimize_info: Dict[str, Any]) -> None:
+    def validate_early_stop_score(cls, optimize_info: Dict[str, Any]) -> None:
         """validate early_stop_score"""
         # JSON 整数（0/1）解码为 int，isinstance(int, float) 为 False，
         # 共享的 validate_parameter(float) 会误拒合法整数值；此处手写取值
@@ -181,6 +182,30 @@ class OptimizeInfoValidator:
                 f"llm_parallel must be in range "
                 f"[{TuneConstant.MIN_LLM_PARALLEL_DEGREE}, "
                 f"{TuneConstant.MAX_LLM_PARALLEL_DEGREE}]"
+            )
+
+    @classmethod
+    def _validate_eval_execute_num(cls, optimize_info: Dict[str, Any]) -> None:
+        """validate eval_execute_num"""
+        # 手写校验：validate_parameter(int) 不排除 bool（bool 是 int 子类），
+        # 与 _validate_early_stop_score 口径一致，显式拒绝 bool
+        eval_execute_num = optimize_info.get("eval_execute_num")
+        if eval_execute_num is None:
+            return
+        if isinstance(eval_execute_num, bool) or not isinstance(
+            eval_execute_num, (int,)
+        ):
+            raise TaskParamsValidationException(
+                "'eval_execute_num' must be int-type"
+            )
+        if (
+            eval_execute_num < TuneConstant.MIN_EVAL_EXECUTE_NUM
+            or eval_execute_num > TuneConstant.MAX_EVAL_EXECUTE_NUM
+        ):
+            raise TaskParamsValidationException(
+                f"eval_execute_num must be in range "
+                f"[{TuneConstant.MIN_EVAL_EXECUTE_NUM}, "
+                f"{TuneConstant.MAX_EVAL_EXECUTE_NUM}]"
             )
 
     @classmethod

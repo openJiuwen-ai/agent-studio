@@ -54,6 +54,26 @@ class TuneConstant:
     DEFAULT_TRAIN_DATASET_NUM: int = 32
     DEFAULT_STOP_SCORE: float = 1.0
 
+    """ 候选提示词去重参数 """
+    # 阈值 0.95：长文本（300~2000 字）局部增量改写归一化后 ratio 通常 0.92~0.98，
+    # 0.85 会误判为重复逼模型每轮大幅重写；0.95 放行多数正常增量改写，仍拦几乎复制
+    PROMPT_DEDUP_SIMILARITY_THRESHOLD: float = 0.95
+    # append-only 新增内容膨胀比阈值：新增内容相对原文长度的膨胀比
+    # （(候选长-原文长)/原文长）>= 该阈值才判 append-only（追加大段示例/格式说明）；
+    # 补充约束/角色/边界等小膨胀不判。阈值 3.0：新增内容 >= 3 倍原文长度
+    # 才判（短文本一句约束膨胀比 < 1.0 不判，长文本追加大段示例膨胀 >= 3.0 才判）
+    APPEND_ONLY_NEW_CONTENT_RATIO: float = 3.0
+    # 示例轮避重指引中列出的近期已生成示例段数量上限（避免提示过长）
+    EXAMPLE_SEEN_MEMORY_SIZE: int = 5
+    # 去重记忆窗口：seen_prompts/seen_instructions 只保留最近 N 条，避免无界累积
+    # （20轮中文提示词累积超 MySQL TEXT 64KB + O(n²) 全量比对 CPU 退化）。
+    # 10 条 × 2000 字 × 3 字节(UTF-8 中文) ≈ 60KB < TEXT 65535 字节，控制不超限
+    DEDUP_MEMORY_MAX_SIZE: int = 10
+
+    """ 优化器生成调用温度预设（仅候选生成，不影响评估/推理模型） """
+    DEFAULT_OPTIMIZE_GEN_TEMPERATURE: float = 0.7
+    DEFAULT_OPTIMIZE_GEN_TOP_P: float = 0.9
+
     """ 优化参数上下限阈值 """
     MIN_ITERATION_NUM: int = 1
     MAX_ITERATION_NUM: int = 20
@@ -65,6 +85,8 @@ class TuneConstant:
     MAX_COT_EXAMPLE_NUM: int = 5
     MIN_EARLY_STOPPING_SCORE: float = 0.0
     MAX_EARLY_STOPPING_SCORE: float = 1.0
+    MIN_EVAL_EXECUTE_NUM: int = 1
+    MAX_EVAL_EXECUTE_NUM: int = 5
 
     """ 持久化配置 """
     MYSQL_STORAGE: str = "MYSQL"

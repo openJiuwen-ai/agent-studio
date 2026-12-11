@@ -11,7 +11,11 @@ import math
 from unittest.mock import MagicMock, patch
 
 from agent_builder.prompt.tune.base.context import History
-from agent_builder.prompt.tune.joint_optimizer import JointOptimizer, _get_history_field
+from agent_builder.prompt.tune.joint_optimizer import JointOptimizer, get_history_field
+
+
+def _field(item, field_name, default=None):
+    return get_history_field(item, field_name, default)
 
 
 def _make_optimizer(**params_kwargs):
@@ -29,19 +33,24 @@ def _make_optimizer(**params_kwargs):
     for key, value in params_kwargs.items():
         setattr(optimizer.params, key, value)
     optimizer.sampled_incorrect_data = []
+    # _refine_examples 去重判定会读 params.full_prompt 并写 _seen_example_parts；
+    # MagicMock 默认返回 MagicMock 会让 normalize_text 抛 TypeError，故补设字符串值
+    optimizer.params.full_prompt = ""
+    setattr(optimizer, "_seen_example_parts", [])
     return optimizer
+
+
+def _make():
+    return _make_optimizer()
 
 
 class TestRefineExamplesVersionRecord:
     """修改点 1：示例精炼未采纳不登记新版本"""
 
     @staticmethod
-    def _make():
-        return _make_optimizer()
-
-    def test_refine_examples_not_improved_returns_none(self):
+    def test_refine_examples_not_improved_returns_none():
         """acc_tmp <= acc_base：示例精炼未提升，不产生新版本记录"""
-        optimizer = self._make()
+        optimizer = _make()
         optimizer.acc_base = 0.8
         optimizer.select_best_examples = MagicMock(return_value=[{"b": 2}])
         optimizer.generate_best_examples = MagicMock(return_value=[{"c": 3}])
@@ -54,9 +63,10 @@ class TestRefineExamplesVersionRecord:
 
         assert result is None
 
-    def test_refine_examples_improved_returns_history(self):
+    @staticmethod
+    def test_refine_examples_improved_returns_history():
         """acc_tmp > acc_base：示例精炼带来提升，登记新版本"""
-        optimizer = self._make()
+        optimizer = _make()
         optimizer.acc_base = 0.8
         optimizer.select_best_examples = MagicMock(return_value=[{"b": 2}])
         optimizer.generate_best_examples = MagicMock(return_value=[])
@@ -72,9 +82,10 @@ class TestRefineExamplesVersionRecord:
         assert result.success_rate == 0.9
         assert result.optimized_prompt == "base instruction"
 
-    def test_refine_examples_equal_score_not_dropped(self):
+    @staticmethod
+    def test_refine_examples_equal_score_not_dropped():
         """C4: acc_tmp == acc_base（同分但示例/模板不同）不丢弃，登记为合法候选版本"""
-        optimizer = self._make()
+        optimizer = _make()
         optimizer.acc_base = 0.8
         optimizer.select_best_examples = MagicMock(return_value=[{"b": 2}])
         optimizer.generate_best_examples = MagicMock(return_value=[])
@@ -111,7 +122,8 @@ class TestSaveStateDedupe:
             optimizer.save_state(progress_info, record)
         return progress_info
 
-    def test_save_state_skips_fully_duplicated_record(self):
+    @staticmethod
+    def test_save_state_skips_fully_duplicated_record():
         """候选文本（filled_prompt）与评分完全相同的记录不重复追加"""
         record = History(
             optimized_prompt="p",
@@ -125,11 +137,12 @@ class TestSaveStateDedupe:
             "history": [record],
         }
 
-        result = self._make_optimizer(progress_info, record)
+        result = TestSaveStateDedupe._make_optimizer(progress_info, record)
 
         assert len(result["history"]) == 1
 
-    def test_save_state_appends_distinct_record(self):
+    @staticmethod
+    def test_save_state_appends_distinct_record():
         """候选文本不同的记录正常追加"""
         existing = History(
             optimized_prompt="p",
@@ -149,25 +162,23 @@ class TestSaveStateDedupe:
             "history": [existing],
         }
 
-        result = self._make_optimizer(progress_info, new_record)
+        result = TestSaveStateDedupe._make_optimizer(progress_info, new_record)
 
         assert len(result["history"]) == 2
         assert result["history"][-1].filled_prompt == "full prompt b"
 
 
 class TestHistoryFieldCompat:
-    """_get_history_field 兼容 History 对象与 dict 两种形态"""
+    """get_history_field 兼容 History 对象与 dict 两种形态"""
 
     @staticmethod
-    def _field(item, field_name, default=None):
-        return _get_history_field(item, field_name, default)
-
-    def test_get_field_from_history_object(self):
+    def test_get_field_from_history_object():
         record = History(optimized_prompt="p", filled_prompt="f", success_rate=0.8)
-        assert self._field(record, "filled_prompt") == "f"
-        assert math.isclose(self._field(record, "success_rate"), 0.8)
+        assert _field(record, "filled_prompt") == "f"
+        assert math.isclose(_field(record, "success_rate"), 0.8)
 
-    def test_get_field_from_dict(self):
+    @staticmethod
+    def test_get_field_from_dict():
         record = {"optimized_prompt": "p", "filled_prompt": None}
-        assert self._field(record, "filled_prompt") is None
-        assert math.isclose(self._field(record, "success_rate", 0.0), 0.0)
+        assert _field(record, "filled_prompt") is None
+        assert math.isclose(_field(record, "success_rate", 0.0), 0.0)
