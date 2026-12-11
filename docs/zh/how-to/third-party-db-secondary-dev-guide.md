@@ -353,7 +353,14 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
             } else if (hasOrderBy(s)) {
                 s = m.replaceAll("OFFSET 0 ROWS FETCH NEXT $1 ROWS ONLY");
             } else {
-                s = injectTop(m.replaceFirst(""), n);
+                // 无 ORDER BY 的裸 LIMIT n 只能改写 SELECT；UPDATE/DELETE ... LIMIT n
+                // 一旦删掉 LIMIT 会把作用范围扩大到全部匹配行，这里显式报错而不是静默放大
+                String stripped = m.replaceFirst("");
+                if (!SELECT_HEAD.matcher(stripped).find()) {
+                    throw new IllegalArgumentException(
+                        "裸 LIMIT n 且无 ORDER BY 仅支持 SELECT 语句：" + stripped);
+                }
+                s = injectTop(stripped, n);
             }
         }
         if (FETCH_NEXT_ZERO.matcher(s).find()) {

@@ -366,7 +366,17 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
             } else if (hasOrderBy(s)) {
                 s = m.replaceAll("OFFSET 0 ROWS FETCH NEXT $1 ROWS ONLY");
             } else {
-                s = injectTop(m.replaceFirst(""), n);
+                // A bare LIMIT n without ORDER BY is only rewritable on SELECT.
+                // On UPDATE/DELETE ... LIMIT n, dropping the LIMIT would widen the
+                // statement to all matching rows — fail fast on the original SQL
+                // instead of silently expanding the scope.
+                String stripped = m.replaceFirst("");
+                if (!SELECT_HEAD.matcher(stripped).find()) {
+                    throw new IllegalArgumentException(
+                        "Bare LIMIT n without ORDER BY is only supported on SELECT statements: "
+                        + stripped);
+                }
+                s = injectTop(stripped, n);
             }
         }
         if (FETCH_NEXT_ZERO.matcher(s).find()) {
