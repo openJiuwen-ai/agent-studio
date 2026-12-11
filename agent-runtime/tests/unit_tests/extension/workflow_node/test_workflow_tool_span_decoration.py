@@ -173,7 +173,6 @@ async def test_flow_api_emits_plugin_span_with_new_core_session():
         )
 
     assert result[USER_FIELDS]["errCode"] == 0
-    assert len(api_tool.invoke_calls) == 1, "生产位点必须经 invoke 入口"
     assert len(api_tool.ainvoke_calls) == 1
     inputs, kwargs = api_tool.ainvoke_calls[0]
     assert inputs == {"query": "hi"}

@@ -236,6 +236,23 @@ spec:
             # 性能日志级别：默认 WARNING（不打印）；设为 INFO 打开性能指标
             - name: PERFORMANCE_LOG_LEVEL
               value: 'WARNING'
+            # 以下 POD_* 由 Downward API 注入，仅供 OTEL_RESOURCE_ATTRIBUTES 展开使用，本身不上报
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # 实例级资源属性：随每条 span 上报，用于多副本下区分 trace 归属；
+            # 变量展开顺序依赖上方 POD_* 先定义，请勿调整到其前面
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: 'k8s.pod.name=$(POD_NAME),k8s.pod.ip=$(POD_IP),k8s.namespace.name=$(POD_NAMESPACE)'
             # 意图识别工作流开关
             - name: ENABLE_INTENT_WORKFLOW
               value: 'true'

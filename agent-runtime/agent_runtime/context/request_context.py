@@ -25,6 +25,8 @@ class RequestContext:
     headers: dict = field(default_factory=dict)
     user_id: str = ""
     project_id: str = ""
+    workspace_id: str = ""
+    environment_id: str = ""
     conversation_id: str = ""
     trace_id: str = ""
     execution_id: str = ""
