@@ -11,6 +11,7 @@ import com.openjiuwen.studio.agent.manager.dto.ParamExtractionDomainObject;
 import com.openjiuwen.studio.agent.manager.dto.ParamExtractionExceptionConfig;
 import com.openjiuwen.studio.agent.manager.dto.ParamExtractionWorkflow;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowBranchConfigVO;
+import com.openjiuwen.studio.agent.manager.dto.WorkflowFieldVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowNodeVO;
 import com.openjiuwen.studio.agent.manager.service.WorkflowManagementService;
 import com.openjiuwen.studio.agent.manager.utils.IRUtils;
@@ -48,6 +49,16 @@ public class ParamExtractionAdapter extends AbstractIRNodeAdapter {
      * 领域对象
      */
     private static final String DOMAIN_OBJECTS = "domain_objects";
+
+    /**
+     * 名称
+     */
+    private static final String NAME = "name";
+
+    /**
+     * 领域对象子字段schema
+     */
+    private static final String SCHEMA = "schema";
 
     /**
      * prompt
@@ -124,7 +135,8 @@ public class ParamExtractionAdapter extends AbstractIRNodeAdapter {
             configs.put(IRUtils.adaptKey(ENTRY_CONDITION), adaptCondition(nodeConfigs.get(ENTRY_CONDITION)));
         }
 
-        // 领域对象相关配置
+        // 领域对象相关配置，子字段定义在节点入参domain_objects的schema中，按对象name匹配后透传给IR
+        Map<String, Object> domainObjectSchemas = adaptDomainObjectSchemas(workflowNodeVo.getInputs());
         List<Object> domainObjects = JsonUtils.objectToClass(nodeConfigs.get(DOMAIN_OBJECTS));
         List<Object> domainObjectsIr = new ArrayList<>();
         if (CollectionUtils.isNotEmpty(domainObjects)) {
@@ -134,6 +146,10 @@ public class ParamExtractionAdapter extends AbstractIRNodeAdapter {
                 if (domainObject != null) {
                     Map<String, Object> domainObjectIr = new HashMap<>();
                     domainObjectIr.put(ID, domainObject.getName());
+                    Object domainObjectSchema = domainObjectSchemas.get(domainObject.getName());
+                    if (domainObjectSchema != null) {
+                        domainObjectIr.put(SCHEMA, domainObjectSchema);
+                    }
                     List<Map<String, Object>> processingWorkflowsIr = new ArrayList<>();
 
                     // 领域对象子工作流处理
@@ -179,6 +195,37 @@ public class ParamExtractionAdapter extends AbstractIRNodeAdapter {
         }
 
         return configs;
+    }
+
+    /**
+     * 提取节点入参中domain_objects的子字段schema
+     *
+     * @param nodeInputs 节点入参
+     * @return key为领域对象name，value为该领域对象的子字段schema列表
+     */
+    private Map<String, Object> adaptDomainObjectSchemas(List<WorkflowFieldVO> nodeInputs) {
+        Map<String, Object> domainObjectSchemas = new HashMap<>();
+        if (CollectionUtils.isEmpty(nodeInputs)) {
+            return domainObjectSchemas;
+        }
+        for (WorkflowFieldVO nodeInput : nodeInputs) {
+            if (!StringUtils.equals(DOMAIN_OBJECTS, nodeInput.getName())) {
+                continue;
+            }
+            List<Object> schemaList = JsonUtils.objectToClass(nodeInput.getSchema());
+            if (CollectionUtils.isEmpty(schemaList)) {
+                break;
+            }
+            for (Object schemaObj : schemaList) {
+                Map<String, Object> schemaMap = JsonUtils.objectToClass(schemaObj);
+                if (schemaMap == null || schemaMap.get(NAME) == null || schemaMap.get(SCHEMA) == null) {
+                    continue;
+                }
+                domainObjectSchemas.put(schemaMap.get(NAME).toString(), schemaMap.get(SCHEMA));
+            }
+            break;
+        }
+        return domainObjectSchemas;
     }
 
     private Map<String, Object> adaptProcessingWorkflow(ParamExtractionWorkflow processingWorkflow,
