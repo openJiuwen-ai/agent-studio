@@ -49,6 +49,7 @@ def _progress_result(skipped_rounds, iteration_round=1):
 class TestLoadProgressSkippedRounds:
     """load_progress 从 store 结果回填 skipped_rounds 到 context。"""
 
+
 def _load(result, skipped_rounds):
     accesser = object.__new__(DbContextAccesser)
     context = {"optimize_info": _minimal_optimize_info()}

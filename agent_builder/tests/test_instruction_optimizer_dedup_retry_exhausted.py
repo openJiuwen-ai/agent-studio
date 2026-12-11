@@ -58,12 +58,12 @@ def test_retry_exhausted_returns_none_and_counts_skip():
     assert isinstance(result, OptimizeOutput)
     assert result.prompt is None, "重试耗尽应返回 prompt=None 供调用方跳过本轮"
     assert result.score is None
-    assert opt._skip_rounds == 1, "重试耗尽应累计 _skip_rounds"
+    assert opt.skip_rounds == 1, "重试耗尽应累计 _skip_rounds"
 
     # 再调一次：跨轮累计 _skip_rounds=2（同一 optimizer 实例跨轮复用）
     result2 = opt.do_optimize("baseline-instruction", [], [])
     assert result2.prompt is None
-    assert opt._skip_rounds == 2, "同一 optimizer 实例应跨轮累计 _skip_rounds"
+    assert opt.skip_rounds == 2, "同一 optimizer 实例应跨轮累计 _skip_rounds"
 
 
 def test_whitespace_candidate_treated_as_parse_failed():
@@ -80,5 +80,5 @@ def test_whitespace_candidate_treated_as_parse_failed():
     result = opt.do_optimize("baseline-instruction", [], [])
 
     assert result.prompt is None, "空白候选应判 parse_failed，重试耗尽返回 None"
-    assert opt._skip_rounds == 1, "空白候选重试耗尽应累计 _skip_rounds"
+    assert opt.skip_rounds == 1, "空白候选重试耗尽应累计 _skip_rounds"
 

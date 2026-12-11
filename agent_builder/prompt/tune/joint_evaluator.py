@@ -292,7 +292,7 @@ class JointEvaluatorWithRef:
         res_evaluation = []
         score_result = []
         for example_idx in sorted(run_results):
-            merged_evaluation = self.merge_example_runs(run_results[example_idx])
+            merged_evaluation = self.merge_example_runs(run_results.get(example_idx, []))
             res_evaluation.append(merged_evaluation)
             score_result.append(merged_evaluation.get("score", 0))
 

@@ -16,6 +16,7 @@ from agent_builder.prompt.tune.instruction.instruction_optimizer import GreedyOp
 class TestPlaceholderContentChanged:
     """placeholder_content_changed: 占位符 content 是否实质改写。"""
 
+
 def _changed(new_placeholders, original_placeholders):
     return GreedyOptimizer.placeholder_content_changed(
         new_placeholders, original_placeholders
@@ -71,10 +72,8 @@ def test_do_optimize_accepts_placeholder_only_rewrite():
     helper 返回 True 只是豁免条件，行 187 append-only 判定也须受
     not placeholder_changed 约束，否则占位符类候选仍被误拒、整轮 skip。
     """
-    from types import SimpleNamespace
 
     from agent_builder.prompt.tune.instruction.base_optimizer import OptimizeOutput
-    from agent_builder.prompt.tune.instruction.instruction_optimizer import GreedyOptimizer
 
     opt = object.__new__(GreedyOptimizer)
     original_placeholder = [{"name": "tone", "content": "friendly"}]
@@ -123,4 +122,4 @@ def test_do_optimize_accepts_placeholder_only_rewrite():
 
     assert isinstance(result, OptimizeOutput)
     assert result.prompt is not None, "指令本体不变+placeholder 改写的候选应被接受，不应被指令本体判重/append-only 误拒"
-    assert opt._skip_rounds == 0, "有效候选不应触发 _skip_rounds 递增"
+    assert opt.skip_rounds == 0, "有效候选不应触发 _skip_rounds 递增"

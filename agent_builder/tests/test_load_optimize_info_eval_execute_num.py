@@ -47,11 +47,12 @@ def _base_extra(eval_execute_num=_UNSET):
 class TestLoadOptimizeInfoEvalExecuteNum:
     """load_optimize_info 从 extra_data 回填 eval_execute_num。"""
 
+
 def _load(result):
     accesser = object.__new__(DbContextAccesser)
     context = {}
     DbContextAccesser.load_optimize_info(accesser, context, result)
-    return context["optimize_info"]
+    return context.get("optimize_info")
 
 
 class TestLoadOptimizeInfoEvalExecuteNum:
