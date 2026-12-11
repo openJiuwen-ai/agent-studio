@@ -211,6 +211,8 @@ class TestIRModelConfigProviderAuthHeaders:
         mock_settings.llm.temperature = 0.5
         mock_settings.llm.top_p = 0.5
         mock_settings.llm.timeout = 900.0
+        mock_settings.llm.stream_first_chunk_timeout = 300.0
+        mock_settings.llm.stream_idle_timeout = 300.0
         mock_settings.llm.ssl_verify = False
 
         token = _set_token("tok-request")

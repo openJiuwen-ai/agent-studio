@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+from agent_runtime.common.config import settings
 from jiuwen.extension.workflow_node.utils import get_workflow_param
 from openjiuwen.core.common.logging import workflow_logger, LogEventType
 from openjiuwen.core.common.security.user_config import UserConfig
@@ -623,11 +624,20 @@ class Extractor(WorkflowComponent):
                 client_provider=model_type,
                 api_key=api_key,
                 api_base=api_base,
+                stream_first_chunk_timeout=settings.llm.stream_first_chunk_timeout,
+                stream_idle_timeout=settings.llm.stream_idle_timeout,
                 verify_ssl=verify_ssl,
             )
         elif model_map:
-            model_config_dict = model_map.get(model_name, {})
+            model_config_dict = dict(model_map.get(model_name, {}))
             if model_config_dict:
+                # 请求级字典未显式指定时，补齐部署级流式超时（显式值优先）
+                model_config_dict.setdefault(
+                    "stream_first_chunk_timeout", settings.llm.stream_first_chunk_timeout
+                )
+                model_config_dict.setdefault(
+                    "stream_idle_timeout", settings.llm.stream_idle_timeout
+                )
                 client_config = ModelClientConfig(**model_config_dict)
             else:
                 raise build_extractor_error(
