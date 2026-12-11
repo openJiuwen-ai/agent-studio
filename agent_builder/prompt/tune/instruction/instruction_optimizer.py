@@ -206,11 +206,13 @@ class GreedyOptimizer(BasicOptimizer):
                 )
                 prompt_update = None
                 continue
-            # 判重用 _fill_prompt（不含 examples 共享段），避免共享段抬高 ratio 误判
+            # 判重用 _fill_prompt（不含 examples 共享段），避免共享段抬高 ratio 误判；
+            # 占位符改写时跳过完整提示词判重（指令本体相同、placeholder 小幅改写，
+            # 归一化相似度仍高于阈值，但属有效候选，不应判重）
             candidate_full_prompt = self._fill_prompt(
                 prompt_update, placeholder_update
             )
-            if not is_duplicate_in(
+            if placeholder_changed or not is_duplicate_in(
                 candidate_full_prompt,
                 [
                     *rejected_full_prompts,
@@ -557,21 +559,15 @@ class BeamSearchOptimizer(GreedyOptimizer):
             # 只比本轮 kept_full_prompts（Greedy 已把候选写入 self._seen_prompts），
             # 不混合 seen_prompts 否则所有候选都命中被 continue 致 deduped 为空
             candidate_full_prompt = self._fill_prompt(candidate[0], candidate[1])
-            if is_duplicate_in(candidate_full_prompt, kept_full_prompts):
-                continue
-            # 指令本体级判重：完整提示词含示例段会稀释相似度导致漏判。
-            # 但仅占位符改写的候选（指令本体未变、placeholder 实质改写）是有效候选，
-            # 不应在指令本体判重这一关被误丢——与 GreedyOptimizer.do_optimize 一致，
-            # 占位符有实质改写时跳过本体判重
-            # 候选占位符与所有已保留占位符都不同才视为 placeholder_changed；
-            # any 语义会因与某个已保留不同就放行，错误放行与某已保留指令重复的候选
+            # 占位符改写时跳过完整提示词判重（与 Greedy do_optimize 一致）；
+            # 候选占位符与所有已保留占位符都不同才视为 placeholder_changed
             placeholder_changed = all(
                 self.placeholder_content_changed(candidate[1], kept)
                 for kept in kept_placeholders
             ) if kept_placeholders else False
             if (
                 not placeholder_changed
-                and is_duplicate_in(candidate[0], kept_instructions)
+                and is_duplicate_in(candidate_full_prompt, kept_full_prompts)
             ):
                 continue
             kept_full_prompts.append(candidate_full_prompt)
