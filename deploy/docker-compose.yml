@@ -246,6 +246,14 @@ services:
       jackson_max_string_length: ${JACKSON_MAX_STRING_LENGTH:-50000000}
       # 引用未发布插件：默认关闭，置 true 时允许引用未发布的插件
       plugin_publish_choice: ${PLUGIN_PUBLISH_CHOICE:-false}
+      RDC_ENABLED: ${RDC_ENABLED:-false}
+      RDC_BASE_URL: ${RDC_BASE_URL:-http://rdc:8092}
+      RDC_TENANT_ID: ${RDC_TENANT_ID:-}
+      RDC_TOKEN: ${RDC_TOKEN:-}
+      RDC_RUNTIME_BASE_URL: ${RDC_RUNTIME_BASE_URL:-http://studio-runtime:31016}
+      RDC_RUNTIME_PORT: ${RDC_RUNTIME_PORT:-31016}
+      RDC_TIMEOUT_MS: ${RDC_TIMEOUT_MS:-10000}
+      RDC_ENDPOINT_PATH: ${RDC_ENDPOINT_PATH:-/a2a}
     depends_on:
       mysql:
         condition: service_healthy
@@ -270,6 +278,8 @@ services:
     mem_limit: 4g
     ports:
       - "${RUNTIME_PORT:-31014}:31014"
+      # A2A adapter port — uncomment when RDC_ENABLED=true and A2A_ADAPTER_ENABLED=true
+      # - "${A2A_ADAPTER_PORT:-31016}:31016"
     volumes:
       # 日志聚合：暴露 Python/NGINX 日志供 Vector 采集（可选，见 ./deploy.sh logging）
       - runtime_logs:/opt/cloud/logs
@@ -358,6 +368,14 @@ services:
       # 开启后 worker 监听 SERVER_PORT+1..+N，nginx 监听 SERVER_PORT。
       NGINX_LOAD_BALANCING: ${NGINX_LOAD_BALANCING:-false}
       LB_STRATEGY: ${LB_STRATEGY:-least_conn}
+      # ======== [选填] A2A 适配层（FEAT-131） ========
+      # 启用后在 uvicorn 前启动 TCP 适配层，剥离高码网关 HTTP/2(h2c) 升级头
+      # 非 LB 模式下需启用（高码 gateway 直连 runtime）；LB 模式下 Nginx 已处理协议兼容，通常无需启用
+      A2A_ADAPTER_ENABLED: ${A2A_ADAPTER_ENABLED:-false}
+      A2A_ENABLED: ${A2A_ENABLED:-false}
+      # 适配层监听端口（RDC 注册地址应指向此端口），默认 31016
+      A2A_ADAPTER_PORT: ${A2A_ADAPTER_PORT:-31016}
+      A2A_AUTH_TOKEN: ${A2A_AUTH_TOKEN:-}
       STORAGE_TYPE: ${STORAGE_TYPE:-OBS}
       STORAGE_CUSTOM_MODULE: ${RUNTIME_STORAGE_CUSTOM_MODULE:-}
       STORAGE_CUSTOM_CLASS: ${RUNTIME_STORAGE_CUSTOM_CLASS:-}

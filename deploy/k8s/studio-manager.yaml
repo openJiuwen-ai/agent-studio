@@ -225,6 +225,24 @@ spec:
             # 单个数据源最大连接数（HikariCP maximumPoolSize）
             - name: datasource_max_connections_per_host
               value: '5'
+            # ======== [选填] RDC (A2A Registration Center)（FEAT-131）========
+            # 低码发布注册到 RDC，使高码可调用（默认关闭）
+            - name: RDC_ENABLED
+              value: 'false'
+            - name: RDC_BASE_URL
+              value: 'http://rdc:8092'
+            - name: RDC_TENANT_ID
+              value: ''
+            - name: RDC_TOKEN
+              value: ''
+            - name: RDC_RUNTIME_BASE_URL
+              value: 'http://studio-runtime:31016'
+            - name: RDC_RUNTIME_PORT
+              value: '31016'
+            - name: RDC_TIMEOUT_MS
+              value: '10000'
+            - name: RDC_ENDPOINT_PATH
+              value: '/a2a'
           resources:
             limits:
               cpu: '2'

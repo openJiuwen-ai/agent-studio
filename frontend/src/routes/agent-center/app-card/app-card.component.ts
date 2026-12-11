@@ -93,6 +93,7 @@ export class AppCardComponent implements OnInit, OnDestroy {
   public isOpAccount = false;
   TabIndex = TabIndex;
   public channelTypeNew = [];
+  public retryLoading = false;
 
   public get isApplication() {
     return (
@@ -177,6 +178,7 @@ export class AppCardComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.initCardActions();
+    this.fetchRegistrationStatus();
   }
 
   ngOnChanges() {
@@ -491,6 +493,45 @@ export class AppCardComponent implements OnInit, OnDestroy {
 
   deploy() {
     this.router.navigate(["/home/agent-observatory/agentDeployment"]);
+  }
+
+  /** FEAT-131: 获取 A2A 注册状态（仅发布态应用才可能注册过 A2A，避免列表 N+1 请求） */
+  private fetchRegistrationStatus() {
+    const agentId = this.data.agent_id || this.data.workflow_id || this.data.id;
+    if (!agentId) return;
+    if (this.data?.status !== "published" && this.data?.status !== 1) return;
+    this.service.getRegistrationStatus(agentId).then((res: any) => {
+      if (res?.status) {
+        this.data.registration_status = res.status;
+        this.cdr.detectChanges();
+      }
+    }).catch(() => {
+      // 注册状态查询失败不阻断卡片渲染
+    });
+  }
+
+  /** FEAT-131: 重试 A2A 注册 */
+  public retryRegistration(event: Event) {
+    event.stopPropagation();
+    const agentId = this.data.agent_id || this.data.workflow_id || this.data.id;
+    if (!agentId) return;
+    this.retryLoading = true;
+    this.service.retryRegistration(agentId).then(() => {
+      this.service.getRegistrationStatus(agentId).then((res: any) => {
+        if (res?.status) {
+          this.data.registration_status = res.status;
+          this.cdr.detectChanges();
+        }
+      }).catch(() => {
+        // 重试后状态刷新失败不阻断，保持当前展示
+      });
+    }).catch(() => {
+      this.data.registration_status = 'REGISTRATION_FAILED';
+      this.cdr.detectChanges();
+    }).finally(() => {
+      this.retryLoading = false;
+      this.cdr.detectChanges();
+    });
   }
 
   public export() {
