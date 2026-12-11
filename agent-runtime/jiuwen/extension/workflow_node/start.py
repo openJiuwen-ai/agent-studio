@@ -33,6 +33,7 @@ from typing import Any
 from agent_runtime.common.config import settings
 from common_utils.redis_manager import get_redis_client
 from agent_runtime.common.session_state_access import get_state_info
+from jiuwen.extension.workflow_node.session_var_store import get_session_var_lock
 from jiuwen.extension.workflow_node.utils import get_workflow_param
 from jiuwen.orchestration.flow.constant import REQUEST_VARIABLES
 from openjiuwen.core.common.logging import workflow_logger
@@ -563,16 +564,19 @@ class Start(WorkflowComponent):
                 k: memory_vars[k] for k in values_define if k in memory_vars
             }
 
-            old_values = await self._get_redis_session_vars(
-                workflow_id, conversation_id, values_define
-            )
-            if old_values:
-                # 合并数据
-                new_memory_vars = {**old_values, **new_memory_vars}
-            await redis_client.set(
-                store_key, json.dumps(new_memory_vars, ensure_ascii=False),
-                ex=_DEFAULT_CONVERSATION_VARIABLE_TTL,
-            )
+            # 读取 → 合并 → 写入必须与变量赋值节点共用同一把锁：并发写者
+            # 对同一 blob 的非原子读改写会丢失更新。
+            async with get_session_var_lock(store_key):
+                old_values = await self._get_redis_session_vars(
+                    workflow_id, conversation_id, values_define
+                )
+                if old_values:
+                    # 合并数据
+                    new_memory_vars = {**old_values, **new_memory_vars}
+                await redis_client.set(
+                    store_key, json.dumps(new_memory_vars, ensure_ascii=False),
+                    ex=_DEFAULT_CONVERSATION_VARIABLE_TTL,
+                )
         except Exception as e:
             workflow_logger.error(
                 f"Failed to save memory vars to redis: {e}", exc_info=True

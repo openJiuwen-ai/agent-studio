@@ -22,6 +22,7 @@ import json
 
 from agent_runtime.common.config import settings
 from common_utils.redis_manager import get_redis_client
+from jiuwen.extension.workflow_node.session_var_store import get_session_var_lock
 from jiuwen.extension.workflow_node.utils import get_workflow_param
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -106,6 +107,11 @@ class LoopSetVariable(LoopSetVariableComponent):
                 # Use left_ref_str (e.g. "global.is_valid") as key so update_dict
                 # stores at state["global"]["is_valid"] matching get_global path
                 root_session.state().update_global({left_ref_str: value})
+                # 写入即提交：update_global 仅暂存到 _updates，可见性依赖引擎
+                # after_step 的提交。并行汇聚（wait_for_all + 并行赋值）时，
+                # 判断节点的条件求值可能抢在该提交之前，读到上一轮的旧值。
+                # 与下方 io_state 路径 set_outputs 后显式 commit 的语义保持一致。
+                root_session.state().commit()
 
                 # MEMORY_VARIABLE refs that correspond to session vars need Redis persistence
                 var_name = left_ref_str[len(GLOBAL_REF_PREFIX):]
@@ -250,28 +256,31 @@ class LoopSetVariable(LoopSetVariableComponent):
                 var_value = output_data.get(var_name, output_data)
             save_data = {var_name: var_value}
 
-            # 读取 Redis 中现有的值
-            existing_data = await redis_client.get(store_key)
-            if existing_data:
-                try:
-                    # 处理 Redis 返回的 bytes 或 str 类型
-                    if isinstance(existing_data, bytes):
-                        existing_data = existing_data.decode("utf-8")
-                    merged_data = json.loads(existing_data)
-                    if isinstance(merged_data, dict):
-                        merged_data.update(save_data)
-                    else:
+            # 读取 → 合并 → 写入必须串行：并行赋值节点并发持久化同一 blob 时，
+            # 非原子的读改写会丢失更新（后写者用旧值覆盖先写者字段）。
+            async with get_session_var_lock(store_key):
+                # 读取 Redis 中现有的值
+                existing_data = await redis_client.get(store_key)
+                if existing_data:
+                    try:
+                        # 处理 Redis 返回的 bytes 或 str 类型
+                        if isinstance(existing_data, bytes):
+                            existing_data = existing_data.decode("utf-8")
+                        merged_data = json.loads(existing_data)
+                        if isinstance(merged_data, dict):
+                            merged_data.update(save_data)
+                        else:
+                            merged_data = save_data
+                    except (json.JSONDecodeError, TypeError):
                         merged_data = save_data
-                except (json.JSONDecodeError, TypeError):
+                else:
                     merged_data = save_data
-            else:
-                merged_data = save_data
 
-            # 写入 Redis
-            await redis_client.set(
-                store_key, json.dumps(merged_data, ensure_ascii=False),
-                ex=_DEFAULT_CONVERSATION_VARIABLE_TTL,
-            )
+                # 写入 Redis
+                await redis_client.set(
+                    store_key, json.dumps(merged_data, ensure_ascii=False),
+                    ex=_DEFAULT_CONVERSATION_VARIABLE_TTL,
+                )
         except Exception as e:
             workflow_logger.error(
                 f"Failed to save memory vars to redis: {e}", exc_info=True
