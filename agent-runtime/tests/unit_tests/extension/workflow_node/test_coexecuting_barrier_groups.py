@@ -542,3 +542,281 @@ def test_cycle_topology_no_spurious_coexec_latch():
         barrier = BarrierChannel("JOIN", expected_groups=[set(grp) for grp in resolved])
         barrier.accept(BarrierMessage(sender=sender, target=barrier.key))
         assert barrier.is_ready(), f"single-path {sender} deadlocked"
+
+
+@pytest.mark.parametrize("prefixed", [False, True])
+def test_nested_branch_full_coverage_keeps_and_groups(prefixed):
+    """Regression (customer "基金汇聚"): an inner branch sits inside one
+    parallel lane and EVERY condition of it reaches that lane's done node.
+
+    Topology: fork if->codeA / codeB1 (two lanes), default->END. Lane B:
+    codeB1 -> bhost (inner branch) if->domain / default->agg, both converge
+    into doneB. doneA and doneB feed JOIN.
+
+    doneB is owned by the inner branch's if AND default. Hoisting that
+    ownership to the root inflated the root's condition count to 2, merging
+    doneA and doneB into one OR-group: the join fired as soon as the faster
+    lane (doneA) arrived, before agg (变量聚合) ran. Both predecessors only
+    run on the root's if-path, so they must stay separate AND-groups.
+    Unique per-branch condition ids (prefixed) do not avoid the merge.
+    """
+    suffix = "bhost-" if prefixed else ""
+    g = _make_graph(
+        ["fork", "codeA", "doneA", "codeB1", "bhost", "domain", "agg",
+         "doneB", "JOIN", "END"],
+        wait_for_all_ids={"JOIN"},
+    )
+    outer = BranchRouter()
+    outer.add_branch("has_fund", ["codeA", "codeB1"], branch_id="fork-if")
+    outer.add_branch("True", ["END"], branch_id="fork-default")
+    g.add_conditional_edges("fork", outer)
+    g.register_branch_targets("fork", {"codeA", "codeB1", "END"})
+    inner = BranchRouter()
+    inner.add_branch("host_flag", ["domain"], branch_id=f"{suffix}if")
+    inner.add_branch("True", ["agg"], branch_id=f"{suffix}default")
+    g.add_conditional_edges("bhost", inner)
+    g.register_branch_targets("bhost", {"domain", "agg"})
+    g.add_edge("codeA", "doneA")
+    g.add_edge("codeB1", "bhost")
+    g.add_edge("domain", "agg")
+    g.add_edge("agg", "doneB")
+    g.add_edge("doneA", "JOIN")
+    g.add_edge("doneB", "JOIN")
+
+    resolved = g._resolve_barrier_groups("JOIN", [{"doneA"}, {"doneB"}])
+    assert _groups_as_sets(resolved) == [frozenset({"doneA"}), frozenset({"doneB"})]
+
+    # Ready only after BOTH lanes arrive: the faster lane must not fire the
+    # join while lane B is still inside its inner branch.
+    barrier = BarrierChannel("JOIN", expected_groups=[set(grp) for grp in resolved])
+    barrier.accept(BarrierMessage(sender="doneA", target=barrier.key))
+    assert not barrier.is_ready(), "join fired before lane B finished"
+    barrier.accept(BarrierMessage(sender="doneB", target=barrier.key))
+    assert barrier.is_ready()
+
+
+def test_cyclic_nested_branch_is_not_pruned():
+    """Regression (PR review): the nested branch itself sits on a cycle.
+
+    Topology: fork if->T1 / default->T2, both -> merge -> bhost. bhost
+    if->domain->doneB, default->agg->doneX. Back edge domain->bhost makes
+    doneX reachable from bhost's if-path as well, although only the default
+    path executes it. doneB and doneX are mutually exclusive.
+
+    The cycle-polluted ownership must NOT be pruned. Otherwise the cyclic
+    bhost disappears from doneX's ownership, _always_executes no longer sees
+    a branch on a cycle, doneX is taken for a co-executing predecessor and
+    gets a singleton latch: the join then never fires on the if-path.
+    """
+    g = _make_graph(
+        ["fork", "T1", "T2", "merge", "bhost", "domain", "agg",
+         "doneB", "doneX", "JOIN"],
+        wait_for_all_ids={"JOIN"},
+    )
+    root = BranchRouter()
+    root.add_branch("True", ["T1"], branch_id="fork-if")
+    root.add_branch("False", ["T2"], branch_id="fork-default")
+    g.add_conditional_edges("fork", root)
+    g.register_branch_targets("fork", {"T1", "T2"})
+    inner = BranchRouter()
+    inner.add_branch("True", ["domain"], branch_id="bhost-if")
+    inner.add_branch("False", ["agg"], branch_id="bhost-default")
+    g.add_conditional_edges("bhost", inner)
+    g.register_branch_targets("bhost", {"domain", "agg"})
+    for src, tgt in [("T1", "merge"), ("T2", "merge"), ("merge", "bhost"),
+                     ("domain", "doneB"), ("agg", "doneX"),
+                     ("domain", "bhost"),  # Loop back edge into the branch
+                     ("doneB", "JOIN"), ("doneX", "JOIN")]:
+        g.add_edge(src, tgt)
+
+    resolved = g._resolve_barrier_groups("JOIN", [{"doneB"}, {"doneX"}])
+    assert _groups_as_sets(resolved) == [frozenset({"doneB", "doneX"})]
+
+    # Either exclusive path alone must satisfy the barrier (no latch).
+    for sender in ("doneB", "doneX"):
+        barrier = BarrierChannel("JOIN", expected_groups=[set(grp) for grp in resolved])
+        barrier.accept(BarrierMessage(sender=sender, target=barrier.key))
+        assert barrier.is_ready(), f"single-path {sender} deadlocked"
+
+
+def _add_router(g, branch_node, routes):
+    """Add a branch router; ``routes`` is ``{cond: target | [targets]}`` and
+    condition ids are prefixed with the branch node id (platform style)."""
+    router = BranchRouter()
+    targets = set()
+    for cond, tgt in routes.items():
+        if isinstance(tgt, str):
+            tgt = [tgt]
+        router.add_branch("True", tgt, branch_id=f"{branch_node}-{cond}")
+        targets.update(tgt)
+    g.add_conditional_edges(branch_node, router)
+    g.register_branch_targets(branch_node, targets)
+
+
+def _fire_count(resolved, arrivals):
+    """Feed ``arrivals`` to a fresh barrier; return how often it became ready."""
+    barrier = BarrierChannel("JOIN", expected_groups=[set(grp) for grp in resolved])
+    count = 0
+    for sender in arrivals:
+        barrier.accept(BarrierMessage(sender=sender, target=barrier.key))
+        if barrier.is_ready():
+            count += 1
+            barrier.consume()
+    return count
+
+
+def _fork_two_lanes_graph(lane_a_nodes, lane_b_nodes):
+    """start -> fork; fork if -> startA / startB, default -> END; both lanes
+    end in doneA / doneB, which feed JOIN."""
+    g = _make_graph(
+        ["start", "fork", "startA", "startB", "doneA", "doneB", "JOIN", "END"]
+        + lane_a_nodes
+        + lane_b_nodes,
+        wait_for_all_ids={"JOIN"},
+    )
+    _add_router(g, "fork", {"if": ["startA", "startB"], "default": "END"})
+    g.add_edge("start", "fork")
+    g.add_edge("doneA", "JOIN")
+    g.add_edge("doneB", "JOIN")
+    g.add_edge("JOIN", "END")
+    return g
+
+
+def test_stacked_upstream_branches_do_not_merge_parallel_lanes():
+    """Regression (customer "基金汇聚", online workflow): several branch nodes
+    are stacked on the path INTO a parallel fork, and the lanes only run on
+    their "if" paths.
+
+    判断_1 -> 判断 -> 判断_是否登录 -> 判断_唤起登录 -> fork, every default
+    -> END. Lane A: 判断_日报接口 (default leaves the block) -> 判断_host
+    (if/default both reach 变量聚合_host) -> doneA. Lane B has no branch.
+
+    Both lane-done nodes are reachable from the "if" condition of EVERY
+    stacked branch. Hoisting those conditions to the common root (判断_1)
+    made the root own five conditions, so doneA and doneB were merged into
+    one OR-group and the join fired as soon as lane B finished, while lane A
+    was still running (the join then read an empty 变量聚合_host).
+
+    The stacked branches are passed one after the other on the same path:
+    their conditions do not make the lanes exclusive, so doneA and doneB
+    must stay separate AND-groups.
+    """
+    lane_a = ["判断_日报接口", "判断_host", "获取域名", "变量聚合_host", "问答"]
+    g = _fork_two_lanes_graph(lane_a, ["获取私募持仓收益", "代码"])
+    stacked = ["判断_1", "判断", "判断_是否登录", "判断_唤起登录"]
+    g.add_edge("start", "判断_1")
+    _add_router(g, stacked[-1], {"if": "fork", "default": "END"})
+    for outer, inner in zip(stacked, stacked[1:]):
+        g.add_node(outer, _FakeExec())
+        _add_router(g, outer, {"if": inner, "default": "END"})
+    _add_router(g, "判断_日报接口", {"if": "判断_host", "default": "问答"})
+    _add_router(g, "判断_host", {"if": "变量聚合_host", "default": "获取域名"})
+    for src, tgt in [
+        ("startA", "判断_日报接口"),
+        ("获取域名", "变量聚合_host"),
+        ("变量聚合_host", "doneA"),
+        ("问答", "END"),
+        ("startB", "获取私募持仓收益"),
+        ("获取私募持仓收益", "代码"),
+        ("代码", "doneB"),
+    ]:
+        g.add_edge(src, tgt)
+
+    resolved = g._resolve_barrier_groups("JOIN", [{"doneA"}, {"doneB"}])
+    assert _groups_as_sets(resolved) == [
+        frozenset({"doneA"}),
+        frozenset({"doneB"}),
+    ]
+
+    # Lane B (no inner branch) finishes first: the join must keep waiting
+    # until lane A's 变量聚合_host ran.
+    assert _fire_count(resolved, ["doneB"]) == 0
+    assert _fire_count(resolved, ["doneB", "doneA"]) == 1
+    assert _fire_count(resolved, ["doneA", "doneB"]) == 1
+
+
+def test_coexecuting_lane_stays_and_with_inner_exclusive_alternatives():
+    """fork if -> codeA (plain lane -> doneA) and -> H (inner branch:
+    if -> p1 / default -> p2); doneA, p1, p2 all feed JOIN.
+
+    doneA runs on every fork-if execution, so it is not an alternative of
+    p1/p2. Only p1 and p2 (different conditions of the SAME branch H) are
+    mutually exclusive: the join waits for doneA AND one of p1/p2.
+    """
+    g = _fork_two_lanes_graph(["codeA"], ["H", "p1", "p2"])
+    g.add_edge("startA", "codeA")
+    g.add_edge("codeA", "doneA")
+    g.add_edge("startB", "H")
+    _add_router(g, "H", {"if": "p1", "default": "p2"})
+    g.add_edge("p1", "JOIN")
+    g.add_edge("p2", "JOIN")
+
+    resolved = g._resolve_barrier_groups(
+        "JOIN", [{"doneA"}, {"p1"}, {"p2"}]
+    )
+    assert set(_groups_as_sets(resolved)) == {
+        frozenset({"doneA"}),
+        frozenset({"p1", "p2"}),
+    }
+
+    assert _fire_count(resolved, ["doneA"]) == 0, "join fired before p1/p2 finished"
+    assert _fire_count(resolved, ["doneA", "p1"]) == 1
+    assert _fire_count(resolved, ["doneA", "p2"]) == 1
+    assert _fire_count(resolved, ["p1", "doneA", "p2"]) == 1
+
+
+def test_sibling_inner_branches_form_separate_or_groups():
+    """fork if -> N1, N2, codeA; N1: if -> X / default -> Y;
+    N2: if -> Z / default -> W; codeA -> doneA.
+
+    X/Y are exclusive (same branch N1) and Z/W are exclusive (N2), but N1
+    and N2 both execute, so {X, Y} and {Z, W} must be two OR-groups AND-ed
+    with {doneA} -- not one OR-group that fires on the first arrival.
+    """
+    g = _fork_two_lanes_graph(["N1", "N2", "X", "Y", "Z", "W", "codeA"], [])
+    g.add_edge("startA", "N1")
+    g.add_edge("startA", "N2")
+    g.add_edge("startA", "codeA")
+    g.add_edge("codeA", "doneA")
+    g.add_edge("startB", "doneB")
+    _add_router(g, "N1", {"if": "X", "default": "Y"})
+    _add_router(g, "N2", {"if": "Z", "default": "W"})
+    for node in ("X", "Y", "Z", "W"):
+        g.add_edge(node, "JOIN")
+
+    resolved = g._resolve_barrier_groups(
+        "JOIN", [{"doneA"}, {"X"}, {"Y"}, {"Z"}, {"W"}]
+    )
+    assert set(_groups_as_sets(resolved)) == {
+        frozenset({"X", "Y"}),
+        frozenset({"Z", "W"}),
+        frozenset({"doneA"}),
+    }
+
+    assert _fire_count(resolved, ["doneA", "X"]) == 0
+    assert _fire_count(resolved, ["doneA", "X", "Z"]) == 1
+    assert _fire_count(resolved, ["W", "Y", "doneA"]) == 1
+
+
+def test_lane_early_exit_does_not_release_join():
+    """Lane B leaves the parallel block before its done node:
+    startB -> bhost, default -> END; only bhost-if -> codeB -> doneB.
+
+    doneB is reachable from fork-if and bhost-if, doneA from fork-if only.
+    No branch node separates doneA from doneB, so the join keeps waiting for
+    both lanes. On the bhost-default path the early-exit edge bypasses the
+    join, which must not run with lane B's output missing.
+    """
+    g = _fork_two_lanes_graph(["codeA"], ["bhost", "codeB"])
+    g.add_edge("startA", "codeA")
+    g.add_edge("codeA", "doneA")
+    g.add_edge("startB", "bhost")
+    _add_router(g, "bhost", {"if": "codeB", "default": "END"})
+    g.add_edge("codeB", "doneB")
+
+    resolved = g._resolve_barrier_groups("JOIN", [{"doneA"}, {"doneB"}])
+    assert _groups_as_sets(resolved) == [
+        frozenset({"doneA"}),
+        frozenset({"doneB"}),
+    ]
+    assert _fire_count(resolved, ["doneA"]) == 0, "lane B never finished"
