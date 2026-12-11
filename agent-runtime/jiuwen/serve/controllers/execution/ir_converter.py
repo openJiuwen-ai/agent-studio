@@ -4433,7 +4433,14 @@ class IRConverter:
             "hyperParameters": hyper_parameters,
             "extension": stable_extension,
         }
-        canonical = json.dumps(fingerprint, sort_keys=True, ensure_ascii=False, default=str)
+        try:
+            canonical = json.dumps(
+                fingerprint, sort_keys=True, ensure_ascii=False, default=str
+            )
+        except (TypeError, ValueError):
+            # 对象 str() 摘要保持插入序、混合类型键会让 sort_keys 抛 TypeError，
+            # 两者都会导致注册失败——此处回退为无摘要键，保证模型仍可注册
+            return base_model_id
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
         return f"{base_model_id}{AGENT_CORE_MODEL_CACHE_SEP}{digest}"
 
