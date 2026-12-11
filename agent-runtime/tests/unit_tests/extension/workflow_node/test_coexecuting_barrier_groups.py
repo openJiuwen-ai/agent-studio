@@ -820,3 +820,49 @@ def test_lane_early_exit_does_not_release_join():
         frozenset({"doneB"}),
     ]
     assert _fire_count(resolved, ["doneA"]) == 0, "lane B never finished"
+    assert _fire_count(resolved, ["doneA", "doneB"]) == 1
+
+
+def test_convergence_node_keeps_or_membership():
+    """Regression (GitCode issue 1840, 循环回归): one branch condition goes
+    straight to a convergence node (the loop ``_loop_exit``), the other goes
+    to business end nodes that feed the convergence node too.
+
+    branch-direct -> loop_exit; branch-default -> T1, T2
+    T1 -> loop_exit; T2 -> loop_exit
+    T1 / T2 / loop_exit -> ROUND_END (wait_for_all)
+
+    loop_exit is reachable from every condition, so it looks like a
+    co-executing sibling. It is not: it is downstream of T1/T2 and arrives
+    alone on the direct path. Moving it out of the OR-group left
+    [{T1}, {T2}, {loop_exit}]: on the direct path ROUND_END never became
+    ready, the break check was skipped and the loop never exited. It must
+    keep its OR membership plus a singleton latch.
+    """
+    g = _make_graph(
+        ["branch", "loop_exit", "T1", "T2", "ROUND_END"],
+        wait_for_all_ids={"ROUND_END"},
+    )
+    _add_router(g, "branch", {"direct": "loop_exit", "default": ["T1", "T2"]})
+    for src, tgt in [
+        ("T1", "loop_exit"),
+        ("T2", "loop_exit"),
+        ("loop_exit", "ROUND_END"),
+        ("T1", "ROUND_END"),
+        ("T2", "ROUND_END"),
+    ]:
+        g.add_edge(src, tgt)
+
+    resolved = g._resolve_barrier_groups(
+        "ROUND_END", [{"loop_exit"}, {"T1"}, {"T2"}]
+    )
+    assert _groups_as_sets(resolved) == [
+        frozenset({"loop_exit", "T1", "T2"}),
+        frozenset({"loop_exit"}),
+    ]
+
+    # Direct-to-exit path: loop_exit alone releases ROUND_END.
+    assert _fire_count(resolved, ["loop_exit"]) == 1, "direct exit path deadlocked"
+    # Business path: wait for both business end nodes, fire exactly once.
+    assert _fire_count(resolved, ["T1", "T2", "loop_exit"]) == 1
+    assert _fire_count(resolved, ["loop_exit", "T1", "T2"]) == 1
