@@ -521,18 +521,29 @@ class WorkflowRunner:
                         record_effective_trace_id_hex(
                             format(_to_otel_trace_id(saved_trace_id), "032x")
                         )
-                        _invalid_ambient = NonRecordingSpan(
-                            SpanContext(
-                                trace_id=0,
-                                span_id=0,
-                                is_remote=False,
-                                trace_flags=TraceFlags(0),
-                                trace_state=TraceState(),
+                        # #1789 复审警告1：仅当当前 ambient 无效（无上游 traceparent）时才
+                        # attach INVALID 覆盖，让 generator 用 saved_trace_id（无上游=真实根
+                        # saved 派生）；有上游 traceparent 时 ambient 有效（middleware attach
+                        # 归一化后上游），保持继承（恢复段沿用上游 trace_id，与首段同 trace，
+                        # 避免无条件覆盖致两段拆成两条 trace 的回归）。无上游时 ambient 已
+                        # INVALID（middleware 不注入），此处判断后 attach（保险，防外层
+                        # ambient 残留）。
+                        _current_ambient = otel_trace.get_current_span(
+                            otel_context.get_current()
+                        )
+                        if not _current_ambient.get_span_context().is_valid:
+                            _invalid_ambient = NonRecordingSpan(
+                                SpanContext(
+                                    trace_id=0,
+                                    span_id=0,
+                                    is_remote=False,
+                                    trace_flags=TraceFlags(0),
+                                    trace_state=TraceState(),
+                                )
                             )
-                        )
-                        _otel_ambient_override_token = otel_context.attach(
-                            otel_trace.set_span_in_context(_invalid_ambient)
-                        )
+                            _otel_ambient_override_token = otel_context.attach(
+                                otel_trace.set_span_in_context(_invalid_ambient)
+                            )
                     session = create_workflow_session_with_trace(
                         session_id=session_id, trace_id=saved_trace_id,
                         execution_id=saved_exec_id or exec_id,
