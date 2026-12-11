@@ -349,12 +349,11 @@ def _is_convergence_pass_through(
     owner_groups = [group for group in or_groups if p in group]
     if not owner_groups:
         return False
-    return all(
-        _is_upstream_without_cycles(graph, q, p, barrier)
-        for group in owner_groups
-        for q in group
-        if q != p
-    )
+    for group in owner_groups:
+        for q in group:
+            if q != p and not _is_upstream_without_cycles(graph, q, p, barrier):
+                return False
+    return True
 
 
 def _build_or_groups(
