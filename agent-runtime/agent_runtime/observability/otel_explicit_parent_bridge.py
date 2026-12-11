@@ -55,13 +55,15 @@ def build_explicit_parent_context(instance_info: dict | None):
     # 整数会被 int(..., 16) 当十六进制误解析得到错误但数值在范围内的 id；截断/补错的
     # hex 只要能解析就通过校验，会构造不存在的父 → 悬空 parent_span_id（#1789/#1685 要
     # 消除的链路缺根症状）。固定宽度校验让数值/宽度错误显式失败，不静默通过。
-    trace_hex = info.get("parent_trace_id")
-    span_hex = info.get("parent_span_id")
+    # 兼容 manager 下发整数（JSON 序列化值）：整数先 format 成固定宽度 hex 字符串再校验，
+    # 既防 str(int) + int(...,16) 误解析，又不丢弃合法整数 ID（避免 manager 链路断根）。
+    trace_hex = _coerce_to_hex_id(info.get("parent_trace_id"), 32)
+    span_hex = _coerce_to_hex_id(info.get("parent_span_id"), 16)
     if not _is_valid_hex_id(trace_hex, 32) or not _is_valid_hex_id(span_hex, 16):
         logger.warning(
             "otel explicit-parent bridge skipped: invalid parent_trace_id/parent_span_id "
             "(trace_id=%r, span_id=%r); expected 32/16 lowercase hex, non-zero",
-            trace_hex, span_hex,
+            info.get("parent_trace_id"), info.get("parent_span_id"),
         )
         return None
     trace_id = int(trace_hex, 16)
@@ -79,11 +81,32 @@ def build_explicit_parent_context(instance_info: dict | None):
     return trace.set_span_in_context(NonRecordingSpan(ctx))
 
 
+def _coerce_to_hex_id(value, width: int) -> str | None:
+    """把 value 归一化为固定宽度小写 hex 字符串（#1789 review，兼容 manager 整数下发）。
+
+    - ``int``：format 成 ``width`` 位 hex（manager JSON 序列化整数 → 合法 hex 字符串，
+      避免 ``str(int)`` + ``int(..., 16)`` 把十进制字面量当十六进制误解析）。
+    - ``str``：原样返回（已是 hex 字符串，由 ``_is_valid_hex_id`` 校验宽度/字符）。
+    - 其它（None/bool/list…）：返回 None，由 ``_is_valid_hex_id`` 拒绝。
+    """
+    if isinstance(value, bool):  # bool 是 int 子类，单独拒绝
+        return None
+    if isinstance(value, int):
+        try:
+            return format(value, f"0{width}x")
+        except (ValueError, OverflowError):
+            return None
+    if isinstance(value, str):
+        return value
+    return None
+
+
 def _is_valid_hex_id(value, width: int) -> bool:
     """校验 value 为固定宽度小写 hex 字符串且数值非 0（#1789 review）。
 
-    拒绝非字符串（整数序列化值）、长度不符、含非 hex 字符、全 0 的值，避免
-    ``int(..., 16)`` 把十进制字面量或截断 hex 静默解析为错误但范围内的 id。
+    拒绝非字符串（整数经 ``_coerce_to_hex_id`` 归一化后传入）、长度不符、含非 hex
+    字符、全 0 的值，避免 ``int(..., 16)`` 把十进制字面量或截断 hex 静默解析为错误但
+    范围内的 id。
     """
     if not isinstance(value, str):
         return False

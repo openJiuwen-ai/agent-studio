@@ -207,17 +207,26 @@ class TestBuildExplicitParentContext:
         assert sc.span_id == int(span_hex, 16)
 
     @staticmethod
-    def test_integer_id_rejected_not_misparsed_as_hex():
-        """整数序列化值(如 123456789)不得被 int(...,16) 误解析为错误 hex。"""
+    def test_integer_id_accepted_not_misparsed_as_hex():
+        """整数序列化值(如 123456789)兼容接受,trace_id = 整数值(非 str(int)+int(...,16) 误解析)。
+
+        #1789 review:严格 hex 校验会静默丢弃非字符串父 ID,导致 manager 链路断根。改为
+        _coerce_to_hex_id 把整数 format 成固定宽度 hex 字符串再校验——既防 str(int) +
+        int(...,16) 把十进制字面量当十六进制误解析,又兼容 manager JSON 序列化整数下发。
+        整数 123456789 → format(032x) = 000000000000000000000000075bcd15 → trace_id =
+        0x75bcd15 = 123456789(正确,非误解析)。
+        """
+        from opentelemetry import trace as otel_trace
         from agent_runtime.observability.otel_explicit_parent_bridge import (
             build_explicit_parent_context,
         )
 
-        # 整数而非 hex 字符串 → 拒绝(不 str() 强转后当十六进制误解析)
         ctx = build_explicit_parent_context(
             {"parent_trace_id": 123456789, "parent_span_id": "1122334455667788"}
         )
-        assert ctx is None
+        assert ctx is not None  # 整数兼容接受(不丢弃 manager 合法整数 ID)
+        sc = otel_trace.get_current_span(ctx).get_span_context()
+        assert sc.trace_id == 123456789  # 整数值正确转换,非 str(int)+int(16) 误解析
 
     @staticmethod
     def test_wrong_width_hex_rejected():
