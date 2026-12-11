@@ -1,0 +1,311 @@
+<div class="flex h-full w-full flex-col" (keydown)="handleKeyDown($event)">
+  <div class="mb-[16px] block">
+    <div class="flex w-[calc(100%-38px)] items-center justify-between">
+      <div class="flex items-center gap-[8px]">
+        <img class="model-config-icon" [src]="icon" alt="remote-agent-node" />
+        <edit-name [(name)]="nodeInfo.name" (onBlurConfirm)="updateName()"></edit-name>
+      </div>
+
+      <div class="flex items-center gap-[16px]" *ngIf="!isFlowReadonly">
+        <div (click)="onClickTest()" class="single-test-icon-modal" nz-tooltip [nzTooltipTitle]="'single-test' | i18nextEager"></div>
+        <div class="cursor-pointer" nz-tooltip [nzTooltipTitle]="'icon-more' | i18nextEager">
+          <div nz-dropdown [nzDropdownMenu]="actionsMenu" nzTrigger="click" class="pw-three-dots-more-modal">
+            <span nz-icon nzType="more" nzTheme="outline"></span>
+          </div>
+          <nz-dropdown-menu #actionsMenu="nzDropdownMenu">
+            <ul nz-menu>
+              <li *ngFor="let action of actions" nz-menu-item (click)="onClickAction(action)">{{ action.label }}</li>
+            </ul>
+          </nz-dropdown-menu>
+        </div>
+        <div class="h-[16px] w-[1px] bg-[#dbdbdb]"></div>
+      </div>
+    </div>
+
+    <node-description [nodeInfo]="nodeInfo" (descriptionChange)="updateView()"></node-description>
+
+    <div class="mt-[16px] h-[1px] w-full bg-[#f0f0f0]"></div>
+  </div>
+
+  <div id="flow-remote-agent-modal-body" class="relative h-full w-full overflow-auto flex-1 pr-[16px]">
+    <div class="flex h-full w-full flex-col overflow-auto">
+
+      <!-- 寻址模式 -->
+      <meta-acc-block class="block" [title]="'remote_agent_addressing_mode' | i18nextEager">
+        <ng-template #content>
+          <div class="mt-4">
+            <nz-radio-group [(ngModel)]="nodeInfo.configs.addressing_mode" (ngModelChange)="onAddressingModeChange($event)" class="flex gap-[24px]">
+              <label *ngFor="let opt of addressingModeOptions" nz-radio [nzValue]="opt.value">{{ opt.label }}</label>
+            </nz-radio-group>
+          </div>
+        </ng-template>
+      </meta-acc-block>
+
+      <div class="my-[16px] h-[1px] w-full bg-[#f0f0f0]"></div>
+
+      <!-- 直连配置 -->
+      <ng-container *ngIf="nodeInfo.configs.addressing_mode === 'direct'">
+        <meta-acc-block class="mt-4 block w-[calc(100%-8px)]" [title]="'remote_agent_direct_config' | i18nextEager">
+          <ng-template #content>
+            <div class="mt-4 flex flex-col gap-[12px]">
+              <div class="form-row">
+                <div class="form-label">{{ 'remote_agent_endpoint' | i18nextEager }}</div>
+                <input class="flex-1" nz-input [(ngModel)]="nodeInfo.configs.direct.endpoint" (ngModelChange)="onSave()" [placeholder]="'remote_agent_endpoint_placeholder' | i18nextEager" />
+              </div>
+              <div class="form-row">
+                <div class="form-label">{{ 'remote_agent_auth_type' | i18nextEager }}</div>
+                <nz-select class="flex-1" [ngModel]="nodeInfo.configs.direct?.auth?.type || 'none'" (ngModelChange)="onAuthTypeChange($event)">
+                  <nz-option *ngFor="let opt of authTypeOptions" [nzValue]="opt.value" [nzLabel]="opt.label"></nz-option>
+                </nz-select>
+              </div>
+              <div class="form-row" *ngIf="nodeInfo.configs.direct?.auth?.type !== 'none'">
+                <div class="form-label">{{ 'remote_agent_credential_ref' | i18nextEager }}</div>
+                <input class="flex-1" nz-input [(ngModel)]="nodeInfo.configs.direct.auth.credential_ref" (ngModelChange)="onSave()" [placeholder]="'remote_agent_credential_ref_placeholder' | i18nextEager" />
+              </div>
+            </div>
+          </ng-template>
+        </meta-acc-block>
+
+        <div class="warning-box">
+          <nz-icon nzType="warning" nzTheme="fill" style="color: #FAAD14; font-size: 16px; margin-top: 2px; flex-shrink: 0;"></nz-icon>
+          <span>{{ 'remote_agent_direct_warning' | i18nextEager }}</span>
+        </div>
+      </ng-container>
+
+      <!-- 选卡配置 -->
+      <ng-container *ngIf="nodeInfo.configs.addressing_mode === 'rdc_card'">
+        <meta-acc-block class="mt-4 block w-[calc(100%-8px)]" [title]="'remote_agent_rdc_card_config' | i18nextEager">
+          <ng-template #content>
+            <div class="mt-4 flex flex-col gap-[12px]">
+              <div class="warning-box" *ngIf="!rdcAvailable">
+                <nz-icon nzType="warning" nzTheme="fill" style="color: #FAAD14; font-size: 16px; margin-top: 2px; flex-shrink: 0;"></nz-icon>
+                <span>{{ 'remote_agent_rdc_unavailable' | i18nextEager }}</span>
+              </div>
+
+              <div class="form-row">
+                <div class="form-label">{{ 'remote_agent_select_agent' | i18nextEager }}</div>
+                <nz-select class="flex-1" [ngModel]="nodeInfo.configs.rdc_card?.agent_id || ''" (ngModelChange)="onAgentSelect($event)" [nzPlaceHolder]="'remote_agent_select_agent_placeholder' | i18nextEager">
+                  <nz-option *ngFor="let agent of agentDirectoryList" [nzValue]="agent.value" [nzLabel]="agent.label"></nz-option>
+                </nz-select>
+              </div>
+
+              <div class="form-row">
+                <div class="form-label">{{ 'remote_agent_version_strategy' | i18nextEager }}</div>
+                <nz-radio-group [(ngModel)]="nodeInfo.configs.rdc_card.version_strategy" (ngModelChange)="onVersionStrategyChange($event)" class="flex gap-[24px]">
+                  <label *ngFor="let opt of versionStrategyOptions" nz-radio [nzValue]="opt.value">{{ opt.label }}</label>
+                </nz-radio-group>
+              </div>
+
+              <div class="form-row" *ngIf="nodeInfo.configs.rdc_card?.version_strategy === 'fixed_label'">
+                <div class="form-label">{{ 'remote_agent_version_label' | i18nextEager }}</div>
+                <input class="flex-1" nz-input [(ngModel)]="nodeInfo.configs.rdc_card.version_label" (ngModelChange)="onSave()" [placeholder]="'remote_agent_version_label_placeholder' | i18nextEager" />
+              </div>
+            </div>
+          </ng-template>
+        </meta-acc-block>
+      </ng-container>
+
+      <div class="my-[16px] h-[1px] w-full bg-[#f0f0f0]"></div>
+
+      <!-- 会话策略 -->
+      <meta-acc-block class="mt-4 block w-[calc(100%-8px)]" [title]="'remote_agent_session_strategy' | i18nextEager">
+        <ng-template #content>
+          <div class="mt-4">
+            <nz-select class="w-full" [(ngModel)]="nodeInfo.configs.session_strategy" (ngModelChange)="onSave()">
+              <nz-option *ngFor="let opt of sessionStrategyOptions" [nzValue]="opt.value" [nzLabel]="opt.label"></nz-option>
+            </nz-select>
+          </div>
+        </ng-template>
+      </meta-acc-block>
+
+      <div class="my-[16px] h-[1px] w-full bg-[#f0f0f0]"></div>
+
+      <!-- 超时 -->
+      <meta-acc-block class="mt-4 block w-[calc(100%-8px)]" [title]="'remote_agent_timeout' | i18nextEager">
+        <ng-template #content>
+          <div class="mt-4 flex items-center gap-[8px]">
+            <input style="width: 120px" nz-input type="number" [(ngModel)]="nodeInfo.configs.timeout" (ngModelChange)="onSave()" />
+            <span class="text-[12px] text-[#8C8C8C]">{{ 'remote_agent_timeout_unit' | i18nextEager }}</span>
+          </div>
+        </ng-template>
+      </meta-acc-block>
+
+      <div class="my-[16px] h-[1px] w-full bg-[#f0f0f0]"></div>
+
+      <!-- 测试连接 -->
+      <meta-acc-block class="mt-4 block w-[calc(100%-8px)]" [title]="'remote_agent_test_connection' | i18nextEager">
+        <ng-template #content>
+          <div class="mt-4 flex flex-col gap-[12px]">
+            <button nz-button nzType="primary" (click)="testConnection()" [nzLoading]="isTestingConnection" class="self-start">
+              {{ 'remote_agent_test_connection_btn' | i18nextEager }}
+            </button>
+            <div *ngIf="testConnectionResult" class="flex items-center gap-[8px]">
+              <nz-icon *ngIf="testConnectionSuccess === true" nzType="check-circle" nzTheme="fill" style="color: #52C41A; font-size: 16px;"></nz-icon>
+              <nz-icon *ngIf="testConnectionSuccess === false" nzType="close-circle" nzTheme="fill" style="color: #FF4D4F; font-size: 16px;"></nz-icon>
+              <span class="text-[12px]" [ngClass]="testConnectionSuccess === true ? 'text-[#52C41A]' : 'text-[#FF4D4F]'">{{ testConnectionResult }}</span>
+            </div>
+          </div>
+        </ng-template>
+      </meta-acc-block>
+
+      <div class="my-[16px] h-[1px] w-full bg-[#f0f0f0]"></div>
+
+      <!-- 输入参数 -->
+      <meta-acc-block class="mt-4 block w-[calc(100%-8px)]" [title]="'input_params' | i18nextEager">
+        <ng-template #content>
+          <div class="mt-2 flex items-center gap-1">
+            <div class="w-1/3 text-label">
+              {{ 'param_name' | i18nextEager }}
+            </div>
+            <div class="flex w-2/3 items-center gap-2 text-label">
+              <div class="flex h-fit w-[calc(100%-16px)] items-center">
+                <div class="w-[35%]">{{ 'type' | i18nextEager }}</div>
+                <div class="w-[65%]">{{ 'value' | i18nextEager }}</div>
+              </div>
+              <div class="h-full w-[16px]"></div>
+            </div>
+          </div>
+
+          <form #inputForm="ngForm">
+            <div *ngFor="let param of inputParams; let i = index" class="mt-2 flex gap-1">
+              <div class="w-1/3" style="align-items:flex-start">
+                <input
+                  style="width: 100%"
+                  type="text"
+                  [name]="'inputFormName' + i"
+                  nz-input
+                  [title]="param.name"
+                  [(ngModel)]="param.name"
+                  (ngModelChange)="changeUpdateTime()"
+                  (blur)="onSave()"
+                  [placeholder]="'input_placeholder' | i18nextEager"
+                />
+                <div class="w-full" #wrapper></div>
+              </div>
+
+              <div class="flex w-2/3 gap-[8px]" style="align-items:flex-start">
+                <div class="flex h-fit w-[calc(100%-16px)] items-center gap-2">
+                  <div class="flex w-full">
+                    <div class="w-[35%]">
+                      <nz-select
+                        class="combo-select-left"
+                        style="width: 100%"
+                        [name]="'inputFormType' + i"
+                        [nzOptions]="$any(inputSourceOptions)"
+                        [(ngModel)]="param.value.type"
+                        nzLabelKey="label"
+                        (ngModelChange)="onInputValueTypeChange(param)"
+                      ></nz-select>
+                    </div>
+                    <div class="w-[65%]">
+                      <input-tree-select
+                        *ngIf="param.value?.type === 'ref'"
+                        style="width: 100%"
+                        [(ngModel)]="param.value.content"
+                        [options]="nameRefOptions"
+                        [name]="'inputFormValue' + i"
+                        [placeholder]="'select_placeholder' | i18nextEager"
+                        (select)="treeSelect()"
+                      ></input-tree-select>
+                      <input
+                        *ngIf="param.value?.type !== 'ref'"
+                        class="combo-select-right"
+                        style="width: 100%"
+                        nz-input
+                        [name]="'inputFormValue' + i"
+                        [(ngModel)]="param.value.content"
+                        (ngModelChange)="onSave()"
+                        [placeholder]="'input_placeholder' | i18nextEager"
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div class="h-full w-[16px]"></div>
+              </div>
+            </div>
+          </form>
+        </ng-template>
+      </meta-acc-block>
+
+      <div class="my-[16px] h-[1px] w-full bg-[#f0f0f0]"></div>
+
+      <!-- 输出参数 -->
+      <meta-acc-block class="mt-4 block w-[calc(100%-8px)]" [title]="'output_params' | i18nextEager">
+        <ng-template #right>
+          <button
+            (click)="addOutputParam()"
+            class="w-fit"
+            nz-button
+            nzType="text"
+            nz-tooltip
+            [nzTooltipTitle]="'add_params' | i18nextEager"
+          >
+            <span nz-icon nzType="plus" nzTheme="outline"></span>
+          </button>
+        </ng-template>
+        <ng-template #content>
+          <div class="mt-2 flex items-center gap-2">
+            <div class="text-label" style="flex: 1">
+              {{ 'param_name' | i18nextEager }}
+            </div>
+            <div class="text-label" style="width: 90px">
+              {{ 'param_type' | i18nextEager }}
+            </div>
+            <div class="text-label" style="width: 30%; max-width: 130px">
+              {{ 'description' | i18nextEager }}
+            </div>
+            <div style="width: 16px"></div>
+          </div>
+
+          <div *ngFor="let param of outputParams; let i = index" class="mt-[8px] flex w-full items-start gap-2">
+            <div style="flex: 1">
+              <input
+                style="width: 100%"
+                type="text"
+                [placeholder]="'input_placeholder' | i18nextEager"
+                nz-input
+                [(ngModel)]="param.name"
+                (ngModelChange)="onSave()"
+              />
+            </div>
+            <div style="width: 90px">
+              <nz-select
+                style="width: 100%"
+                [(ngModel)]="param.type"
+                (ngModelChange)="onOutputParamTypeChange(param)"
+                [nzPlaceHolder]="'select_placeholder' | i18nextEager"
+              >
+                <nz-option *ngFor="let opt of outputDataTypes" [nzValue]="opt.value" [nzLabel]="opt.label"></nz-option>
+              </nz-select>
+            </div>
+            <div style="width: 30%; max-width: 130px">
+              <input
+                style="width: 100%"
+                type="text"
+                [placeholder]="'input_placeholder' | i18nextEager"
+                nz-input
+                [(ngModel)]="param.description"
+                (ngModelChange)="onSave()"
+              />
+            </div>
+            <div style="width: 16px">
+              <span
+                *ngIf="outputParams.length > 1"
+                (click)="deleteOutputParam(i)"
+                style="font-size: 16px; color: #191919; cursor: pointer; padding-top: 6px"
+                nz-icon
+                nzType="delete"
+                nzTheme="outline"
+              ></span>
+            </div>
+          </div>
+        </ng-template>
+      </meta-acc-block>
+
+      <div class="my-[16px] h-[1px] w-full bg-[#f0f0f0]"></div>
+
+      <!-- 异常处理 -->
+      <exception-handling #exceptionHandling [nodeInfo]="nodeInfo" (changeValue)="onSave()"></exception-handling>
+    </div>
+  </div>
+</div>

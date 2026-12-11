@@ -603,7 +603,7 @@ public class WorkflowValidationService {
                 if (NodeType.STREAM_TRANSFORM.getType().equals(node.getType())) {
                     validateStreamTransformNodeConfig(nodeMap, node, errors);
                 }
-                for (IRConfig irConfig : irConfigs.get(node.getType())) {
+                for (IRConfig irConfig : irConfigs.getOrDefault(node.getType(), List.of())) {
                     String id = irConfig.getId();
                     Map<String, Object> configs =
                         node.getNodeInfo().getConfigs() == null ? new HashMap<>() : node.getNodeInfo().getConfigs();
@@ -754,8 +754,59 @@ public class WorkflowValidationService {
                 }
             }
             case AGENT -> validateAgentTools(node, errors);
+            case REMOTE_AGENT -> validateRemoteAgentConfig(node, errors);
             default -> {
             }
+        }
+    }
+
+    private void validateRemoteAgentConfig(Node node, List<WorkflowValidationVOErrors> errors) {
+        Map<String, Object> configs = node.getNodeInfo().getConfigs();
+        if (configs == null) {
+            return;
+        }
+
+        Object modeValue = configs.get("addressing_mode");
+        String addressingMode = modeValue == null ? null : modeValue.toString();
+        if (addressingMode == null || addressingMode.trim().isEmpty()) {
+            errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                .setType(node.getType())
+                .setReason(i18nUtil.getMessage("workflow.validate.remote_agent.missing_addressing_mode")));
+            return;
+        }
+
+        if ("direct".equals(addressingMode)) {
+            // 直连模式：校验endpoint非空
+            Object directConfig = configs.get("direct");
+            Object endpoint = directConfig instanceof Map ? ((Map<?, ?>) directConfig).get("endpoint") : null;
+            if (endpoint == null || endpoint.toString().isEmpty()) {
+                errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                    .setType(node.getType())
+                    .setReason(i18nUtil.getMessage("workflow.validate.remote_agent.missing_endpoint")));
+            }
+        } else if ("rdc_card".equals(addressingMode)) {
+            // 选卡模式：校验agent_id非空
+            Object rdcCardConfig = configs.get("rdc_card");
+            Object agentId = rdcCardConfig instanceof Map ? ((Map<?, ?>) rdcCardConfig).get("agent_id") : null;
+            if (agentId == null || agentId.toString().isEmpty()) {
+                errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                    .setType(node.getType())
+                    .setReason(i18nUtil.getMessage("workflow.validate.remote_agent.missing_agent_id")));
+                return;
+            }
+
+            // 版本标签定向警告（不阻断，仅记录）
+            Object versionStrategy = ((Map<?, ?>) rdcCardConfig).get("version_strategy");
+            if ("fixed_label".equals(versionStrategy)) {
+                // 固定版本标签存在易碎性风险，记录警告但不阻断发布
+                log.warn("RemoteAgent node {} uses fixed_label version strategy, "
+                    + "this is fragile and may break if the label is removed.", node.getId());
+            }
+        } else {
+            // 未知寻址模式运行时无法解析目标，直接阻断发布
+            errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                .setType(node.getType())
+                .setReason(i18nUtil.getMessage("workflow.validate.remote_agent.unsupported_addressing_mode")));
         }
     }
 

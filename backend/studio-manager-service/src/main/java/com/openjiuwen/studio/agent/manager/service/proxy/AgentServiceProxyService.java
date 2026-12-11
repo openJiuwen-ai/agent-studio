@@ -94,6 +94,7 @@ import com.openjiuwen.studio.agent.manager.rce.client.AgentRuntimeClient;
 import com.openjiuwen.studio.agent.manager.service.AgentRuntimeService;
 import com.openjiuwen.studio.agent.manager.service.debugging.ControllerDebuggingMgmtService;
 import com.openjiuwen.studio.agent.manager.service.environment.EnvironmentCacheUtil;
+import com.openjiuwen.studio.agent.manager.service.remoteagent.RemoteAgentRuntimeParams;
 import com.openjiuwen.studio.agent.manager.utils.McpJsonUtils;
 
 import com.openjiuwen.studio.agent.manager.service.plugin.IPlugin;
@@ -372,6 +373,8 @@ public class AgentServiceProxyService {
         if (StringUtils.hasText(environmentId)) {
             url += "&environment_id=" + environmentId;
         }
+        // RemoteAgent 选卡模式依赖 globals 中的网关地址，单节点试运行入口同样需要注入
+        RemoteAgentRuntimeParams.inject(body);
         return streamWithExecutionContext(url, httpHeaders, JsonUtils.encode(body));
     }
 

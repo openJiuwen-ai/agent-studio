@@ -75,6 +75,7 @@ import com.openjiuwen.studio.agent.manager.rce.client.AgentRuntimeClient;
 import com.openjiuwen.studio.agent.manager.service.ShareResourceManagerService;
 import com.openjiuwen.studio.agent.manager.service.AgentRuntimeService;
 import com.openjiuwen.studio.agent.manager.service.WorkflowRuntimeService;
+import com.openjiuwen.studio.agent.manager.service.remoteagent.RemoteAgentRuntimeParams;
 import com.openjiuwen.studio.agent.manager.service.asset.AssetFreeTrialMgmtService;
 import com.openjiuwen.studio.agent.manager.observability.MdcScope;
 import com.openjiuwen.studio.agent.manager.service.proxy.AgentServiceProxyService;
@@ -361,6 +362,9 @@ public class AgentServiceProxyController {
         httpHeaders.remove(X_USER_PROFILE);
         // 仅画布 debug：动态登录用户写入 cust-userid + body.userId（#1728/#1761）
         RuntimeUserIdPropagator.applyLoginUserForCanvasTrial(httpHeaders, body::setUserId);
+
+        // RemoteAgent: inject gateway URL and tenant ID into globals for Python runtime
+        RemoteAgentRuntimeParams.inject(body);
 
         if (stream == null || stream) {
             String url = "%s/v1/%s/workflows/%s/conversations/%s?workspace_id=%s";
