@@ -863,6 +863,100 @@ def test_convergence_node_keeps_or_membership():
 
     # Direct-to-exit path: loop_exit alone releases ROUND_END.
     assert _fire_count(resolved, ["loop_exit"]) == 1, "direct exit path deadlocked"
-    # Business path: wait for both business end nodes, fire exactly once.
+    # Business path: late business end nodes must not re-arm the barrier.
     assert _fire_count(resolved, ["T1", "T2", "loop_exit"]) == 1
+    # loop_exit is a plain node: it fires as soon as the first business end
+    # node arrives, so an early loop_exit releases ROUND_END before the
+    # remaining business end nodes. This is the pre-regression behaviour.
     assert _fire_count(resolved, ["loop_exit", "T1", "T2"]) == 1
+    assert _fire_count(resolved, ["T1", "loop_exit", "T2"]) == 1
+
+
+def test_coexecuting_chain_is_not_a_convergence_node():
+    """Review follow-up to the convergence-node rule.
+
+    Same as ``test_coexecuting_not_latched_when_exclusives_remain``, but the
+    co-executing predecessor is a two-level chain:
+
+    fork -> done_a -> done_b; done_a / done_b -> JOIN; p1 / p2 -> JOIN
+
+    done_b is downstream of done_a, yet the exclusive siblings p1 / p2 of its
+    OR-group are not upstream of done_b. It is not a convergence node: with a
+    latch done_b alone would satisfy the OR-group and JOIN would fire before
+    p1 / p2 arrive. Expected: the same groups as without the rule.
+    """
+    g = _make_graph(
+        ["branchA", "T1", "T2", "合流", "fork", "done_a", "done_b", "p1", "p2", "JOIN"],
+        wait_for_all_ids={"JOIN"},
+    )
+    _add_router(g, "branchA", {"if": "T1", "default": "T2"})
+    _add_router(g, "fork", {"if": "p1", "default": "p2"})
+    for src, tgt in [
+        ("T1", "合流"),
+        ("T2", "合流"),
+        ("合流", "fork"),
+        ("fork", "done_a"),
+        ("done_a", "done_b"),
+        ("done_a", "JOIN"),
+        ("done_b", "JOIN"),
+        ("p1", "JOIN"),
+        ("p2", "JOIN"),
+    ]:
+        g.add_edge(src, tgt)
+
+    resolved = g._resolve_barrier_groups(
+        "JOIN", [{"done_a"}, {"done_b"}, {"p1"}, {"p2"}]
+    )
+    assert _groups_as_sets(resolved) == [
+        frozenset({"done_a"}),
+        frozenset({"done_b"}),
+        frozenset({"p1", "p2"}),
+    ]
+    assert _fire_count(resolved, ["done_a", "done_b"]) == 0, "fired before p1/p2"
+    assert _fire_count(resolved, ["done_a", "done_b", "p1"]) == 1
+
+
+def test_convergence_reachability_ignores_cycles_and_barrier():
+    """Review follow-up: reachability through a cycle or through the barrier
+    must not make a predecessor look like a convergence node.
+
+    fork -> p AND fork -> branch(if -> p1, s1 / default -> p2, s2);
+    p1 / p2 -> X; X -> Y -> p -> X (cycle); p1 / s1 / p2 / s2 / p -> JOIN.
+
+    p reaches the OR-group members p1 / p2 only through the back edge of the
+    cycle, so p can arrive before them. Latching p would fire JOIN on
+    ``q, p`` alone. p must stay a standalone AND-group.
+    """
+    g = _make_graph(
+        ["q", "fork", "branch", "p", "p1", "s1", "p2", "s2", "X", "Y", "JOIN"],
+        wait_for_all_ids={"JOIN"},
+    )
+    _add_router(g, "branch", {"if": ["p1", "s1"], "default": ["p2", "s2"]})
+    for src, tgt in [
+        ("q", "fork"),
+        ("fork", "p"),
+        ("fork", "branch"),
+        ("p1", "X"),
+        ("p2", "X"),
+        ("X", "Y"),
+        ("Y", "p"),
+        ("p", "X"),
+        ("q", "JOIN"),
+        ("p", "JOIN"),
+        ("p1", "JOIN"),
+        ("s1", "JOIN"),
+        ("p2", "JOIN"),
+        ("s2", "JOIN"),
+    ]:
+        g.add_edge(src, tgt)
+
+    resolved = g._resolve_barrier_groups(
+        "JOIN", [{"q"}, {"p"}, {"p1"}, {"s1"}, {"p2"}, {"s2"}]
+    )
+    assert _groups_as_sets(resolved) == [
+        frozenset({"p"}),
+        frozenset({"p1", "s1", "p2", "s2"}),
+        frozenset({"q"}),
+    ]
+    assert _fire_count(resolved, ["q", "p"]) == 0, "fired before p1/p2"
+    assert _fire_count(resolved, ["q", "p", "p1"]) == 1
