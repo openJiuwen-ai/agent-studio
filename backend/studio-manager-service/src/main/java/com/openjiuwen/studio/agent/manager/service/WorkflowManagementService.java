@@ -1235,14 +1235,11 @@ public class WorkflowManagementService implements IWorkflowManagementService {
 
         // FEAT-131: 权限校验通过后触发 A3 注销（失败不阻断删除，标记可重试）
         // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                try {
-                    a2aRegistrationService.deregisterOnOffline(workflowId);
-                } catch (Exception e) {
-                    log.warn("A2A deregistration hook error (non-blocking), workflowId={}", workflowId, e);
-                }
+        runA2aHookAfterCommit(() -> {
+            try {
+                a2aRegistrationService.deregisterOnOffline(workflowId);
+            } catch (Exception e) {
+                log.warn("A2A deregistration hook error (non-blocking), workflowId={}", workflowId, e);
             }
         });
         workflowEntity.setUpdatedAt(System.currentTimeMillis());
