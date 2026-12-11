@@ -554,9 +554,10 @@ class BeamSearchOptimizer(GreedyOptimizer):
         kept_placeholders = []
         for candidate in sorted_candidates:
             # 判重用 _fill_prompt（不含 examples 共享段），与主循环/Greedy 口径一致；
-            # 含任务级 self._seen_prompts（父候选已在 Greedy 调用中写入）
+            # 只比本轮 kept_full_prompts（Greedy 已把候选写入 self._seen_prompts），
+            # 不混合 seen_prompts 否则所有候选都命中被 continue 致 deduped 为空
             candidate_full_prompt = self._fill_prompt(candidate[0], candidate[1])
-            if is_duplicate_in(candidate_full_prompt, [*kept_full_prompts, *self._seen_prompts]):
+            if is_duplicate_in(candidate_full_prompt, kept_full_prompts):
                 continue
             # 指令本体级判重：完整提示词含示例段会稀释相似度导致漏判。
             # 但仅占位符改写的候选（指令本体未变、placeholder 实质改写）是有效候选，
@@ -570,7 +571,7 @@ class BeamSearchOptimizer(GreedyOptimizer):
             ) if kept_placeholders else False
             if (
                 not placeholder_changed
-                and is_duplicate_in(candidate[0], [*kept_instructions, *self._seen_instructions])
+                and is_duplicate_in(candidate[0], kept_instructions)
             ):
                 continue
             kept_full_prompts.append(candidate_full_prompt)
