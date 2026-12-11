@@ -10,6 +10,7 @@ from jiuwen.common.llm_service.language_model.base import LanguageModelInput
 from jiuwen.common.llm_service.messages import BaseMessage
 from jiuwen.common.llm_service.model_util import ModelUtil
 from jiuwen.common.log.base import logger
+from jiuwen.common.vision_utils import build_multimodal_content
 from jiuwen.controller.common.message import Message
 from jiuwen.controller.context_manager.context_manager import ContextManager
 from jiuwen.controller.task_planner.planning_modules.prompt_module import ChatContent
@@ -218,6 +219,20 @@ class LLMModule:
         """
         pass
 
+    async def _apply_multimodal_files(self, prompt: List[dict]) -> None:
+        """视觉模型才把附件转成图文混合 content；非视觉模型保持纯文本。
+
+        vl_enable 由管理器按模型类型（IMAGE_TO_TEXT）写入 IR extension，
+        并在创建模型实例时挂到模型对象上。非视觉模型若收到结构化 content，
+        模型服务可能直接拒绝整轮请求，因此这里必须保持门禁。
+        """
+        if not getattr(self.llm, "vl_enable", False):
+            return
+        for i, prompt_item in enumerate(prompt):
+            if prompt_item.get("files"):
+                prompt[i]["content"] = await build_multimodal_content(prompt_item)
+                prompt[i].pop("files")
+
     async def create_llm_input(self, runtime_data):
         """生成大模型输入"""
         prompt_info = runtime_data.get("prompt_info")
@@ -243,18 +258,8 @@ class LLMModule:
                 self.op_config.reserved_max_chat_rounds
             )
         )
-        # 处理文件，多模态场景需要转成文本和图片混合message
-        if hasattr(self.llm, "vl_enable") and self.llm.vl_enable:
-            for i, prompt_item in enumerate(prompt):
-                if "files" in prompt_item:
-                    mix_content = [{"type": "text", "text": prompt_item["content"]}]
-                    mix_content.extend(
-                        file
-                        for file in prompt_item["files"]
-                        if file.get("type") == "image_url"
-                    )
-                    prompt[i]["content"] = mix_content
-                    prompt[i].pop("files")
+        # 处理文件，多模态场景需要转成文本和图片混合 message。
+        await self._apply_multimodal_files(prompt)
         # user variable memory
         user_variable_str = await self.context_manager.get_memory_variables()
         if user_variable_str.strip():

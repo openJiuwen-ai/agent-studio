@@ -860,7 +860,14 @@ export class PreviewDebugComponent {
     let query = content;
     let files = [];
     if (uploadData?.[0]?.url && isUserInput) {
-      query = `${JSON.stringify(uploadData.map((item) => item.url))} ${query}`;
+      // 图片通过 files 作为多模态输入传递，不再把内网临时签名 URL 拼进 query，
+      // 避免模型把地址当正文去访问；非图片附件保留原有 URL 透传行为。
+      const textFileUrls = uploadData
+        .filter((item) => !item.isImage)
+        .map((item) => item.url);
+      if (textFileUrls.length) {
+        query = `${JSON.stringify(textFileUrls)} ${query}`;
+      }
       files = uploadData.map((item) => item.url);
     }
     let inputs: Record<string, AgentVal> = null;

@@ -884,6 +884,20 @@ class ReActAgentRunner:
         except Exception as e:
             workflow_logger.debug(f"OtelRail registration skipped: {e}")
 
+        # 3.1 请求级图片附件：ReAct 用户输入只接收文本 query，files 需单独注入
+        if req.params.files:
+            try:
+                from agent_runtime.runner.user_files_multimodal_rail import (
+                    UserFilesMultimodalRail,
+                )
+                await agent.register_rail(
+                    UserFilesMultimodalRail(req.params.files)
+                )
+            except Exception as e:
+                workflow_logger.warning(
+                    f"UserFilesMultimodalRail registration skipped: {e}"
+                )
+
         # 4. 注册工具
         try:
             await self._register_plugins(ir_json, agent, agent_id)
