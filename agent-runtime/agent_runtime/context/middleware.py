@@ -199,6 +199,11 @@ def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
     traceresponse 不回写；X-OTel-Trace-Id 仍可检索（走 effective/fallback）。
     """
     # 优先级：entry_sc（非流式，同源 traceresponse）> effective（流式 QA 恢复）> fallback。
+    # #1789 review：fallback 在有上游 traceparent 时 = 上游 trace_id（真实可检索，写）；
+    # 无上游时 = X-Request-Id 派生值（无 Span 响应检索不到，但仍写——派生值是契约②
+    # 保证的可检索值，rate>0 命中时后端有此 trace；rate=0/DROP 时后端无 span 是 OTel
+    # 采样固有特性，非契约违背，见 docstring）。无 entry_sc + 无 effective 时走 fallback
+    # 让流式（根 Span 在 body 消费时创建，写头时 entry_sc None）仍带可检索 trace_id。
     entry_sc = get_captured_entry_span_context()
     if entry_sc is not None:
         effective_trace_id_hex = format(entry_sc.trace_id, "032x")

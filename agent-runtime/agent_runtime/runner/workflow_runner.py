@@ -491,19 +491,16 @@ class WorkflowRunner:
                 # 恢复段复用首段的 exec_id，保证同一次执行的 execution_id 一致
                 saved_exec_id = await ExecutionIdStore.get(workflow_id, session_id)
                 if saved_trace_id:
-                    # #1789 review Medium（已知 bug，当前会触发）：TraceIdStore.save 每轮
-                    # 首段（L588）写入 current_trace_id = session.get_trace_id()（业务 trace_id
-                    # = X-Request-Id / 入站 trace_id 头），恢复段读到的是业务 trace_id。
-                    # 此处 _to_otel_trace_id(saved_trace_id) 按业务 trace_id 派生（md5 或直用），
-                    # attach INVALID 覆盖上游 ambient → 恢复段 OTel 根 Span trace_id =
-                    # md5(业务 trace_id)。但首段若带合法上游 traceparent，首段 OTel 根 Span
-                    # trace_id = 上游 trace_id（middleware 有上游分支不调
-                    # set_request_derived_trace_id），与恢复段 md5(业务 trace_id) 不一致 →
-                    # 首段/恢复段断成两条 OTel trace（按 saved/上游 trace_id 检索不到另一段）。
-                    # 完整修复方向：落盘时保存首段根 Span 的真实 OTel trace_id
-                    # （SpanContext.trace_id，经 registry register_session_trace 已登记），
-                    # 恢复段优先复用它；首段继承上游时继续 attach 上游 ambient 而非 INVALID 覆盖。
-                    # 当前保持与上游 fix/issue-1789 对齐，仅诚实标注已知 bug，待上游统一修复。
+                    # #1789 review Medium（已修复）：TraceIdStore.save 每轮首段（L588）
+                    # 写入 current_trace_id = session.get_trace_id()（业务 trace_id = X-Request-Id
+                    # / 入站 trace_id 头），恢复段读到的是业务 trace_id。此处
+                    # _to_otel_trace_id(saved_trace_id) 按业务 trace_id 派生（md5 或直用）。
+                    # 原 bug：无条件 attach INVALID 覆盖上游 ambient → 恢复段 OTel 根 Span
+                    # trace_id = md5(业务 trace_id)，首段带合法上游 traceparent 时首段 OTel
+                    # 根 Span trace_id = 上游 trace_id，两者不一致 → 首段/恢复段断成两条 OTel trace。
+                    # 修复（下方）：仅当当前 ambient 无效（请求未带合法 traceparent）时才 attach
+                    # INVALID 覆盖以强制真实根走 generator 派生 saved；带合法上游 traceparent 时
+                    # 保持基线行为（恢复段继承上游 trace，契约③成立），不覆盖。
                     # Update current OTel context to use saved_trace_id
                     if _HAS_OTEL:
                         # #1789 评论1：QA 恢复段须显式落在 saved_trace_id，不能依赖
@@ -529,18 +526,25 @@ class WorkflowRunner:
                         record_effective_trace_id_hex(
                             format(_to_otel_trace_id(saved_trace_id), "032x")
                         )
-                        _invalid_ambient = NonRecordingSpan(
-                            SpanContext(
-                                trace_id=0,
-                                span_id=0,
-                                is_remote=False,
-                                trace_flags=TraceFlags(0),
-                                trace_state=TraceState(),
+                        # #1789 review：仅当当前 ambient 无效（请求未带合法 traceparent）
+                        # 时才 attach INVALID 覆盖以强制真实根走 generator 派生 saved；
+                        # 带合法上游 traceparent 时保持基线行为（恢复段继承上游 trace，
+                        # 契约③成立），不覆盖——否则恢复段脱离上游 trace 成一条新 trace，
+                        # 与上游断链（已知 bug，现修正）。
+                        _cur_sc = otel_trace.get_current_span().get_span_context()
+                        if not _cur_sc.is_valid:
+                            _invalid_ambient = NonRecordingSpan(
+                                SpanContext(
+                                    trace_id=0,
+                                    span_id=0,
+                                    is_remote=False,
+                                    trace_flags=TraceFlags(0),
+                                    trace_state=TraceState(),
+                                )
                             )
-                        )
-                        _otel_ambient_override_token = otel_context.attach(
-                            otel_trace.set_span_in_context(_invalid_ambient)
-                        )
+                            _otel_ambient_override_token = otel_context.attach(
+                                otel_trace.set_span_in_context(_invalid_ambient)
+                            )
                 session = create_workflow_session_with_trace(
                     session_id=session_id,
                     trace_id=saved_trace_id,
