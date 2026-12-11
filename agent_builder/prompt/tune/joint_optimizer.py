@@ -834,6 +834,10 @@ class JointOptimizer:
     def continue_optimize(self, task_id: str):
         """continue optimize"""
         progress_info = ContextManager().get_checkpoint(task_id)
+        # 进程重启后内存检查点丢失，从 DB 恢复 progress_info（含 dedup_memory），
+        # 避免续跑丢失跨进程去重记忆
+        if progress_info is None:
+            progress_info = ContextManager().load_context(task_id)
         progress_info["id"] = task_id
         ContextManager().set(task_id, progress_info)
         new_run_time = calc_run_time(progress_info.get("create_time"))
