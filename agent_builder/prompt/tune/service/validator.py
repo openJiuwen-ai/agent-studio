@@ -187,11 +187,17 @@ class OptimizeInfoValidator:
     @classmethod
     def _validate_eval_execute_num(cls, optimize_info: Dict[str, Any]) -> None:
         """validate eval_execute_num"""
-        eval_execute_num = validate_parameter(
-            optimize_info, "eval_execute_num", int, required=False
-        )
+        # 手写校验：validate_parameter(int) 不排除 bool（bool 是 int 子类），
+        # 与 _validate_early_stop_score 口径一致，显式拒绝 bool
+        eval_execute_num = optimize_info.get("eval_execute_num")
         if eval_execute_num is None:
             return
+        if isinstance(eval_execute_num, bool) or not isinstance(
+            eval_execute_num, (int,)
+        ):
+            raise TaskParamsValidationException(
+                "'eval_execute_num' must be int-type"
+            )
         if (
             eval_execute_num < TuneConstant.MIN_EVAL_EXECUTE_NUM
             or eval_execute_num > TuneConstant.MAX_EVAL_EXECUTE_NUM
