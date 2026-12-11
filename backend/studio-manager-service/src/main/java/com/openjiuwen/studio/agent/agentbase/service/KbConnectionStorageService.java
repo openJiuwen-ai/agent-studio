@@ -254,7 +254,8 @@ public class KbConnectionStorageService {
                 JsonNode codeNode = param.get("code");
                 JsonNode valueNode = param.get("value");
                 if (codeNode != null && "model_config".equals(codeNode.asText())
-                    && valueNode != null && StringUtils.isNotEmpty(valueNode.asText())) {
+                    && valueNode != null && !valueNode.isNull()
+                    && StringUtils.isNotEmpty(valueNode.asText())) {
                     return true;
                 }
             }
