@@ -129,16 +129,18 @@ def _create_otel_tracer() -> Optional[Any]:
         )
 
         otel_tracer.id_generator = RequestDerivedIdGenerator()
-        # 验证挂载确实生效（#1789 review）：isinstance 仅能确认赋值被接受，无法
-        # 证明派生 trace_id 真生效（otel_tracer.id_generator 若为 read-only property
-        # 静默忽略赋值，isinstance 会读到原 RandomIdGenerator → False）。改为实际
-        # 调 generate_trace_id 验证：先设 ContextVar 派生值，调 generate_trace_id，
-        # 返回派生值才算真生效（防 property 静默忽略 + id_generator 接口变更）。
+        # 验证挂载确实生效（#1789 review）：仅回读 id_generator 属性无法证明「真实 Span
+        # 创建时 SDK 调用了派生 generator」（read-only property 赋值被忽略时回读到原
+        # RandomIdGenerator）。改为实际创建一个 Span，验证其 trace_id == 派生值——
+        # 真实 Span 创建走 SDK start_span → id_generator.generate_trace_id()，trace_id
+        # 等于派生值才算 generator 真挂载并被 Span 创建使用（防 property 静默忽略 +
+        # id_generator 接口变更 + generator 未接入 start_span 路径）。
         _probe_token = _request_derived_trace_id.set(0xABCD)
         try:
-            _probe_ok = (
-                otel_tracer.id_generator.generate_trace_id() == 0xABCD
-            )
+            with otel_tracer.start_as_current_span("idgen-probe") as _probe_span:
+                _probe_ok = (
+                    _probe_span.get_span_context().trace_id == 0xABCD
+                )
         finally:
             _request_derived_trace_id.reset(_probe_token)
         if _probe_ok:
