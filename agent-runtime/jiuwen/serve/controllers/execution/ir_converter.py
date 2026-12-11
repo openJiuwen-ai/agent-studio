@@ -32,6 +32,7 @@ from jiuwen.common.llm_service.base import ModelFactory
 from jiuwen.common.llm_service.model_util import ModelUtil
 from jiuwen.common.log.base import logger, get_x_execution_id
 from openjiuwen.core.common.logging import performance_logger, workflow_logger
+from openjiuwen.core.session.utils import split_nested_path
 from jiuwen.common.utils.utils import safe_json_loads_raise_exception, timed_cache_op
 from jiuwen.context.memory_engine.config.memory_ir_config import MemoryIrConfig
 from jiuwen.controller.agent.agent import Agent
@@ -56,7 +57,12 @@ from jiuwen.extension.patches.parallel_branch_grouping_patch import (
 )
 from jiuwen.extension.workflow_node.flow_agent import FlowAgent, FlowAgentConfig
 from jiuwen.extension.workflow_node.flow_aggregate import Aggregate
-from jiuwen.extension.workflow_node.flow_api import FlowApi
+from jiuwen.extension.workflow_node.flow_api import (
+    OLD_IR_PLUGIN_RESPONSE,
+    RAW_OUTPUT_DELTA,
+    FlowApi,
+    has_legacy_raw_output,
+)
 from jiuwen.extension.workflow_node.flow_card import FlowCard, FlowCardConfig
 from jiuwen.extension.workflow_node.flow_exception import ExceptionInfo
 from jiuwen.extension.workflow_node.flow_extractor import Extractor
@@ -2928,6 +2934,10 @@ class IRConverter:
 
         if resolved_type in {"jiuwen.message", "jiuwen.card", "jiuwen.flowCard"}:
             if stream_inputs_schema is not None:
+                if resolved_type == "jiuwen.message":
+                    stream_inputs_schema = _bind_message_plugin_deltas(
+                        stream_inputs_schema, node_by_id or {}
+                    )
                 _add_workflow_comp_with_exception(
                     workflow,
                     node_id,
@@ -4524,6 +4534,53 @@ def _extract_ref_source_id(value: Any) -> str | None:
     if not inner or "." not in inner:
         return None
     return inner.split(".")[0]
+
+
+def _legacy_raw_output_ref_source(value: Any) -> str | None:
+    """Return the source component ID when value references <source>.userFields.raw_output.
+
+    Path segments follow agent-core ``split_nested_path`` semantics, so both
+    ``${plugin.userFields.raw_output}`` and ``${plugin.userFields['raw_output']}``
+    are recognised. Aliases (``rawOutput`` / ``user_fields``) are deliberately not
+    matched: the runtime resolves stream frames by literal key, so those forms
+    never resolve there.
+    """
+    if (
+        not isinstance(value, str)
+        or not value.startswith("${")
+        or not value.endswith("}")
+    ):
+        return None
+    inner = value[2:-1]
+    # 引用边界：内部不能再嵌套引用（agent-core 不会把 ${a.b[${c}]} 当作单一路径）
+    if "{" in inner or "}" in inner:
+        return None
+    segments = split_nested_path(inner)
+    if len(segments) != 3:
+        return None
+    source_id, container, field = segments
+    if container != "userFields" or field != OLD_IR_PLUGIN_RESPONSE:
+        return None
+    return source_id if isinstance(source_id, str) else None
+
+
+def _bind_message_plugin_deltas(schema: Any, node_by_id: dict[str, dict]) -> Any:
+    """Keep legacy plugin completion frames out of a Message's streaming inputs."""
+    if isinstance(schema, dict):
+        return {key: _bind_message_plugin_deltas(value, node_by_id) for key, value in schema.items()}
+    if isinstance(schema, list):
+        return [_bind_message_plugin_deltas(value, node_by_id) for value in schema]
+
+    source_id = _legacy_raw_output_ref_source(schema)
+    if source_id is None:
+        return schema
+    source = node_by_id.get(source_id, {})
+    configs = source.get("configs") or {}
+    if source.get("type") in {"jiuwen.plugin", "jiuwen.api", "jiuwen.flowApi"} and configs.get("streaming"):
+        outputs = (configs.get("userFields") or {}).get("outputs") or []
+        if has_legacy_raw_output(outputs):
+            return f"${{{source_id}.{RAW_OUTPUT_DELTA}}}"
+    return schema
 
 
 def _split_inputs_schema_by_source(

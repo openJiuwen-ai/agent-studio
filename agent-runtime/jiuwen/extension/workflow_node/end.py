@@ -24,6 +24,7 @@ from jiuwen.extension.workflow.execution_session_ctx import (
     get_stream_final_output,
     set_stream_final_output,
 )
+from jiuwen.extension.workflow_node.flow_api import strip_internal_delta
 
 _TEMPLATE_SPLIT_PATTERN = re.compile(r"(\{\{[^{}]*?\}\})")
 
@@ -249,6 +250,17 @@ async def _skip_last_generator(gen: AsyncGenerator, meta_count: int) -> AsyncGen
         buf = buf[:-1]
     for item in buf:
         yield item
+
+
+async def _public_frame_generator(gen: AsyncGenerator) -> AsyncGenerator:
+    """逐帧去掉 FlowApi 的内部增量字段，保持 End 修复前看到的帧形状。
+
+    内部字段只为 Message 的流式引用而存在；End 整帧读取（``${node.[whole]}``）
+    会把它渲染进 answer 并累加到 message_end/workflow_end，故在进入渲染前过滤。
+    非 FlowApi 帧形状的字典原样透传。
+    """
+    async for item in gen:
+        yield strip_internal_delta(item)
 
 
 async def _interruptible_generator(
@@ -1254,7 +1266,7 @@ class End(BaseEnd):
             inputs = inputs[USER_FIELDS]
         if hasattr(inputs, "__aiter__"):
             async for input_chunk in inputs:
-                collected_inputs.append(input_chunk)
+                collected_inputs.append(strip_internal_delta(input_chunk))
             if len(collected_inputs) == 1:
                 final_inputs = collected_inputs[0]
             elif len(collected_inputs) > 1:
@@ -1263,6 +1275,20 @@ class End(BaseEnd):
                 final_inputs = {}
         else:
             final_inputs = inputs
+
+        # 聚合后统一过滤：整帧与生成器帧都不能把 FlowApi 内部增量字段带进回答、
+        # user_fields 与结束事件（与 transform 路径一致）。就地替换，保持本方法
+        # 原有的对输入字典的写入语义；同一源生成器复用同一个包装实例，保住
+        # build_output_to_input / flow_record 依赖的别名身份（#end_ 去重）。
+        if isinstance(final_inputs, dict):
+            wrapped_by_source: dict[int, AsyncGenerator] = {}
+            for key, value in list(final_inputs.items()):
+                if isinstance(value, AsyncGenerator):
+                    wrapped = wrapped_by_source.get(id(value))
+                    if wrapped is None:
+                        wrapped = _public_frame_generator(value)
+                        wrapped_by_source[id(value)] = wrapped
+                    final_inputs[key] = wrapped
 
         # 处理输入中的生成器值（与 invoke 一致）
         if final_inputs and isinstance(final_inputs, dict):
@@ -1512,12 +1538,12 @@ class End(BaseEnd):
                 is_reasoning = primary_key == "reasoning_content" or any("reasoning_content" in ek for ek in end_keys)
                 _on_complete = make_callback(primary_key, end_keys, is_reasoning)
                 wrapped = _interruptible_generator(
-                    gen, session, self._is_workflow_interrupted,
+                    _public_frame_generator(gen), session, self._is_workflow_interrupted,
                     on_complete=_on_complete,
                 )
-                inputs[primary_key] = wrapped
-                for ek in end_keys:
-                    inputs[ek] = wrapped
+                # 回写到组内所有键：任何仍指向原生成器的键都会绕过过滤与中断检查
+                for key in keys:
+                    inputs[key] = wrapped
 
             # 提取 outputs 中的非生成器值（输出字段以 #end_ 前缀标识）
             outputs = {

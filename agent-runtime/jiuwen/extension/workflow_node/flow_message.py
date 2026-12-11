@@ -37,6 +37,8 @@ from openjiuwen.core.workflow.components.flow.end_comp import (
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from jiuwen.extension.workflow_node.flow_api import strip_internal_delta
+
 MESSAGE_EVENT_TASK_COMPLETION = "task_completion"
 MESSAGE_COMPONENT_TYPE = "message"
 JIUWEN_MESSAGE_TYPE = "jiuwen.message"
@@ -266,6 +268,7 @@ class Message(WorkflowComponent):
         """Normalize a stream frame (str / LLM chunk dict / plain dict) to display text."""
         if value is None:
             return ""
+        value = strip_internal_delta(value)
         if isinstance(value, str):
             return value
         if isinstance(value, dict):
@@ -280,6 +283,11 @@ class Message(WorkflowComponent):
                 if direct is not None and not _is_async_iterable(direct):
                     return direct if isinstance(direct, str) else str(direct)
         return str(value)
+
+    @staticmethod
+    def _public_variables(variables: dict[str, Any]) -> dict[str, Any]:
+        """Structured templates read the raw variables; drop FlowApi's internal delta field."""
+        return {name: strip_internal_delta(value) for name, value in variables.items()}
 
     @staticmethod
     def _split_answer_think(answer: str) -> tuple[str, str]:
@@ -371,7 +379,7 @@ class Message(WorkflowComponent):
         struct_answer = ""
         if self._conf.enable_struct_message and self._conf.struct_output_template:
             struct_answer = self._format_struct_answer(
-                final_res, self._conf.struct_output_template, user
+                final_res, self._conf.struct_output_template, self._public_variables(user)
             )
         answer, think = self._split_answer_think(final_res)
         end_payload: dict[str, Any] = {
@@ -473,7 +481,7 @@ class Message(WorkflowComponent):
             struct_answer = ""
             if self._conf.enable_struct_message and self._conf.struct_output_template:
                 struct_answer = self._format_struct_answer(
-                    final_res, self._conf.struct_output_template, user
+                    final_res, self._conf.struct_output_template, self._public_variables(user)
                 )
             answer, think = self._split_answer_think(final_res)
             node_id = session.get_component_id()
