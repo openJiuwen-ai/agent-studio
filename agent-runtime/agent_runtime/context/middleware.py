@@ -16,12 +16,15 @@ COM-05：conversation_id 按声明式路由来源矩阵解析（路径段 / 直�
 关联字段由当前 ContextVar 注入），不再依赖外层 ServerErrorMiddleware。
 
 SYNC-01 P3.2 adapt（2026-09-19）：
-- 保留新分支 sync_01 独有能力：OTel span 注入（_to_otel_trace_id + NonRecordingSpan
-  + otel_context.attach）、jiuwen request_ctx（set_x_request_id/execution_id）、
-  IR 加载缓存（ir_load_cache）、客户 header 分仓（customer_headers）、env_variables
-  占位、effective userId 配置覆盖。
-- OTel trace_id 继续从 request_id 派生（D-A 决策 a：保留新 OTel 行为，业务
-  trace_id 独立选值；两者映射可核查，不假定字面同）。
+- 保留新分支 sync_01 独有能力：OTel trace_id 派生（_to_otel_trace_id +
+  RequestDerivedIdGenerator 经 ContextVar 绑定，无上游 traceparent 时真实根 Span
+  沿用派生 trace_id；不再注入 NonRecordingSpan 虚拟父以避免链路缺根）、jiuwen
+  request_ctx（set_x_request_id/execution_id）、IR 加载缓存（ir_load_cache）、
+  客户 header 分仓（customer_headers）、env_variables 占位、effective userId
+  配置覆盖。
+- OTel trace_id 从 request_id 派生（D-A 决策 a：保留新 OTel 行为，业务
+  trace_id 独立选值；两者映射可核查，不假定字面同）。有上游 traceparent 时
+  优先沿用上游 trace_id 与父关系（#1789 契约③，跨服务贯通）。
 - error 收口（build_unhandled_error_response / _conflict_response）P5-R3
   （2026-09-21）已落地 COM-03 error_factory：build_unhandled_error_response
   → from_internal/build_json_response（openjiuwen.12100004 INTERNAL_ERROR 500），
@@ -58,10 +61,24 @@ except ImportError:
     # set_session_id 旧版不返回 token → trace_token=None → reset 跳过（middleware 已检查 None）
     def reset_session_id(_token):
         pass
-from agent_runtime.observability.otel_parent_flags import resolve_injected_trace_flags
+from agent_runtime.common.config import settings
+from agent_runtime.observability.otel_explicit_parent_bridge import (
+    resolve_explicit_parent_trace_flags,
+)
+from agent_runtime.observability.otel_trace_context import (
+    get_captured_entry_span_context,
+    get_effective_trace_id_hex,
+    is_derived_id_generator_active,
+    reset_entry_capture_holder,
+    reset_effective_trace_id_holder,
+    reset_request_derived_trace_id,
+    set_entry_capture_holder,
+    set_effective_trace_id_holder,
+    set_request_derived_trace_id,
+)
 from opentelemetry import context as otel_context, trace as otel_trace
-from opentelemetry.trace import SpanContext, TraceState
-from opentelemetry.trace.span import NonRecordingSpan
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceState
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -97,6 +114,111 @@ def _to_otel_trace_id(trace_id_str: str) -> int:
         if val != 0:
             return val
     return int(hashlib.md5(trace_id_str.encode()).hexdigest(), 16)
+
+
+def _extract_upstream_traceparent(request: Request):
+    """提取 W3C traceparent（+ tracestate）为 OTel 上下文；缺失/非法返回 None（#1789 契约③）。
+
+    有合法上游 traceparent 时作 ambient，SDK 创建的真实根 Span 沿用上游
+    trace_id 与父关系（父 Span 存在于上游，非悬空），保持跨服务链路贯通。
+    非法/缺失回退到无上游路径（X-Request-Id 派生根）。
+
+    tracestate 一并携带（W3C）：传播器 extract 只读 carrier 里给定的键，
+    只传 traceparent 会丢弃上游 vendor 采样/传播状态，跨服务传播不完整。
+    """
+    raw_traceparent = request.headers.get("traceparent")
+    if not raw_traceparent:
+        return None
+    # tracestate 可选；W3C 规范允许缺失。仅传实际存在的键，避免传播器收到空值。
+    carrier = {"traceparent": raw_traceparent}
+    raw_tracestate = request.headers.get("tracestate")
+    if raw_tracestate:
+        carrier["tracestate"] = raw_tracestate
+    try:
+        # 传入空 Context（#1789 review）：传播器默认用当前 ambient context 作基底，
+        # 非法/截断/多余段 traceparent 时原样返回该 ambient（而非 INVALID），若外层已有
+        # 有效 ambient span 会误判为合法上游。传入空 Context 使基底无 span，提取失败
+        # 时返回空 Context（get_current_span 为 INVALID），与下游 is_valid 校验一致。
+        ctx = TraceContextTextMapPropagator().extract(carrier, context=otel_context.Context())
+    except Exception:  # noqa: BLE001 — 传播器解析边界，非法值降级为无上游
+        return None
+    span_context = otel_trace.get_current_span(ctx).get_span_context()
+    if span_context is None or not span_context.is_valid:
+        return None
+    # 校验提取结果确为 remote span（#1789 review）：传播器返回的合法上游 traceparent
+    # 解析出的 SpanContext 是 is_remote=True；非 remote（本地 ambient 误入）不算上游。
+    if not span_context.is_remote:
+        return None
+    # #1789 评论2 + Medium：上游 traceparent 的 trace_flags 按 OTEL_SAMPLE_RATE 归一化——
+    # SDK ParentBased 对 remote parent 用 remote_parent_sampled(默认 ALWAYS_ON)，
+    # 不经过 root TraceIdRatioBased(rate)；若直接 attach 上游 flags(sampled=01)，
+    # rate=0 被绕过（#1644/#1713 契约④回退）。归一化规则（与
+    # otel_explicit_parent_bridge.resolve_explicit_parent_trace_flags 一致）：
+    # ① rate<=0 → 未采样（防绕过，采样开关控制权留运维侧）；
+    # ② 上游显式未采样(flags=00) → 保持未采样（尊重上游决策，不违背 ParentBased
+    #    remote_parent_not_sampled=ALWAYS_OFF 语义，避免上游明确未采样的 Trace 被导出）；
+    # ③ 上游采样(flags=01)且 rate>0 → 透传采样（rate=0 已被①覆盖为未采样）。
+    upstream_flags_hex = format(int(span_context.trace_flags), "02x")
+    normalized_flags = resolve_explicit_parent_trace_flags(
+        span_context.trace_id, upstream_flags_hex
+    )
+    # #1789 review Low:两条分支均基于当前 context 构造,保留 baggage 等其它 OTel 键
+    # (flags 未变分支原返回基于空 Context 的提取结果 ctx,attach 后丢弃当前 context
+    # 的 baggage;flags 变化分支用 set_span_in_context 默认当前 context 保留 baggage。
+    # 统一基于当前 context,语义一致)。
+    final_sc = SpanContext(
+        trace_id=span_context.trace_id,
+        span_id=span_context.span_id,
+        is_remote=True,
+        trace_flags=normalized_flags,
+        trace_state=span_context.trace_state,
+    )
+    return otel_trace.set_span_in_context(
+        NonRecordingSpan(final_sc), context=otel_context.get_current()
+    )
+
+
+def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
+    """响应头回写 trace_id（#1754/#1789）。
+
+    X-OTel-Trace-Id（可检索契约，硬保证）= 本服务首个 Span 的实际 trace_id：
+      - QA 恢复段在 call_next 子任务内 record_effective_trace_id_hex 覆盖 fallback
+        （saved 派生 ≠ 本次 request_id 派生），优先读它。注意：仅非流式（run_blocking
+        body 在 call_next 内消费）有效，X-OTel-Trace-Id = saved 派生；流式（SSE body 在
+        call_next 返回后才消费）record 在生成器体内执行，写头时 holder 空，走 fallback
+        （本次 request_id 派生），非 saved 派生——Starlette BaseHTTPMiddleware+
+        StreamingResponse 固有时序限制（见 middleware.py:392-397 注释）。
+      - 取 ``EntrySpanCaptureProcessor`` 经可变 holder 回传的入口 Span trace_id
+        （与 traceresponse 同源），非流式路径可用。
+      - 无捕获（采样率 0 DROP / 流式 body 未消费 Span 未创建）时降级回 fallback
+        （本次 X-Request-Id 派生值 / 上游 trace_id）。
+    采样导出（rate>0 且命中）时可检索；rate=0 或比例采样 DROP 时根 Span 不导出，
+    后端无此 trace，按 X-OTel-Trace-Id 检索为 0 条（OTel 采样固有特性，非契约违背）。
+
+    traceresponse（W3C，尽力而为，非硬契约）= 本服务首个 Span 的完整上下文
+    （trace_id + span_id + trace_flags），仅非流式路径（entry_sc 有值）回写。
+    流式（SSE）响应头在 body 消费前写入，此时 Span 尚未创建（entry_sc None），
+    traceresponse 不回写；X-OTel-Trace-Id 仍可检索（走 effective/fallback）。
+    """
+    # 优先级：entry_sc（非流式，同源 traceresponse）> effective（流式 QA 恢复）> fallback。
+    entry_sc = get_captured_entry_span_context()
+    if entry_sc is not None:
+        effective_trace_id_hex = format(entry_sc.trace_id, "032x")
+    else:
+        effective_hex = get_effective_trace_id_hex()
+        if effective_hex:
+            effective_trace_id_hex = effective_hex
+        elif fallback_trace_id_hex:
+            effective_trace_id_hex = fallback_trace_id_hex
+        else:
+            return
+    response.headers["X-OTel-Trace-Id"] = effective_trace_id_hex
+    if entry_sc is not None:
+        response.headers["traceresponse"] = (
+            f"00-{effective_trace_id_hex}"
+            f"-{format(entry_sc.span_id, '016x')}"
+            f"-{format(int(entry_sc.trace_flags), '02x')}"
+        )
 
 
 def _capture_customer_headers(request: Request) -> dict[str, str]:
@@ -221,26 +343,61 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         # （DEF-03 §3.2：set 与 try 之间零操作——sets 本身即 try 的首段。）
         _jiuwen_ctx_token = None
         _otel_token = None
+        _upstream_ctx = None  # #1789 review:声明前置,防 except 读未定义变量 NameError
+        _derived_trace_id_token = None
+        _entry_capture_token = None
+        _effective_trace_id_token = None
         request_token = None
         trace_token = None
+        # call_next 前定格的 trace_id（无上游=X-Request-Id 派生；有上游=上游
+        # trace_id）。作响应头 X-OTel-Trace-Id 的 fallback——未采样（entry_sc None）
+        # 时用此值；已采样时 entry_sc 经可变 holder 回传，X-OTel-Trace-Id 取实际值。
+        _fallback_trace_id_hex = ""
         try:
             _jiuwen_ctx_token = _jiuwen_request_ctx.set({})
             set_x_request_id(request_id)
             set_x_execution_id(execution_id)
-            # 注入 OTel 上下文，使 openjiuwen 创建的 span 继承业务关联 trace_id
-            # （D-A：OTel trace 从 request_id 派生，业务 trace_id 独立选值）
-            # TraceFlags 必须按 OTEL_SAMPLE_RATE 决策：硬编码 SAMPLED 会让
-            # ParentBased 采样器跟随父决策，导致采样率 0 被静默绕过（#1644/#1713）。
-            _otel_trace_id = _to_otel_trace_id(request_id)
-            _otel_span_ctx = SpanContext(
-                trace_id=_otel_trace_id,
-                span_id=int(uuid.uuid4().hex[:16], 16),
-                is_remote=False,
-                trace_flags=resolve_injected_trace_flags(_otel_trace_id),
-                trace_state=TraceState(),
-            )
-            _otel_span = NonRecordingSpan(_otel_span_ctx)
-            _otel_token = otel_context.attach(otel_trace.set_span_in_context(_otel_span))
+            # OTel 上下文处理（#1789）：不再注入 NonRecordingSpan 虚拟父——
+            # 虚拟父永不导出，使本地 Trace 首个 Span 带一个不存在的 parent_span_id，
+            # 后端链路缺根。改为解耦两件事：
+            # ① 有合法上游 traceparent：提取 W3C 上下文作 ambient，SDK 真实根 Span
+            #    沿用上游 trace_id 与父关系（父存在于上游，非悬空），跨服务贯通；
+            # ② 无 traceparent：不注入父，SDK 以 INVALID ambient 创建真实根 Span
+            #    （parent_span_id 为空），trace_id 由 RequestDerivedIdGenerator 从
+            #    X-Request-Id 派生（32 hex 直接用，否则 md5），可按业务请求 ID 检索。
+            #    已知权衡（#1789 Low）：不注入 ambient 覆盖，若外层已有合法 OTel span
+            #    （未来接入 ASGI instrumentation / 其它中间件），本服务首个 Span 成该
+            #    外层 span 的子 Span，trace_id 不再由 X-Request-Id 派生（契约②失效）。
+            #    旧实现注入 NonRecordingSpan 显式覆盖外层 ambient，但导致缺根（#1789
+            #    修复目标）。本仓库已 grep 确认无外层 OTel 插桩依赖；未来接入时需评估。
+            # 采样 flags 仍由 OTEL_SAMPLE_RATE 决策：有上游 traceparent 时在
+            # _extract_upstream_traceparent 内按 rate 归一化 flags(rate<=0 清未采样)，
+            # 无 traceparent 时真实根走 ParentBased 根采样器(TraceIdRatioBased)，
+            # 两种分支均不被父 flags 绕过(#1644/#1713 契约④不回退)。
+            _upstream_ctx = _extract_upstream_traceparent(request)
+            if _upstream_ctx is not None:
+                _otel_token = otel_context.attach(_upstream_ctx)
+                _fallback_trace_id_hex = format(
+                    otel_trace.get_current_span(_upstream_ctx)
+                    .get_span_context()
+                    .trace_id,
+                    "032x",
+                )
+            else:
+                _derived_trace_id_int = _to_otel_trace_id(request_id)
+                _derived_trace_id_token = set_request_derived_trace_id(_derived_trace_id_int)
+                _fallback_trace_id_hex = format(_derived_trace_id_int, "032x")
+            # 设可变 holder（#1789）：call_next 子任务里 EntrySpanCaptureProcessor
+            # .on_start 向此 holder in-place append，父任务 call_next 后读回——
+            # 子→父回传的唯一通道（ContextVar .set 在子任务不回传父任务）。
+            _entry_capture_token = set_entry_capture_holder()
+            # #1789 warning1：QA 恢复段在 call_next 子任务内 record_effective_trace_id_hex
+            # 覆盖 fallback（saved 派生 ≠ 本次 request_id 派生）。注意：仅非流式
+            # （run_blocking body 在 call_next 内消费）holder 有效，X-OTel-Trace-Id =
+            # saved 派生；流式（SSE body 在 call_next 返回后才消费）record 在生成器
+            # 体内执行，写头时 holder 空，走 fallback（本次 request_id 派生），非 saved
+            # 派生——Starlette BaseHTTPMiddleware+StreamingResponse 固有时序限制。
+            _effective_trace_id_token = set_effective_trace_id_holder()
             request_token = _request_ctx.set(ctx)
             trace_token = set_session_id(trace_id)
 
@@ -351,17 +508,30 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             response = await call_next(request)
             # COM-05: 响应回写本次 X-Request-Id（成功/404/校验/业务响应统一）
             response.headers[X_REQUEST_ID] = request_id
+            # #1789 Low：有上游 traceparent 时真实 trace_id 来自上游（不需 id_generator
+            # 派生），fallback=上游 trace_id=实际，即使 generator 挂载失败也应写头；
+            # 无上游时 trace_id 依赖 generator 派生，generator 失败则头误导须抑制。
+            if settings.otel.enabled and (
+                is_derived_id_generator_active() or _upstream_ctx is not None
+            ):
+                _write_trace_response_headers(response, _fallback_trace_id_hex)
             return response
         except JiuWenBaseException:
             # 框架业务异常透传至 server.py 的 i18n handler（保 error_code），
             # 不在此收口——其响应契约由 server.py JiuWenBaseException handler 处理。
             # finally 仍逆序 reset；handler 读 request.state（非 ContextVar）不受影响。
+            # X-OTel-Trace-Id / traceresponse 响应头不在本分支写（响应由 server.py handler
+            # 构造）；如需业务异常响应带 trace 头，须在 server.py handler 补写（#1789 review 建议）。
             raise
         except Exception as exc:  # 请求级异常边界，需收口全部未处理异常
             # COM-05: token 有效期内收口未处理异常——固定外层关联字段由当前
             # ContextVar 注入（而非仅拼进 message）；finally 仍逆序 reset
             err_response = build_unhandled_error_response(request, exc)
             err_response.headers[X_REQUEST_ID] = request_id
+            if settings.otel.enabled and (
+                is_derived_id_generator_active() or _upstream_ctx is not None
+            ):
+                _write_trace_response_headers(err_response, _fallback_trace_id_hex)
             return err_response
         finally:
             # LIFO 逆序、条件 reset：建立期任一 set 抛错时，已得 token 仍尝试恢复
@@ -379,5 +549,23 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                         if _otel_token is not None:
                             otel_context.detach(_otel_token)
                     finally:
-                        if _jiuwen_ctx_token is not None:
-                            _jiuwen_request_ctx.reset(_jiuwen_ctx_token)
+                        try:
+                            if _derived_trace_id_token is not None:
+                                reset_request_derived_trace_id(_derived_trace_id_token)
+                        finally:
+                            try:
+                                if _jiuwen_ctx_token is not None:
+                                    _jiuwen_request_ctx.reset(_jiuwen_ctx_token)
+                            finally:
+                                # #1789：reset 入口 Span 捕获 holder（token-based，恢复
+                                # 为 None）——holder 由本 middleware 在 call_next 前设，
+                                # call_next 后已读；reset 防泄漏给复用同一 async task 的下
+                                # 一请求。建立期未设（token None）则跳过。
+                                # #1789 review:逐层嵌套 try/finally（与本文件其他 reset
+                                # 一致），前一个抛异常时后一个仍执行，不跳过。
+                                try:
+                                    if _entry_capture_token is not None:
+                                        reset_entry_capture_holder(_entry_capture_token)
+                                finally:
+                                    if _effective_trace_id_token is not None:
+                                        reset_effective_trace_id_holder(_effective_trace_id_token)
