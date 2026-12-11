@@ -6,27 +6,36 @@ package com.openjiuwen.studio.agent.manager.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import com.openjiuwen.studio.agent.common.utils.I18nUtil;
-import com.openjiuwen.studio.agent.manager.dto.WorkflowValidationVOErrors;
+import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
+import com.openjiuwen.studio.agent.manager.dto.WorkflowEdgeVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowFieldVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowFieldVOValue;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowNodeVO;
+import com.openjiuwen.studio.agent.manager.dto.WorkflowVO;
+import com.openjiuwen.studio.agent.manager.dto.WorkflowValidationVO;
+import com.openjiuwen.studio.agent.manager.dto.WorkflowValidationVOErrors;
+import com.openjiuwen.studio.agent.manager.service.md.ModelServiceManager;
+import com.openjiuwen.studio.agent.manager.service.plugin.IPluginBase;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.any;
 
 /**
  * WorkflowValidationService 默认值类型校验相关纯函数单元测试。
@@ -44,8 +53,8 @@ class WorkflowValidationServiceTest {
         // 被测代码调 getMessage(key) 单参数(varargs 空)与 getMessage(key, args) 两参数两种形式，
         // any(Object[].class) 匹配 varargs 数组(含空数组)，两个 stub 覆盖两种调用形式。
         I18nUtil i18nUtil = mock(I18nUtil.class);
-        when(i18nUtil.getMessage(anyString())).thenReturn("mocked message");
-        when(i18nUtil.getMessage(anyString(), any(Object[].class))).thenReturn("mocked message");
+        when(i18nUtil.getMessage(anyString())).thenReturn("mocked message {0} {1}");
+        when(i18nUtil.getMessage(anyString(), any(Object[].class))).thenReturn("mocked message {0} {1}");
         ReflectionTestUtils.setField(service, "i18nUtil", i18nUtil);
     }
 
@@ -430,172 +439,126 @@ class WorkflowValidationServiceTest {
         return elementSchema;
     }
 
-    // ===== 插件引用类型兼容（bug 5142740）=====
+    // ===== 插件 / MCP 跨类型引用回归测试（交由 runtime 自动强转，校验层不阻断）=====
 
     @Test
-    void isRefTypeCompatible_integerVsString_shouldBeFalse() {
-        Boolean ok = (Boolean) invoke("isRefTypeCompatible", "integer", "string");
-        assertFalse(ok, "integer 入参不可引用 string");
+    void validate_pluginStringInputRefObjectAndInteger_shouldPass() {
+        WorkflowFieldVO objOutput = buildField("object", List.of(buildSubField("b", "string")));
+        objOutput.setName("payload");
+
+        WorkflowFieldVO intOutput = buildField("integer", null);
+        intOutput.setName("count");
+
+        WorkflowNodeVO startNode = new WorkflowNodeVO();
+        startNode.setId("node_start");
+        startNode.setType("Start");
+        startNode.setOutputs(List.of(objOutput, intOutput));
+
+        WorkflowFieldVO refObjInput = buildRefInput("text_from_obj", "string", "node_start", "payload");
+        WorkflowFieldVO refIntInput = buildRefInput("text_from_int", "string", "node_start", "count");
+
+        Map<String, Object> pluginConfigs = new HashMap<>();
+        pluginConfigs.put("id", "plugin_1");
+        pluginConfigs.put("tool_id", "tool_1");
+
+        WorkflowNodeVO pluginNode = new WorkflowNodeVO();
+        pluginNode.setId("node_plugin");
+        pluginNode.setType("Plugin");
+        pluginNode.setConfigs(pluginConfigs);
+        pluginNode.setInputs(List.of(refObjInput, refIntInput));
+
+        WorkflowVO workflow = buildLinearWorkflow(startNode, pluginNode);
+        prepareValidateDependencies(workflow);
+
+        RequestContextUtils.setRequestAuthTokenAndProjectId("test-token", "proj_1");
+        try {
+            WorkflowValidationVO result = service.validate("proj_1", "ws_1", workflow);
+            assertTrue(result.isSuccess(), "插件 string 入参引用上游 object/integer 时应校验通过");
+            assertTrue(result.getErrors().isEmpty(), "不应产生类型不一致错误: " + result.getErrors());
+        } finally {
+            RequestContextUtils.remove();
+        }
     }
 
     @Test
-    void isRefTypeCompatible_stringVsFileImage_shouldBeTrue() {
-        Boolean ok = (Boolean) invoke("isRefTypeCompatible", "string", "file/image");
-        assertTrue(ok, "string 入参可兼容 file/image");
+    void validate_mcpStringInputRefObject_shouldPass() {
+        WorkflowFieldVO objOutput = buildField("object", List.of(buildSubField("b", "string")));
+        objOutput.setName("payload");
+
+        WorkflowNodeVO startNode = new WorkflowNodeVO();
+        startNode.setId("node_start");
+        startNode.setType("Start");
+        startNode.setOutputs(List.of(objOutput));
+
+        WorkflowFieldVO refObjInput = buildRefInput("text_from_obj", "string", "node_start", "payload");
+
+        WorkflowNodeVO mcpNode = new WorkflowNodeVO();
+        mcpNode.setId("node_mcp");
+        mcpNode.setType("Mcp");
+        mcpNode.setConfigs(new HashMap<>());
+        mcpNode.setInputs(List.of(refObjInput));
+
+        WorkflowVO workflow = buildLinearWorkflow(startNode, mcpNode);
+        prepareValidateDependencies(workflow);
+
+        WorkflowValidationVO result = service.validate("proj_1", "ws_1", workflow);
+        assertTrue(result.isSuccess(), "MCP string 入参引用上游 object 时应校验通过");
+        assertTrue(result.getErrors().isEmpty(), "不应产生类型不一致错误: " + result.getErrors());
     }
 
-    @Test
-    void isRefTypeCompatible_stringVsFileVideo_shouldBeTrue() {
-        Boolean ok = (Boolean) invoke("isRefTypeCompatible", "string", "file/video");
-        assertTrue(ok, "string 入参可兼容 file/video");
-    }
-
-    @Test
-    void normalizeWorkflowFieldType_arrayWithSchema_shouldExpand() {
-        WorkflowFieldVO field = buildField("array", Map.of("type", "string"));
-        String normalized = (String) invoke("normalizeWorkflowFieldType", field);
-        assertEquals("array<string>", normalized);
-    }
-
-    @Test
-    void validateRefTypeMatch_pluginIntegerRefQuery_shouldAddError() {
-        WorkflowFieldVO startQuery = new WorkflowFieldVO();
-        startQuery.setName("query");
-        startQuery.setType("string");
-
-        WorkflowNodeVO startInfo = new WorkflowNodeVO();
-        startInfo.setId("node_start");
-        startInfo.setType("Start");
-        startInfo.setOutputs(List.of(startQuery));
-
-        WorkflowFieldVO pluginInput = new WorkflowFieldVO();
-        pluginInput.setName("count");
-        pluginInput.setType("integer");
-
-        WorkflowNodeVO pluginInfo = new WorkflowNodeVO();
-        pluginInfo.setId("node_plugin");
-        pluginInfo.setType("Plugin");
-        pluginInfo.setInputs(List.of(pluginInput));
-
-        WorkflowValidationService.Node startNode = new WorkflowValidationService.Node(startInfo);
-        WorkflowValidationService.Node pluginNode = new WorkflowValidationService.Node(pluginInfo);
-
-        Map<String, WorkflowValidationService.Node> nodeMap = new HashMap<>();
-        nodeMap.put("node_start", startNode);
-        nodeMap.put("node_plugin", pluginNode);
-
+    private WorkflowFieldVO buildRefInput(String name, String declaredType, String refNodeId, String refVarName) {
         Map<String, String> refMap = new HashMap<>();
-        refMap.put("ref_node_id", "node_start");
-        refMap.put("ref_var_name", "query");
-        refMap.put("source", "system");
+        refMap.put("ref_node_id", refNodeId);
+        refMap.put("ref_var_name", refVarName);
+        refMap.put("source", "user");
 
-        java.util.Set<WorkflowValidationVOErrors> errors = new java.util.HashSet<>();
-        ReflectionTestUtils.invokeMethod(service, "validateRefTypeMatch", nodeMap, refMap, pluginNode, pluginInput,
-            errors);
-        assertFalse(errors.isEmpty(), "插件 integer 引用 start.query(string) 应报类型不一致");
+        WorkflowFieldVOValue value = new WorkflowFieldVOValue();
+        value.setType(WorkflowFieldVOValue.TypeEnum.REF);
+        value.setContent(refMap);
+
+        WorkflowFieldVO field = new WorkflowFieldVO();
+        field.setName(name);
+        field.setType(declaredType);
+        field.setValue(value);
+        return field;
     }
 
-    @Test
-    void resolveOutputFieldByRefPath_nestedObject_shouldResolveLeafType() {
-        WorkflowFieldVO userId = new WorkflowFieldVO();
-        userId.setName("user_id");
-        userId.setType("string");
+    private WorkflowVO buildLinearWorkflow(WorkflowNodeVO startNode, WorkflowNodeVO middleNode) {
+        WorkflowNodeVO endNode = new WorkflowNodeVO();
+        endNode.setId("node_end");
+        endNode.setType("End");
+        endNode.setConfigs(new HashMap<>());
 
-        WorkflowFieldVO sys = new WorkflowFieldVO();
-        sys.setName("sys");
-        sys.setType("object");
-        sys.setSchema(List.of(userId));
+        WorkflowEdgeVO e1 = new WorkflowEdgeVO().setSource(startNode.getId()).setTarget(middleNode.getId());
+        WorkflowEdgeVO e2 = new WorkflowEdgeVO().setSource(middleNode.getId()).setTarget(endNode.getId());
 
-        WorkflowFieldVO resolved = (WorkflowFieldVO) invoke("resolveOutputFieldByRefPath", List.of(sys), "sys.user_id");
-        assertNotNull(resolved);
-        assertEquals("user_id", resolved.getName());
-        assertEquals("string", resolved.getType());
+        WorkflowVO workflow = new WorkflowVO();
+        workflow.setId("wf_1");
+        workflow.setName("test_wf");
+        workflow.setNodes(List.of(startNode, middleNode, endNode));
+        workflow.setEdges(List.of(e1, e2));
+        return workflow;
     }
 
-    @Test
-    void validateRefTypeMatch_pluginIntegerRefNestedString_shouldAddError() {
-        WorkflowFieldVO userId = new WorkflowFieldVO();
-        userId.setName("user_id");
-        userId.setType("string");
+    private void prepareValidateDependencies(WorkflowVO workflow) {
+        ModelServiceManager modelServiceManager = mock(ModelServiceManager.class);
+        when(modelServiceManager.queryAllAvailableServiceIds(anyString(), anyString())).thenReturn(Set.of());
 
-        WorkflowFieldVO sys = new WorkflowFieldVO();
-        sys.setName("sys");
-        sys.setType("object");
-        sys.setSchema(List.of(userId));
+        IPluginBase pluginDomain = mock(IPluginBase.class);
+        when(pluginDomain.validateAuth(anyString(), anyString(), anyMap())).thenReturn(true);
 
-        WorkflowNodeVO startInfo = new WorkflowNodeVO();
-        startInfo.setId("node_start");
-        startInfo.setType("Start");
-        startInfo.setOutputs(List.of(sys));
+        IrAdapterService irAdapterService = mock(IrAdapterService.class);
+        when(irAdapterService.addEdgeExceptionBranch(any(), anyMap())).thenReturn(workflow.getEdges());
+        when(irAdapterService.addNodeExceptionBranch(any(), anyMap())).thenReturn(workflow.getNodes());
+        when(irAdapterService.addParallelTag(anyList(), anyList(), anySet())).thenReturn(List.of());
 
-        WorkflowFieldVO pluginInput = new WorkflowFieldVO();
-        pluginInput.setName("count");
-        pluginInput.setType("integer");
-
-        WorkflowNodeVO pluginInfo = new WorkflowNodeVO();
-        pluginInfo.setId("node_plugin");
-        pluginInfo.setType("Plugin");
-        pluginInfo.setInputs(List.of(pluginInput));
-
-        WorkflowValidationService.Node startNode = new WorkflowValidationService.Node(startInfo);
-        WorkflowValidationService.Node pluginNode = new WorkflowValidationService.Node(pluginInfo);
-
-        Map<String, WorkflowValidationService.Node> nodeMap = new HashMap<>();
-        nodeMap.put("node_start", startNode);
-        nodeMap.put("node_plugin", pluginNode);
-
-        Map<String, String> refMap = new HashMap<>();
-        refMap.put("ref_node_id", "node_start");
-        refMap.put("ref_var_name", "sys.user_id");
-        refMap.put("source", "system");
-
-        java.util.Set<WorkflowValidationVOErrors> errors = new java.util.HashSet<>();
-        ReflectionTestUtils.invokeMethod(service, "validateRefTypeMatch", nodeMap, refMap, pluginNode, pluginInput,
-            errors);
-        assertFalse(errors.isEmpty(), "插件 integer 引用 sys.user_id(string) 应报类型不一致");
-    }
-
-    @Test
-    void validateRefTypeMatch_pluginIntegerRefNestedObject_shouldAddError() {
-        WorkflowFieldVO nested = new WorkflowFieldVO();
-        nested.setName("sub");
-        nested.setType("object");
-        nested.setSchema(List.of());
-
-        WorkflowFieldVO sys = new WorkflowFieldVO();
-        sys.setName("sys");
-        sys.setType("object");
-        sys.setSchema(List.of(nested));
-
-        WorkflowNodeVO startInfo = new WorkflowNodeVO();
-        startInfo.setId("node_start");
-        startInfo.setType("Start");
-        startInfo.setOutputs(List.of(sys));
-
-        WorkflowFieldVO pluginInput = new WorkflowFieldVO();
-        pluginInput.setName("count");
-        pluginInput.setType("integer");
-
-        WorkflowNodeVO pluginInfo = new WorkflowNodeVO();
-        pluginInfo.setId("node_plugin");
-        pluginInfo.setType("Plugin");
-        pluginInfo.setInputs(List.of(pluginInput));
-
-        WorkflowValidationService.Node startNode = new WorkflowValidationService.Node(startInfo);
-        WorkflowValidationService.Node pluginNode = new WorkflowValidationService.Node(pluginInfo);
-
-        Map<String, WorkflowValidationService.Node> nodeMap = new HashMap<>();
-        nodeMap.put("node_start", startNode);
-        nodeMap.put("node_plugin", pluginNode);
-
-        Map<String, String> refMap = new HashMap<>();
-        refMap.put("ref_node_id", "node_start");
-        refMap.put("ref_var_name", "sys.sub");
-        refMap.put("source", "system");
-
-        java.util.Set<WorkflowValidationVOErrors> errors = new java.util.HashSet<>();
-        ReflectionTestUtils.invokeMethod(service, "validateRefTypeMatch", nodeMap, refMap, pluginNode, pluginInput,
-            errors);
-        assertFalse(errors.isEmpty(), "插件 integer 引用嵌套 object sys.sub 应报类型不一致");
+        ReflectionTestUtils.setField(service, "maxNodeNum", 100);
+        ReflectionTestUtils.setField(service, "workflowSchema",
+            "{\"Start\":[],\"Plugin\":[],\"Mcp\":[],\"End\":[]}");
+        ReflectionTestUtils.setField(service, "exceptionNodeTypes", List.of());
+        ReflectionTestUtils.setField(service, "interactiveNodeTypes", List.of());
+        ReflectionTestUtils.setField(service, "modelServiceManager", modelServiceManager);
+        ReflectionTestUtils.setField(service, "pluginDomain", pluginDomain);
+        ReflectionTestUtils.setField(service, "irAdapterService", irAdapterService);
     }
 }
