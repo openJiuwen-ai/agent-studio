@@ -12,6 +12,7 @@ import { WF_MAX_PARAMS_NUM } from '../../flow.const';
 import { NodeService } from '../../node.service';
 import { ILoopNode, IParamRef, IWFView, IWorkflowField } from '../../node.type';
 import { IRef2TreeConfig, NodeUtils } from '../utils';
+import { resolveRefSpecifyType } from '../input-tree-select/input-tree-select.utils';
 import { BaseComponent } from './base.component';
 import { cdnAssetUrl } from 'src/single-spa/assets-url';
 
@@ -333,11 +334,7 @@ export abstract class ModalBaseComponent
   }
 
   getDifferentType(refInfo) {
-    let type: string = refInfo.type;
-    if (type === 'array') {
-      type = type + `<${(refInfo.schema as IWorkflowField)?.type as string}>`;
-    }
-    return type;
+    return resolveRefSpecifyType(refInfo);
   }
 
   protected changeUpdateTime() {
@@ -351,41 +348,5 @@ export abstract class ModalBaseComponent
 
   protected tagCompareNoChange(): boolean {
     return this.initTime === this.changeTime;
-  }
-
-  private getCompatibleTypes(type: string): string[] {
-    const t = type?.toLowerCase();
-
-    if (!t) return [];
-
-    // file/... 全集。default 是 file 类型的超集
-    const fileSubTypes = this.getAllFileTypes();
-
-    // 1）string 能匹配 自身 和 file/...
-    if (t === 'string') {
-      return ['string', ...fileSubTypes.map((s) => `file/${s}`)];
-    }
-
-    // 2）array<string> 能匹配 自身 和 array<file/...>
-    if (t === 'array<string>') {
-      return ['array<string>', ...fileSubTypes.map((s) => `array<file/${s}>`)];
-    }
-
-    // 3）file/default 能匹配所有 file/...
-    if (t === 'file/default') {
-      return fileSubTypes.map((s) => `file/${s}`);
-    }
-
-    // 4）array<file/default> 能匹配所有 array<file/...>
-    if (t === 'array<file/default>') {
-      return fileSubTypes.map((s) => `array<file/${s}>`);
-    }
-
-    // 5）其他，只匹配自身
-    return [t];
-  }
-
-  private getAllFileTypes(): string[] {
-    return ['default', 'doc', 'txt', 'excel', 'ppt', 'image', 'audio', 'video'];
   }
 }

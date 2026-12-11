@@ -3,18 +3,45 @@
  * 组件与单测共用，避免 spec 内重实现导致回归测不到。
  */
 
-/** 与 modal-base.getCompatibleTypes 对齐：string 可引用 file/* 等 */
+/** 通配符：期望为 string 时兼容任意上游类型（runtime 统一 str() 强转） */
+export const ANY_COMPATIBLE_TYPE = '*';
+/** 通配符：未声明元素类型的裸 array 兼容任意 array<*> */
+export const ANY_ARRAY_COMPATIBLE_TYPE = 'array<*>';
+
+/**
+ * 与后端 WorkflowValidationService.isRefTypeCompatible 对齐：
+ * 支持 string 强转、裸 array 兼容 array<*>、integer -> number、| 联合类型及 file/*。
+ * 注：含 string 的联合类型（如 string | null、string | object）沿用 string 放宽以兼容可选参数；
+ * 若 MCP schema 为 object | string 且传入标量，运行时 _convert_one_of_type 按声明顺序尝试可能会报错。
+ */
 export function getCompatibleTypes(type: string): string[] {
-  const t = type?.toLowerCase();
+  const t = type?.toLowerCase()?.trim();
   if (!t) {
     return [];
   }
+  if (t.includes('|')) {
+    const merged = t
+      .split('|')
+      .map(part => part.trim())
+      .filter(Boolean)
+      .flatMap(part => getCompatibleTypes(part));
+    return Array.from(new Set(merged));
+  }
   const fileSubTypes = ['default', 'doc', 'txt', 'excel', 'ppt', 'image', 'audio', 'video'];
   if (t === 'string') {
-    return ['string', ...fileSubTypes.map(s => `file/${s}`)];
+    return [ANY_COMPATIBLE_TYPE, 'string', ...fileSubTypes.map(s => `file/${s}`)];
+  }
+  if (t === 'array') {
+    return ['array', ANY_ARRAY_COMPATIBLE_TYPE];
   }
   if (t === 'array<string>') {
     return ['array<string>', ...fileSubTypes.map(s => `array<file/${s}>`)];
+  }
+  if (t === 'number') {
+    return ['number', 'integer'];
+  }
+  if (t === 'array<number>') {
+    return ['array<number>', 'array<integer>'];
   }
   if (t === 'file/default') {
     return fileSubTypes.map(s => `file/${s}`);
@@ -30,10 +57,16 @@ export function getCompatibleTypes(type: string): string[] {
  * 类型不兼容时打 selectDisabled，禁止选中但仍可展开到嵌套同类型字段。
  */
 export function setDifferentTypeDisabledEacl(list: any[], compatible: string[]): any[] {
+  const allowAny = compatible.includes(ANY_COMPATIBLE_TYPE);
+  const allowAnyArray = compatible.includes(ANY_ARRAY_COMPATIBLE_TYPE);
   return (list || []).map(item => {
     const hasChildren = !!item.children?.length;
     const itemType = String(item.type ?? '').toLowerCase();
-    const typeMismatch = itemType.length > 0 && !compatible.includes(itemType);
+    const matched =
+      allowAny ||
+      compatible.includes(itemType) ||
+      (allowAnyArray && itemType.startsWith('array<'));
+    const typeMismatch = itemType.length > 0 && !matched;
     if (hasChildren) {
       item.disabled = false;
       item.selectDisabled = typeMismatch;
@@ -92,4 +125,19 @@ export function isNodeRefSelectable(node: any): boolean {
     return false;
   }
   return true;
+}
+
+/** 将字段声明规范化为 input-tree-select 的 specifyType，区分数组/对象 schema 避免 array<undefined> */
+export function resolveRefSpecifyType(refInfo: { type?: string; schema?: any } | null | undefined): string {
+  let type: string = refInfo?.type ?? '';
+  if (type === 'array') {
+    if (Array.isArray(refInfo?.schema)) {
+      return 'array<object>';
+    }
+    const elemType = refInfo?.schema?.type as string | undefined;
+    if (elemType) {
+      type = `${type}<${elemType}>`;
+    }
+  }
+  return type;
 }
