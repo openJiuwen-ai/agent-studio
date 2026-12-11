@@ -67,8 +67,8 @@ def test_retry_exhausted_returns_none_and_counts_skip():
 
 
 def test_whitespace_candidate_treated_as_parse_failed():
-    """strip 后空白的候选（<PROMPT_OPTIMIZED> 内只有空白）视为提取失败，
-    重试耗尽返回 None，不当作有效候选送评估（巡检 #1 strip 校验）。"""
+    """strip 后空白的候选视为提取失败，重试耗尽返回 None。"""
+    # <PROMPT_OPTIMIZED> 内只有空白时 not prompt_update.strip() 为 True，判 parse_failed（巡检 #1 strip 校验）
     opt = _make_optimizer()
     # 桩返回空白字符串：not prompt_update.strip() 为 True，判 parse_failed
     setattr(
