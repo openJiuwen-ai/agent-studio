@@ -57,6 +57,33 @@ class BasicOptimizer(ABC):
         # 结果上体现"无候选轮次"，避免所有轮静默跳过导致任务假完成不可观测
         self._skip_rounds: int = 0
 
+    @property
+    def seen_prompts(self) -> List[str]:
+        """任务级跨轮去重记忆（供 JointOptimizer 管理持久化/恢复）。"""
+        return self._seen_prompts
+
+    @seen_prompts.setter
+    def seen_prompts(self, value: List[str]) -> None:
+        self._seen_prompts = value
+
+    @property
+    def seen_instructions(self) -> List[str]:
+        """指令本体级去重记忆（供 JointOptimizer 管理持久化/恢复）。"""
+        return self._seen_instructions
+
+    @seen_instructions.setter
+    def seen_instructions(self, value: List[str]) -> None:
+        self._seen_instructions = value
+
+    @property
+    def skip_rounds(self) -> int:
+        """跨轮累计跳过次数（供 JointOptimizer 管理持久化/恢复/任务结果透出）。"""
+        return self._skip_rounds
+
+    @skip_rounds.setter
+    def skip_rounds(self, value: int) -> None:
+        self._skip_rounds = value
+
     @abstractmethod
     def do_optimize(
         self, prompt: str, bad_cases: List, dataset: List, placeholder: Optional[List] = None

@@ -12,32 +12,37 @@ from agent_builder.prompt.tune.base.similarity import is_append_only_rewrite
 class TestIsAppendOnlyRewrite:
     """is_append_only_rewrite：新增占比边界。"""
 
-    def test_large_append_judged_append_only(self):
+    @staticmethod
+    def test_large_append_judged_append_only():
         """大占比追加（原指令 + 大段示例）：判 append-only。"""
         base = "你是一个助手"
         # 追加大段示例，新增占比 > 0.5
         candidate = base + "。示例1：xxx。示例2：yyy。示例3：zzz。示例4：www。"
         assert is_append_only_rewrite(candidate, base) is True
 
-    def test_small_supplement_not_append_only(self):
+    @staticmethod
+    def test_small_supplement_not_append_only():
         """小占比补充约束（原指令 + 一句约束）：不判 append-only（实质改写）。"""
         base = "你是一个助手" + "请回答用户问题。" * 10  # 较长 base
         candidate = base + "必须用中文回答。"
         # 新增占比很小（一句约束），不判 append-only
         assert is_append_only_rewrite(candidate, base) is False
 
-    def test_equal_not_append_only(self):
+    @staticmethod
+    def test_equal_not_append_only():
         """归一化相等：不判 append-only（相等由 is_duplicate 覆盖）。"""
         base = "你是一个助手"
         assert is_append_only_rewrite(base, base) is False
 
-    def test_base_not_in_candidate_not_append_only(self):
+    @staticmethod
+    def test_base_not_in_candidate_not_append_only():
         """base 不在 candidate 中（实质改写不保留原文）：不判 append-only。"""
         base = "你是一个助手请回答用户问题"
         candidate = "你是智能客服请解决用户疑问"  # 实质改写，base 不嵌入
         assert is_append_only_rewrite(candidate, base) is False
 
-    def test_empty_not_append_only(self):
+    @staticmethod
+    def test_empty_not_append_only():
         """空串：不判 append-only。"""
         assert is_append_only_rewrite("", "base") is False
         assert is_append_only_rewrite("candidate", "") is False

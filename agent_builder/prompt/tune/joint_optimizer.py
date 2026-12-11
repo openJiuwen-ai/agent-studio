@@ -908,14 +908,14 @@ class JointOptimizer:
                 # 续跑恢复指令级去重记忆：selected_optimizer 刚重建，
                 # 从 checkpoint 恢复历史候选记忆，避免重新生成并评估已见候选
                 if self.selected_optimizer is not None:
-                    self.selected_optimizer._seen_prompts = list(
+                    self.selected_optimizer.seen_prompts = list(
                         progress_info.get("seen_prompts", [])
                     )
-                    self.selected_optimizer._seen_instructions = list(
+                    self.selected_optimizer.seen_instructions = list(
                         progress_info.get("seen_instructions", [])
                     )
                     # 续跑恢复累计跳过轮次，避免续跑后从 0 开始覆盖已持久化的 skipped_rounds
-                    self.selected_optimizer._skip_rounds = progress_info.get(
+                    self.selected_optimizer.skip_rounds = progress_info.get(
                         "skipped_rounds", 0
                     ) or 0
                 logger.info(f"external knowledge: {self.params.external_knowledge}")
@@ -993,15 +993,13 @@ class JointOptimizer:
             progress_info["seen_example_parts"] = list(self._seen_example_parts)
             if self.selected_optimizer is not None:
                 progress_info["seen_prompts"] = list(
-                    self.selected_optimizer._seen_prompts
+                    self.selected_optimizer.seen_prompts
                 )
                 progress_info["seen_instructions"] = list(
-                    self.selected_optimizer._seen_instructions
+                    self.selected_optimizer.seen_instructions
                 )
                 # 跳过轮次累计持久化：供任务结果透出"无有效候选轮次"
-                progress_info["skipped_rounds"] = getattr(
-                    self.selected_optimizer, "_skip_rounds", 0
-                )
+                progress_info["skipped_rounds"] = self.selected_optimizer.skip_rounds
 
             if history_record:
                 if "history" not in progress_info:
@@ -1189,7 +1187,7 @@ class JointOptimizer:
         """
         构建示例避重指引：列出近期已生成过的示例段，要求生成明显不同的新示例
         """
-        recent = self._seen_example_parts[-TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE :]
+        recent = self._seen_example_parts[-TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE:]
         seen_string = "\n---\n".join(recent)
         return self.prompt_pool["examples_avoid_seen_guidance"].replace(
             "{{SEEN_EXAMPLES}}", seen_string
@@ -1350,7 +1348,7 @@ class JointOptimizer:
         # 避免任务报成功但用户看不到"无有效候选轮次"。
         # 不设 >= num_iter 门槛——refine_task_flag 随机二选一，指令精炼实际轮次
         # 可能少于 num_iter，_skip_rounds 达不到 num_iter；始终存累计，有跳过即 warning
-        skipped_rounds = getattr(self.selected_optimizer, "_skip_rounds", 0) if self.selected_optimizer else 0
+        skipped_rounds = self.selected_optimizer.skip_rounds if self.selected_optimizer else 0
         progress_info["skipped_rounds"] = skipped_rounds
         if skipped_rounds > 0:
             logger.warning(

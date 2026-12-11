@@ -116,9 +116,10 @@ class GreedyOptimizer(BasicOptimizer):
         critique_time = time.perf_counter() - critique_start
 
         generation_start = time.perf_counter()
-        # 判重基线用传入的 placeholder（beam 父候选自带）或全局当前占位符，
-        # 避免父候选 placeholder 与全局不一致时基线错误
-        effective_placeholder = placeholder or self._params.placeholder
+        # 判重基线用传入的 placeholder（beam 父候选自带）或全局当前占位符；
+        # is not None 区分"未传"与"显式传空列表 []"（合法无占位符候选），
+        # 避免 or 把 [] 误判为未传回退全局
+        effective_placeholder = placeholder if placeholder is not None else self._params.placeholder
         # 判重基线用 _fill_prompt（指令+placeholder，不含 examples/answer_format 共享段），
         # 避免共享示例段抬高 ratio 误判有效候选为重复
         baseline_full_prompt = self._fill_prompt(prompt, effective_placeholder)
