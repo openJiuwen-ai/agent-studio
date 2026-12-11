@@ -457,6 +457,66 @@ class TestLoopBranchExit:
         assert await _collect(wf, "ut-parallel-exits")
         assert break_calls.count(f"_break_branch_{loop['id']}") == 1
 
+    @staticmethod
+    def _direct_exit_branch_ir(loop_ir, *, break_condition: str, rounds: int):
+        """分支直达示例：node_branch direct -> 循环出口；default -> t_a1 / t_a2，
+        业务末端同样连到循环出口。"""
+        loop = loop_ir["components"][2]
+        loop["configs"]["loopBody"] = ["node_branch", "t_a1", "t_a2"]
+        loop["configs"]["breakCondition"] = break_condition
+        loop["inputs"]["numLoopVar"] = rounds
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end", "jiuwen.loop"}
+        ] + [
+            {"id": "node_branch", "type": "jiuwen.branch", "configs": {
+                "branches": [{"id": "branch_direct", "boolExpression": "True"}],
+            }},
+            _code_component("t_a1", "return {}"),
+            _code_component("t_a2", "return {}"),
+        ]
+        loop_ir["connections"] = [
+            _edge("node_start", loop["id"]),
+            _edge(loop["id"], "node_end"),
+            _edge(f"{loop['id']}_input", "node_branch"),
+            _edge("node_branch", f"{loop['id']}_output", "branch_direct"),
+            _edge("node_branch", "t_a1", "default"),
+            _edge("node_branch", "t_a2", "default"),
+            _edge("t_a1", f"{loop['id']}_output"),
+            _edge("t_a2", f"{loop['id']}_output"),
+        ]
+        return loop
+
+    @pytest.mark.asyncio
+    async def test_direct_exit_branch_runs_break_each_round(
+        self, loop_ir, break_calls, _stub_code
+    ):
+        """分支直达循环出口时，退出条件每轮仍须执行（issue 1840 回归）。
+
+        直达出口的路径只经过 _loop_exit。修复前 _loop_exit 被移出 OR-group，
+        轮末节点在该路径下永不触发，退出条件一次都不执行。
+        """
+        loop = self._direct_exit_branch_ir(
+            loop_ir, break_condition="False", rounds=2
+        )
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        assert await _collect(wf, "ut-direct-exit-break-each-round")
+        assert break_calls.count(f"_break_branch_{loop['id']}") == 2
+        assert _stub_code == [], "直达出口路径不应执行业务末端"
+
+    @pytest.mark.asyncio
+    async def test_direct_exit_branch_breaks_loop(
+        self, loop_ir, break_calls, _stub_code
+    ):
+        """直达出口路径上退出条件成立时，循环第一轮即退出。"""
+        loop = self._direct_exit_branch_ir(
+            loop_ir, break_condition="True", rounds=3
+        )
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        assert await _collect(wf, "ut-direct-exit-break-first-round")
+        assert break_calls.count(f"_break_branch_{loop['id']}") == 1
+        assert _stub_code == []
+
     @pytest.mark.asyncio
     async def test_config_connections_error_route_executes_handler(
         self, loop_ir, _stub_code

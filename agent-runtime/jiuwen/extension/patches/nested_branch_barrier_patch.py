@@ -10,9 +10,12 @@ Must be applied *after* ``apply_parallel_branch_grouping_patch``.
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openjiuwen.core.common.logging import workflow_logger as logger
+
+if TYPE_CHECKING:
+    from openjiuwen.core.graph.graph import PregelGraph
 
 _NESTED_PATCH_APPLIED = False
 
@@ -277,6 +280,8 @@ def _classify_coexec(
     返回:
     - "latch": 移除后同 root 某条件仅剩 1 个成员（互斥备选退化为单元素
       AND-group）→ 必须追加单例闩锁并保留 OR 成员身份（case C）。
+      p 是所在 OR-group 其余全部成员的下游（汇聚节点）时同样按 latch 处理，
+      见 ``_is_convergence_pass_through``。
     - "standalone": 移除后所有条件仍剩 ≥2 成员 → 共行前驱独立成 AND-group
       并从 OR-group 中移除（意见1：避免冗余覆盖导致 join 提前触发）。
     - "noop": p 不在任何 OR-group 中（纯共行，如客户6车道的每个 done
@@ -294,6 +299,61 @@ def _classify_coexec(
     if not in_or_group:
         return "noop"
     return "latch" if needs_latch else "standalone"
+
+
+def _is_upstream_without_cycles(
+    graph: "PregelGraph", start: str, p: str, barrier: str
+) -> bool:
+    """判断 p 是否为 start 的下游，路径不经过环上节点，也不经过 barrier。
+
+    ``_forward_reachable`` 会遍历回边和条件边，经回边或经 barrier 下游的
+    连线得到的可达是假可达。这里把环上节点和 barrier 当作叶子，不再向外
+    扩展。
+    """
+    adj = getattr(graph, "_adj_cache", None)
+    if adj is None:
+        adj = _build_adjacency_list(graph)
+        graph._adj_cache = adj  # type: ignore[attr-defined]
+    cyclic_nodes = _get_cyclic_nodes(graph)
+    visited: set[str] = {start}
+    queue: deque[str] = deque([start])
+    while queue:
+        for nxt in adj.get(queue.popleft(), []):
+            if nxt == p:
+                return True
+            if nxt in visited or nxt == barrier or nxt in cyclic_nodes:
+                continue
+            visited.add(nxt)
+            queue.append(nxt)
+    return False
+
+
+def _is_convergence_pass_through(
+    graph: "PregelGraph", p: str, or_groups: list[set[str]], barrier: str
+) -> bool:
+    """判断共行前驱 p 是否为其所在 OR-group 的汇聚节点。
+
+    典型场景：循环的轮末节点同时等待 ``_loop_exit`` 和若干业务末端，而业务
+    末端本身也连到 ``_loop_exit``；直达循环出口的条件连线只经过
+    ``_loop_exit``。``_loop_exit`` 因而从各分支的全部条件可达，会被判为共行
+    前驱，但它并不是与业务末端并行的兄弟节点：业务末端到达后它随后才到，
+    直达出口路径上它又单独到达。若把它按 standalone 移出 OR-group，直达出口
+    路径下剩余的 OR-group 永不满足，轮末节点不触发，break 判断被整体跳过。
+
+    只要求“是任一其他前驱的下游”并不够：共行链路 ``done_a -> done_b`` 中
+    ``done_b`` 也是 ``done_a`` 的下游，但同组的互斥兄弟并不是它的上游。给它
+    加闩锁后，它能单独满足 OR-group，join 会在互斥分支结束前触发。因此要求
+    p 所在的每个 OR-group 中，其余成员全部位于 p 的上游：这些成员到达后 p
+    随后才到，直达路径上 p 又单独到达，“p 到达”足以代表该组。
+    """
+    owner_groups = [group for group in or_groups if p in group]
+    if not owner_groups:
+        return False
+    for group in owner_groups:
+        for q in group:
+            if q != p and not _is_upstream_without_cycles(graph, q, p, barrier):
+                return False
+    return True
 
 
 def _build_or_groups(
@@ -475,8 +535,17 @@ def _resolve_barrier_groups_nested_patched(
     # 分类共行前驱：决定从 OR-group 移除 / 追加闩锁 / 不操作
     latch_preds: set[str] = set()      # 保留 OR 成员 + 追加单例闩锁
     remove_preds: set[str] = set()    # 从 OR-group 移除，独立成 AND-group
+    # 未移除任何前驱时的 OR-group：判断共行前驱是否为其所在组的汇聚节点
+    or_groups = _build_or_groups(cond_bucket, set())
     for p in coexec_candidates:
         kind = _classify_coexec(p, root_cond)
+        # 汇聚节点（所在 OR-group 其余成员的下游，如循环的 _loop_exit）不是
+        # 并行的共行兄弟：保留 OR 成员身份，否则直达汇聚节点的路径下
+        # OR-group 永不满足。
+        if kind == "standalone" and _is_convergence_pass_through(
+            self, p, or_groups, target_id
+        ):
+            kind = "latch"
         if kind == "latch":
             latch_preds.add(p)
         elif kind == "standalone":
