@@ -186,9 +186,10 @@ class FlowRemoteAgent(WorkflowComponent):
 
             return {USER_FIELDS: self._build_output(result_text, task_id)}
 
-        except JiuWenBaseException:
-            raise
         except Exception as e:
+            if isinstance(e, JiuWenBaseException):
+                # 组件自身抛出的异常已带错误码，原样抛出
+                raise
             workflow_logger.error(
                 "FlowRemoteAgent invoke error: %s: %s",
                 type(e).__name__,
@@ -334,14 +335,15 @@ class FlowRemoteAgent(WorkflowComponent):
                 metadata={"duration_ms": duration},
             )
 
-        except JiuWenBaseException:
-            raise
-        except (httpx.TimeoutException, asyncio.TimeoutError):
+        except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
             raise _build_error(
                 FlowRemoteAgentErrorCode.TIMEOUT,
                 timeout=self._get_timeout(),
-            )
+            ) from exc
         except Exception as e:
+            if isinstance(e, JiuWenBaseException):
+                # 组件自身抛出的异常已带错误码，原样抛出
+                raise
             workflow_logger.error(
                 "FlowRemoteAgent stream error: %s: %s",
                 type(e).__name__,
@@ -662,11 +664,11 @@ class FlowRemoteAgent(WorkflowComponent):
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 response = await client.post(url, json=body, headers=headers)
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as exc:
             raise _build_error(
                 FlowRemoteAgentErrorCode.TIMEOUT,
                 timeout=timeout,
-            )
+            ) from exc
 
         self._check_http_status(response.status_code, response.text)
 
@@ -758,13 +760,11 @@ class FlowRemoteAgent(WorkflowComponent):
                         if parsed is not None:
                             yield parsed
 
-        except asyncio.TimeoutError:
-            raise
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
             raise _build_error(
                 FlowRemoteAgentErrorCode.TIMEOUT,
                 timeout=timeout,
-            )
+            ) from exc
 
     def _check_http_status(self, status_code: int, detail: str = "") -> None:
         """检查 HTTP 状态码并抛出对应异常"""
