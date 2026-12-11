@@ -268,7 +268,7 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
         value: item.agent_id || item.id,
         ...item,
       }));
-      this.rdcAvailable = res?.available !== false;
+      this.rdcAvailable = res?.rdc_available !== false;
       this.cdr.detectChanges();
     }).catch(() => {
       this.rdcAvailable = false;
@@ -321,17 +321,22 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     this.testConnectionSuccess = null;
 
     const configs = this.nodeInfo.configs;
+    // 与后端 RemoteAgentTestConnectionReq 契约保持一致：配置按 direct / rdc_card 嵌套传递
     const payload: any = {
       addressing_mode: configs.addressing_mode,
-      timeout: configs.timeout,
     };
-    if (configs.addressing_mode === 'direct' && configs.direct) {
-      payload.endpoint = configs.direct.endpoint;
-      payload.auth = configs.direct.auth;
-    } else if (configs.addressing_mode === 'rdc_card' && configs.rdc_card) {
-      payload.agent_id = configs.rdc_card.agent_id;
-      payload.version_strategy = configs.rdc_card.version_strategy;
-      payload.version_label = configs.rdc_card.version_label;
+    if (configs.addressing_mode === 'direct') {
+      payload.direct = configs.direct
+        ? { endpoint: configs.direct.endpoint, auth: configs.direct.auth }
+        : null;
+    } else if (configs.addressing_mode === 'rdc_card') {
+      payload.rdc_card = configs.rdc_card
+        ? {
+            agent_id: configs.rdc_card.agent_id,
+            version_strategy: configs.rdc_card.version_strategy,
+            version_label: configs.rdc_card.version_label,
+          }
+        : null;
     }
 
     const url = `${this.ctxServ.baseUrl}/remote-agents/test-connection`;
@@ -340,8 +345,11 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
       query: { workspace_id: this.workspaceId },
       params: payload,
     }).then((res: any) => {
-      this.testConnectionSuccess = true;
-      this.testConnectionResult = res?.message || this.i18n.transform('remote_agent_test_connection_success');
+      // 后端对业务失败也返回 HTTP 200，必须按 success 字段区分结果
+      this.testConnectionSuccess = res?.success === true;
+      this.testConnectionResult = res?.message || (this.testConnectionSuccess
+        ? this.i18n.transform('remote_agent_test_connection_success')
+        : `${this.i18n.transform('remote_agent_test_connection_failed')}${res?.reason ? ` (${res.reason})` : ''}`);
       this.isTestingConnection = false;
       this.cdr.detectChanges();
     }).catch((err: any) => {

@@ -75,6 +75,7 @@ import com.openjiuwen.studio.agent.manager.rce.client.AgentRuntimeClient;
 import com.openjiuwen.studio.agent.manager.service.ShareResourceManagerService;
 import com.openjiuwen.studio.agent.manager.service.AgentRuntimeService;
 import com.openjiuwen.studio.agent.manager.service.WorkflowRuntimeService;
+import com.openjiuwen.studio.agent.manager.service.remoteagent.RemoteAgentRuntimeParams;
 import com.openjiuwen.studio.agent.manager.service.asset.AssetFreeTrialMgmtService;
 import com.openjiuwen.studio.agent.manager.observability.MdcScope;
 import com.openjiuwen.studio.agent.manager.service.proxy.AgentServiceProxyService;
@@ -148,12 +149,6 @@ public class AgentServiceProxyController {
 
     @Value("${agent_runtime_endpoint:}")
     private String runtimeEndpoint;
-
-    @Value("${studio.remote-agent.gateway.endpoint:}")
-    private String remoteAgentGatewayEndpoint;
-
-    @Value("${studio.remote-agent.rdc.tenant-id:default}")
-    private String remoteAgentRdcTenantId;
 
     @Value("${conversations.abort.enable:false}")
     private boolean abortEnable;
@@ -361,13 +356,7 @@ public class AgentServiceProxyController {
         RuntimeUserIdPropagator.applyLoginUserForCanvasTrial(httpHeaders, body::setUserId);
 
         // RemoteAgent: inject gateway URL and tenant ID into globals for Python runtime
-        if (StringUtils.isNotBlank(remoteAgentGatewayEndpoint)) {
-            if (body.getGlobals() == null) {
-                body.setGlobals(new java.util.HashMap<>());
-            }
-            body.getGlobals().put("remote_agent_gateway_url", remoteAgentGatewayEndpoint);
-            body.getGlobals().put("rdc_tenant_id", remoteAgentRdcTenantId);
-        }
+        RemoteAgentRuntimeParams.inject(body);
 
         if (stream == null || stream) {
             String url = "%s/v1/%s/workflows/%s/conversations/%s?workspace_id=%s";

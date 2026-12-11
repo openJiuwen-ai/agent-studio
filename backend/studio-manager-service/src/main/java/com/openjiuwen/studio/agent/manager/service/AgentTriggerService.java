@@ -10,6 +10,7 @@ import com.openjiuwen.studio.agent.common.utils.SpringBeanUtils;
 import com.openjiuwen.studio.agent.manager.constant.CommonConstant;
 import com.openjiuwen.studio.agent.manager.dto.AgentRunReq;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowRunReq;
+import com.openjiuwen.studio.agent.manager.service.remoteagent.RemoteAgentRuntimeParams;
 
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.Call;
@@ -92,6 +93,8 @@ public class AgentTriggerService extends QuartzJobBean {
         Map<String, Object> inputs = new HashMap<>();
         inputs.put("query", jobDetailMap.getString(CommonConstant.PROMPT));
         workflowRunReq.setInputs(inputs);
+        // RemoteAgent 选卡模式依赖 globals 中的网关地址，智能体触发入口同样需要注入
+        RemoteAgentRuntimeParams.inject(workflowRunReq);
         runWorkflowStream(jobDetailMap.getString(CommonConstant.PROJECT_ID), jobDetailMap.getString(
                 CommonConstant.Workflow.ID), authToken, jobDetailMap, workflowRunReq);
     }

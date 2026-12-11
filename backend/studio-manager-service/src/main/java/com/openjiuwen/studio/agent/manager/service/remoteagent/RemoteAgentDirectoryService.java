@@ -6,8 +6,10 @@ package com.openjiuwen.studio.agent.manager.service.remoteagent;
 
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.TypeReference;
+import com.openjiuwen.studio.agent.agentbase.utils.SSRFValidator;
 import com.openjiuwen.studio.agent.common.enums.StudioError;
 import com.openjiuwen.studio.agent.common.exception.AgentStudioException;
+import com.openjiuwen.studio.agent.foundation.base.exception.AgentBaseException;
 import com.openjiuwen.studio.agent.manager.dto.RemoteAgentDirectoryItemDto;
 import com.openjiuwen.studio.agent.manager.dto.RemoteAgentDirectoryResp;
 import com.openjiuwen.studio.agent.manager.dto.RemoteAgentTestConnectionReq;
@@ -177,7 +179,18 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
         // 构建agent-card URL
         String cardUrl = endpoint.replaceAll("/+$", "") + "/.well-known/agent-card.json";
 
-        Request.Builder reqBuilder = new Request.Builder().url(cardUrl).get();
+        Request.Builder reqBuilder;
+        try {
+            // 服务端发起请求前必须做SSRF校验，禁止借测试连接探测内网
+            SSRFValidator.checkSSRF(cardUrl);
+            reqBuilder = new Request.Builder().url(cardUrl).get();
+        } catch (AgentBaseException | IllegalArgumentException e) {
+            // 不打印 endpoint，避免 URL 中可能携带的凭证泄漏到日志
+            log.warn("testDirectConnection rejected endpoint: {}", e.getClass().getSimpleName());
+            resp.setSuccess(false);
+            resp.setReason("invalid_endpoint");
+            return resp;
+        }
 
         // 注入鉴权头
         Map<String, Object> auth = (Map<String, Object>) directConfig.get("auth");

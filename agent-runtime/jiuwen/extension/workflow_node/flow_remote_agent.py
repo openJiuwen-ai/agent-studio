@@ -55,18 +55,23 @@ _SESSION_STRATEGY_FOLLOW = "follow_lowcode"
 _SESSION_STRATEGY_NEW = "always_new"
 
 # JSON-RPC method constants
-# Standard A2A protocol methods (used in direct mode)
-_METHOD_SEND = "message/send"
-_METHOD_STREAM = "message/stream"
-# Gateway dialect methods (used in RDC card mode — gateway whitelist)
-_METHOD_SEND_GW = "SendMessage"
-_METHOD_STREAM_GW = "SendStreamingMessage"
+# solution 网关白名单与 runtime 分派表使用同一组方法名，直连与选卡模式均按此发送
+_METHOD_SEND = "SendMessage"
+_METHOD_STREAM = "SendStreamingMessage"
+
+# solution runtime 产出的流式帧类型（result.kind）
+_KIND_ARTIFACT_UPDATE = "artifact-update"
+_KIND_STATUS_UPDATE = "status-update"
+
+# 终答产物标记：solution runtime 给终答产物的 metadata 打此标记，
+# 带标记的产物优先作为节点结果，未打标时拼接全部产物
+_TERMINAL_RESULT_META_KEY = "_agentcore_terminal"
 
 # Default timeout (seconds)
 _DEFAULT_TIMEOUT = 60
 
-# Context ID storage key in global state
-_CONTEXT_ID_KEY = "remote_agent_context_id"
+# Context ID storage key prefix in global state（实际键名按节点隔离）
+_CONTEXT_ID_KEY_PREFIX = "remote_agent_context_id"
 
 
 class FlowRemoteAgentErrorCode(Enum):
@@ -135,7 +140,7 @@ class FlowRemoteAgent(WorkflowComponent):
     ) -> Output:
         """非流式调用远端 A2A Agent
 
-        使用 JSON-RPC message/send 方法，等待完整响应后返回。
+        使用 JSON-RPC SendMessage 方法，等待完整响应后返回。
         输入参数的所有字段值作为 message parts 发送给远端 Agent。
 
         Args:
@@ -157,7 +162,7 @@ class FlowRemoteAgent(WorkflowComponent):
             inputs_data = inputs.get(USER_FIELDS, {}) or {}
             parts = self._inputs_to_parts(inputs_data)
 
-            target_url, headers = self._resolve_target(session)
+            target_url, headers = self._resolve_target(session, streaming=False)
             context_id = self._resolve_context_id(session)
             body = self._build_jsonrpc_body(
                 method=_METHOD_SEND,
@@ -201,7 +206,7 @@ class FlowRemoteAgent(WorkflowComponent):
     ) -> AsyncIterator[Output]:
         """流式调用远端 A2A Agent
 
-        使用 JSON-RPC message/stream 方法，通过 SSE 接收增量响应。
+        使用 JSON-RPC SendStreamingMessage 方法，通过 SSE 接收增量响应。
 
         Args:
             inputs: 输入数据，格式: {"userFields": {"query": "..."}}
@@ -225,7 +230,7 @@ class FlowRemoteAgent(WorkflowComponent):
             inputs_data = inputs.get(USER_FIELDS, {}) or {}
             parts = self._inputs_to_parts(inputs_data)
 
-            target_url, headers = self._resolve_target(session)
+            target_url, headers = self._resolve_target(session, streaming=True)
             context_id = self._resolve_context_id(session)
             body = self._build_jsonrpc_body(
                 method=_METHOD_STREAM,
@@ -235,7 +240,8 @@ class FlowRemoteAgent(WorkflowComponent):
             )
             timeout = self._get_timeout()
 
-            full_text = ""
+            full_text = ""  # 非终答产物的累计文本（过程内容）
+            answer_text = ""  # 带终答标记的产物文本（节点结果）
             index = 0
 
             async for event in self._iter_sse_events(
@@ -250,61 +256,75 @@ class FlowRemoteAgent(WorkflowComponent):
                         detail=error.get("message", "unknown RPC error"),
                     )
 
-                if not result:
+                if not isinstance(result, dict):
                     continue
 
-                event_type = result.get("type", "")
+                kind = result.get("kind", "")
+                # 状态/产物事件带 taskId，首个 Task 帧带 id
+                task_id = result.get("taskId") or result.get("id") or ""
 
-                if event_type == "ContentDelta":
-                    delta = result.get("delta", {})
-                    delta_text = self._extract_text(delta)
-                    if delta_text:
-                        full_text += delta_text
-                        yield OutputSchema(
-                            type="output",
-                            index=index,
-                            payload={USER_FIELDS: self._build_output(delta_text, "")},
-                        )
-                        index += 1
-
-                elif event_type == "Completed":
-                    task_id = result.get("taskId", "")
-                    message = result.get("message", {})
-                    completed_text = self._extract_text_from_parts(
-                        message.get("parts", [])
-                    )
-                    if completed_text:
-                        full_text = completed_text
-
-                    final_payload = {
-                        USER_FIELDS: self._build_output(full_text, task_id)
-                    }
-                    set_stream_final_output(final_payload)
+                if kind == _KIND_ARTIFACT_UPDATE:
+                    text, is_terminal = self._artifact_text(result.get("artifact") or {})
+                    if not text:
+                        continue
+                    if is_terminal:
+                        answer_text += text
+                    else:
+                        full_text += text
                     yield OutputSchema(
                         type="output",
                         index=index,
-                        payload=final_payload,
+                        payload={USER_FIELDS: self._build_output(text, "")},
                     )
                     index += 1
 
-                elif event_type == "InputRequired":
-                    prompt_text = result.get("prompt", "")
-                    workflow_logger.warning(
-                        "%s INPUT_REQUIRED event received, degrading to final answer",
-                        TAG,
-                        component_type_str="FlowRemoteAgent",
-                        metadata={"error_code": FlowRemoteAgentErrorCode.INPUT_REQUIRED.value[0]},
+                elif kind == _KIND_STATUS_UPDATE:
+                    status = result.get("status") or {}
+                    # 状态值形如 TASK_STATE_COMPLETED，按结尾匹配
+                    state = str(status.get("state") or "")
+                    status_text = self._extract_text_from_parts(
+                        (status.get("message") or {}).get("parts", [])
                     )
-                    final_payload = {
-                        USER_FIELDS: self._build_output(prompt_text, "")
-                    }
-                    set_stream_final_output(final_payload)
-                    yield OutputSchema(
-                        type="output",
-                        index=index,
-                        payload=final_payload,
-                    )
-                    return
+
+                    if state.endswith("COMPLETED"):
+                        # 终答优先级：带标记的终答产物 > 随终态下发的正文 > 过程内容累计
+                        final_text = answer_text or status_text or full_text
+                        final_payload = {
+                            USER_FIELDS: self._build_output(final_text, task_id)
+                        }
+                        set_stream_final_output(final_payload)
+                        yield OutputSchema(
+                            type="output",
+                            index=index,
+                            payload=final_payload,
+                        )
+                        index += 1
+
+                    elif state.endswith("INPUT_REQUIRED"):
+                        workflow_logger.warning(
+                            "%s INPUT_REQUIRED status received, degrading to final answer",
+                            TAG,
+                            component_type_str="FlowRemoteAgent",
+                            metadata={"error_code": FlowRemoteAgentErrorCode.INPUT_REQUIRED.value[0]},
+                        )
+                        final_payload = {
+                            USER_FIELDS: self._build_output(
+                                status_text or answer_text or full_text, task_id
+                            )
+                        }
+                        set_stream_final_output(final_payload)
+                        yield OutputSchema(
+                            type="output",
+                            index=index,
+                            payload=final_payload,
+                        )
+                        return
+
+                    elif state.endswith(("FAILED", "REJECTED", "CANCELED")):
+                        raise _build_error(
+                            FlowRemoteAgentErrorCode.EXECUTE_ERROR,
+                            detail=f"remote task failed: {task_id or state}",
+                        )
 
             duration = round((time.perf_counter() - start_time) * 1000)
             workflow_logger.info(
@@ -316,7 +336,7 @@ class FlowRemoteAgent(WorkflowComponent):
 
         except JiuWenBaseException:
             raise
-        except asyncio.TimeoutError:
+        except (httpx.TimeoutException, asyncio.TimeoutError):
             raise _build_error(
                 FlowRemoteAgentErrorCode.TIMEOUT,
                 timeout=self._get_timeout(),
@@ -346,8 +366,12 @@ class FlowRemoteAgent(WorkflowComponent):
     # Target resolution
     # ------------------------------------------------------------------
 
-    def _resolve_target(self, session: Session) -> tuple:
+    def _resolve_target(self, session: Session, streaming: bool = False) -> tuple:
         """根据寻址模式解析目标 URL 和请求头
+
+        Args:
+            session: 工作流会话
+            streaming: 是否为流式请求，决定 Accept 头
 
         Returns:
             tuple: (target_url, headers_dict)
@@ -355,7 +379,7 @@ class FlowRemoteAgent(WorkflowComponent):
         addressing_mode = self._conf.get("addressing_mode", _ADDRESSING_DIRECT)
         headers = {
             "Content-Type": "application/json",
-            "Accept": "text/event-stream",
+            "Accept": "text/event-stream" if streaming else "application/json",
             "X-Trace-Id": str(uuid.uuid4()),
             "X-Link-Hop": "1",
         }
@@ -409,7 +433,25 @@ class FlowRemoteAgent(WorkflowComponent):
         if tenant_id:
             headers["X-Tenant-ID"] = str(tenant_id)
 
+        # 网关开启鉴权时要求 x-user-id（同时参与幂等键）
+        user_id = self._resolve_user_id(session)
+        if user_id:
+            headers["x-user-id"] = user_id
+
         return gateway_url, headers
+
+    @staticmethod
+    def _resolve_user_id(session: Session) -> str:
+        """读取工作流执行的用户 ID：global_variables.userId，多智能体场景回落到 sys.userId"""
+        global_variables = get_workflow_param(session, "global_variables")
+        if not isinstance(global_variables, dict):
+            return ""
+        user_id = global_variables.get("userId") or ""
+        if not user_id:
+            sys_args = global_variables.get("sys") or {}
+            if isinstance(sys_args, dict):
+                user_id = sys_args.get("userId") or ""
+        return str(user_id)
 
     def _inject_auth_headers(
         self, headers: dict, auth: dict, session: Session
@@ -431,11 +473,10 @@ class FlowRemoteAgent(WorkflowComponent):
             credential = get_workflow_param(session, credential_ref) or ""
 
         if not credential:
-            workflow_logger.warning(
-                "%s credential_ref '%s' resolved to empty",
-                TAG,
-                credential_ref,
-                component_type_str="FlowRemoteAgent",
+            # 配置了鉴权但取不到凭据时直接报配置错误，避免带空凭据发起请求
+            raise _build_error(
+                FlowRemoteAgentErrorCode.CONFIG_ERROR,
+                detail=f"auth credential_ref '{credential_ref}' is not resolvable in session",
             )
 
         if auth_type == "api_key":
@@ -464,15 +505,26 @@ class FlowRemoteAgent(WorkflowComponent):
         if strategy == _SESSION_STRATEGY_NEW:
             return str(uuid.uuid4())
 
-        # follow_lowcode：复用已存储的 contextId
-        existing = get_workflow_param(session, _CONTEXT_ID_KEY)
+        # follow_lowcode：复用已存储的 contextId（按节点隔离，避免同一会话内多个远程智能体节点串用上下文）
+        storage_key = self._context_storage_key()
+        existing = get_workflow_param(session, storage_key)
         if existing:
             return existing
 
         context_id = str(uuid.uuid4())
         if hasattr(session, "update_global_state"):
-            session.update_global_state({_CONTEXT_ID_KEY: context_id})
+            session.update_global_state({storage_key: context_id})
         return context_id
+
+    def _context_storage_key(self) -> str:
+        """contextId 的 session 级存储键：带上节点 ID，保证不同远程智能体节点互不干扰"""
+        metadata = self._workflow_metadata
+        node_id = (getattr(metadata, "node_id", "") if metadata is not None else "") or self._conf.get(
+            "id", ""
+        )
+        if not node_id:
+            return _CONTEXT_ID_KEY_PREFIX
+        return f"{_CONTEXT_ID_KEY_PREFIX}:{node_id}"
 
     # ------------------------------------------------------------------
     # Output building
@@ -538,7 +590,7 @@ class FlowRemoteAgent(WorkflowComponent):
             text = str(value)
             if not text:
                 continue
-            parts.append({"type": "text", "text": text})
+            parts.append({"kind": "text", "text": text})
         if not parts:
             parts.append({"type": "text", "text": ""})
         return parts
@@ -553,7 +605,7 @@ class FlowRemoteAgent(WorkflowComponent):
         """构建 JSON-RPC 请求体
 
         Args:
-            method: JSON-RPC 方法名 (message/send 或 message/stream)
+            method: JSON-RPC 方法名（SendMessage 或 SendStreamingMessage）
             parts: A2A message parts 列表
             context_id: A2A 会话上下文 ID
             session: 工作流会话
@@ -563,21 +615,19 @@ class FlowRemoteAgent(WorkflowComponent):
         """
         params: dict = {
             "message": {
+                # role / messageId 为 A2A 规范字段，messageId 同时参与网关侧幂等键生成
+                "role": "user",
+                "messageId": str(uuid.uuid4()),
                 "contextId": context_id,
                 "parts": parts,
             },
         }
 
-        # rdc_card 模式：使用 gateway 方言方法名 + 在 metadata 中携带 agentId
+        # rdc_card 模式：在 metadata 中携带目标 agentId，由网关路由到对应 Agent
         addressing_mode = self._conf.get("addressing_mode", _ADDRESSING_DIRECT)
         if addressing_mode == _ADDRESSING_RDC_CARD:
             agent_id = self._conf.get("rdc_card", {}).get("agent_id", "")
             params["metadata"] = {"agentId": agent_id}
-            # gateway 白名单只接受 SendMessage / SendStreamingMessage
-            if method == _METHOD_SEND:
-                method = _METHOD_SEND_GW
-            elif method == _METHOD_STREAM:
-                method = _METHOD_STREAM_GW
 
         return {
             "jsonrpc": "2.0",
@@ -612,7 +662,7 @@ class FlowRemoteAgent(WorkflowComponent):
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 response = await client.post(url, json=body, headers=headers)
-        except asyncio.TimeoutError:
+        except httpx.TimeoutException:
             raise _build_error(
                 FlowRemoteAgentErrorCode.TIMEOUT,
                 timeout=timeout,
@@ -628,10 +678,36 @@ class FlowRemoteAgent(WorkflowComponent):
                 detail=error.get("message", "unknown RPC error"),
             )
 
-        result = rpc_response.get("result", {})
-        task_id = result.get("taskId", "")
-        message = result.get("message", {})
-        result_text = self._extract_text_from_parts(message.get("parts", []))
+        result = rpc_response.get("result") or {}
+        # Task 结果带 id；兼容直接返回 Message 的结果
+        task_id = result.get("id") or result.get("taskId", "")
+        status = result.get("status") or {}
+        state = str(status.get("state") or "")
+        status_text = self._extract_text_from_parts(
+            (status.get("message") or {}).get("parts", [])
+        )
+
+        if state.endswith(("FAILED", "REJECTED", "CANCELED")):
+            raise _build_error(
+                FlowRemoteAgentErrorCode.EXECUTE_ERROR,
+                detail=f"remote task failed: {task_id or state}",
+            )
+
+        # solution runtime 返回 Task：结果在 artifacts，终答文本同时随终态写在 status.message
+        answer_text = ""
+        all_text = ""
+        for artifact in result.get("artifacts") or []:
+            text, is_terminal = self._artifact_text(artifact)
+            all_text += text
+            if is_terminal:
+                answer_text += text
+
+        result_text = (
+            answer_text
+            or status_text
+            or all_text
+            or self._extract_text_from_parts(result.get("parts", []))
+        )
 
         return result_text, task_id
 
@@ -652,9 +728,10 @@ class FlowRemoteAgent(WorkflowComponent):
                 async with client.stream(
                     "POST", url, json=body, headers=headers
                 ) as response:
-                    self._check_http_status(
-                        response.status_code, str(response.read_error or "")
-                    )
+                    # 流式响应未读取前不能访问 response.text，仅在出错时读取响应体用于报错
+                    if response.status_code >= 400:
+                        await response.aread()
+                        self._check_http_status(response.status_code, response.text)
 
                     data_buffer = []
                     async for line in response.aiter_lines():
@@ -731,30 +808,54 @@ class FlowRemoteAgent(WorkflowComponent):
         except (json.JSONDecodeError, TypeError):
             return None
 
-    @staticmethod
-    def _extract_text(delta: dict) -> str:
-        """从 ContentDelta 的 delta 对象中提取文本"""
-        if isinstance(delta, dict):
-            return delta.get("text", "")
-        return str(delta) if delta else ""
+    @classmethod
+    def _artifact_text(cls, artifact: dict) -> tuple:
+        """取单个产物的文本，并判断它是否为终答产物
+
+        Args:
+            artifact: artifact-update 帧中的 artifact 对象
+
+        Returns:
+            tuple: (文本, 是否终答产物)
+        """
+        metadata = artifact.get("metadata")
+        is_terminal = (
+            isinstance(metadata, dict)
+            and str(metadata.get(_TERMINAL_RESULT_META_KEY)).lower() == "true"
+        )
+        return cls._extract_text_from_parts(artifact.get("parts") or []), is_terminal
 
     @staticmethod
     def _extract_text_from_parts(parts: list) -> str:
-        """从 message.parts 列表中提取所有文本
+        """从 parts 列表中提取所有文本
+
+        solution runtime 的片段以 kind 区分：文本片段取 text；
+        数据片段是内容帧信封 {"type", "content", ...}，取 content（结构化内容序列化为 JSON）。
 
         Args:
-            parts: A2A message parts 列表
+            parts: A2A parts 列表
 
         Returns:
             str: 拼接后的文本
         """
         texts = []
-        for part in parts:
-            if isinstance(part, dict):
-                if part.get("type") == "text":
-                    texts.append(part.get("text", ""))
-                elif "text" in part:
-                    texts.append(part.get("text", ""))
-            elif isinstance(part, str):
+        for part in parts or []:
+            if isinstance(part, str):
                 texts.append(part)
+                continue
+            if not isinstance(part, dict):
+                continue
+
+            kind = part.get("kind")
+            if kind == "data" or (kind is None and "data" in part):
+                data = part.get("data")
+                content = data.get("content", data) if isinstance(data, dict) else data
+                if isinstance(content, str):
+                    texts.append(content)
+                elif content is not None:
+                    texts.append(json.dumps(content, ensure_ascii=False, default=str))
+            elif kind == "text" or "text" in part:
+                text = part.get("text")
+                if isinstance(text, str):
+                    texts.append(text)
         return "".join(texts)
