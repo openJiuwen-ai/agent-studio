@@ -183,9 +183,11 @@ def _write_trace_response_headers(response, fallback_trace_id_hex: str) -> None:
 
     X-OTel-Trace-Id（可检索契约，硬保证）= 本服务首个 Span 的实际 trace_id：
       - QA 恢复段在 call_next 子任务内 record_effective_trace_id_hex 覆盖 fallback
-        （saved 派生 ≠ 本次 request_id 派生），优先读它——流式（SSE）响应头在 body
-        消费前写入，此时 entry_sc 尚空（Span 未创建），走 fallback 会指向不存在的
-        trace（本次 request_id 派生）；effective holder 让流式 QA 恢复也带实际 trace_id。
+        （saved 派生 ≠ 本次 request_id 派生），优先读它。注意：仅非流式（run_blocking
+        body 在 call_next 内消费）有效，X-OTel-Trace-Id = saved 派生；流式（SSE body 在
+        call_next 返回后才消费）record 在生成器体内执行，写头时 holder 空，走 fallback
+        （本次 request_id 派生），非 saved 派生——Starlette BaseHTTPMiddleware+
+        StreamingResponse 固有时序限制（见 middleware.py:392-397 注释）。
       - 取 ``EntrySpanCaptureProcessor`` 经可变 holder 回传的入口 Span trace_id
         （与 traceresponse 同源），非流式路径可用。
       - 无捕获（采样率 0 DROP / 流式 body 未消费 Span 未创建）时降级回 fallback
@@ -574,7 +576,11 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                                 # 为 None）——holder 由本 middleware 在 call_next 前设，
                                 # call_next 后已读；reset 防泄漏给复用同一 async task 的下
                                 # 一请求。建立期未设（token None）则跳过。
-                                if _entry_capture_token is not None:
-                                    reset_entry_capture_holder(_entry_capture_token)
-                                if _effective_trace_id_token is not None:
-                                    reset_effective_trace_id_holder(_effective_trace_id_token)
+                                # #1789 review:逐层嵌套 try/finally（与本文件其他 reset
+                                # 一致），前一个抛异常时后一个仍执行，不跳过。
+                                try:
+                                    if _entry_capture_token is not None:
+                                        reset_entry_capture_holder(_entry_capture_token)
+                                finally:
+                                    if _effective_trace_id_token is not None:
+                                        reset_effective_trace_id_holder(_effective_trace_id_token)
