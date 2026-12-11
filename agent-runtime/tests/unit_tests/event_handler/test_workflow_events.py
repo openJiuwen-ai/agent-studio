@@ -230,6 +230,55 @@ class TestProcessMessageEnd:
         assert trace.outputs["responseContent"] == "raw output"
 
     @staticmethod
+    def test_end_node_captures_user_fields():
+        trace = Trace(handler_type="Workflow")
+        WorkflowEventsProcessor.process_event(
+            {
+                "event": "message_end",
+                "data": {
+                    "answer": "end output",
+                    "node_type": "End",
+                    "node_id": "end-1",
+                    "outputs": {"user_fields": {"intent_id": "2", "intent_name": "查询i豆余额"}},
+                },
+                "createdTime": 2000,
+            },
+            trace,
+        )
+        assert trace.outputs["responseContent"] == "end output"
+        assert trace.outputs["user_fields"] == {"intent_id": "2", "intent_name": "查询i豆余额"}
+
+    @staticmethod
+    def test_end_node_with_empty_user_fields_keeps_key():
+        trace = Trace(handler_type="Workflow")
+        WorkflowEventsProcessor.process_event(
+            {
+                "event": "message_end",
+                "data": {
+                    "answer": "end output",
+                    "node_type": "End",
+                    "outputs": {"user_fields": {}},
+                },
+                "createdTime": 2000,
+            },
+            trace,
+        )
+        assert trace.outputs == {"responseContent": "end output", "user_fields": {}}
+
+    @staticmethod
+    def test_end_node_without_outputs_field_keeps_empty_user_fields():
+        trace = Trace(handler_type="Workflow")
+        WorkflowEventsProcessor.process_event(
+            {
+                "event": "message_end",
+                "data": {"answer": "end output", "node_type": "End"},
+                "createdTime": 2000,
+            },
+            trace,
+        )
+        assert trace.outputs["user_fields"] == {}
+
+    @staticmethod
     def test_returns_message_end_event():
         trace = Trace(handler_type="Workflow")
         result = WorkflowEventsProcessor.process_event(
@@ -310,6 +359,23 @@ class TestProcessWorkflowEnd:
         assert trace.end_time == 1784279775000
         assert trace.dialogue_end is True
         assert result.event == "workflow_finished"
+        assert result.data["outputs"] == {"responseContent": "done", "user_fields": {}}
+
+    @staticmethod
+    def test_workflow_end_includes_user_fields_from_trace():
+        trace = Trace(handler_type="Workflow")
+        trace.outputs = {
+            "responseContent": "end output",
+            "user_fields": {"intent_id": "2", "intent_name": "查询i豆余额"},
+        }
+        result = WorkflowEventsProcessor.process_event(
+            {"event": "workflow_end", "data": {"answer": "done"}, "createdTime": 1000},
+            trace,
+        )
+        assert result.data["outputs"] == {
+            "responseContent": "done",
+            "user_fields": {"intent_id": "2", "intent_name": "查询i豆余额"},
+        }
 
 
 class TestProcessDone:
