@@ -595,63 +595,67 @@ class TestResponseHeaderConsistencyOnQaResume:
 
         provider = _provider(rate=1.0, capture=True)
         provider.get_tracer("test")
+        # #1789 review：set_derived_id_generator_active 是模块级全局 flag，须 try/finally
+        # 恢复，否则泄漏到后续测试（如 test_flag_false_suppresses_trace_headers 误判）。
         set_derived_id_generator_active(True)
+        try:
+            fallback = "aabbccdd11223344556677889900ff00"  # 本次 x-request-id(32hex 直用)
+            saved_hex = "ffeeddccbbaa99887766554433221100"  # saved 派生 hex
 
-        fallback = "aabbccdd11223344556677889900ff00"  # 本次 x-request-id(32hex 直用)
-        saved_hex = "ffeeddccbbaa99887766554433221100"  # saved 派生 hex
+            async def stream_handler(request):
+                # 真复刻生产时序:record 在生成器 gen() 体内(第一个 yield 前),
+                # 对应 workflow_runner.run_streaming 生成器体内 L517。
+                async def gen():
+                    record_effective_trace_id_hex(saved_hex)
+                    yield b"chunk1"
+                    yield b"chunk2"
 
-        async def stream_handler(request):
-            # 真复刻生产时序:record 在生成器 gen() 体内(第一个 yield 前),
-            # 对应 workflow_runner.run_streaming 生成器体内 L517。
-            async def gen():
-                record_effective_trace_id_hex(saved_hex)
-                yield b"chunk1"
-                yield b"chunk2"
+                return StreamingResponse(gen())
 
-            return StreamingResponse(gen())
+            middleware = RequestContextMiddleware(app=lambda s, r, se: None)
 
-        middleware = RequestContextMiddleware(app=lambda s, r, se: None)
+            async def call_next(request):
+                async def _recv():
+                    return {"type": "http.request", "body": b"{}", "more_body": False}
 
-        async def call_next(request):
+                inner = Request(
+                    {"type": "http", "method": "POST",
+                     "path": "/v1/orchestration/ir/execute",
+                     "headers": [(b"x-request-id", fallback.encode())]},
+                    receive=_recv,
+                )
+                return await stream_handler(inner)
+
             async def _recv():
                 return {"type": "http.request", "body": b"{}", "more_body": False}
 
-            inner = Request(
-                {"type": "http", "method": "POST",
-                 "path": "/v1/orchestration/ir/execute",
+            request = Request(
+                {"type": "http", "method": "POST", "path": "/v1/orchestration/ir/execute",
                  "headers": [(b"x-request-id", fallback.encode())]},
                 receive=_recv,
             )
-            return await stream_handler(inner)
 
-        async def _recv():
-            return {"type": "http.request", "body": b"{}", "more_body": False}
+            async def _run():
+                with patch("agent_runtime.context.middleware.settings") as s:
+                    s.otel.enabled = True
+                    s.otel.sample_rate = 1.0
+                    response = await middleware.dispatch(request, call_next)
+                    return response
 
-        request = Request(
-            {"type": "http", "method": "POST", "path": "/v1/orchestration/ir/execute",
-             "headers": [(b"x-request-id", fallback.encode())]},
-            receive=_recv,
-        )
-
-        async def _run():
-            with patch("agent_runtime.context.middleware.settings") as s:
-                s.otel.enabled = True
-                s.otel.sample_rate = 1.0
-                response = await middleware.dispatch(request, call_next)
-                return response
-
-        response = asyncio.run(_run())
-        # 未走异常收口(确为 StreamingResponse,非 err_response)
-        assert isinstance(response, StreamingResponse), (
-            f"走异常收口了,response={type(response).__name__}"
-        )
-        # 流式已知限制:X-OTel-Trace-Id = fallback(record 在 gen() 体内,body 消费时
-        # 才执行,头已写完,holder 空)。非 saved 派生。
-        assert response.headers["X-OTel-Trace-Id"] == fallback
-        assert response.headers["X-OTel-Trace-Id"] != saved_hex
-        # 流式 entry_sc None → 不写 traceresponse
-        assert "traceresponse" not in response.headers
-        provider.shutdown()
+            response = asyncio.run(_run())
+            # 未走异常收口(确为 StreamingResponse,非 err_response)
+            assert isinstance(response, StreamingResponse), (
+                f"走异常收口了,response={type(response).__name__}"
+            )
+            # 流式已知限制:X-OTel-Trace-Id = fallback(record 在 gen() 体内,body 消费时
+            # 才执行,头已写完,holder 空)。非 saved 派生。
+            assert response.headers["X-OTel-Trace-Id"] == fallback
+            assert response.headers["X-OTel-Trace-Id"] != saved_hex
+            # 流式 entry_sc None → 不写 traceresponse
+            assert "traceresponse" not in response.headers
+        finally:
+            set_derived_id_generator_active(False)
+            provider.shutdown()
 
     @staticmethod
     def test_streaming_non_resume_falls_back_correctly():

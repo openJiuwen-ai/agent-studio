@@ -491,17 +491,19 @@ class WorkflowRunner:
                 # 恢复段复用首段的 exec_id，保证同一次执行的 execution_id 一致
                 saved_exec_id = await ExecutionIdStore.get(workflow_id, session_id)
                 if saved_trace_id:
-                    # #1789 review Medium（潜在 bug，当前不触发）：TraceIdStore.set 全仓库
-                    # 无调用 → saved_trace_id 恒 None → 本分支当前不执行。一旦未来补上
-                    # TraceIdStore.set 写入业务 trace_id（= X-Request-Id / 入站 trace_id 头），
-                    # 此处 _to_otel_trace_id(saved_trace_id) 会按业务 trace_id 派生，而首段
-                    # 若带合法上游 traceparent，首段根 Span trace_id = 上游 trace_id（middleware
-                    # 有上游分支不调 set_request_derived_trace_id），恢复段却落在 md5(业务
-                    # trace_id) → 首段/恢复段断成两条 OTel trace。完整修复方向：落盘时保存
-                    # 首段根 Span 的真实 OTel trace_id（SpanContext.trace_id，经 registry
-                    # register_session_trace 已登记），恢复段优先复用它；首段继承上游时继续
-                    # attach 上游 ambient 而非用 INVALID 覆盖。当前保持与上游 fix/issue-1789
-                    # 对齐，仅注释标注，待上游统一修复。
+                    # #1789 review Medium（已知 bug，当前会触发）：TraceIdStore.save 每轮
+                    # 首段（L588）写入 current_trace_id = session.get_trace_id()（业务 trace_id
+                    # = X-Request-Id / 入站 trace_id 头），恢复段读到的是业务 trace_id。
+                    # 此处 _to_otel_trace_id(saved_trace_id) 按业务 trace_id 派生（md5 或直用），
+                    # attach INVALID 覆盖上游 ambient → 恢复段 OTel 根 Span trace_id =
+                    # md5(业务 trace_id)。但首段若带合法上游 traceparent，首段 OTel 根 Span
+                    # trace_id = 上游 trace_id（middleware 有上游分支不调
+                    # set_request_derived_trace_id），与恢复段 md5(业务 trace_id) 不一致 →
+                    # 首段/恢复段断成两条 OTel trace（按 saved/上游 trace_id 检索不到另一段）。
+                    # 完整修复方向：落盘时保存首段根 Span 的真实 OTel trace_id
+                    # （SpanContext.trace_id，经 registry register_session_trace 已登记），
+                    # 恢复段优先复用它；首段继承上游时继续 attach 上游 ambient 而非 INVALID 覆盖。
+                    # 当前保持与上游 fix/issue-1789 对齐，仅诚实标注已知 bug，待上游统一修复。
                     # Update current OTel context to use saved_trace_id
                     if _HAS_OTEL:
                         # #1789 评论1：QA 恢复段须显式落在 saved_trace_id，不能依赖
