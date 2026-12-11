@@ -968,6 +968,7 @@ export class AgentBotPageComponent implements OnInit, OnDestroy {
       agent_variables,
       input_variables,
       memory_config,
+      context_compression,
       scenes,
       skills
     } = this.commonLogic.handleDefaultValues(rest);
@@ -1134,7 +1135,8 @@ export class AgentBotPageComponent implements OnInit, OnDestroy {
       max_tokens: model_config?.max_tokens,
       frequency_penalty: model_config?.frequency_penalty,
       output_format: model_config?.output_format,
-      enable_thinking: model_config?.enable_thinking
+      enable_thinking: model_config?.enable_thinking,
+      context_compression: context_compression || null
     };
 
     this.agentDataServe.setPromptAndModelConfig({

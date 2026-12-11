@@ -9,6 +9,7 @@ import com.openjiuwen.studio.agent.common.constant.Constants;
 import com.openjiuwen.studio.agent.manager.dto.AdditionalQuestionsConfig;
 import com.openjiuwen.studio.agent.manager.dto.AgentInfo;
 import com.openjiuwen.studio.agent.manager.dto.AgentMemoryConfig;
+import com.openjiuwen.studio.agent.manager.dto.ContextCompressionConfig;
 import com.openjiuwen.studio.agent.manager.dto.AgentVariable;
 import com.openjiuwen.studio.agent.manager.dto.ControllerVO;
 import com.openjiuwen.studio.agent.manager.dto.InputVariable;
@@ -21,6 +22,7 @@ import com.openjiuwen.studio.agent.manager.dto.VoiceInteraction;
 import com.openjiuwen.studio.agent.manager.mapper.handler.AdditionalQuestionsConfigHandler;
 import com.openjiuwen.studio.agent.manager.mapper.handler.AgentInputVariableArrayHandler;
 import com.openjiuwen.studio.agent.manager.mapper.handler.AgentMemoryConfigHandler;
+import com.openjiuwen.studio.agent.manager.mapper.handler.ContextCompressionHandler;
 import com.openjiuwen.studio.agent.manager.mapper.handler.AgentVariableArrayHandler;
 import com.openjiuwen.studio.agent.manager.mapper.handler.JsonHandlerKnowledgeRetrievePolicy;
 import com.openjiuwen.studio.agent.manager.mapper.handler.ListHandler;
@@ -345,6 +347,13 @@ public class Agent {
     private AgentMemoryConfig memoryConfig;
 
     /**
+     * 超长上下文压缩配置（Issue #1475）
+     */
+    @JsonProperty("context_compression")
+    @Convert(converter = ContextCompressionHandler.class)
+    private ContextCompressionConfig contextCompression;
+
+    /**
      * 是否已共享,(0=否，1=是)
      */
     @JsonProperty("is_share")
@@ -397,6 +406,7 @@ public class Agent {
         agentInfo.setAgentVariables(this.getAgentVariables());
         agentInfo.setInputVariables(this.getInputVariables());
         agentInfo.setMemoryConfig(this.getMemoryConfig());
+        agentInfo.setContextCompression(this.getContextCompression());
         agentInfo.setPlanQaIndependent(this.getPlanQaIndependent());
         agentInfo.setPlanModel(this.getPlanModel());
         agentInfo.setPlanModelType(this.getPlanModelType());

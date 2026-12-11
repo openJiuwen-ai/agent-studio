@@ -1,0 +1,2 @@
+# 基准运行产物（逐轮明细与汇总 JSON）均可由 run_baseline.py 随时复跑，不入库
+reports/
