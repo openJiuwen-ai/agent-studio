@@ -140,6 +140,12 @@ apps_map = [
 ]
 # A2A 服务面仅在显式启用时挂载（默认不暴露执行入口到 31014）
 if os.getenv("A2A_ENABLED", "false").lower() == "true":
+    # 启动时校验开关一致性：启用 A2A 必须配置 token，否则所有请求都会 401（fail-closed）
+    if not os.getenv("A2A_AUTH_TOKEN", "").strip():
+        raise RuntimeError(
+            "A2A_ENABLED=true requires A2A_AUTH_TOKEN to be set; "
+            "refusing to start with an unauthenticated A2A endpoint."
+        )
     apps_map.append(a2a_app)
     logger.info("A2A service face enabled on runtime port")
 

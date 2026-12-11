@@ -2084,6 +2084,7 @@ public class WorkflowManagementService implements IWorkflowManagementService {
      * @return Void
      */
     @Override
+    @Transactional
     @OperationLog(
         operationType = OperationType.DELETE,
         resourceType = "Workflow",
@@ -2161,14 +2162,11 @@ public class WorkflowManagementService implements IWorkflowManagementService {
             mappingMapper.updateResourceVersionIfMatch(workflowId, versionId, null);
             // FEAT-131: 所有版本删除后触发 A3 注销（失败不阻断，标记可重试）
             // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    try {
-                        a2aRegistrationService.deregisterOnOffline(workflowId);
-                    } catch (Exception e) {
-                        log.warn("A2A deregistration hook error (non-blocking), workflowId={}", workflowId, e);
-                    }
+            runA2aHookAfterCommit(() -> {
+                try {
+                    a2aRegistrationService.deregisterOnOffline(workflowId);
+                } catch (Exception e) {
+                    log.warn("A2A deregistration hook error (non-blocking), workflowId={}", workflowId, e);
                 }
             });
         } else {
@@ -2204,17 +2202,14 @@ public class WorkflowManagementService implements IWorkflowManagementService {
             final String workflowDescription = workflowEntity.getDescription();
             final String workflowType = workflowEntity.getWorkflowType();
             final String latestVersionId = latestReleaseVersion.getVersionId();
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    try {
-                        a2aRegistrationService.registerOnPublish(workflowId,
-                            workflowDescription,
-                            latestVersionId,
-                            workflowType);
-                    } catch (Exception e) {
-                        log.warn("A2A re-registration hook error (non-blocking), workflowId={}", workflowId, e);
-                    }
+            runA2aHookAfterCommit(() -> {
+                try {
+                    a2aRegistrationService.registerOnPublish(workflowId,
+                        workflowDescription,
+                        latestVersionId,
+                        workflowType);
+                } catch (Exception e) {
+                    log.warn("A2A re-registration hook error (non-blocking), workflowId={}", workflowId, e);
                 }
             });
 
@@ -2226,6 +2221,25 @@ public class WorkflowManagementService implements IWorkflowManagementService {
         }
 
         return new CommonDeleteRsp().setId(versionId);
+    }
+
+    /**
+     * FEAT-131: A2A 副作用钩子延迟到事务提交后执行，避免回滚时产生幽灵注册/注销。
+     *
+     * <p>无活动事务同步时（仅出现在非事务代理的直接调用，如单元测试）退化为立即执行，
+     * 避免抛出 IllegalStateException。</p>
+     */
+    private void runA2aHookAfterCommit(Runnable hook) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    hook.run();
+                }
+            });
+        } else {
+            hook.run();
+        }
     }
 
     private String getEnvironmentVariableFilePath(String originalPath) {
@@ -2307,8 +2321,9 @@ public class WorkflowManagementService implements IWorkflowManagementService {
     }
 
     /**
-     * 事务包装方法：deleteWorkflowVersion自身无事务（现存问题），批量删除路径通过本方法补上事务，
-     * 与AgentManagementService.deleteAgentVersion（自带@Transactional）保持一致的原子性语义。
+     * 事务包装方法：deleteWorkflowVersion 已自带 @Transactional，批量删除路径仍通过本方法
+     * 经 self 代理调用，确保同类内部调用不绕过事务代理，与
+     * AgentManagementService.deleteAgentVersion（自带@Transactional）保持一致的原子性语义。
      * 必须经self代理调用，同类直接调用事务不生效。
      * <p>
      * 事务内含多次OBS网络IO，属与deleteAgentVersion一致的既有模式。事务边界经过取舍，改造前请先读懂：

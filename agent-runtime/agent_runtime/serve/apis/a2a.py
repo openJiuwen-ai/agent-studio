@@ -13,6 +13,7 @@ This module performs **protocol translation only** — it does NOT modify
 the IR execution chain or node semantics.
 """
 
+import hmac
 import json
 import logging
 import os
@@ -58,8 +59,36 @@ def _validate_a2a_auth(request: Request) -> bool:
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header[7:]
-        return token == _A2A_AUTH_TOKEN
+        # 常量时间比较，避免普通字符串比较的时序侧信道
+        return hmac.compare_digest(token.encode("utf-8"), _A2A_AUTH_TOKEN.encode("utf-8"))
     return False
+
+
+def _parse_stream_event(chunk) -> dict | None:
+    """将 ExecutionEventStream 产出的事件统一解析为 dict。
+
+    runner 可能产出 dict（结构化事件/错误流），也可能产出 SSE bytes/str
+    （ControllerRunner 多智能体路径经 structured_output 透传的是 SSE 帧），
+    后者需解码并剥去 SSE 帧头后按 JSON 解析；无法解析的帧返回 None（跳过）。
+    """
+    if isinstance(chunk, dict):
+        return chunk
+    if isinstance(chunk, (bytes, bytearray)):
+        try:
+            text = bytes(chunk).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(chunk, str):
+        text = chunk
+    else:
+        return None
+    if text.startswith("data:"):
+        text = text[5:].lstrip()
+    try:
+        event = json.loads(text.strip())
+    except json.JSONDecodeError:
+        return None
+    return event if isinstance(event, dict) else None
 
 
 # ── JSON-RPC entry point ──────────────────────────────────────────────
@@ -91,7 +120,7 @@ async def handle_a2a(
     request_id = body.get("id")
     method = body.get("method", "")
 
-    # Auth check (skip if A2A_AUTH_TOKEN not configured — backward compatible)
+    # Auth check（fail-closed：未配置 A2A_AUTH_TOKEN 或校验不通过一律拒绝）
     if not _validate_a2a_auth(request):
         return JSONResponse(
             make_rpc_error(A2aErrorCode.UNAUTHORIZED, "Unauthorized: invalid or missing auth token", request_id)
@@ -284,9 +313,11 @@ async def _handle_sync_response(
     try:
         if isinstance(response, ExecutionEventStream):
             async for event_data in response.body_iterator:
-                if not isinstance(event_data, dict):
+                # 兼容 dict 与 SSE bytes/str（多智能体 ControllerRunner 透传 bytes）
+                event_dict = _parse_stream_event(event_data)
+                if event_dict is None:
                     continue
-                frame = mapper.map_event(event_data, request_id)
+                frame = mapper.map_event(event_dict, request_id)
                 if frame:
                     final_frame = frame
                     payload = frame.get("result") or frame.get("params") or {}
@@ -341,7 +372,8 @@ async def _handle_sync_response(
 
     # If no terminal frame was produced, synthesize one
     if final_frame is None:
-        if last_artifact_text:
+        if mapper.is_terminal() or last_artifact_text:
+            # 终态已到达但未产出终态帧（空 DONE/end），或仅有中间文本——按成功合成 COMPLETED
             final_frame = mapper.make_completed_frame(last_artifact_text, request_id)
         else:
             final_frame = mapper.make_failed_frame(
@@ -365,9 +397,11 @@ async def _handle_streaming_response(
     try:
         if isinstance(response, ExecutionEventStream):
             async for event_data in response.body_iterator:
-                if not isinstance(event_data, dict):
+                # 兼容 dict 与 SSE bytes/str（多智能体 ControllerRunner 透传 bytes）
+                event_dict = _parse_stream_event(event_data)
+                if event_dict is None:
                     continue
-                frame = mapper.map_event(event_data, request_id)
+                frame = mapper.map_event(event_dict, request_id)
                 if frame:
                     yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
                     if "id" in frame:
@@ -421,8 +455,9 @@ async def _handle_streaming_response(
                 "No valid response from workflow execution", request_id
             )
             yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
-        elif not terminal_frame_yielded and last_artifact_text:
-            # Terminal reached via empty DONE (no terminal frame yielded) — synthesize COMPLETED
+        elif not terminal_frame_yielded:
+            # 终态由空 DONE/end 标记但未产出终态帧——合成 COMPLETED（无中间文本则为空文本），
+            # 与同步分支语义一致，保证调用方总能收到终态帧
             frame = mapper.make_completed_frame(last_artifact_text, request_id)
             yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
     except Exception as e:

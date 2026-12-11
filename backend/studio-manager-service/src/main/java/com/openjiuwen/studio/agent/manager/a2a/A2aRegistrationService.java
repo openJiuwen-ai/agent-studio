@@ -161,7 +161,7 @@ public class A2aRegistrationService {
      * 单实例心跳：区分 404（实例不存在）和瞬时错误，失败达到阈值才标记 REGISTRATION_FAILED
      *
      * <p>NOT_FOUND（404）：实例已被 RDC 清除，立即标记 REGISTRATION_FAILED 并触发自动重新注册。</p>
-     * <p>ERROR（瞬时错误）：累计失败次数，连续失败 3 次才标记 REGISTRATION_FAILED；成功时重置计数。</p>
+     * <p>ERROR（瞬时错误）：累计失败次数，连续失败 3 次标记 REGISTRATION_FAILED 并触发自动重新注册；成功时重置计数。</p>
      */
     private void heartbeatSingle(AgentRdcRegistrationEntity entity) {
         String agentId = entity.getAgentId();
@@ -190,6 +190,8 @@ public class A2aRegistrationService {
                     registrationMapper.updateStatusByAgentId(entity);
                     log.warn("Heartbeat failed {} consecutive times for agentId={}, marking REGISTRATION_FAILED",
                         HEARTBEAT_MAX_FAILURES, agentId);
+                    // 瞬时错误累计到阈值后触发自动重注册，避免故障恢复后仍需人工重试
+                    reRegister(agentId, entity.getAgentCardJson());
                 } else {
                     log.warn("Heartbeat transient error for agentId={}, instanceId={}, failure count={}",
                         agentId, instanceId, count);
@@ -384,7 +386,7 @@ public class A2aRegistrationService {
     }
 
     /**
-     * 自动重新注册（心跳 404 时触发）：获取最新 agent/workflow 元数据后调用 registerOnPublish
+     * 自动重新注册（心跳 404 或瞬时错误连续失败达到阈值时触发）：获取最新 agent/workflow 元数据后调用 registerOnPublish
      *
      * @param agentId 应用 ID
      * @param storedCardJson 存储的 Card JSON（用于提取 version 作为兜底）
@@ -406,15 +408,9 @@ public class A2aRegistrationService {
                 log.info("Auto re-registration triggered for workflow: {}", agentId);
                 return;
             }
-            // 兜底：使用存储的 cardJson 直接注册
-            log.warn("Cannot fetch agent/workflow info for re-registration, using stored cardJson, agentId={}",
-                agentId);
-            String instanceId = rdcClient.register(agentId, storedCardJson);
-            if (instanceId != null) {
-                upsertRegistration(agentId, instanceId, RegistrationStatus.REGISTERED, storedCardJson, "A1");
-                redisClient.set(AGENT_CARD_REDIS_PREFIX + agentId, storedCardJson,
-                    Duration.ofDays(AGENT_CARD_TTL_DAYS));
-            }
+            // Agent/Workflow 实体均已不存在（可能已被删除/下线）：禁止用旧 cardJson 兜底注册，
+            // 避免把已删除资产重新注册到 RDC；保留 REGISTRATION_FAILED 状态，走人工/后台恢复
+            log.warn("Agent/workflow not found for re-registration, skip re-register, agentId={}", agentId);
         } catch (Exception e) {
             log.error("Auto re-registration failed for agentId={}: {}", agentId, e.getMessage());
         }

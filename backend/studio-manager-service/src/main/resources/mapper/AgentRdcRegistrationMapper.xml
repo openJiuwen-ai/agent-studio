@@ -47,7 +47,8 @@
         update t_agent_rdc_registration
         <set>
             <if test="serviceId != null">service_id = #{serviceId,jdbcType=VARCHAR},</if>
-            <if test="instanceId != null">instance_id = #{instanceId,jdbcType=VARCHAR},</if>
+            <!-- instance_id 无条件更新：注册失败需将旧 instanceId 置空，避免持久化状态与内存状态不一致 -->
+            instance_id = #{instanceId,jdbcType=VARCHAR},
             <if test="status != null">status = #{status,jdbcType=VARCHAR},</if>
             <if test="agentCardJson != null">agent_card_json = #{agentCardJson,jdbcType=LONGVARCHAR},</if>
             <if test="registrationMode != null">registration_mode = #{registrationMode,jdbcType=VARCHAR},</if>

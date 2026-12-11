@@ -2573,12 +2573,20 @@ public class AgentManagementService implements IAgentManagementService {
         appMapper.insert(app);
 
         // FEAT-131: 发布后自动产卡 + A1 注册到 RDC（失败不阻断发布）
-        try {
-            a2aRegistrationService.registerOnPublish(agentId, agent.getDescription(),
-                agentVersion.getVersionId(), agent.getType());
-        } catch (Exception e) {
-            log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
-        }
+        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册，也避免 RDC 调用占用数据库连接
+        final String agentDescription = agent.getDescription();
+        final String publishedVersionId = agentVersion.getVersionId();
+        final String agentType = agent.getType();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                try {
+                    a2aRegistrationService.registerOnPublish(agentId, agentDescription, publishedVersionId, agentType);
+                } catch (Exception e) {
+                    log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
+                }
+            }
+        });
 
         return agent.convertToDto();
     }
