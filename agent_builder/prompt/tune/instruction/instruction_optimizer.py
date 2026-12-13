@@ -482,9 +482,15 @@ class BeamSearchOptimizer(GreedyOptimizer):
             optimized_full_prompt = self._fill_prompt(
                 prompt_candidate, placeholder_candidate
             )
-            # 与父代重复的子代实质相同，不计为有效子代也不进候选集
-            # （否则 valid_children 永远 >0，"全无效跳过本轮"保护形同虚设）
-            if is_duplicate(optimized_full_prompt, full_dedup_prompt):
+            # 占位符改写时跳过完整提示词判重（与 Greedy do_optimize 一致），
+            # 占位符小幅改写归一化相似度仍高于阈值，但属有效候选
+            placeholder_changed = self.placeholder_content_changed(
+                placeholder_candidate, candidate[1]
+            ) if candidate[1] is not None else False
+            if (
+                not placeholder_changed
+                and is_duplicate(optimized_full_prompt, full_dedup_prompt)
+            ):
                 logger.info(
                     "Beam search: child duplicated with parent, skipped."
                 )
@@ -527,9 +533,15 @@ class BeamSearchOptimizer(GreedyOptimizer):
                 baseline_dedup_prompt = self._fill_prompt(
                     prompt, self._params.placeholder
                 )
-                # 与基线重复的候选不计有效子代也不进候选集（与主循环一致，
-                # 否则 valid_children>0 绕过全无效跳过保护，重复候选参与评估）
-                if is_duplicate(optimized_dedup_prompt, baseline_dedup_prompt):
+                # 占位符改写时跳过完整提示词判重（与 Greedy do_optimize 一致），
+                # 占位符小幅改写归一化相似度仍高于阈值，但属有效候选
+                placeholder_changed = self.placeholder_content_changed(
+                    placeholder_candidate, self._params.placeholder
+                ) if placeholder_candidate is not None else False
+                if (
+                    not placeholder_changed
+                    and is_duplicate(optimized_dedup_prompt, baseline_dedup_prompt)
+                ):
                     logger.info(
                         "Beam search: fallback child duplicated with baseline, skipped."
                     )

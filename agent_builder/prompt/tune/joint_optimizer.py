@@ -1338,6 +1338,11 @@ class JointOptimizer:
                 record = self._refine_task_instruction(progress_info)
             else:
                 record = self._refine_examples(progress_info)
+                # 示例精炼重试耗尽返回 None 时累加跳过计数，
+                # _refine_examples 不调 do_optimize，skip_rounds 未累加
+                if record is None:
+                    self.selected_optimizer.skip_rounds += 1
+                    continue
 
             if self.acc_base >= self.params.early_stop_score:
                 logger.info(
