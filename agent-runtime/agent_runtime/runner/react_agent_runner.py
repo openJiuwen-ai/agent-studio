@@ -284,23 +284,29 @@ class ReActAgentRunner:
 
     async def _create_llm(self, ir_json: dict) -> Model:
         """根据 IR 配置创建 LLM 模型实例"""
-        from jiuwen.serve.controllers.execution.ir_converter import _get_model_config_provider
+        from jiuwen.serve.controllers.execution.ir_converter import (
+            IRConverter,
+            _get_model_config_provider,
+        )
 
         adapted_conf = _adapt_react_agent_config(ir_json)
         provider = _get_model_config_provider()
         llm_comp_config = await provider.get_llm_config(adapted_conf)
 
+        model = Model(
+            model_client_config=llm_comp_config.model_client_config,
+            model_config=llm_comp_config.model_config,
+        )
+        # 视觉能力标记与 Controller 规划器同一口径（extension.vl_enable →
+        # model.vl_enable），附件注入据此判断能否发送结构化 content。
+        model_config = (ir_json.get("configs") or {}).get("modelConfig") or {}
+        IRConverter._attach_model_capabilities(model, model_config)
+
         from agent_runtime.common.request_scoped_model import bind_request_scoped_auth
 
         # IR 策略的 X-Auth-Token 属请求级凭证：Model 跨执行复用，token 由
         # 代理在每次调用时按当次请求注入（非 IR 策略原样返回）。
-        return bind_request_scoped_auth(
-            Model(
-                model_client_config=llm_comp_config.model_client_config,
-                model_config=llm_comp_config.model_config,
-            ),
-            llm_comp_config.model_client_config,
-        )
+        return bind_request_scoped_auth(model, llm_comp_config.model_client_config)
 
     def _convert_arguments_to_schema(self, arguments: list) -> dict:
         """将 IR 的 arguments 转换为 JSON Schema 格式"""
@@ -861,14 +867,18 @@ class ReActAgentRunner:
         except Exception as e:
             workflow_logger.debug(f"OtelRail registration skipped: {e}")
 
-        # 3.1 请求级图片附件：ReAct 用户输入只接收文本 query，files 需单独注入
+        # 3.1 请求级图片附件：ReAct 用户输入只接收文本 query，files 需单独注入。
+        # rail 内部按模型视觉能力（vl_enable）门禁：非视觉模型保持纯文本对话，
+        # 避免结构化 image_url/video_url content 被模型服务拒绝。
         if req.params.files:
             try:
                 from agent_runtime.runner.user_files_multimodal_rail import (
                     UserFilesMultimodalRail,
                 )
                 await agent.register_rail(
-                    UserFilesMultimodalRail(req.params.files)
+                    UserFilesMultimodalRail(
+                        req.params.files, vl_enable=getattr(llm, "vl_enable", False)
+                    )
                 )
             except Exception as e:
                 workflow_logger.warning(

@@ -20,15 +20,21 @@ class UserFilesMultimodalRail(AgentRail):
     openjiuwen ReActAgent 的用户输入只接收文本 query（``_extract_user_text``），
     ``req.params.files`` 不会进入对话；单智能体预览因此看不到图片附件。
     这里把 files 中的图片下载为 data URI（模型服务端访问不到对象存储内网签名
-    URL），作为独立的 user message 补进本轮上下文。
+    URL），作为独立的 user message 补进本轮上下文。仅视觉模型（``vl_enable``）
+    才注入，避免向文本模型发送其无法识别的结构化 content。
     """
 
     priority = 90
 
-    def __init__(self, files: List[Dict[str, Any]]):
+    def __init__(self, files: List[Dict[str, Any]], vl_enable: bool = False):
         self._files = [file for file in (files or []) if isinstance(file, dict)]
+        # 与 Controller 的 LLMModule 同一门禁：非视觉模型收到结构化
+        # image_url/video_url content 时，模型服务可能直接拒绝整轮请求。
+        self._vl_enable = bool(vl_enable)
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
+        if not self._vl_enable:
+            return
         if not self._files or ctx.extra.get(_INJECTED_KEY):
             return
         # 只注入一次：ReAct 循环后续的模型调用复用同一份上下文。

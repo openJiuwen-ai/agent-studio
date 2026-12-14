@@ -53,7 +53,7 @@ class TestUserFilesMultimodalRail:
             vision_utils, "_resolve_image", fake_resolve
         )
 
-        rail = UserFilesMultimodalRail([_image_file()])
+        rail = UserFilesMultimodalRail([_image_file()], vl_enable=True)
         ctx = _make_ctx()
 
         await rail.before_model_call(ctx)
@@ -69,8 +69,26 @@ class TestUserFilesMultimodalRail:
         }
 
     @pytest.mark.asyncio
+    async def test_non_vision_model_skips_injection(self, monkeypatch):
+        """文本模型收到结构化 image_url content 会被模型服务拒绝，必须跳过。"""
+
+        async def fail_build(_prompt):
+            raise AssertionError("non-vision model must not convert files")
+
+        from agent_runtime.runner import user_files_multimodal_rail as rail_module
+
+        monkeypatch.setattr(rail_module, "build_multimodal_content", fail_build)
+
+        rail = UserFilesMultimodalRail([_image_file()], vl_enable=False)
+        ctx = _make_ctx()
+
+        await rail.before_model_call(ctx)
+
+        assert ctx.context.messages == []
+
+    @pytest.mark.asyncio
     async def test_no_files_skips_injection(self):
-        rail = UserFilesMultimodalRail([])
+        rail = UserFilesMultimodalRail([], vl_enable=True)
         ctx = _make_ctx()
 
         await rail.before_model_call(ctx)
@@ -80,7 +98,7 @@ class TestUserFilesMultimodalRail:
     @pytest.mark.asyncio
     async def test_unsupported_files_skip_injection(self):
         rail = UserFilesMultimodalRail(
-            [{"type": "text", "text": "not media"}]
+            [{"type": "text", "text": "not media"}], vl_enable=True
         )
         ctx = _make_ctx()
 
