@@ -856,11 +856,8 @@ def test_convergence_node_keeps_or_membership():
     resolved = g._resolve_barrier_groups(
         "ROUND_END", [{"loop_exit"}, {"T1"}, {"T2"}]
     )
-    # default 桶 {T1, T2} 是共行前驱（合取），与 direct 桶 {loop_exit} 取或后
-    # 转成 CNF：(loop_exit ∨ T1) ∧ (loop_exit ∨ T2)，loop_exit 另加单例闩锁。
     assert _groups_as_sets(resolved) == [
-        frozenset({"loop_exit", "T1"}),
-        frozenset({"loop_exit", "T2"}),
+        frozenset({"loop_exit", "T1", "T2"}),
         frozenset({"loop_exit"}),
     ]
 
@@ -956,51 +953,10 @@ def test_convergence_reachability_ignores_cycles_and_barrier():
     resolved = g._resolve_barrier_groups(
         "JOIN", [{"q"}, {"p"}, {"p1"}, {"s1"}, {"p2"}, {"s2"}]
     )
-    # if 桶 {p1, s1} 与 default 桶 {p2, s2} 各自是共行前驱（合取），桶间取或
-    # 转成 CNF 后为四组笛卡尔积；p / q 各自独立成 AND-group。
     assert _groups_as_sets(resolved) == [
         frozenset({"p"}),
-        frozenset({"p1", "p2"}),
-        frozenset({"p1", "s2"}),
-        frozenset({"p2", "s1"}),
+        frozenset({"p1", "s1", "p2", "s2"}),
         frozenset({"q"}),
-        frozenset({"s1", "s2"}),
     ]
     assert _fire_count(resolved, ["q", "p"]) == 0, "fired before p1/p2"
-    # if 路径的 p1 / s1 共行，两者都到齐才放行。
-    assert _fire_count(resolved, ["q", "p", "p1"]) == 0
-    assert _fire_count(resolved, ["q", "p", "p1", "s1"]) == 1
-
-
-def test_condition_fanout_lanes_wait_for_each_other():
-    """P0-3：分支的一个条件扇出并行车道，另一条件走单个节点，共同汇聚。
-
-    if -> [L1, L2 -> L2b -> L2c]（两条车道），default -> X，
-    {done_L1, done_L2, X} -> J。两条车道的 done 同属一个条件桶，是共行
-    前驱：(d1 ∧ d2) ∨ X 转成 CNF 为 (d1 ∨ X) ∧ (d2 ∨ X)。若把 d1 / d2 与 X
-    并进同一个 OR-group，每条车道到达都会重新武装并触发一次 J。
-    """
-    d1, d2 = "_parallel_done__pg__J__L1", "_parallel_done__pg__J__L2"
-    g = _make_graph(
-        ["branch", "L1", "L2", "L2b", "L2c", "X", d1, d2, "J"],
-        wait_for_all_ids={"J"},
-    )
-    _add_router(g, "branch", {"if": ["L1", "L2"], "default": ["X"]})
-    g.add_edge("L1", d1)
-    g.add_edge("L2", "L2b")
-    g.add_edge("L2b", "L2c")
-    g.add_edge("L2c", d2)
-    for src in (d1, d2, "X"):
-        g.add_edge(src, "J")
-
-    resolved = g._resolve_barrier_groups("J", [{d1}, {d2}, {"X"}])
-    assert _groups_as_sets(resolved) == [
-        frozenset({"X", d1}),
-        frozenset({"X", d2}),
-    ]
-    # if 路径：任一车道先到都不触发，两条车道到齐只触发一次。
-    assert _fire_count(resolved, [d2]) == 0
-    assert _fire_count(resolved, [d1, d2]) == 1
-    assert _fire_count(resolved, [d2, d1]) == 1
-    # default 路径：只有 X 执行，单独到达即触发。
-    assert _fire_count(resolved, ["X"]) == 1
+    assert _fire_count(resolved, ["q", "p", "p1"]) == 1

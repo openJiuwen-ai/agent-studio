@@ -1742,10 +1742,6 @@ class IRConverter:
             apply_nested_branch_barrier_patch,
         )
         apply_nested_branch_barrier_patch()
-        from jiuwen.extension.patches.unsatisfied_barrier_patch import (
-            apply_unsatisfied_barrier_patch,
-        )
-        apply_unsatisfied_barrier_patch()
 
         card = WorkflowCard(
             id=ir_data.get("workflowId") or ir_data.get("agentId") or "",
