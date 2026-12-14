@@ -69,6 +69,7 @@ class TestContinueOptimizeReturnConsistency:
         optimizer = _make_optimizer()
         progress_info = _progress_info()
         # do_optimize 内部把 ContextManager().set 写入最终态 FINISHED
+
         def fake_do_optimize(task_info, *a, **k):
             mock_cm.return_value.get.return_value = {
                 "id": "job1",
