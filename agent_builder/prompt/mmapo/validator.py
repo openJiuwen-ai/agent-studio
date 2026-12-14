@@ -39,7 +39,7 @@ class ApoOptimizeInfoValidator(OptimizeInfoValidator):
             raise TaskParamsValidationException("'optimizeInfo' must be json-type")
         cls._validate_cases(optimize_info)
         cls._validate_iteration_num(optimize_info)
-        cls._validate_early_stop_score(optimize_info)
+        cls.validate_early_stop_score(optimize_info)
 
     @classmethod
     def _validate_cases(cls, optimize_info: Dict[str, Any]) -> None:

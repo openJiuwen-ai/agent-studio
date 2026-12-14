@@ -8,6 +8,7 @@ validate_parameter(float) 误拒，本用例覆盖合法整数的接受/拒绝/�
 
 import pytest
 
+from agent_builder.prompt.mmapo.validator import ApoOptimizeInfoValidator
 from agent_builder.prompt.tune.service.validator import (
     OptimizeInfoValidator,
     TaskParamsValidationException,
@@ -54,3 +55,21 @@ class TestEarlyStopScoreValidation:
     def test_none_not_crash():
         """未传 early_stop_score 时为 None，直接返回不报错。"""
         OptimizeInfoValidator.validate_early_stop_score({})
+
+
+class TestApoOptimizeInfoValidatorEarlyStopScore:
+    """巡检 #6：子类 ApoOptimizeInfoValidator 调用重命名后的公有方法，不抛 AttributeError。"""
+
+    @staticmethod
+    def test_apo_subclass_calls_renamed_public_method():
+        """子类 ApoOptimizeInfoValidator 应调到公有方法，不抛 AttributeError。"""
+        params = {
+            "optimizeInfo": {"cases": [], "num_iter": 3, "early_stop_score": 0.8}
+        }
+        # 桩掉 ApoCaseManager 的用例校验，聚焦 early_stop_score 调用链
+        with pytest.MonkeyPatch.context() as mp:
+            from agent_builder.prompt.mmapo.utils import ApoCaseManager
+            mp.setattr(ApoCaseManager, "apo_validate_with_convert", lambda cases: None)
+            # 不抛 AttributeError 即子类正确调用了公有 validate_early_stop_score
+            ApoOptimizeInfoValidator.validate_optimize_info(params)
+
