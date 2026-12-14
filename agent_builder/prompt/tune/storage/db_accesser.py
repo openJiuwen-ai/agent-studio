@@ -407,7 +407,12 @@ class DbContextAccesser(BaseContextStoreAccesser):
     def ensure_column_exists(
         self, table_name: str, column_name: str, column_type: str
     ) -> None:
-        """存量兼容：检查列是否存在，不存在则 ALTER ADD COLUMN（不抛错中断启动）。"""
+        """存量兼容：检查列是否存在，不存在则 ALTER ADD COLUMN。
+
+        查询列是否存在失败时降级为 warning（不中断启动，存量兼容），但 ADD COLUMN
+        执行失败必须重抛：旧库缺列时若 ADD 静默失败，后续 store/load 会以
+        Unknown column 报错，问题被推迟且更难定位（巡检 #7）。
+        """
         if not table_name or not column_name:
             return
         d = self._progress_table.dialect
@@ -417,16 +422,19 @@ class DbContextAccesser(BaseContextStoreAccesser):
             # information_schema COUNT(*) 返回 0 表示列不存在；
             # GaussDB 文本模式可能返回字符串 '1'/'0'，int() 归一化避免 TypeError
             exists = bool(result and int(result[0][0]) > 0) if result else False
-            if not exists:
-                add_sql = d.add_column_sql(table_name, column_name, column_type)
-                DBUtil.execute(add_sql)
-                logger.info(
-                    f"Added missing column {column_name} ({column_type}) to {table_name}."
-                )
         except Exception as e:
-            # 存量兼容不应中断启动，降级为 warning
+            # 查询列是否存在失败时降级为 warning，不中断启动（存量兼容）
             logger.warning(
-                f"Failed to ensure column {column_name} in {table_name}: {e}"
+                f"Failed to check column {column_name} in {table_name}: {e}"
+            )
+            return
+        if not exists:
+            add_sql = d.add_column_sql(table_name, column_name, column_type)
+            # ADD COLUMN 失败重抛：旧库缺列时静默失败会让后续 store/load 报
+            # Unknown column，问题被推迟且更难定位；此处暴露让缺列问题即时可见
+            DBUtil.execute(add_sql)
+            logger.info(
+                f"Added missing column {column_name} ({column_type}) to {table_name}."
             )
 
     def fix_stale_tasks(self):
