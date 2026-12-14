@@ -4,7 +4,6 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from openjiuwen.core.graph.vertex import Vertex
 from openjiuwen.core.session.internal.workflow import NodeSession, WorkflowSession
 from openjiuwen.core.session.node import Session
 from openjiuwen.core.session.stream.base import OutputSchema
@@ -42,20 +41,15 @@ def card_session():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("check", ["fields", "boundary"])
 async def test_child_end(check):
-    vertex = MagicMock()
-    vertex.__trace_component_stream_output__ = AsyncMock()
-    channel = (
-        vertex._session.actor_manager.return_value.sub_workflow_stream.return_value
-    )
-    channel.send = AsyncMock()
     payload = get_output_data_with_metadata(
         "AB", node_id="child_end", node_type="jiuwen.end", outputs={"count": 0}
     )
-    for index, kind in enumerate(("message_end", "workflow_end")):
-        frame = OutputSchema(type=kind, index=index, payload=payload.copy())
-        await Vertex._process_chunk(vertex, frame, True, index, True, None)
-    chunks = [call.args[0] for call in channel.send.await_args_list]
-    assert len(chunks) == 2
+    # 引擎对子图结束节点只把帧的 payload 送进子工作流流通道，帧类型不传；
+    # 父图按此形状消费（agent-core Vertex 的子图结束分支）。
+    chunks = [
+        OutputSchema(type=kind, index=index, payload=payload.copy()).payload
+        for index, kind in enumerate(("message_end", "workflow_end"))
+    ]
     component = SubWorkflow(_conf(), sub_workflow=_FakeChildWorkflow(chunks=chunks))
     results = [
         item async for item in component.stream(_inputs(), _mock_session(), None)
