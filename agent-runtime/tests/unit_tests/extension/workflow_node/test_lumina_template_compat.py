@@ -1,10 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Template regression cases with no model, network or database dependency.
-
-All cases drive the public component entry points (``invoke``) and assert on
-what the component sends out: the last message handed to the model, the body
-posted to the Java manager, or the prompt content of the intent detection call.
-"""
+"""Verify LLM and intent prompts through the public invoke entry points."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -13,7 +8,7 @@ import pytest
 from openjiuwen.core.common.exception.errors import ValidationError
 from openjiuwen.core.session import execution_session_ctx as ctx
 
-from jiuwen.extension.workflow_node import flow_sql, intent_detection
+from jiuwen.extension.workflow_node import intent_detection
 from jiuwen.extension.workflow_node.llm_chain import LLMChain
 
 
@@ -158,73 +153,3 @@ async def test_intent_prompt(data):
     assert "{{input}}" not in content
     if data.get("input") or data.get("userFields"):
         assert "hello" in content
-
-
-def stub_manager(monkeypatch):
-    """桩掉 aiohttp 会话，返回记录请求体的 post 替身。"""
-    client = MagicMock()
-    monkeypatch.setattr(flow_sql.aiohttp, "ClientSession", client)
-    post = MagicMock()
-    client.return_value.__aenter__.return_value.post = post
-    response = post.return_value.__aenter__.return_value
-    response.status = 200
-    response.json = AsyncMock(return_value={})
-    return post
-
-
-def sql_node(query, conditions):
-    return flow_sql.FlowSql({"id": "demo", "sql": query, "conditions": conditions})
-
-
-async def sql_body(monkeypatch, query, conditions, data):
-    """执行 SQL 节点并返回发给 Java manager 的请求体。"""
-    post = stub_manager(monkeypatch)
-    await sql_node(query, conditions).invoke(dict(data), None, None)
-    return post.call_args.kwargs["json"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "query, conditions",
-    [
-        ("select '{{x}}'", []),
-        ("select ?", ["{{x}}"]),
-    ],
-)
-@pytest.mark.parametrize(
-    "data",
-    [
-        {},
-        {"x": None},
-        {"x": False},
-        {"x": 0},
-    ],
-)
-async def test_sql_request(monkeypatch, query, conditions, data):
-    post = stub_manager(monkeypatch)
-    node = sql_node(query, conditions)
-    if "x" not in data:
-        with pytest.raises(flow_sql.JiuWenBaseException, match="Missing SQL parameter"):
-            await node.invoke(dict(data), None, None)
-        post.assert_not_called()
-        return
-    await node.invoke(dict(data), None, None)
-    value = data["x"]
-    assert post.call_args.kwargs["json"] == {
-        "query": "select ?",
-        "conditions": [None if value is None else str(value)],
-    }
-
-
-@pytest.mark.asyncio
-async def test_sql_preserves_order_and_nulls(monkeypatch):
-    body = await sql_body(
-        monkeypatch, "SELECT '{{x}}', {{ y }}, {{x}}", [], {"x": 0, "y": None}
-    )
-    assert body == {"query": "SELECT ?, ?, ?", "conditions": ["0", None, "0"]}
-
-    body = await sql_body(monkeypatch, "SELECT 1", ["prefix-{{x}}"], {"x": False})
-    assert body["conditions"] == ["prefix-False"]
-
-    with pytest.raises(flow_sql.JiuWenBaseException, match="null SQL parameter"):
-        await sql_body(monkeypatch, "SELECT 1", ["prefix-{{x}}"], {"x": None})

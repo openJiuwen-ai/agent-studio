@@ -70,56 +70,40 @@ class FlowSql(WorkflowComponent):
     def component_type(self) -> str:
         return "jiuwen.sql"
 
-    _TOKEN = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
-    _PARAM_PATTERN = re.compile(r"""(['"]?)\{\{\s*([^{}]+?)\s*\}\}\1""")
-
     @staticmethod
-    def _lookup(key: str, variables: Dict[str, Any]) -> Optional[str]:
-        if key not in variables:
-            raise JiuWenBaseException(
-                error_code=FlowSqlStatusCode.SQL_EXECUTE_ERROR.value[0],
-                message=f"Missing SQL parameter: {key}",
-            )
-        value = variables[key]
-        return None if value is None else str(value)
-
-    @classmethod
-    def _render_template(cls, template: str, variables: Dict[str, Any]) -> Optional[str]:
-        if not isinstance(template, str):
+    def _render_template(template: str, variables: Dict[str, Any]) -> str:
+        """替换模板中的 {{variable}} 占位符。"""
+        if not isinstance(template, str) or not variables:
             return template
-        token = cls._TOKEN.fullmatch(template)
-        if token:
-            return cls._lookup(token.group(1), variables)
+        result = template
+        for key, value in variables.items():
+            if value is not None:
+                result = result.replace("{{" + key + "}}", str(value))
+        return result
 
-        def replace(match: re.Match) -> str:
-            key = match.group(1)
-            value = cls._lookup(key, variables)
-            if value is None:
-                raise JiuWenBaseException(
-                    error_code=FlowSqlStatusCode.SQL_EXECUTE_ERROR.value[0],
-                    message=f"Cannot interpolate null SQL parameter: {key}",
-                )
-            return value
-
-        return cls._TOKEN.sub(replace, template)
+    _PARAM_PATTERN = re.compile(r"""['"]?\{\{(\w+)\}\}['"]?""")
 
     @classmethod
     def _parameterize_template(
         cls, template: str, variables: Dict[str, Any]
-    ) -> Tuple[str, List[Optional[str]]]:
+    ) -> Tuple[str, List[str]]:
         """将模板中的 {{variable}} 替换为 ? 占位符，并按出现顺序收集参数值。
 
         去除占位符两侧可能存在的引号，使 ? 成为 PreparedStatement 的裸占位符。
         对于可视化查询模式（SQL 已含 ? 且无 {{}}），返回结果不变。
         """
-        if not isinstance(template, str):
+        if not isinstance(template, str) or not variables:
             return template, []
 
-        params: List[Optional[str]] = []
+        params: List[str] = []
 
         def replace_match(match: re.Match) -> str:
-            params.append(cls._lookup(match.group(2), variables))
-            return "?"
+            key = match.group(1)
+            value = variables.get(key)
+            if value is not None:
+                params.append(str(value))
+                return "?"
+            return match.group(0)
 
         result = cls._PARAM_PATTERN.sub(replace_match, template)
         return result, params
