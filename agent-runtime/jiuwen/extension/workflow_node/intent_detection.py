@@ -860,7 +860,12 @@ class IntentDetection(WorkflowComponent):
         template = self.intent_config.intent_detection_template
         if template is None:
             template = _get_default_prompt_template()
-        llm_inputs = template.format(current_inputs).to_messages()
+        # Only normalize optional prompt slots, leaving routing and trace inputs intact.
+        prompt_inputs = current_inputs.copy()
+        for key in (INPUT, CHAT_HISTORY):
+            if prompt_inputs.get(key) is None:
+                prompt_inputs[key] = ""
+        llm_inputs = template.format(prompt_inputs).to_messages()
 
         user_profile = self.mem_conf.get(USER_PROFILE_KEY)
         if isinstance(user_profile, dict) and user_profile.get(ENABLE_KEY, False):
@@ -1058,7 +1063,7 @@ class IntentDetection(WorkflowComponent):
             # orchestration 组件），部分场景才有 userFields 包装。迁移版误改为仅从
             # userFields 取，顶层映射时得到 None，PromptAssembler 过滤 None 后用
             # {{input}} 占位符原样回填 prompt，LLM 收到字面量导致 JSON 解析失败。
-            input_value = user_fields.get(INPUT)
+            input_value = user_fields.get(INPUT) if isinstance(user_fields, dict) else None
             if input_value is None and isinstance(inputs, dict):
                 input_value = inputs.get(INPUT)
             current_inputs.update({INPUT: input_value})
