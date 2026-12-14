@@ -857,25 +857,25 @@ class JointOptimizer:
             task_id, TaskStatus.TASK_STATUS, TaskStatus.TASK_RUNNING
         )
         check_not_none_with_alias(progress_info, "progress_info")
-        raw_templates = progress_info["raw_templates"]
-        optimize_info = progress_info["optimize_info"]
-        model_info = progress_info["model_info"]
-        assistant_info = progress_info["assistant_info"]
+        raw_templates = progress_info.get("raw_templates")
+        optimize_info = progress_info.get("optimize_info")
+        model_info = progress_info.get("model_info")
+        assistant_info = progress_info.get("assistant_info")
         is_loaded = self.load_state(progress_info)
         if optimize_info is None or not is_loaded:
             progress_info["error_msg"] = (
                 "Joint optimize continue_optimize failed, optimize_info is None"
             )
             progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
-            progress_info["run_time"] = calc_run_time(progress_info["create_time"])
-            return
+            progress_info["run_time"] = calc_run_time(progress_info.get("create_time"))
+            return progress_info
         if self.iter_num == 0:
             self.do_optimize(
                 TaskInfo(
                     task_id,
-                    progress_info["name"],
-                    progress_info["desc"],
-                    progress_info["create_time"],
+                    progress_info.get("name"),
+                    progress_info.get("desc"),
+                    progress_info.get("create_time"),
                 ),
                 raw_templates,
                 optimize_info,
@@ -950,10 +950,10 @@ class JointOptimizer:
                 if ContextManager().has_store():
                     ContextManager().delete(task_id)
                 logger.info(f"Joint optimize task-{task_id} stopped.")
-                return
+                return progress_info
             except Exception as e:
                 progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
-                progress_info["run_time"] = calc_run_time(progress_info["create_time"])
+                progress_info["run_time"] = calc_run_time(progress_info.get("create_time"))
                 check_point = ContextManager().get_checkpoint(task_id) or progress_info
                 if check_point:
                     check_point["error_msg"] = (
