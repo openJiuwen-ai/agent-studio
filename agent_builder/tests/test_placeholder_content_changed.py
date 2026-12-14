@@ -66,12 +66,9 @@ class TestPlaceholderContentChanged:
 
 
 def test_do_optimize_accepts_placeholder_only_rewrite():
-    """端到端：指令本体不变 + placeholder content 实质改写的候选必须被接受，
-    _skip_rounds 不递增（巡检 #2 调用链覆盖）。
-
-    helper 返回 True 只是豁免条件，行 187 append-only 判定也须受
-    not placeholder_changed 约束，否则占位符类候选仍被误拒、整轮 skip。
-    """
+    """端到端：placeholder content 实质改写的候选须被接受，_skip_rounds 不递增。"""
+    # helper 返回 True 只是豁免条件，行 187 append-only 判定也须受
+    # not placeholder_changed 约束，否则占位符类候选仍被误拒、整轮 skip。
 
     from agent_builder.prompt.tune.instruction.base_optimizer import OptimizeOutput
 
@@ -94,6 +91,7 @@ def test_do_optimize_accepts_placeholder_only_rewrite():
     setattr(opt, "_get_textual_gradient", lambda prompt, bad_cases, ext: ("", ""))
 
     # 基线完整提示词 vs 候选完整提示词返回不同串，确保 is_duplicate_in 判不重复
+
     def fake_get_full_prompt(prompt, placeholder):
         # 基线用原 placeholder，候选用改写后 → 完整提示词不同
         content = placeholder[0].get("content", "") if placeholder else ""
