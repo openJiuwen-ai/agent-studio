@@ -49,7 +49,7 @@ WELL_KNOWN_PATH = "/.well-known/agent-card.json"
 # 工作流形态的 appType（chat/task 为工作流子类型，IR 同样存放在 workflow/ir 下）
 _WORKFLOW_APP_TYPES = frozenset({"WORKFLOW", "workflow", "CHAT", "chat", "TASK", "task"})
 _AGENT_CARD_KEY_PREFIX = "a2a:agent-card:"
-_A2A_AUTH_TOKEN = os.getenv("A2A_AUTH_TOKEN", "")
+_A2A_AUTH_TOKEN = os.getenv("A2A_AUTH_TOKEN", "").strip()
 
 
 def _validate_a2a_auth(request: Request) -> bool:
@@ -259,7 +259,9 @@ async def handle_a2a(
     # 9. Construct ExecutionRequest
     if is_workflow:
         # WORKFLOW: map parts to global_variables (structured inputs)
-        exec_params = ExecutionParams(global_variables={"query": user_text})
+        # ExecutionParams 未开启 populate_by_name，必须按别名 globalVariables 传参，
+        # 否则该参数会被 pydantic 静默丢弃
+        exec_params = ExecutionParams(globalVariables={"query": user_text})
     else:
         # AGENT/MULTI_AGENTS: message text → query
         exec_params = ExecutionParams()
