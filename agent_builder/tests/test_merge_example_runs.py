@@ -53,3 +53,16 @@ class TestMergeExampleRuns:
         """空列表（所有 run 因取消/异常缺失）：返回默认 score=0，不抛 IndexError。"""
         merged = _merge([])
         assert merged == {"score": 0}
+
+    @staticmethod
+    def test_same_score_tiebreak_is_deterministic_by_predict():
+        """同分失败 run 按 predict 字典序确定性选，不依赖完成顺序（可复现）。"""
+        run_a = _run(0, "aaa-pred", "r1")
+        run_b = _run(0, "zzz-pred", "r2")
+        # 正序插入
+        merged_forward = _merge([(run_a, 0), (run_b, 0)])
+        # 反序插入（模拟 as_completed 线程调度差异）
+        merged_reverse = _merge([(run_b, 0), (run_a, 0)])
+        # 两种插入顺序都选字典序最小的 predict（aaa-pred），可复现
+        assert merged_forward["predict"] == "aaa-pred"
+        assert merged_reverse["predict"] == "aaa-pred"

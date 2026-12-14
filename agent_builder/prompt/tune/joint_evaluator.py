@@ -232,9 +232,13 @@ class JointEvaluatorWithRef:
             # 避免后续 run_results[-1][0] 抛 IndexError
             return {"score": 0}
         scores = [score for _, score in run_results]
-        # 按 score 升序取失败 run（score<1），保证选择顺序稳定（不随线程调度变化）；
-        # 无失败 run 时取 score 最低的（第一个排序项）
-        sorted_runs = sorted(run_results, key=lambda x: x[1])
+        # 按 score 升序取失败 run（score<1）；同分时按 predict 字典序作确定性
+        # tiebreaker，避免依赖 run_results 的 as_completed 完成顺序（随线程调度
+        # 变化致选中失败 run 的 predict/reason 不可复现）。predict 缺失按空串兜底
+        sorted_runs = sorted(
+            run_results,
+            key=lambda x: (x[1], str(x[0].get("predict", "") or "")),
+        )
         chosen = sorted_runs[0][0]
         for run_evaluation, score in sorted_runs:
             if score < 1:
