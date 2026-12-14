@@ -894,6 +894,12 @@ class JointOptimizer:
                 model_info,
                 assistant_info,
             )
+            # do_optimize 内部新建 dict 存入 ContextManager().set（缓存），
+            # 其异常路径只改该内部对象且不重抛；本地 progress_info 仅置 TASK_RUNNING，
+            # 返回它会丢最终态。从缓存读回 do_optimize 写入的最新 progress_info。
+            latest = ContextManager().get(task_id)
+            if latest is not None:
+                progress_info = latest
         else:
             try:
                 self.model = LLMModelProcess(model_info)

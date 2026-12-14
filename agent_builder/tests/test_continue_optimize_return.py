@@ -1,14 +1,19 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
-"""continue_optimize 返回值一致性单测（codecheck G.CTL.01）。
+"""continue_optimize 返回值一致性单测（codecheck G.CTL.01 + 巡检 #1）。
 
 continue_optimize 早停/异常分支已 return progress_info，但 iter_num==0
 （do_optimize 完成）、成功、except Exception 三条路径原落空到函数尾返回 None，
 违反 G.CTL.01（同函数所有分支返回值类型一致）。补尾部 return progress_info，
 本用例验证 iter_num==0 路径返回 progress_info 而非 None。
+
+巡检 #1：iter_num==0 分支调 do_optimize，后者内部新建 dict 存 ContextManager().set，
+异常路径只改内部对象且不重抛；补从缓存读回最新 progress_info 再返回，
+本用例验证返回 do_optimize 写入的最终态（FINISHED），而非本地旧对象（RUNNING）。
 """
 
 from unittest.mock import MagicMock, patch
 
+from agent_builder.common.status import TaskStatus
 from agent_builder.prompt.tune.joint_optimizer import JointOptimizer
 
 
@@ -21,6 +26,20 @@ def _make_optimizer():
     return optimizer
 
 
+def _progress_info():
+    """构造 iter_num==0 路径所需的 progress_info。"""
+    return {
+        "id": "job1",
+        "name": "test",
+        "desc": "desc",
+        "create_time": "2026-12-14 00:00:00",
+        "raw_templates": ["tpl"],
+        "optimize_info": MagicMock(),
+        "model_info": {},
+        "assistant_info": {},
+    }
+
+
 class TestContinueOptimizeReturnConsistency:
     """G.CTL.01: continue_optimize 所有分支返回 progress_info。"""
 
@@ -28,16 +47,35 @@ class TestContinueOptimizeReturnConsistency:
     def test_iter_zero_path_returns_progress_info():
         """iter_num==0（do_optimize 完成）路径返回 progress_info，非 None。"""
         optimizer = _make_optimizer()
-        progress_info = {
-            "id": "job1",
-            "name": "test",
-            "desc": "desc",
-            "create_time": "2026-12-14 00:00:00",
-            "raw_templates": ["tpl"],
-            "optimize_info": MagicMock(),
-            "model_info": {},
-            "assistant_info": {},
-        }
+        progress_info = _progress_info()
+        with patch(
+            "agent_builder.prompt.tune.joint_optimizer.ContextManager"
+        ) as mock_cm, patch(
+            "agent_builder.prompt.tune.joint_optimizer.calc_run_time",
+            return_value="00:01:00",
+        ), patch(
+            "agent_builder.prompt.tune.joint_optimizer.check_not_none_with_alias"
+        ):
+            mock_cm.return_value.get_checkpoint.return_value = progress_info
+            # do_optimize 为 MagicMock 不写缓存，get 返回 None → 回退本地 progress_info
+            mock_cm.return_value.get.return_value = None
+            result = optimizer.continue_optimize("job1")
+
+        assert result is progress_info
+
+    @staticmethod
+    def test_iter_zero_returns_final_state_not_stale_running():
+        """巡检 #1：iter_num==0 调 do_optimize，返回缓存最新态 FINISHED 非 RUNNING。"""
+        optimizer = _make_optimizer()
+        progress_info = _progress_info()
+        # do_optimize 内部把 ContextManager().set 写入最终态 FINISHED
+        def fake_do_optimize(task_info, *a, **k):
+            mock_cm.return_value.get.return_value = {
+                "id": "job1",
+                TaskStatus.TASK_STATUS: TaskStatus.TASK_FINISHED,
+            }
+
+        optimizer.do_optimize = fake_do_optimize
         with patch(
             "agent_builder.prompt.tune.joint_optimizer.ContextManager"
         ) as mock_cm, patch(
@@ -49,4 +87,6 @@ class TestContinueOptimizeReturnConsistency:
             mock_cm.return_value.get_checkpoint.return_value = progress_info
             result = optimizer.continue_optimize("job1")
 
-        assert result is progress_info
+        # 返回缓存最新态 FINISHED，非本地旧对象（仅置 RUNNING）
+        assert result.get(TaskStatus.TASK_STATUS) == TaskStatus.TASK_FINISHED
+
