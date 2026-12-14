@@ -837,7 +837,19 @@ class JointOptimizer:
         # 进程重启后内存检查点丢失，从 DB 恢复 progress_info（含 dedup_memory），
         # 避免续跑丢失跨进程去重记忆
         if progress_info is None:
-            progress_info = ContextManager().load_context(task_id)
+            try:
+                progress_info = ContextManager().load_context(task_id)
+            except Exception as e:
+                progress_info = {
+                    "id": task_id,
+                    "error_msg": (
+                        f"Joint optimize continue_optimize failed: "
+                        f"checkpoint missing and load_context error: {e}"
+                    ),
+                }
+                progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
+                progress_info["run_time"] = 0
+                return progress_info
         if progress_info is None:
             progress_info = {
                 "id": task_id,
