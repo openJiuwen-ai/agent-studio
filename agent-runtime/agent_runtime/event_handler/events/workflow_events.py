@@ -82,12 +82,6 @@ class WorkflowEventsProcessor(BaseEventsProcessor):
 
     @classmethod
     def process_default(cls, full_data: Dict[str, Any], trace: Trace) -> Dict[str, Any]:
-        if full_data.get("event") == EventMapping.WORKFLOW_END.value:
-            # The wrapper already built the public event. Keep its data and timing.
-            data = full_data.get("data") or {}
-            if trace.status != EventStatus.WAITING.value and not data.get("should_interrupt"):
-                trace.dialogue_end = True
-                trace.end_time = data.get("end_time") or full_data.get("createdTime") or int(time.time() * 1000)
         if full_data.get("event") == ConversationEvent.WORKFLOW_START.value:
             trace.start_time = full_data.get(
                 "createdTime", int(time.time() * 1000)

@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Regression tests for subworkflow streams, card output and terminal trace handling."""
+"""Regression tests for subworkflow streams and card output."""
 
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,9 +8,6 @@ from openjiuwen.core.session.internal.workflow import NodeSession, WorkflowSessi
 from openjiuwen.core.session.node import Session
 from openjiuwen.core.session.stream.base import OutputSchema
 
-from agent_runtime.event_handler.base.trace import Trace
-from agent_runtime.event_handler.events.workflow_events import WorkflowEventsProcessor
-from agent_runtime.runner.workflow_stream_data_wrapper import WorkflowStreamDataWrapper
 from jiuwen.extension.workflow_node.end import End, get_output_data_with_metadata
 from jiuwen.extension.workflow_node.flow_card import FlowCard, FlowCardConfig
 from jiuwen.extension.workflow_node.sub_workflow import SubWorkflow
@@ -73,22 +70,6 @@ async def test_child_delta_with_or_without_summary(summary):
     assert results[-1]["responseContent"] == "AB"
 
 
-def convert(wrapper, kind, data):
-    return wrapper.wrap_stream_data(OutputSchema(type=kind, index=2, payload=data))
-
-
-def test_terminal_trace():
-    wrapper = WorkflowStreamDataWrapper(execution_id="e1", start_time=123)
-    trace = Trace()
-    events = convert(wrapper, "workflow_end", {"answer": "AB"})
-    events += convert(
-        wrapper, "workflow_final", {"answer": "AB", "user_fields": {"count": 0}}
-    )
-    assert [event["event"] for event in events] == ["workflow_finished"]
-    WorkflowEventsProcessor.process_event(events[0], trace)
-    assert (trace.dialogue_end, trace.end_time) == (True, events[0]["data"]["end_time"])
-
-
 @pytest.mark.asyncio
 async def test_card_collect(card_session):
     card = FlowCard(FlowCardConfig(template="Hi {{x}}"))
@@ -143,18 +124,6 @@ async def test_nested_end_preserves_deltas_without_replaying_summary(method):
         outer.write_custom_stream.await_args.args[0].data["node_type"]
         == "jiuwen.workflowComposite"
     )
-
-
-def test_waiting_trace_preserves_original_event():
-    from agent_runtime.event_handler.base.enums import EventStatus
-
-    trace = Trace(status=EventStatus.WAITING.value)
-    event = {
-        "event": "workflow_finished",
-        "data": {"answer": "question", "end_time": 10},
-    }
-    assert WorkflowEventsProcessor.process_event(event, trace) is event
-    assert trace.end_time is None and not trace.dialogue_end
 
 
 @pytest.mark.asyncio
