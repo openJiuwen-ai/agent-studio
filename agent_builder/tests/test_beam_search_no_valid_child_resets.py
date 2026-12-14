@@ -20,8 +20,8 @@ from agent_builder.prompt.tune.instruction.instruction_optimizer import (
 
 
 def _make_beam_optimizer():
-    """构造最小 BeamSearchOptimizer：super().do_optimize 桩为返回 prompt=None，
-    使所有父候选的子代被判无效跳过 → valid_children==0。"""
+    """构造最小 BeamSearchOptimizer，super().do_optimize 桩为 prompt=None。"""
+    # 使所有父候选的子代被判无效跳过 → valid_children==0
     opt = object.__new__(BeamSearchOptimizer)
     setattr(opt, "_params", SimpleNamespace(placeholder=[], external_knowledge=None))
     setattr(opt, "_tools", None)
@@ -42,8 +42,7 @@ class TestBeamSearchNoValidChildResetsCandidates:
 
     @staticmethod
     def test_no_valid_child_resets_candidates_and_counts_skip():
-        """所有子代无效→valid_children==0：返回 None、_candidates 重置为 []、
-        skip_rounds 累加一次。"""
+        """所有子代无效→valid_children==0：返回 None 且 _candidates 重置为 []。"""
         opt = _make_beam_optimizer()
         # super().do_optimize(Greedy) 桩为返回 prompt=None：子代判无效被跳过
         none_output = OptimizeOutput(prompt=None, placeholder=None, score=None)
@@ -56,17 +55,15 @@ class TestBeamSearchNoValidChildResetsCandidates:
         # skip_rounds 累加一次（统一累加，非每父候选累加）
         assert opt.skip_rounds == 1
         # 巡检 #3 修复：候选集重置为 []，下轮从当前最优 prompt 重初始化
-        assert opt._candidates == [], (
+        assert getattr(opt, "_candidates") == [], (
             "valid_children==0 应重置 _candidates=[]，避免下轮复用陈旧多父候选"
         )
 
     @staticmethod
     def test_reset_lets_next_round_reinit_from_current_best():
-        """重置后下轮从新传入的 prompt 重初始化，不复用陈旧父候选。
-
-        无修复时：第1轮留下陈旧 _candidates=[('A',[])]，第2轮跳过初始化仍评估
-        陈旧 'A'（不评估新传入的 'B'）；有修复时第2轮从 'B' 重初始化。
-        """
+        """重置后下轮从新传入的 prompt 重初始化，不复用陈旧父候选。"""
+        # 无修复时第1轮留陈旧 _candidates，第2轮跳过初始化仍评估陈旧 'A'；
+        # 有修复时第2轮从新传入的 'B' 重初始化
         opt = _make_beam_optimizer()
         # _get_full_prompt 透传 prompt，便于观察 evaluate 收到哪个候选
         setattr(opt, "_get_full_prompt", lambda prompt, placeholder: prompt)
@@ -76,7 +73,7 @@ class TestBeamSearchNoValidChildResetsCandidates:
             seen.append(full_prompt)
             return (0.5, [], [])
 
-        opt._evaluator.evaluate = fake_evaluate
+        getattr(opt, "_evaluator").evaluate = fake_evaluate
         none_output = OptimizeOutput(prompt=None, placeholder=None, score=None)
         with patch.object(GreedyOptimizer, "do_optimize", return_value=none_output):
             opt.do_optimize("A", [], [{"q": "x"}])  # 第1轮：初始化 A，全跳过，重置
