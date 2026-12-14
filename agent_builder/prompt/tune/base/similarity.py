@@ -12,8 +12,10 @@ import re
 
 from agent_builder.prompt.tune.base.constant import TuneConstant
 
-# 保留：中文、字母、数字；其余（空白、中英文标点、markdown符号等）全部剔除
-_KEEP_PATTERN = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+# 保留：各类语言的字母与数字（Unicode 词字符，排除下划线）；
+# 剔除空白、标点（中英文）、markdown 符号等。覆盖中/英/日/韩/西里尔/
+# 阿拉伯等多语种提示词，避免非中英文提示词归一化为空致判重恒失效
+_KEEP_PATTERN = re.compile(r"[^\W_]", re.UNICODE)
 
 
 def normalize_text(text: str) -> str:
