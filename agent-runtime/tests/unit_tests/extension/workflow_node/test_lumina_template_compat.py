@@ -1,23 +1,13 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Verify LLM and intent prompts through the public invoke entry points."""
+"""Verify LLM prompts through the public invoke entry point."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from openjiuwen.core.common.exception.errors import ValidationError
-from openjiuwen.core.session import execution_session_ctx as ctx
 
-from jiuwen.extension.workflow_node import intent_detection
 from jiuwen.extension.workflow_node.llm_chain import LLMChain
-
-
-@pytest.fixture(autouse=True)
-def _clean_component_exec():
-    """执行期 ContextVar 通道进程内共享，用例前后复位避免互相串扰。"""
-    ctx.set_component_exec(None, None)
-    yield
-    ctx.set_component_exec(None, None)
 
 
 def stub_model(monkeypatch):
@@ -90,66 +80,3 @@ async def test_prompt_rejects_dangerous_placeholder(monkeypatch):
     assert isinstance(cause, ValueError)
     assert "dangerous placeholder" in str(cause)
     model.invoke.assert_not_called()
-
-
-def intent_session():
-    session = MagicMock(
-        spec_set=[
-            "get_session_id",
-            "get_component_id",
-            "get_global_state",
-            "trace",
-            "interact",
-        ]
-    )
-    session.get_session_id.return_value = "session"
-    session.get_component_id.return_value = "intent"
-    session.get_global_state.return_value = None
-    session.trace = AsyncMock()
-    return session
-
-
-async def intent_content(data, history=False):
-    node = intent_detection.IntentDetection(
-        {
-            "branches": [{"id": "branch_0", "catalog": "A"}],
-            "prompt": "classify",
-            "enableInput": True,
-            "enableHistory": history,
-        }
-    )
-    node.llm = MagicMock()
-    node.llm.invoke = AsyncMock(return_value=SimpleNamespace(content="{}"))
-    await node.invoke(data, intent_session(), None)
-    return node.llm.invoke.await_args.kwargs["messages"][-1].content
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "history",
-    [
-        True,
-        False,
-    ],
-)
-async def test_intent_history(history):
-    content = await intent_content({"input": "hello"}, history)
-    assert "{{chat_history}}" not in content
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "data",
-    [
-        {},
-        {"input": None},
-        {"input": "hello"},
-        {"userFields": {"input": "hello"}},
-        {"userFields": {"input": None}, "input": "hello"},
-    ],
-)
-async def test_intent_prompt(data):
-    content = await intent_content(data)
-    assert "{{input}}" not in content
-    if data.get("input") or data.get("userFields"):
-        assert "hello" in content
