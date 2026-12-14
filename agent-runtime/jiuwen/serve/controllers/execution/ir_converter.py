@@ -1976,6 +1976,10 @@ class IRConverter:
                 _src = ((connection.get("source") or {}).get("componentId") or "").strip()
                 _tgt = ((connection.get("target") or {}).get("componentId") or "").strip()
                 if _src and _tgt and _src not in _loop_body_ids:
+                    # 车道末端的异常边直连汇聚点时同样经 lane-done 哨兵，
+                    # 失败路径不绕过车道完成信号（异常边无条件分支 ID，
+                    # 按无条件 lookup）。
+                    _tgt = parallel_join_plan.rewrite_target(_src, _tgt) or _tgt
                     error_branch_groups.setdefault(_src, []).append((_tgt, _bid))
 
         IRConverter._add_branch_connections_with_default_last(
@@ -2085,7 +2089,16 @@ class IRConverter:
                 branch_id = (source.get("branchId") or "").strip()
                 if source_id == _src_id and not branch_id:
                     target = connection.get("target") or {}
-                    _normal_targets.append((target.get("componentId") or "").strip())
+                    _tgt_id = (target.get("componentId") or "").strip()
+                    # 并行车道末端节点：正常目标需经 lane-done 哨兵改写，
+                    # 否则 "True" 分支绕过哨兵直连汇聚，哨兵成孤儿，
+                    # 异常分支触发时汇聚永不满足。混合车道下非流式终端
+                    # 与 Phase 2 同构：先接 sentinel（batch），再由 sentinel
+                    # 以流边汇入 lane-done，不能 batch 直连 TRANSFORM 哨兵。
+                    _rewritten = parallel_join_plan.rewrite_target(_src_id, _tgt_id)
+                    if _rewritten and _src_id in lane_sentinels:
+                        _rewritten = lane_sentinels[_src_id]
+                    _normal_targets.append(_rewritten or _tgt_id)
             if _normal_targets:
                 _branch_comp.add_branch("True", _normal_targets)
             workflow.add_workflow_comp(
@@ -2443,6 +2456,40 @@ class IRConverter:
             # are wired, so add_workflow_comp → register_branch_targets sees full routers.
             pending_loop_branch_nodes: list[dict] = []
 
+            # 循环体内的并行分支与顶层同构：连线来源同样有两处（顶层 ir_connections
+            # 与 configs.connections），这里保留 parallelBranchId 原样参与汇聚计划；
+            # 循环出口按出口节点参与计划，使直接汇入出口的车道同样被汇聚。
+            _loop_input_id = f"{node_id}_input"
+            _loop_output_id = f"{node_id}_output"
+            loop_exit_node_id = f"_loop_exit_{node_id}"
+            _loop_plan_connections: list[dict] = []
+            for conn in list(ir_connections or []) + list(loop_body_connections):
+                _src = ((conn.get("source") or {}).get("componentId") or "").strip()
+                _tgt = ((conn.get("target") or {}).get("componentId") or "").strip()
+                if not _src or not _tgt:
+                    continue
+                if _src not in loop_body_ids and _src != _loop_input_id:
+                    continue
+                if _tgt == _loop_output_id:
+                    conn = {
+                        **conn,
+                        "target": {
+                            **(conn.get("target") or {}),
+                            "componentId": loop_exit_node_id,
+                        },
+                    }
+                _loop_plan_connections.append(conn)
+            loop_parallel_join_nodes = collect_parallel_join_nodes(
+                _loop_plan_connections, node_by_id
+            )
+            # 循环入口扇出的车道边以 {node_id}_input 为 fork source，默认的
+            # _input 跳过会让循环计划为空，这里显式放行当前循环的入口节点。
+            loop_parallel_plan = build_parallel_join_plan(
+                _loop_plan_connections,
+                node_by_id,
+                fork_input_sources=frozenset({_loop_input_id}),
+            )
+
             # Add loop body components
             loop_component_by_id = {}
             for body_node in loop_body:
@@ -2453,9 +2500,21 @@ class IRConverter:
                     pending_branch_nodes=pending_loop_branch_nodes,
                     node_by_id=node_by_id,
                     ir_connections=ir_connections,
+                    parallel_join_nodes=loop_parallel_join_nodes,
                 )
                 if body_comp is not None:
                     loop_component_by_id[body_node.get("id")] = body_comp
+
+            # 循环体内的 lane-done 哨兵：车道末端先到哨兵，哨兵再汇入汇聚节点，
+            # 保证 wait_for_all 的汇聚在全部车道完成后只触发一次。
+            for done_node_id in loop_parallel_plan.done_nodes:
+                if done_node_id in loop_component_by_id:
+                    continue
+                lane_done = _ParallelInvokeLaneDoneComponent()
+                loop_group.add_workflow_comp(
+                    done_node_id, lane_done, inputs_schema={}
+                )
+                loop_component_by_id[done_node_id] = lane_done
 
             # 顶层与 configs.connections 是同一 IR 的两种存放位置；先按三元组
             # 去重合并，再统一分类，避免 @@ 边只在一种来源下生效。
@@ -2476,7 +2535,6 @@ class IRConverter:
             loop_branch_connections: list[tuple[str, str, str]] = []
             loop_regular_connections: list[tuple[str, str]] = []
             loop_error_branches: dict[str, list[tuple[str, str]]] = {}
-            loop_exit_node_id = f"_loop_exit_{node_id}"
             _need_loop_exit_node = False
             for src, tgt, bid in loop_connections:
                 if src == f"{node_id}_input":
@@ -2486,6 +2544,14 @@ class IRConverter:
                     _need_loop_exit_node = True
                 elif tgt not in loop_body_ids:
                     continue
+                # 汇聚边统一改写为 lane-done 哨兵（与顶层 rewrite_target 一致），
+                # 普通/条件/异常分支连线及异常分支的正常目标都经由同一份改写；
+                # 异常边无条件分支 ID，按无条件 lookup 兜底。
+                tgt = (
+                    loop_parallel_plan.rewrite_target(src, tgt, bid or None)
+                    or loop_parallel_plan.rewrite_target(src, tgt)
+                    or tgt
+                )
                 if bid:
                     if "@@" in bid:
                         loop_error_branches.setdefault(src, []).append((tgt, bid))
@@ -2557,8 +2623,13 @@ class IRConverter:
 
             # 出口组件在末端集合确定前注册；轮末判断统一在下方完成。
             if _need_loop_exit_node:
+                _exit_kwargs = (
+                    {"wait_for_all": True}
+                    if loop_exit_node_id in loop_parallel_join_nodes
+                    else {}
+                )
                 loop_group.add_workflow_comp(
-                    loop_exit_node_id, _LoopPassThroughComponent()
+                    loop_exit_node_id, _LoopPassThroughComponent(), **_exit_kwargs
                 )
 
             IRConverter._add_branch_connections_with_default_last(
@@ -2573,6 +2644,12 @@ class IRConverter:
             for src, tgt in loop_regular_connections:
                 if src not in loop_error_branches:
                     loop_group.add_connection(src, tgt)
+
+            # 哨兵汇入循环体内的汇聚节点：全部车道到齐后汇聚只触发一次。
+            for join_spec in loop_parallel_plan.joins.values():
+                loop_group.add_connection(
+                    [lane.done_node for lane in join_spec.lanes], join_spec.join_target
+                )
 
             # Auto-determine start/end nodes
             start_nodes = [
