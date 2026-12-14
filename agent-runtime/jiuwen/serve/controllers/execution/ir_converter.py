@@ -2976,7 +2976,13 @@ class IRConverter:
 
         if node_type == "jiuwen.remoteAgent":
             from jiuwen.extension.workflow_node.flow_remote_agent import FlowRemoteAgent
-            return FlowRemoteAgent(configs), node_type, configs
+            # 传入 metadata 以便按 node_id 隔离 contextId 存储键，避免多个远程智能体节点串用会话上下文
+            metadata = WorkflowMetadata(
+                node_id=node_id,
+                node_type=node_type,
+                node_name=configs.get("name") or node_id,
+            )
+            return FlowRemoteAgent(configs, metadata=metadata), node_type, configs
 
         raise ValueError(
             f"unsupported workflow component type for openjiuwen workflow: {node_type}"

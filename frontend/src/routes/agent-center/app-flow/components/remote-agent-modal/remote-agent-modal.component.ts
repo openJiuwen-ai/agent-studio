@@ -109,12 +109,6 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     { label: '', value: 'fixed_label' },
   ];
 
-  public outputExtractionOptions = [
-    { label: '', value: 'raw_text' },
-    { label: '', value: 'artifact_json' },
-    { label: '', value: 'field_mapping' },
-  ];
-
   public outputDataTypes = getOutputParamTypes();
 
   public inputSourceOptions = [
@@ -151,6 +145,7 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     this.workspaceId = this.http.getWorkspaceId();
     this.icon = WORKFLOW_SVGS.RemoteAgent;
     this.setNodeBase(this.nodeInfo);
+    this.normalizeConfigs();
     this.initOriginalName();
     this.initOptions();
     super.ngOnInit();
@@ -158,7 +153,7 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     this.validationRules.push(CommonValidation.nameUniquenessVerify(this.names, this.i18n.transform('name_uniqueness'), this.nodeInfo.name));
     this.outputParams = this.nodeInfo.outputs || [];
     if (this.outputParams.length === 0) {
-      this.outputParams = [{ ...getInitOutputParamConfig() } as any];
+      this.outputParams = [{ ...getInitOutputParamConfig(), name: 'result' } as any];
     }
     this.inputParams = this.nodeInfo.inputs || [];
 
@@ -167,6 +162,16 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     if (this.nodeInfo.configs?.addressing_mode === 'rdc_card') {
       this.loadAgentDirectory();
     }
+  }
+
+  /**
+   * 补齐 direct / rdc_card / auth 子配置，避免导入或粘贴的节点缺少子对象时模板双向绑定报错
+   */
+  private normalizeConfigs() {
+    const configs = this.nodeInfo.configs;
+    configs.direct = { endpoint: '', auth: { type: 'none', credential_ref: '' }, ...(configs.direct || {}) };
+    configs.direct.auth = { type: 'none', credential_ref: '', ...(configs.direct.auth || {}) };
+    configs.rdc_card = { agent_id: '', version_strategy: 'follow_registration', ...(configs.rdc_card || {}) };
   }
 
   ngAfterViewInit(): void {
@@ -202,11 +207,6 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     this.versionStrategyOptions = [
       { label: this.i18n.transform('remote_agent_version_follow_registration'), value: 'follow_registration' },
       { label: this.i18n.transform('remote_agent_version_fixed_label'), value: 'fixed_label' },
-    ];
-    this.outputExtractionOptions = [
-      { label: this.i18n.transform('remote_agent_output_raw_text'), value: 'raw_text' },
-      { label: this.i18n.transform('remote_agent_output_artifact_json'), value: 'artifact_json' },
-      { label: this.i18n.transform('remote_agent_output_field_mapping'), value: 'field_mapping' },
     ];
   }
 
@@ -262,6 +262,9 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
       url,
       query: { workspace_id: this.workspaceId },
     }).then((res: any) => {
+      if (this.destroy$.closed) {
+        return;
+      }
       const list = res?.agents || res?.data || [];
       this.agentDirectoryList = list.map((item: any) => ({
         label: item.name || item.agent_name || item.id,
@@ -271,6 +274,9 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
       this.rdcAvailable = res?.rdc_available !== false;
       this.cdr.detectChanges();
     }).catch(() => {
+      if (this.destroy$.closed) {
+        return;
+      }
       this.rdcAvailable = false;
       this.agentDirectoryList = [];
       this.cdr.detectChanges();
@@ -345,14 +351,20 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
       query: { workspace_id: this.workspaceId },
       params: payload,
     }).then((res: any) => {
+      if (this.destroy$.closed) {
+        return;
+      }
       // 后端对业务失败也返回 HTTP 200，必须按 success 字段区分结果
       this.testConnectionSuccess = res?.success === true;
-      this.testConnectionResult = res?.message || (this.testConnectionSuccess
+      this.testConnectionResult = this.testConnectionSuccess
         ? this.i18n.transform('remote_agent_test_connection_success')
-        : `${this.i18n.transform('remote_agent_test_connection_failed')}${res?.reason ? ` (${res.reason})` : ''}`);
+        : `${this.i18n.transform('remote_agent_test_connection_failed')}${res?.reason ? ` (${res.reason})` : ''}`;
       this.isTestingConnection = false;
       this.cdr.detectChanges();
     }).catch((err: any) => {
+      if (this.destroy$.closed) {
+        return;
+      }
       this.testConnectionSuccess = false;
       this.testConnectionResult = err?.error?.message || err?.message || this.i18n.transform('remote_agent_test_connection_failed');
       this.isTestingConnection = false;
@@ -392,6 +404,11 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
   handelSave() {
     if (this.tagCompareNoChange()) {
       return;
+    }
+
+    // 超时被清空或填入非正数时回退为运行时默认值 60s，避免把 null/非法值存入工作流
+    if (!(Number(this.nodeInfo.configs.timeout) > 0)) {
+      this.nodeInfo.configs.timeout = 60;
     }
 
     this.appFlowServ.setNodeSaveMonitor({

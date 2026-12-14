@@ -58,7 +58,7 @@
                   <nz-option *ngFor="let opt of authTypeOptions" [nzValue]="opt.value" [nzLabel]="opt.label"></nz-option>
                 </nz-select>
               </div>
-              <div class="form-row" *ngIf="nodeInfo.configs.direct?.auth?.type !== 'none'">
+              <div class="form-row" *ngIf="nodeInfo.configs.direct?.auth?.type === 'api_key' || nodeInfo.configs.direct?.auth?.type === 'bearer'">
                 <div class="form-label">{{ 'remote_agent_credential_ref' | i18nextEager }}</div>
                 <input class="flex-1" nz-input [(ngModel)]="nodeInfo.configs.direct.auth.credential_ref" (ngModelChange)="onSave()" [placeholder]="'remote_agent_credential_ref_placeholder' | i18nextEager" />
               </div>
@@ -124,7 +124,7 @@
       <meta-acc-block class="mt-4 block w-[calc(100%-8px)]" [title]="'remote_agent_timeout' | i18nextEager">
         <ng-template #content>
           <div class="mt-4 flex items-center gap-[8px]">
-            <input style="width: 120px" nz-input type="number" [(ngModel)]="nodeInfo.configs.timeout" (ngModelChange)="onSave()" />
+            <input style="width: 120px" nz-input type="number" min="1" [(ngModel)]="nodeInfo.configs.timeout" (ngModelChange)="onSave()" />
             <span class="text-[12px] text-[#8C8C8C]">{{ 'remote_agent_timeout_unit' | i18nextEager }}</span>
           </div>
         </ng-template>

@@ -28,13 +28,13 @@ public class RemoteAgentNodeAdapter extends AbstractIRNodeAdapter {
     private static final String AUTH = "auth";
     private static final String AUTH_TYPE = "type";
     private static final String CREDENTIAL_REF = "credential_ref";
+    private static final String HEADER_NAME = "header_name";
     private static final String AGENT_ID = "agent_id";
     private static final String VERSION_STRATEGY = "version_strategy";
     private static final String VERSION_LABEL = "version_label";
     private static final String QUERY = "query";
     private static final String TIMEOUT = "timeout";
     private static final String SESSION_STRATEGY = "session_strategy";
-    private static final String OUTPUT_EXTRACTION = "output_extraction";
 
     private static final String DIRECT_MODE = "direct";
     private static final String RDC_CARD_MODE = "rdc_card";
@@ -66,6 +66,10 @@ public class RemoteAgentNodeAdapter extends AbstractIRNodeAdapter {
                 // credential_ref引用凭证中心，不保存明文
                 if (auth.get(CREDENTIAL_REF) != null) {
                     authIr.put(CREDENTIAL_REF, auth.get(CREDENTIAL_REF));
+                }
+                // API Key 自定义请求头名称（缺省由运行时使用 X-API-Key）
+                if (auth.get(HEADER_NAME) != null) {
+                    authIr.put(HEADER_NAME, auth.get(HEADER_NAME));
                 }
                 directIr.put(AUTH, authIr);
             } else {

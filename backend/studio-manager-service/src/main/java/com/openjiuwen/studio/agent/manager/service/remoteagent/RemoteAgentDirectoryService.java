@@ -25,15 +25,20 @@ import okhttp3.Response;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import javax.annotation.PostConstruct;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -63,12 +68,31 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
 
     private OkHttpClient httpClient;
 
+    /** 目录健康实例数并行探测线程池（避免逐个智能体串行探测） */
+    private ExecutorService healthCheckExecutor;
+
     @PostConstruct
     public void init() {
+        if (rdcEndpoint != null) {
+            // 去除配置末尾的 "/"，避免拼接路径出现双斜杠
+            rdcEndpoint = rdcEndpoint.replaceAll("/+$", "");
+        }
         httpClient = new OkHttpClient.Builder()
             .connectTimeout(rdcTimeoutMs, TimeUnit.MILLISECONDS)
             .readTimeout(rdcTimeoutMs, TimeUnit.MILLISECONDS)
             .build();
+        healthCheckExecutor = Executors.newFixedThreadPool(8, r -> {
+            Thread t = new Thread(r, "remote-agent-health-check");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    @PreDestroy
+    public void destroy() {
+        if (healthCheckExecutor != null) {
+            healthCheckExecutor.shutdown();
+        }
     }
 
     @Override
@@ -85,6 +109,16 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
         try {
             // 1. 调RDC D3: GET /v2/agents (携带X-Tenant-ID)
             List<Map<String, Object>> agents = queryRdcAgents();
+
+            // 2. 并行调D1: GET /v2/agents/{agentId}/instances 取健康实例数
+            //    （逐个串行探测会随智能体数量线性变慢，每个请求最长耗时 rdcTimeoutMs）
+            Map<String, CompletableFuture<Integer>> healthFutures = new HashMap<>();
+            for (Map<String, Object> agent : agents) {
+                String agentId = (String) agent.get("agentId");
+                healthFutures.put(agentId,
+                    CompletableFuture.supplyAsync(() -> queryHealthyInstances(agentId), healthCheckExecutor));
+            }
+
             List<RemoteAgentDirectoryItemDto> items = new ArrayList<>();
 
             for (Map<String, Object> agent : agents) {
@@ -114,7 +148,8 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
                 }
 
                 // 2. 调D1: GET /v2/agents/{agentId}/instances 取健康实例数
-                int healthyCount = queryHealthyInstances(agentId);
+                CompletableFuture<Integer> healthFuture = healthFutures.get(agentId);
+                int healthyCount = healthFuture != null ? healthFuture.join() : 0;
                 item.setHealthyInstances(healthyCount);
 
                 // 状态标识
@@ -133,7 +168,9 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
             resp.setAgents(items);
             resp.setTotal((long) items.size());
         } catch (Exception e) {
+            // RDC 查询失败时标记为不可用，避免前端把"服务异常"误展示为"暂无智能体"
             log.error("listDirectory failed", e);
+            resp.setRdcAvailable(false);
             resp.setAgents(Collections.emptyList());
             resp.setTotal(0L);
         }
@@ -246,10 +283,24 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
 
             return resp;
         } catch (IOException e) {
-            log.error("testDirectConnection failed, endpoint={}", endpoint, e);
+            // endpoint 可能携带 userinfo/token/query 等凭证，日志只记录脱敏后的 host 与异常类型
+            log.error("testDirectConnection failed, host={}, error={}",
+                endpointHost(endpoint), e.getClass().getSimpleName());
             resp.setSuccess(false);
             resp.setReason("unreachable");
             return resp;
+        }
+    }
+
+    /**
+     * 提取 endpoint 的 host 用于日志，避免凭证泄漏
+     */
+    private static String endpointHost(String endpoint) {
+        try {
+            String host = URI.create(endpoint).getHost();
+            return host != null ? host : "unknown";
+        } catch (IllegalArgumentException e) {
+            return "invalid";
         }
     }
 
@@ -332,8 +383,8 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
         Request request = buildRdcGetRequest(url);
         try (Response response = httpClient.newCall(request).execute()) {
             if (!response.isSuccessful()) {
-                log.error("RDC D3 query failed, status={}", response.code());
-                return Collections.emptyList();
+                // 不打印 url，避免 RDC 地址中可能携带的凭证泄漏
+                throw new IOException("RDC D3 query failed, status=" + response.code());
             }
             String body = response.body() != null ? response.body().string() : "{}";
             Map<String, Object> result = JSON.parseObject(body, new TypeReference<Map<String, Object>>() {});

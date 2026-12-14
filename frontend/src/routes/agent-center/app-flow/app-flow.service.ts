@@ -1175,7 +1175,8 @@ export class AppFlowService {
       name: this.nodeDefaultNameMap.get('RemoteAgent'),
       type: 'RemoteAgent',
       inputs: [getInitInputParamConfig()],
-      outputs: [getInitOutputParamConfig()],
+      // 运行时按名称 'result'（或第一个输出参数）填充远端响应文本
+      outputs: [{ ...getInitOutputParamConfig(), name: 'result' }],
       configs: {
         addressing_mode: 'direct',
         direct: { endpoint: '', auth: { type: 'none' } },

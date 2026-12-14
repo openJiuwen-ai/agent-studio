@@ -27,6 +27,7 @@ from typing import AsyncIterator, Optional
 
 import httpx
 
+from jiuwen.common.utils.utils import illegal_url
 from jiuwen.extension.workflow.execution_session_ctx import (
     get_stream_final_output,
     set_stream_final_output,
@@ -243,6 +244,7 @@ class FlowRemoteAgent(WorkflowComponent):
 
             full_text = ""  # 非终答产物的累计文本（过程内容）
             answer_text = ""  # 带终答标记的产物文本（节点结果）
+            task_id = ""
             index = 0
 
             async for event in self._iter_sse_events(
@@ -327,6 +329,13 @@ class FlowRemoteAgent(WorkflowComponent):
                             detail=f"remote task failed: {task_id or state}",
                         )
 
+            # 远端未下发终态帧即关闭流：兜底设置末帧输出（不追加输出帧，避免正文重复输出）
+            if get_stream_final_output() is None:
+                final_payload = {
+                    USER_FIELDS: self._build_output(answer_text or full_text, task_id)
+                }
+                set_stream_final_output(final_payload)
+
             duration = round((time.perf_counter() - start_time) * 1000)
             workflow_logger.info(
                 "FlowRemoteAgent stream completed",
@@ -406,6 +415,12 @@ class FlowRemoteAgent(WorkflowComponent):
             raise _build_error(
                 FlowRemoteAgentErrorCode.CONFIG_ERROR,
                 detail="direct.endpoint is not configured",
+            )
+        # 直连地址来自用户配置，运行时与插件 HTTP 请求同口径做 SSRF 校验（内网地址拦截/白名单）
+        if illegal_url(endpoint):
+            raise _build_error(
+                FlowRemoteAgentErrorCode.CONFIG_ERROR,
+                detail="direct.endpoint is not allowed (SSRF check failed)",
             )
 
         auth = direct_conf.get("auth", {})
@@ -589,12 +604,13 @@ class FlowRemoteAgent(WorkflowComponent):
         for key, value in inputs_data.items():
             if value is None:
                 continue
-            text = str(value)
+            # 结构化值序列化为 JSON，避免 str() 产生 Python repr 导致远端无法解析
+            text = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
             if not text:
                 continue
             parts.append({"kind": "text", "text": text})
         if not parts:
-            parts.append({"type": "text", "text": ""})
+            parts.append({"kind": "text", "text": ""})
         return parts
 
     def _build_jsonrpc_body(

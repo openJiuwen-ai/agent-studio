@@ -9,7 +9,6 @@ import { NodeService } from '../../node.service';
 import { WORKFLOW_SVGS } from '../../flow.const';
 import { NodeBaseComponent } from '../base/node-base.component';
 import { NodeDependencies } from '../modules';
-import { HttpService } from '@services/http.service';
 import { takeUntil } from 'rxjs';
 import { FlowUtils } from '../../utils/flow-utils';
 
@@ -31,22 +30,18 @@ export class RemoteAgentNodeComponent extends NodeBaseComponent {
 
   public codeImgUrl = WORKFLOW_SVGS.RemoteAgent;
 
-  public workspaceId = '';
-
   constructor(
     private readonly i18n: I18NextEagerPipe,
     protected override appFlowServ: AppFlowService,
     protected override nodeServ: NodeService,
     protected override cdr: ChangeDetectorRef,
     protected override elementRef: ElementRef<HTMLDivElement>,
-    private readonly http: HttpService,
   ) {
     super(nodeServ, appFlowServ, cdr, elementRef);
   }
 
   override ngOnInit(): void {
     this.codeImgUrl = WORKFLOW_SVGS.RemoteAgent;
-    this.workspaceId = this.http.getWorkspaceId();
     this.setNodeBase(this.nodeInfo);
     super.ngOnInit();
     this.appFlowServ.nodeRefChange$().pipe(takeUntil(this.destroy$)).subscribe((data: any) => {
@@ -61,14 +56,6 @@ export class RemoteAgentNodeComponent extends NodeBaseComponent {
   override onClickAction(action: any) {
     this.appFlowServ.setNodeAction({
       type: action.id,
-      id: this.nodeBase.id,
-    });
-  }
-
-  delNode(e: Event) {
-    e.stopPropagation();
-    this.appFlowServ.setNodeAction({
-      type: 'delete',
       id: this.nodeBase.id,
     });
   }

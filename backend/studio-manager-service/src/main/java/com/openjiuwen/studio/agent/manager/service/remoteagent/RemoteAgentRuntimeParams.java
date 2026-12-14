@@ -4,9 +4,8 @@ import com.openjiuwen.studio.agent.manager.dto.ServiceWorkflowRunReq;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowRunReq;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
-import org.springframework.util.StringUtils;
 
-import javax.annotation.PostConstruct;
+import jakarta.annotation.PostConstruct;
 import java.util.HashMap;
 
 /**
@@ -32,7 +31,8 @@ public class RemoteAgentRuntimeParams {
 
     /**
      * 向运行请求的 globals 注入 RemoteAgent 网关地址与 RDC 租户 ID。
-     * 未配置网关地址时不注入，由 Python runtime 回退读取环境变量。
+     * 始终覆盖调用方传入的同名参数（网关地址属于服务端配置，不允许由请求方指定）；
+     * 未配置网关地址时注入空值，由 Python runtime 回退读取环境变量。
      */
     public static void inject(WorkflowRunReq body) {
         RemoteAgentRuntimeParams current = configuredInstance();
@@ -62,10 +62,6 @@ public class RemoteAgentRuntimeParams {
     }
 
     private static RemoteAgentRuntimeParams configuredInstance() {
-        RemoteAgentRuntimeParams current = instance;
-        if (current == null || !StringUtils.hasText(current.gatewayEndpoint)) {
-            return null;
-        }
-        return current;
+        return instance;
     }
 }
