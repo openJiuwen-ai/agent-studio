@@ -316,8 +316,21 @@ class FlowCard(WorkflowComponent):
                 session_id=session.get_session_id() if session else "",
                 exception=e,
             )
-            # 返回原始模板作为降级
-            return {"result": self._config.template}
+            raise
+
+    async def _write_card_event(self, session: Session, event: str, text: str) -> None:
+        node_id = session.get_component_id()
+        data = {
+            "answer": text,
+            "result": text,
+            "node_id": node_id,
+            "node_name": self._config.name or node_id,
+            "node_type": JIUWEN_CARD_TYPE,
+            "should_interrupt": self._end_interrupt,
+        }
+        if self._config.output_mode:
+            data["output_mode"] = self._config.output_mode
+        await session.write_custom_stream(CustomSchema(type=event, index=0, data=data))
 
     async def stream(
         self, inputs: Input, session: Session, context: ModelContext
@@ -349,67 +362,32 @@ class FlowCard(WorkflowComponent):
             # 3. 处理结构化输出
             final_output = self._format_structured_output(rendered_output, user_fields)
 
-            # 4. 流式返回结果
             renderer = self._new_renderer()
+            emitted = False
             if renderer is not None and hasattr(renderer, "render_stream"):
-                # 使用模板处理器的流式渲染（克隆实例，渲染位置按调用隔离）
                 try:
-                    timeout = self._get_stream_timeout(session)
-                    generator = renderer.render_stream(
-                        user_fields, session, timeout=timeout
-                    )
-                    node_id = session.get_component_id()
-                    node_name = self._config.name or node_id
-                    async for frame in generator:
-                        custom_data = {
-                            "answer": frame.get("data", ""),
-                            "result": frame.get("data", ""),
-                            "node_id": node_id,
-                            "node_name": node_name,
-                            "node_type": JIUWEN_CARD_TYPE,
-                            "should_interrupt": False,
-                        }
+                    async for frame in renderer.render_stream(
+                        user_fields, session, timeout=self._get_stream_timeout(session)
+                    ):
+                        text = frame.get("data", "")
+                        emitted = True
+                        await self._write_card_event(session, PARTIAL_CONTENT, text)
                         yield OutputSchema(
-                            type=self.NODE_TYPE,
-                            index=frame.get("index"),
-                            payload={"response": frame.get("data")},
-                        )
-                        await session.write_custom_stream(
-                            CustomSchema(
-                                type=PARTIAL_CONTENT, index=0, data=custom_data
-                            )
+                            type=self.NODE_TYPE, index=frame.get("index"), payload={"response": text}
                         )
                 except Exception as stream_error:
+                    if emitted:
+                        raise  # Never replay the answer after a partial write.
                     workflow_logger.warning(
-                        "Stream rendering failed, fallback to chunked output",
-                        exception=stream_error,
+                        "Stream rendering failed, fallback to chunked output", exception=stream_error
                     )
-                    # 降级为分块输出
-                    async for chunk in self._chunked_stream(final_output):
-                        yield chunk
-            else:
-                # 简单分块流式输出
+            if not emitted:
+                await self._write_card_event(session, PARTIAL_CONTENT, final_output)
                 async for chunk in self._chunked_stream(final_output):
                     yield chunk
 
-            # 5. 收集卡片输出
             self._collect_card_output(rendered_output, session)
-            node_id = session.get_component_id()
-            node_name = self._config.node_name or node_id
-            custom_data = {
-                "answer": rendered_output,
-                "result": rendered_output,
-                "node_id": node_id,
-                "node_name": node_name,
-                "node_type": JIUWEN_CARD_TYPE,
-                "should_interrupt": False,
-            }
-            await session.write_custom_stream(
-                CustomSchema(type=PARTIAL_CONTENT, index=0, data=custom_data)
-            )
-            await session.write_custom_stream(
-                CustomSchema(type=MESSAGE_NODE_END, index=0, data=custom_data)
-            )
+            await self._write_card_event(session, MESSAGE_NODE_END, final_output)
         except Exception as e:
             workflow_logger.error(
                 "FlowCard stream failed",
@@ -419,11 +397,7 @@ class FlowCard(WorkflowComponent):
                 session_id=session.get_session_id() if session else "",
                 exception=e,
             )
-            yield OutputSchema(
-                type=self.NODE_TYPE,
-                index=0,
-                payload={"response": self._config.template},
-            )
+            raise
 
     # =========================================================================
     # 模板处理方法
@@ -457,8 +431,7 @@ class FlowCard(WorkflowComponent):
                 event_type=LogEventType.WORKFLOW_COMPONENT_ERROR,
                 exception=e,
             )
-            # 降级返回原始模板
-            return self._config.template
+            raise
 
     def _simple_template_replace(self, variables: Dict[str, Any]) -> str:
         """简单模板替换
@@ -681,7 +654,11 @@ class FlowCard(WorkflowComponent):
         此方法将流式输入聚合后委托给 invoke() 进行模板渲染。
         """
         resolved = await self._resolve_stream_inputs(inputs)
-        return await self.invoke(resolved, session, context)
+        result = await self.invoke(resolved, session, context)
+        text = self._format_structured_output(result["result"], self._extract_user_fields(resolved))
+        await self._write_card_event(session, PARTIAL_CONTENT, text)
+        await self._write_card_event(session, MESSAGE_NODE_END, text)
+        return result
 
     async def transform(
         self,
@@ -723,14 +700,16 @@ class FlowCard(WorkflowComponent):
             return {}
         resolved = {}
         for key, value in inputs.items():
-            if isinstance(value, AsyncGenerator):
+            if key == USER_FIELDS and isinstance(value, dict):
+                resolved[key] = await FlowCard._resolve_stream_inputs(value)
+            elif isinstance(value, AsyncGenerator):
                 chunks = []
                 async for frame in value:
                     if isinstance(frame, str):
                         chunks.append(frame)
                     elif isinstance(frame, dict):
                         resp = frame.get("response", frame.get("answer", ""))
-                        if resp:
+                        if resp is not None:
                             chunks.append(str(resp))
                     else:
                         chunks.append(str(frame))
