@@ -256,13 +256,21 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     this.onSave();
   }
 
+  /**
+   * 组件是否已销毁。BaseComponent 在 ngOnDestroy 中调用 destroy$.complete()，
+   * Subject.complete() 只置 isStopped 不置 closed，因此两者都要判断
+   */
+  private get isDestroyed(): boolean {
+    return this.destroy$.isStopped || this.destroy$.closed;
+  }
+
   loadAgentDirectory() {
     const url = `${this.ctxServ.baseUrl}/remote-agents/directory`;
     this.http.getAsync({
       url,
       query: { workspace_id: this.workspaceId },
     }).then((res: any) => {
-      if (this.destroy$.closed) {
+      if (this.isDestroyed) {
         return;
       }
       const list = res?.agents || res?.data || [];
@@ -274,7 +282,7 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
       this.rdcAvailable = res?.rdc_available !== false;
       this.cdr.detectChanges();
     }).catch(() => {
-      if (this.destroy$.closed) {
+      if (this.isDestroyed) {
         return;
       }
       this.rdcAvailable = false;
@@ -351,7 +359,7 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
       query: { workspace_id: this.workspaceId },
       params: payload,
     }).then((res: any) => {
-      if (this.destroy$.closed) {
+      if (this.isDestroyed) {
         return;
       }
       // 后端对业务失败也返回 HTTP 200，必须按 success 字段区分结果
@@ -362,7 +370,7 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
       this.isTestingConnection = false;
       this.cdr.detectChanges();
     }).catch((err: any) => {
-      if (this.destroy$.closed) {
+      if (this.isDestroyed) {
         return;
       }
       this.testConnectionSuccess = false;

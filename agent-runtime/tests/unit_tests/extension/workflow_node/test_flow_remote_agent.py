@@ -1,0 +1,220 @@
+#  !/usr/bin/env python
+#  -*- coding: UTF-8 -*-
+#  Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+
+"""FlowRemoteAgent 组件单测。
+
+背景: 远程智能体节点（低码调用远端 A2A Agent）在 ir_converter 路径上以
+FlowRemoteAgent(configs, metadata=metadata) 构造，曾因 __init__ 不接受 kwargs 直接 TypeError。
+本测试锁定构造契约、SSE 解析、输出映射与流式末帧行为。
+
+测试覆盖:
+1. 构造: 支持 metadata 关键字参数，contextId 存储键按 node_id 隔离。
+2. 输入序列化: dict/list 转 JSON，None/空串跳过。
+3. 输出映射: result（或第一个输出参数）与 taskId 的填充。
+4. SSE 解析: 多行 data、事件边界、末尾无空行、非 JSON 跳过、非 2xx 报错。
+5. 流式帧: 产出带 __stream_metadata__ 的字典帧，末帧 messages_type=finish，并写入末帧通道。
+"""
+
+import functools
+
+import httpx
+import pytest
+
+from jiuwen.extension.workflow.execution_session_ctx import get_stream_final_output
+from jiuwen.extension.workflow_node import flow_remote_agent
+from jiuwen.extension.workflow_node.flow_remote_agent import FlowRemoteAgent
+from jiuwen.extension.workflow_node.utils import JiuWenBaseException, WorkflowMetadata
+
+USER_FIELDS = "userFields"
+
+
+def _artifact_event(text: str, artifact_id: str = "a1", append=None) -> str:
+    artifact = {"artifactId": artifact_id, "parts": [{"kind": "text", "text": text}]}
+    if append is not None:
+        artifact["append"] = append
+    return "data: %s\n\n" % _json(
+        {
+            "result": {
+                "kind": "artifact-update",
+                "taskId": "t1",
+                "artifact": artifact,
+            }
+        }
+    )
+
+
+def _status_event(state: str, message: str = "") -> str:
+    status = {"state": state}
+    if message:
+        status["message"] = {"parts": [{"kind": "text", "text": message}]}
+    return "data: %s\n\n" % _json({"result": {"kind": "status-update", "taskId": "t1", "status": status}})
+
+
+def _json(obj) -> str:
+    import json
+
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _component(outputs=None) -> FlowRemoteAgent:
+    if outputs is None:
+        outputs = [{"name": "result"}, {"name": "taskId"}]
+    return FlowRemoteAgent({"userFields": {"outputs": outputs}})
+
+
+class TestConstruction:
+    def test_accepts_metadata_keyword_as_called_by_ir_converter(self):
+        metadata = WorkflowMetadata(node_id="node-1", node_type="RemoteAgent", node_name="remote")
+        component = FlowRemoteAgent({"id": "node-1"}, metadata=metadata)
+
+        assert component._workflow_metadata is metadata
+        assert component._context_storage_key().endswith(":node-1")
+
+    def test_without_metadata_falls_back_to_conf_id(self):
+        component = FlowRemoteAgent({"id": "node-2"})
+
+        assert component._workflow_metadata is None
+        assert component._context_storage_key().endswith(":node-2")
+
+
+class TestInputsToParts:
+    def test_dict_and_list_are_serialized_as_json(self):
+        parts = _component()._inputs_to_parts(
+            {"q": "hello", "n": 3, "d": {"a": 1}, "l": [1, 2], "none": None, "empty": ""}
+        )
+
+        texts = [p["text"] for p in parts]
+        assert all(p["kind"] == "text" for p in parts)
+        assert texts == ["hello", "3", '{"a": 1}', "[1, 2]"]
+
+    def test_all_empty_inputs_yield_single_empty_part(self):
+        assert _component()._inputs_to_parts({"x": None}) == [{"kind": "text", "text": ""}]
+
+
+class TestBuildOutput:
+    def test_fills_result_and_task_id(self):
+        assert _component()._build_output("answer", "task-1") == {
+            "result": "answer",
+            "taskId": "task-1",
+        }
+
+    def test_falls_back_to_first_output(self):
+        component = _component(outputs=[{"name": "custom"}])
+
+        assert component._build_output("answer", "") == {"custom": "answer"}
+
+
+class TestIterSseEvents:
+    @pytest.fixture
+    def mock_transport(self, monkeypatch):
+        def _install(sse_text: str, status_code: int = 200):
+            def handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(status_code, text=sse_text, headers={"content-type": "text/event-stream"})
+
+            transport = httpx.MockTransport(handler)
+            monkeypatch.setattr(
+                flow_remote_agent.httpx,
+                "AsyncClient",
+                functools.partial(httpx.AsyncClient, transport=transport),
+            )
+
+        return _install
+
+    @pytest.mark.asyncio
+    async def test_parses_events_boundaries_and_trailing_event(self, mock_transport):
+        sse = (
+            _artifact_event("He", append=True)
+            + "data: not-json\n\n"
+            + _artifact_event("llo", append=True)
+            + _status_event("TASK_STATE_COMPLETED")  # 末尾无空行
+        )
+        mock_transport(sse)
+
+        events = [e async for e in _component()._iter_sse_events("https://agent.example.com/a2a", {}, {}, 5)]
+
+        assert [e["result"]["kind"] for e in events] == [
+            "artifact-update",
+            "artifact-update",
+            "status-update",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_multiline_data_is_joined(self, mock_transport):
+        sse = 'data: {"result":\ndata: {"kind": "status-update"}}\n\n'
+        mock_transport(sse)
+
+        events = [e async for e in _component()._iter_sse_events("https://agent.example.com/a2a", {}, {}, 5)]
+
+        assert events == [{"result": {"kind": "status-update"}}]
+
+    @pytest.mark.asyncio
+    async def test_non_2xx_raises_business_error(self, mock_transport):
+        mock_transport("unauthorized", status_code=401)
+
+        with pytest.raises(JiuWenBaseException) as exc_info:
+            async for _ in _component()._iter_sse_events("https://agent.example.com/a2a", {}, {}, 5):
+                pass
+
+        assert "[102002]" in str(exc_info.value)
+
+
+class TestStream:
+    @pytest.fixture
+    def patched_target(self, monkeypatch):
+        monkeypatch.setattr(
+            FlowRemoteAgent,
+            "_resolve_target",
+            lambda self, session, streaming=False: ("https://agent.example.com/a2a", {}),
+        )
+        monkeypatch.setattr(FlowRemoteAgent, "_resolve_context_id", lambda self, session: "ctx-1")
+        monkeypatch.setattr(FlowRemoteAgent, "_build_jsonrpc_body", lambda self, **kwargs: {"jsonrpc": "2.0"})
+
+    @pytest.fixture
+    def mock_transport(self, monkeypatch):
+        def _install(sse_text: str):
+            def handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, text=sse_text, headers={"content-type": "text/event-stream"})
+
+            monkeypatch.setattr(
+                flow_remote_agent.httpx,
+                "AsyncClient",
+                functools.partial(httpx.AsyncClient, transport=httpx.MockTransport(handler)),
+            )
+
+        return _install
+
+    @pytest.mark.asyncio
+    async def test_yields_dict_frames_and_sets_final_output(self, patched_target, mock_transport):
+        mock_transport(
+            _artifact_event("He", append=True)
+            + _artifact_event("llo", append=True)
+            + _status_event("TASK_STATE_COMPLETED")
+        )
+
+        frames = [f async for f in _component().stream(inputs={USER_FIELDS: {"query": "hi"}}, session=None, context=None)]
+
+        assert all(isinstance(f, dict) for f in frames)
+        assert [f["__stream_metadata__"]["messages_type"] for f in frames] == ["streaming", "streaming", "finish"]
+        assert frames[-1][USER_FIELDS] == {"result": "Hello", "taskId": "t1"}
+        assert get_stream_final_output() == {USER_FIELDS: {"result": "Hello", "taskId": "t1"}}
+
+    @pytest.mark.asyncio
+    async def test_snapshot_artifact_replaces_instead_of_duplicating(self, patched_target, mock_transport):
+        mock_transport(
+            _artifact_event("Hel", append=True)
+            + _artifact_event("Hello", append=False)  # 全量快照
+            + _status_event("TASK_STATE_COMPLETED")
+        )
+
+        frames = [f async for f in _component().stream(inputs={USER_FIELDS: {}}, session=None, context=None)]
+
+        assert get_stream_final_output()[USER_FIELDS]["result"] == "Hello"
+
+    @pytest.mark.asyncio
+    async def test_status_message_used_when_no_artifact(self, patched_target, mock_transport):
+        mock_transport(_status_event("TASK_STATE_COMPLETED", message="done"))
+
+        frames = [f async for f in _component().stream(inputs={USER_FIELDS: {}}, session=None, context=None)]
+
+        assert frames[-1][USER_FIELDS] == {"result": "done", "taskId": "t1"}

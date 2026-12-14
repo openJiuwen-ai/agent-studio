@@ -41,7 +41,6 @@ from openjiuwen.core.common.logging import workflow_logger, LogEventType
 from openjiuwen.core.context_engine import ModelContext
 from openjiuwen.core.graph.executable import Input, Output
 from openjiuwen.core.session.node import Session
-from openjiuwen.core.session.stream.base import OutputSchema
 from openjiuwen.core.workflow.components.component import WorkflowComponent
 
 USER_FIELDS = "userFields"
@@ -115,12 +114,12 @@ class FlowRemoteAgent(WorkflowComponent):
         conf: 组件配置字典
     """
 
-    def __init__(self, conf: dict = None):
+    def __init__(self, conf: dict = None, **kwargs):
         super().__init__()
         self._conf: dict = {}
         self._workflow_metadata: Optional[WorkflowMetadata] = None
         if conf:
-            self.init(conf)
+            self.init(conf, **kwargs)
 
     def init(self, conf: dict, **kwargs):
         """初始化组件配置
@@ -216,7 +215,7 @@ class FlowRemoteAgent(WorkflowComponent):
             context: 模型上下文
 
         Yields:
-            OutputSchema: 流式输出数据
+            dict: {userFields: {...}, "__stream_metadata__": {...}} 流式帧，末帧 messages_type=finish
         """
         start_time = time.perf_counter()
         workflow_logger.info(
@@ -242,10 +241,21 @@ class FlowRemoteAgent(WorkflowComponent):
             )
             timeout = self._get_timeout()
 
-            full_text = ""  # 非终答产物的累计文本（过程内容）
+            # artifactId -> (该产物累计文本, 是否终答)
+            # A2A append 语义：append=false 表示本帧是该 artifactId 的全量快照（覆盖），
+            # append=true 或缺省表示增量（追加）。缺省按增量处理，兼容不分片回传 append 的流式对端。
+            artifacts: dict[str, tuple[str, bool]] = {}
             answer_text = ""  # 带终答标记的产物文本（节点结果）
+            full_text = ""  # 非终答产物的累计文本（过程内容）
             task_id = ""
             index = 0
+            # 与 FlowApi 等流式源组件一致：产出 {userFields, __stream_metadata__} 字典帧，
+            # 由引擎统一转为 message 帧；末帧 messages_type=finish
+            streaming_meta = {
+                "node_id": self._workflow_metadata.node_id if self._workflow_metadata else "",
+                "node_type": self._workflow_metadata.node_type if self._workflow_metadata else "",
+                "messages_type": "streaming",
+            }
 
             async for event in self._iter_sse_events(
                 target_url, headers, body, timeout
@@ -267,18 +277,26 @@ class FlowRemoteAgent(WorkflowComponent):
                 task_id = result.get("taskId") or result.get("id") or ""
 
                 if kind == _KIND_ARTIFACT_UPDATE:
-                    text, is_terminal = self._artifact_text(result.get("artifact") or {})
+                    artifact = result.get("artifact") or {}
+                    text, is_terminal = self._artifact_text(artifact)
                     if not text:
                         continue
-                    if is_terminal:
-                        answer_text += text
-                    else:
-                        full_text += text
-                    yield OutputSchema(
-                        type="output",
-                        index=index,
-                        payload={USER_FIELDS: self._build_output(text, "")},
+                    artifact_id = str(artifact.get("artifactId") or "")
+                    prev = artifacts.get(artifact_id) if artifact_id else None
+                    if prev and artifact.get("append") is not False:
+                        text = prev[0] + text
+                    # 无 artifactId 的帧各自独立累计
+                    artifacts[artifact_id or f"_{index}"] = (text, is_terminal)
+                    answer_text = "".join(
+                        t for t, terminal in artifacts.values() if terminal
                     )
+                    full_text = "".join(
+                        t for t, terminal in artifacts.values() if not terminal
+                    )
+                    yield {
+                        USER_FIELDS: self._build_output(text, ""),
+                        "__stream_metadata__": streaming_meta,
+                    }
                     index += 1
 
                 elif kind == _KIND_STATUS_UPDATE:
@@ -296,11 +314,13 @@ class FlowRemoteAgent(WorkflowComponent):
                             USER_FIELDS: self._build_output(final_text, task_id)
                         }
                         set_stream_final_output(final_payload)
-                        yield OutputSchema(
-                            type="output",
-                            index=index,
-                            payload=final_payload,
-                        )
+                        yield {
+                            **final_payload,
+                            "__stream_metadata__": {
+                                **streaming_meta,
+                                "messages_type": "finish",
+                            },
+                        }
                         index += 1
 
                     elif state.endswith("INPUT_REQUIRED"):
@@ -316,11 +336,13 @@ class FlowRemoteAgent(WorkflowComponent):
                             )
                         }
                         set_stream_final_output(final_payload)
-                        yield OutputSchema(
-                            type="output",
-                            index=index,
-                            payload=final_payload,
-                        )
+                        yield {
+                            **final_payload,
+                            "__stream_metadata__": {
+                                **streaming_meta,
+                                "messages_type": "finish",
+                            },
+                        }
                         return
 
                     elif state.endswith(("FAILED", "REJECTED", "CANCELED")):
