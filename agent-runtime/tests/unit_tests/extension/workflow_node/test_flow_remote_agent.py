@@ -16,6 +16,8 @@ FlowRemoteAgent(configs, metadata=metadata) 构造，曾因 __init__ 不接受 k
 5. 流式帧: 产出带 __stream_metadata__ 的字典帧，末帧 messages_type=finish，并写入末帧通道。
 """
 
+# pylint: disable=protected-access  # 单测需直接调用组件内部方法（仓库既有惯例）
+
 import functools
 
 import httpx
@@ -64,14 +66,16 @@ def _component(outputs=None) -> FlowRemoteAgent:
 
 
 class TestConstruction:
-    def test_accepts_metadata_keyword_as_called_by_ir_converter(self):
+    @staticmethod
+    def test_accepts_metadata_keyword_as_called_by_ir_converter():
         metadata = WorkflowMetadata(node_id="node-1", node_type="RemoteAgent", node_name="remote")
         component = FlowRemoteAgent({"id": "node-1"}, metadata=metadata)
 
         assert component._workflow_metadata is metadata
         assert component._context_storage_key().endswith(":node-1")
 
-    def test_without_metadata_falls_back_to_conf_id(self):
+    @staticmethod
+    def test_without_metadata_falls_back_to_conf_id():
         component = FlowRemoteAgent({"id": "node-2"})
 
         assert component._workflow_metadata is None
@@ -79,7 +83,8 @@ class TestConstruction:
 
 
 class TestInputsToParts:
-    def test_dict_and_list_are_serialized_as_json(self):
+    @staticmethod
+    def test_dict_and_list_are_serialized_as_json():
         parts = _component()._inputs_to_parts(
             {"q": "hello", "n": 3, "d": {"a": 1}, "l": [1, 2], "none": None, "empty": ""}
         )
@@ -88,18 +93,21 @@ class TestInputsToParts:
         assert all(p["kind"] == "text" for p in parts)
         assert texts == ["hello", "3", '{"a": 1}', "[1, 2]"]
 
-    def test_all_empty_inputs_yield_single_empty_part(self):
+    @staticmethod
+    def test_all_empty_inputs_yield_single_empty_part():
         assert _component()._inputs_to_parts({"x": None}) == [{"kind": "text", "text": ""}]
 
 
 class TestBuildOutput:
-    def test_fills_result_and_task_id(self):
+    @staticmethod
+    def test_fills_result_and_task_id():
         assert _component()._build_output("answer", "task-1") == {
             "result": "answer",
             "taskId": "task-1",
         }
 
-    def test_falls_back_to_first_output(self):
+    @staticmethod
+    def test_falls_back_to_first_output():
         component = _component(outputs=[{"name": "custom"}])
 
         assert component._build_output("answer", "") == {"custom": "answer"}
@@ -122,7 +130,8 @@ class TestIterSseEvents:
         return _install
 
     @pytest.mark.asyncio
-    async def test_parses_events_boundaries_and_trailing_event(self, mock_transport):
+    @staticmethod
+    async def test_parses_events_boundaries_and_trailing_event(mock_transport):
         sse = (
             _artifact_event("He", append=True)
             + "data: not-json\n\n"
@@ -140,7 +149,8 @@ class TestIterSseEvents:
         ]
 
     @pytest.mark.asyncio
-    async def test_multiline_data_is_joined(self, mock_transport):
+    @staticmethod
+    async def test_multiline_data_is_joined(mock_transport):
         sse = 'data: {"result":\ndata: {"kind": "status-update"}}\n\n'
         mock_transport(sse)
 
@@ -149,7 +159,8 @@ class TestIterSseEvents:
         assert events == [{"result": {"kind": "status-update"}}]
 
     @pytest.mark.asyncio
-    async def test_non_2xx_raises_business_error(self, mock_transport):
+    @staticmethod
+    async def test_non_2xx_raises_business_error(mock_transport):
         mock_transport("unauthorized", status_code=401)
 
         with pytest.raises(JiuWenBaseException) as exc_info:
@@ -185,14 +196,16 @@ class TestStream:
         return _install
 
     @pytest.mark.asyncio
-    async def test_yields_dict_frames_and_sets_final_output(self, patched_target, mock_transport):
+    @staticmethod
+    async def test_yields_dict_frames_and_sets_final_output(patched_target, mock_transport):
         mock_transport(
             _artifact_event("He", append=True)
             + _artifact_event("llo", append=True)
             + _status_event("TASK_STATE_COMPLETED")
         )
 
-        frames = [f async for f in _component().stream(inputs={USER_FIELDS: {"query": "hi"}}, session=None, context=None)]
+        inputs = {USER_FIELDS: {"query": "hi"}}
+        frames = [f async for f in _component().stream(inputs=inputs, session=None, context=None)]
 
         assert all(isinstance(f, dict) for f in frames)
         assert [f["__stream_metadata__"]["messages_type"] for f in frames] == ["streaming", "streaming", "finish"]
@@ -200,7 +213,8 @@ class TestStream:
         assert get_stream_final_output() == {USER_FIELDS: {"result": "Hello", "taskId": "t1"}}
 
     @pytest.mark.asyncio
-    async def test_snapshot_artifact_replaces_instead_of_duplicating(self, patched_target, mock_transport):
+    @staticmethod
+    async def test_snapshot_artifact_replaces_instead_of_duplicating(patched_target, mock_transport):
         mock_transport(
             _artifact_event("Hel", append=True)
             + _artifact_event("Hello", append=False)  # 全量快照
@@ -212,7 +226,8 @@ class TestStream:
         assert get_stream_final_output()[USER_FIELDS]["result"] == "Hello"
 
     @pytest.mark.asyncio
-    async def test_status_message_used_when_no_artifact(self, patched_target, mock_transport):
+    @staticmethod
+    async def test_status_message_used_when_no_artifact(patched_target, mock_transport):
         mock_transport(_status_event("TASK_STATE_COMPLETED", message="done"))
 
         frames = [f async for f in _component().stream(inputs={USER_FIELDS: {}}, session=None, context=None)]
