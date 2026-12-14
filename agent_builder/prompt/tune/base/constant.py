@@ -50,7 +50,9 @@ class TuneConstant:
     DEFAULT_EVALUATION_METHOD: str = EVALUATION_METHOD_LLM
     DEFAULT_MAX_RUNNING_TASK_NUM: int = 64
     DEFAULT_PROMPT_CANDIDATES_NUM: int = 3
-    DEFAULT_EVAL_EXECUTE_NUM: int = 3
+    # 默认 1：与上游基线单次评估一致，既有/未传参任务不增 3x 调用；
+    # 多次取均值 averaging 可显式传 eval_execute_num>1 启用（降方差）
+    DEFAULT_EVAL_EXECUTE_NUM: int = 1
     DEFAULT_TRAIN_DATASET_NUM: int = 32
     DEFAULT_STOP_SCORE: float = 1.0
 
