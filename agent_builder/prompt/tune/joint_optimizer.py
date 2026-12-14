@@ -985,6 +985,8 @@ class JointOptimizer:
                         ContextManager().delete(task_id)
                     else:
                         ContextManager().set_checkpoint(task_id, check_point)
+        # G.CTL.01: 统一返回 progress_info，覆盖 iter_num==0 / 成功 / except 落空路径
+        return progress_info
 
     def save_state(
         self,
