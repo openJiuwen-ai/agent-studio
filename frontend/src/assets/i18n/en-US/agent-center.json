@@ -142,6 +142,7 @@
   "remote_agent_test_connection": "Test Connection",
   "remote_agent_test_connection_btn": "Test Connection",
   "remote_agent_test_connection_success": "Connection Successful",
+  "remote_agent_test_connection_auth_skipped": "Reachable; credentials are resolved from global variables at runtime and were not verified",
   "remote_agent_test_connection_failed": "Connection Failed",
   "remote_agent_direct_warning": "Direct mode bypasses the A2A gateway, no audit/rate-limiting/failover; intranet addresses require the PLUGIN_WHITE_URLS whitelist (or CLOSE_URL_JUDGE_SWITCH to disable intranet blocking) on the runtime",
   "remote_agent_rdc_unavailable": "RDC not configured, card selection unavailable, direct mode unaffected",

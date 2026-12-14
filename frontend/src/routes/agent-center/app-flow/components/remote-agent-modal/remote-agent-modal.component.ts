@@ -172,6 +172,10 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
     configs.direct = { endpoint: '', auth: { type: 'none', credential_ref: '' }, ...(configs.direct || {}) };
     configs.direct.auth = { type: 'none', credential_ref: '', ...(configs.direct.auth || {}) };
     configs.rdc_card = { agent_id: '', version_strategy: 'follow_registration', ...(configs.rdc_card || {}) };
+    // 固定版本标签本期不生效（选项已禁用），存量配置归一为跟随注册
+    if (configs.rdc_card.version_strategy !== 'follow_registration') {
+      configs.rdc_card.version_strategy = 'follow_registration';
+    }
   }
 
   ngAfterViewInit(): void {
@@ -364,9 +368,12 @@ export class RemoteAgentModalComponent extends ModalBaseComponent implements OnI
       }
       // 后端对业务失败也返回 HTTP 200，必须按 success 字段区分结果
       this.testConnectionSuccess = res?.success === true;
-      this.testConnectionResult = this.testConnectionSuccess
-        ? this.i18n.transform('remote_agent_test_connection_success')
-        : `${this.i18n.transform('remote_agent_test_connection_failed')}${res?.reason ? ` (${res.reason})` : ''}`;
+      // 直连选择 api_key / bearer 时服务端只验证可达性（凭证在运行时从全局变量解析），提示用户本次未校验凭证
+      this.testConnectionResult = !this.testConnectionSuccess
+        ? `${this.i18n.transform('remote_agent_test_connection_failed')}${res?.reason ? ` (${res.reason})` : ''}`
+        : res?.auth_verified === false
+          ? this.i18n.transform('remote_agent_test_connection_auth_skipped')
+          : this.i18n.transform('remote_agent_test_connection_success');
       this.isTestingConnection = false;
       this.cdr.detectChanges();
     }).catch((err: any) => {

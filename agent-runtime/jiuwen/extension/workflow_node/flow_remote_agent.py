@@ -284,17 +284,26 @@ class FlowRemoteAgent(WorkflowComponent):
                     artifact_id = str(artifact.get("artifactId") or "")
                     prev = artifacts.get(artifact_id) if artifact_id else None
                     if prev and artifact.get("append") is not False:
-                        text = prev[0] + text
-                    # 无 artifactId 的帧各自独立累计
-                    artifacts[artifact_id or f"_{index}"] = (text, is_terminal)
+                        # 增量：累计值只用于计算最终结果
+                        artifacts[artifact_id] = (prev[0] + text, is_terminal)
+                        delta_text = text
+                    else:
+                        # 全量快照：累计值整体覆盖；流式帧只发相对上一快照新增的部分
+                        artifacts[artifact_id or f"_{index}"] = (text, is_terminal)
+                        delta_text = (
+                            text[len(prev[0]):] if prev and text.startswith(prev[0]) else text
+                        )
                     answer_text = "".join(
                         t for t, terminal in artifacts.values() if terminal
                     )
                     full_text = "".join(
                         t for t, terminal in artifacts.values() if not terminal
                     )
+                    # 仓库约定：中间帧为增量文本，仅 finish 末帧为聚合结果（End 节点丢弃末帧）
+                    if not delta_text:
+                        continue
                     yield {
-                        USER_FIELDS: self._build_output(text, ""),
+                        USER_FIELDS: self._build_output(delta_text, ""),
                         "__stream_metadata__": streaming_meta,
                     }
                     index += 1

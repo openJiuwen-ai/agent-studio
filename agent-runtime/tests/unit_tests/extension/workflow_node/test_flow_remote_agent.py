@@ -209,6 +209,8 @@ class TestStream:
 
         assert all(isinstance(f, dict) for f in frames)
         assert [f["__stream_metadata__"]["messages_type"] for f in frames] == ["streaming", "streaming", "finish"]
+        # 中间帧必须是增量（End 节点会丢弃末帧、按增量拼接其余帧），只有末帧是聚合结果
+        assert [f[USER_FIELDS]["result"] for f in frames] == ["He", "llo", "Hello"]
         assert frames[-1][USER_FIELDS] == {"result": "Hello", "taskId": "t1"}
         assert get_stream_final_output() == {USER_FIELDS: {"result": "Hello", "taskId": "t1"}}
 
@@ -223,6 +225,8 @@ class TestStream:
 
         frames = [f async for f in _component().stream(inputs={USER_FIELDS: {}}, session=None, context=None)]
 
+        # 快照只发相对上一累计新增的差值，不重复发送已有内容
+        assert [f[USER_FIELDS]["result"] for f in frames] == ["Hel", "lo", "Hello"]
         assert get_stream_final_output()[USER_FIELDS]["result"] == "Hello"
 
     @pytest.mark.asyncio
@@ -232,4 +236,5 @@ class TestStream:
 
         frames = [f async for f in _component().stream(inputs={USER_FIELDS: {}}, session=None, context=None)]
 
+        assert len(frames) == 1
         assert frames[-1][USER_FIELDS] == {"result": "done", "taskId": "t1"}

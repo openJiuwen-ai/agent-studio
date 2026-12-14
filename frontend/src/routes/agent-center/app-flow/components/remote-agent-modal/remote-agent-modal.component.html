@@ -92,7 +92,7 @@
               <div class="form-row">
                 <div class="form-label">{{ 'remote_agent_version_strategy' | i18nextEager }}</div>
                 <nz-radio-group [(ngModel)]="nodeInfo.configs.rdc_card.version_strategy" (ngModelChange)="onVersionStrategyChange($event)" class="flex gap-[24px]">
-                  <label *ngFor="let opt of versionStrategyOptions" nz-radio [nzValue]="opt.value">{{ opt.label }}</label>
+                  <label *ngFor="let opt of versionStrategyOptions" nz-radio [nzValue]="opt.value" [disabled]="opt.value === 'fixed_label'">{{ opt.label }}</label>
                 </nz-radio-group>
               </div>
 

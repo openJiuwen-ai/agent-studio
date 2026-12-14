@@ -229,18 +229,13 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
             return resp;
         }
 
-        // 注入鉴权头
+        // 直连模式的 credential_ref 是运行时全局变量名，服务端无法解析，
+        // 因此 api_key / bearer 只验证可达性、不发送凭证；401/403 视为可达且需要鉴权，由前端提示凭证在运行时解析
+        boolean authByRuntime = false;
         Map<String, Object> auth = (Map<String, Object>) directConfig.get("auth");
         if (auth != null) {
             String authType = (String) auth.get("type");
-            String credentialRef = (String) auth.get("credential_ref");
-            // 一期：从credential_ref解析凭证值（简化实现，实际应从凭证中心获取）
-            String credential = resolveCredential(credentialRef);
-            if ("bearer".equals(authType) && credential != null) {
-                reqBuilder.header("Authorization", "Bearer " + credential);
-            } else if ("api_key".equals(authType) && credential != null) {
-                reqBuilder.header("X-API-Key", credential);
-            }
+            authByRuntime = "bearer".equals(authType) || "api_key".equals(authType);
         }
 
         long startTime = System.currentTimeMillis();
@@ -248,6 +243,12 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
             long latency = System.currentTimeMillis() - startTime;
 
             if (!response.isSuccessful()) {
+                if (authByRuntime && (response.code() == 401 || response.code() == 403)) {
+                    resp.setSuccess(true);
+                    resp.setAuthVerified(false);
+                    resp.setLatencyMs(latency);
+                    return resp;
+                }
                 resp.setSuccess(false);
                 if (response.code() == 401) {
                     resp.setReason("auth_failed");
@@ -264,6 +265,9 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
             Map<String, Object> card = JSON.parseObject(body, new TypeReference<Map<String, Object>>() {});
 
             resp.setSuccess(true);
+            if (authByRuntime) {
+                resp.setAuthVerified(false);
+            }
             resp.setAgentName((String) card.getOrDefault("name", "Unknown"));
             resp.setLatencyMs(latency);
 
@@ -451,14 +455,14 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
     }
 
     /**
-     * 从凭证中心解析凭证引用（一期简化实现）
+     * 解析 RDC 网关鉴权凭证。rdcCredentialRef 为服务端配置项，一期简化为直接作为凭证值；
+     * 直连模式的 credential_ref 是运行时全局变量名，不在此解析（见 testDirectConnection）
      */
     private String resolveCredential(String credentialRef) {
         if (credentialRef == null || credentialRef.isEmpty()) {
             return null;
         }
         // TODO: 接入凭证中心，根据credentialRef解析实际凭证值
-        // 一期简化：credentialRef即为凭证值（仅用于联调环境）
         return credentialRef;
     }
 

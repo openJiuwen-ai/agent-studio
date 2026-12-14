@@ -50,6 +50,10 @@ public class RemoteAgentTestConnectionResp implements Serializable {
     @Schema(description = "失败原因（失败时返回）", example = "unreachable")
     private String reason = null;
 
+    @JsonProperty("auth_verified")
+    @Schema(description = "鉴权是否已校验（直连模式选择 api_key/bearer 时为 false：仅验证可达性，凭证在运行时解析）")
+    private Boolean authVerified = null;
+
     public Boolean getSuccess() {
         return success;
     }
@@ -101,6 +105,15 @@ public class RemoteAgentTestConnectionResp implements Serializable {
 
     public RemoteAgentTestConnectionResp setReason(String reason) {
         this.reason = reason;
+        return this;
+    }
+
+    public Boolean getAuthVerified() {
+        return authVerified;
+    }
+
+    public RemoteAgentTestConnectionResp setAuthVerified(Boolean authVerified) {
+        this.authVerified = authVerified;
         return this;
     }
 

@@ -141,6 +141,7 @@
   "remote_agent_test_connection": "测试连接",
   "remote_agent_test_connection_btn": "测试连接",
   "remote_agent_test_connection_success": "连接成功",
+  "remote_agent_test_connection_auth_skipped": "连接可达；凭证在运行时从全局变量解析，本次未校验鉴权",
   "remote_agent_test_connection_failed": "连接失败",
   "remote_agent_direct_warning": "直连模式不经过A2A网关，不享受审计、限流、实例漂移容灾能力；内网地址需在运行时配置 PLUGIN_WHITE_URLS 白名单（或 CLOSE_URL_JUDGE_SWITCH 关闭内网拦截）后才能调用",
   "remote_agent_rdc_unavailable": "RDC接入未配置，选卡模式不可用，直连模式不受影响",
