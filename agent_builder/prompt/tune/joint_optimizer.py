@@ -896,8 +896,20 @@ class JointOptimizer:
             )
             # do_optimize 内部新建 dict 存入 ContextManager().set（缓存），
             # 其异常路径只改该内部对象且不重抛；本地 progress_info 仅置 TASK_RUNNING，
-            # 返回它会丢最终态。从缓存读回 do_optimize 写入的最新 progress_info。
+            # 返回它会丢最终态。从缓存/store 读回 do_optimize 写入的最新 progress_info：
+            # 非 store 模式 do_optimize 完成后 dict 留在缓存，get 可读回；
+            # store 模式 do_optimize 完成后 delete 了缓存，状态已落库，
+            # 需 load_context 从 store 读回最终态
             latest = ContextManager().get(task_id)
+            if latest is None and ContextManager().has_store():
+                try:
+                    latest = ContextManager().load_context(task_id)
+                except Exception as load_err:
+                    import traceback
+                    logger.error(
+                        f"continue_optimize load final state from store failed: "
+                        f"{load_err}\n{traceback.format_exc()}"
+                    )
             if latest is not None:
                 progress_info = latest
         else:

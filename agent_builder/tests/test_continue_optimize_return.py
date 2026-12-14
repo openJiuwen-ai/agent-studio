@@ -59,6 +59,8 @@ class TestContinueOptimizeReturnConsistency:
             mock_cm.return_value.get_checkpoint.return_value = progress_info
             # do_optimize 为 MagicMock 不写缓存，get 返回 None → 回退本地 progress_info
             mock_cm.return_value.get.return_value = None
+            # 非 store 模式：has_store 为 False，不走 load_context 回退
+            mock_cm.return_value.has_store.return_value = False
             result = optimizer.continue_optimize("job1")
 
         assert result is progress_info
@@ -90,4 +92,36 @@ class TestContinueOptimizeReturnConsistency:
 
         # 返回缓存最新态 FINISHED，非本地旧对象（仅置 RUNNING）
         assert result.get(TaskStatus.TASK_STATUS) == TaskStatus.TASK_FINISHED
+
+    @staticmethod
+    def test_iter_zero_store_mode_reads_final_state_from_store():
+        """store 模式 do_optimize delete 缓存后从 store 读回 FINISHED 非 RUNNING。"""
+        optimizer = _make_optimizer()
+        progress_info = _progress_info()
+
+        def fake_do_optimize(task_info, *a, **k):
+            # store 模式 do_optimize 完成后 delete 缓存 → get 返回 None；
+            # 最终态已落库，load_context 读回带 FINISHED 状态
+            mock_cm.return_value.get.return_value = None
+            mock_cm.return_value.load_context.return_value = {
+                "id": "job1",
+                TaskStatus.TASK_STATUS: TaskStatus.TASK_FINISHED,
+            }
+
+        optimizer.do_optimize = fake_do_optimize
+        with patch(
+            "agent_builder.prompt.tune.joint_optimizer.ContextManager"
+        ) as mock_cm, patch(
+            "agent_builder.prompt.tune.joint_optimizer.calc_run_time",
+            return_value="00:01:00",
+        ), patch(
+            "agent_builder.prompt.tune.joint_optimizer.check_not_none_with_alias"
+        ):
+            mock_cm.return_value.get_checkpoint.return_value = progress_info
+            mock_cm.return_value.has_store.return_value = True
+            result = optimizer.continue_optimize("job1")
+
+        # 从 store 读回最终态 FINISHED，非本地旧对象（仅置 RUNNING）
+        assert result.get(TaskStatus.TASK_STATUS) == TaskStatus.TASK_FINISHED
+
 
