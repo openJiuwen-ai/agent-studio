@@ -10,6 +10,7 @@ Must be applied *after* ``apply_parallel_branch_grouping_patch``.
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from itertools import product
 from typing import TYPE_CHECKING, Any
 
 from openjiuwen.core.common.logging import workflow_logger as logger
@@ -359,14 +360,24 @@ def _is_convergence_pass_through(
 def _build_or_groups(
     cond_bucket: dict[tuple[str, str], set[str]],
     remove_preds: set[str],
+    graph: "PregelGraph",
 ) -> list[set[str]]:
     """按分支节点组装 OR-group（互斥备选：任一到达即满足该组）。
 
-    只有**同一分支节点**的不同条件才互斥，其条件桶下的前驱合并为一个
-    OR-group。不能把 root 名下所有分支节点的条件桶一并合并：root 下还会
-    hoist 上下游串联的其他分支节点的条件（一条路径上依次经过），这些条件
-    对前驱没有区分度、并不互斥，按 root 合并会把共行的前驱（如并行车道的
-    done 节点）变成"任一到达即放行"，导致汇聚节点提前触发。
+    只有**同一分支节点**的不同条件才互斥，其条件桶之间取或。不能把 root 名下
+    所有分支节点的条件桶一并合并：root 下还会 hoist 上下游串联的其他分支节点
+    的条件（一条路径上依次经过），这些条件对前驱没有区分度、并不互斥，按 root
+    合并会把共行的前驱（如并行车道的 done 节点）变成"任一到达即放行"，导致
+    汇聚节点提前触发。
+    每个条件桶是该条件命中时都会执行的共行前驱（合取），桶之间取或即 DNF
+    ``(d1 ∧ d2) ∨ X``；BarrierChannel 需要 CNF，故对各条件桶做笛卡尔积得到
+    ``(d1 ∨ X) ∧ (d2 ∨ X)``。若直接对所有桶求并集，同一条件下的共行车道会退化
+    为"任一到达即放行"：汇聚在第一条车道完成时触发，后续车道到达时再次武装。
+    内容相同的条件桶（如 if/elif 路由到同一目标）先去重，再参与笛卡尔积。
+    环上的分支节点退回并集语义：回边会让前驱从该分支的全部条件"可达"，
+    条件桶内容不可信，按合取处理会互锁（与 ``_always_executes`` 的环保护一致）。
+    判环按需进行：只有某个桶含多个成员（需要区分合取/并集）时才计算环上节点，
+    各桶均为单元素时笛卡尔积与并集等价，纯互斥前驱不触发 SCC。
     嵌套分支与其父分支的条件桶有公共成员时并为一组，保留嵌套互斥备选的
     OR 语义（只走一条分支路径时汇聚节点才能触发）。
     """
@@ -377,18 +388,44 @@ def _build_or_groups(
             buckets_by_bn[bn].append(bucket)
     or_groups: list[set[str]] = []
     for bn in sorted(buckets_by_bn):
-        buckets = buckets_by_bn[bn]
-        if len(buckets) < 2:
+        unique_buckets: list[frozenset[str]] = []
+        for bucket in buckets_by_bn[bn]:
+            if frozenset(bucket) not in unique_buckets:
+                unique_buckets.append(frozenset(bucket))
+        multi_member = any(len(bucket) >= 2 for bucket in unique_buckets)
+        if not multi_member and len(unique_buckets) < 2:
+            # 单个单元素桶：成员各自成 AND-group（见调用方兜底）
             continue
-        merged = set().union(*buckets)
-        disjoint_groups: list[set[str]] = []
-        for group in or_groups:
-            if group & merged:
-                merged |= group
-            else:
-                disjoint_groups.append(group)
-        or_groups = disjoint_groups
-        or_groups.append(merged)
+        if multi_member and bn in _get_cyclic_nodes(graph):
+            new_groups = [set().union(*unique_buckets)]
+        elif len(unique_buckets) < 2:
+            # 单桶多成员且不在环上：桶内前驱共行（合取），各自成 AND-group
+            continue
+        else:
+            seen_groups: set[frozenset[str]] = set()
+            new_groups = []
+            for combo in product(*unique_buckets):
+                group = frozenset(combo)
+                if group not in seen_groups:
+                    seen_groups.add(group)
+                    new_groups.append(set(group))
+        # 跨组合并只针对其他分支节点（嵌套分支与其父分支）的组；同一分支节点
+        # 笛卡尔积得到的各组之间不能合并，否则经公共的 default 前驱又并回并集。
+        absorbed: set[int] = set()
+        merged_groups: list[set[str]] = []
+        for group in new_groups:
+            merged = set(group)
+            for idx, existing in enumerate(or_groups):
+                if existing & merged:
+                    merged |= existing
+                    absorbed.add(idx)
+            merged_groups.append(merged)
+        or_groups = [
+            g for idx, g in enumerate(or_groups) if idx not in absorbed
+        ]
+        for merged in merged_groups:
+            if merged not in or_groups:
+                or_groups.append(merged)
     return or_groups
 
 
@@ -536,7 +573,7 @@ def _resolve_barrier_groups_nested_patched(
     latch_preds: set[str] = set()      # 保留 OR 成员 + 追加单例闩锁
     remove_preds: set[str] = set()    # 从 OR-group 移除，独立成 AND-group
     # 未移除任何前驱时的 OR-group：判断共行前驱是否为其所在组的汇聚节点
-    or_groups = _build_or_groups(cond_bucket, set())
+    or_groups = _build_or_groups(cond_bucket, set(), self)
     for p in coexec_candidates:
         kind = _classify_coexec(p, root_cond)
         # 汇聚节点（所在 OR-group 其余成员的下游，如循环的 _loop_exit）不是
@@ -553,7 +590,7 @@ def _resolve_barrier_groups_nested_patched(
 
     result: list[set[str]] = []
     in_or_group: set[str] = set()
-    for group in _build_or_groups(cond_bucket, remove_preds):
+    for group in _build_or_groups(cond_bucket, remove_preds, self):
         result.append(group)
         in_or_group |= group
     # 未落入任何 OR-group 的条件前驱（含共行兄弟）：各自成 AND-group
