@@ -89,7 +89,12 @@ class TestParentBasedHonorsInjectedFlags:
 
 
 def test_middleware_rate_zero_injects_unsampled_parent():
-    """dispatch 内当前 span 在 OTEL_SAMPLE_RATE=0 时不得带 SAMPLED。"""
+    """#1789:rate=0 时 middleware 不注入采样的 ambient 父(ambient 无效,不绕过采样)。
+
+    旧实现注入 NonRecordingSpan 作 ambient 父;现改为不再注入(真实根由 SDK 创建,
+    走 ParentBased 根采样器)。无 traceparent 时 ambient 保持 INVALID,其 trace_flags
+    无 SAMPLED —— rate=0 不被注入父 flags 绕过(#1644/#1713 不回退)。
+    """
     import asyncio
 
     from starlette.requests import Request
@@ -103,6 +108,8 @@ def test_middleware_rate_zero_injects_unsampled_parent():
     async def call_next(request):
         span = otel_trace.get_current_span()
         captured["sampled"] = span.get_span_context().trace_flags & TraceFlags.SAMPLED
+        # #1789:无 traceparent 时不再注入 ambient 父(ambient INVALID)
+        captured["ambient_valid"] = span.get_span_context().is_valid
         return Response("ok")
 
     async def _receive():
@@ -119,11 +126,11 @@ def test_middleware_rate_zero_injects_unsampled_parent():
     )
 
     async def _run():
-        with patch(
-            "agent_runtime.context.middleware.resolve_injected_trace_flags",
-            side_effect=lambda tid: resolve_injected_trace_flags(tid, sample_rate=0.0),
-        ):
-            await middleware.dispatch(request, call_next)
+        # #1789:middleware 不再注入 ambient 父(无需 patch resolve_injected_trace_flags,
+        # 该函数已不在 middleware 调用链;真实根走 ParentBased 根采样器)
+        await middleware.dispatch(request, call_next)
 
     asyncio.run(_run())
+    # 不注入 ambient 父 → ambient INVALID → 无 SAMPLED(rate=0 不被绕过)
     assert captured.get("sampled") == 0
+    assert captured.get("ambient_valid") is False

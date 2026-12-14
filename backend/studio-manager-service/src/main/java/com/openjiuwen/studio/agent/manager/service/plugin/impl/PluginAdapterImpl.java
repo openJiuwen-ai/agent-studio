@@ -529,7 +529,7 @@ public class PluginAdapterImpl implements IPlugin {
             NodeType nodeType = NodeType.fromType(node.getType());
             if (nodeType == null) {
                 log.error("unsupported node type {}", node.getType());
-                throw new AgentStudioException(StudioError.WORKFLOW_EXPORT_FILE);
+                throw new AgentStudioException(StudioError.WORKFLOW_IMPORT_FILE);
             }
             if (nodeType.equals(PLUGIN)) {
                 Map<String, Object> configs = node.getConfigs();
@@ -770,7 +770,7 @@ public class PluginAdapterImpl implements IPlugin {
             NodeType nodeType = NodeType.fromType(node.getType());
             if (nodeType == null) {
                 log.error("unsupported node type {}", node.getType());
-                throw new AgentStudioException(StudioError.WORKFLOW_EXPORT_FILE);
+                throw new AgentStudioException(StudioError.WORKFLOW_IMPORT_FILE);
             }
             if (nodeType.equals(PLUGIN)) {
                 Map<String, Object> configs = node.getConfigs();
