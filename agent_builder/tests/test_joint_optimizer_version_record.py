@@ -100,6 +100,29 @@ class TestRefineExamplesVersionRecord:
         assert result.filled_prompt == "full prompt v2"
         assert result.success_rate == 0.8
 
+    @staticmethod
+    def test_seen_example_parts_truncated_to_memory_size():
+        """_seen_example_parts 跨轮增长不超 EXAMPLE_SEEN_MEMORY_SIZE（避免无界增长落库超限）。"""
+        from agent_builder.prompt.tune.base.constant import TuneConstant
+
+        optimizer = _make()
+        optimizer.acc_base = 0.8
+        setattr(optimizer, "_prepare_example_strings", MagicMock(return_value="example"))
+        setattr(optimizer, "_prepare_examples", MagicMock(return_value=["example"]))
+        optimizer.eval = MagicMock(return_value=(0.9, [], []))
+        optimizer.select_best_examples = MagicMock(return_value=[{"b": 2}])
+        optimizer.generate_best_examples = MagicMock(return_value=[])
+        # 桩 selected_optimizer（is_duplicated 重试耗尽路径访问其 skip_rounds）
+        optimizer.selected_optimizer = MagicMock()
+        optimizer.params.full_prompt = "base"
+
+        # 连续多轮精炼，每轮 full_prompt 不同（不被去重走 pass 路径追加），验证截断
+        for i in range(TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE + 5):
+            optimizer.prompt_combine = MagicMock(return_value=f"full prompt {i}")
+            getattr(optimizer, "_refine_examples")({})
+
+        assert len(getattr(optimizer, "_seen_example_parts")) <= TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE
+
 
 class TestSaveStateDedupe:
     """修改点 2：history 入库去重兜底"""

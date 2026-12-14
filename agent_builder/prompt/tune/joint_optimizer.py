@@ -1265,6 +1265,11 @@ class JointOptimizer:
             for seen in self._seen_example_parts
         ):
             self._seen_example_parts.append(current_example_part)
+            # 截断到 EXAMPLE_SEEN_MEMORY_SIZE：避免跨轮无界增长（落库 dedup_memory
+            # TEXT 超 64KB + O(n²) 比对退化），与 _build_avoid_seen_guidance 读窗口一致
+            self._seen_example_parts = self._seen_example_parts[
+                -TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE:
+            ]
 
         for attempt in range(2):
             # 重试时注入避重指引，明确列出已尝试过的示例
@@ -1315,6 +1320,9 @@ class JointOptimizer:
                     # 先把本轮重复示例纳入已见记忆，让下一轮 _build_avoid_seen_guidance
                     # 能列出本轮失败的具体内容，避免重试仍产出相同示例后才被跳过
                     self._seen_example_parts.append(new_example_part)
+                    self._seen_example_parts = self._seen_example_parts[
+                        -TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE:
+                    ]
                     logger.info(
                         "Refine examples: generated examples duplicated with "
                         "deployed/seen, regenerating once with avoid-seen "
@@ -1333,6 +1341,10 @@ class JointOptimizer:
 
         # 通过判定的示例段纳入跨轮记忆
         self._seen_example_parts.append(new_example_part)
+        # 截断到 EXAMPLE_SEEN_MEMORY_SIZE：避免跨轮无界增长，与读窗口一致
+        self._seen_example_parts = self._seen_example_parts[
+            -TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE:
+        ]
 
         acc_tmp, sampled_incorrect_data, evaluations = self.eval(
             full_prompt, progress_info
