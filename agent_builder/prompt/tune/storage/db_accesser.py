@@ -199,6 +199,14 @@ class DbContextAccesser(BaseContextStoreAccesser):
             user_compare_rules=context["optimize_info"].user_compare_rules,
             eval_execute_num=context["optimize_info"].eval_execute_num,
         )
+        # 持久化 model_info 的 temperature/top_p（仅用户首跑显式设过时存）：
+        # _build_opt_gen_model 用 model_fields_set 判定是否覆盖，续跑 _load_job_info
+        # 重建 model_info 缺这两个字段会被强制覆盖 0.7/0.9，致首跑续跑采样分布不一致
+        model_info = context["model_info"]
+        if "temperature" in model_info.model_fields_set:
+            extra_data["model_temperature"] = model_info.temperature
+        if "top_p" in model_info.model_fields_set:
+            extra_data["model_top_p"] = model_info.top_p
 
         optimize_info = dict(
             id=ctx_id,
@@ -620,6 +628,20 @@ class DbContextAccesser(BaseContextStoreAccesser):
         opt_info.eval_execute_num = (
             extra_data.get("eval_execute_num") or opt_info.eval_execute_num
         )
+        # 续跑恢复 model_info 的 temperature/top_p（首跑用户显式设过的值）：
+        # _build_opt_gen_model 用 model_fields_set 判定是否覆盖，_load_job_info 重建
+        # model_info 不带这两个字段会被强制覆盖 0.7/0.9，致首跑续跑采样分布不一致。
+        # 旧库 extra_data 无该键时不动（保持默认 0.1，行为同旧版）
+        model_info = context.get("model_info")
+        if model_info is not None:
+            model_temp = extra_data.get("model_temperature")
+            model_top_p = extra_data.get("model_top_p")
+            if model_temp is not None:
+                model_info.__pydantic_fields_set__.add("temperature")
+                model_info.temperature = model_temp
+            if model_top_p is not None:
+                model_info.__pydantic_fields_set__.add("top_p")
+                model_info.top_p = model_top_p
         context["raw_templates"] = [result.get("base_prompt")]
 
     def _load_job_info(self, context: Dict[str, Any], result: Dict[str, Any]) -> None:
