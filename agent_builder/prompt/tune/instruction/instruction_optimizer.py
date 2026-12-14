@@ -594,6 +594,9 @@ class BeamSearchOptimizer(GreedyOptimizer):
             # 本轮 beam 所有父候选的子代都无效：累加一次 _skip_rounds
             # （super().do_optimize 的累加已在上文保存/恢复屏蔽，避免重复计数）
             self._skip_rounds += 1
+            # 重置候选集：下轮从当前最优 prompt 重初始化（line 435），
+            # 避免复用陈旧多父候选重复评估/重复生成子代（卡死空耗，巡检 #3）
+            self._candidates = []
             logger.warning(
                 f"Beam search: no valid child candidate (all skipped as "
                 f"duplicate/append-only, cumulative_skip_rounds={self._skip_rounds}); "
