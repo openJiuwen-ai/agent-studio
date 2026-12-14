@@ -31,10 +31,11 @@ import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -50,7 +51,8 @@ public class A2aRegistrationService {
     private static final String AGENT_CARD_REDIS_PREFIX = "a2a:agent-card:";
     private static final int AGENT_CARD_TTL_DAYS = 10;
     private static final long HEARTBEAT_TIMEOUT_SECONDS = 5;
-    private static final int HEARTBEAT_MAX_FAILURES = 3;
+    private static final int HEARTBEAT_POOL_SIZE = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
+    private static final int HEARTBEAT_QUEUE_CAPACITY = 1000;
 
     private final RdcProperties rdcProperties;
     private final RdcRegistrationClient rdcClient;
@@ -60,9 +62,15 @@ public class A2aRegistrationService {
     private final AgentMapper agentMapper;
     private final WorkflowMapper workflowMapper;
 
-    private final ExecutorService heartbeatExecutor = Executors.newFixedThreadPool(
-        Math.max(2, Runtime.getRuntime().availableProcessors() / 2),
-        r -> { Thread t = new Thread(r, "a2a-heartbeat"); t.setDaemon(true); return t; }
+    // 有界队列 + 队列满时丢弃：RDC 不可达时每个心跳会阻塞到 HTTP 超时，若使用无界队列，
+    // 每 10s 提交的新批次会持续积压，心跳延迟超过 RDC TTL 后引发批量过期重注册；
+    // 丢弃一次心跳不影响正确性，下个调度周期会重新提交
+    private final ExecutorService heartbeatExecutor = new ThreadPoolExecutor(
+        HEARTBEAT_POOL_SIZE, HEARTBEAT_POOL_SIZE,
+        0L, TimeUnit.MILLISECONDS,
+        new ArrayBlockingQueue<>(HEARTBEAT_QUEUE_CAPACITY),
+        r -> { Thread t = new Thread(r, "a2a-heartbeat"); t.setDaemon(true); return t; },
+        new ThreadPoolExecutor.DiscardPolicy()
     );
 
     private final ConcurrentHashMap<String, Integer> heartbeatFailureCount = new ConcurrentHashMap<>();
@@ -158,10 +166,12 @@ public class A2aRegistrationService {
     }
 
     /**
-     * 单实例心跳：区分 404（实例不存在）和瞬时错误，失败达到阈值才标记 REGISTRATION_FAILED
+     * 单实例心跳：区分 404（实例不存在）和瞬时错误
      *
-     * <p>NOT_FOUND（404）：实例已被 RDC 清除，立即标记 REGISTRATION_FAILED 并触发自动重新注册。</p>
-     * <p>ERROR（瞬时错误）：累计失败次数，连续失败 3 次标记 REGISTRATION_FAILED 并触发自动重新注册；成功时重置计数。</p>
+     * <p>NOT_FOUND（404）：RDC 可达但实例已被清除（TTL 过期），立即标记 REGISTRATION_FAILED 并触发自动重新注册。</p>
+     * <p>ERROR（瞬时错误，RDC 不可达/超时）：只累计失败次数并记录日志，不降级状态、不触发重注册。
+     * 此刻重注册必然失败，且失败后记录会卡在 REGISTRATION_FAILED（心跳只扫描 REGISTERED，无法自愈）。
+     * 保持 REGISTERED 让心跳续跑：RDC 恢复后 TTL 未过期则心跳直接成功，已过期则返回 404 走重注册分支，形成自愈闭环。</p>
      */
     private void heartbeatSingle(AgentRdcRegistrationEntity entity) {
         String agentId = entity.getAgentId();
@@ -182,20 +192,11 @@ public class A2aRegistrationService {
                 reRegister(agentId, entity.getAgentCardJson());
                 break;
             case ERROR:
+                // 瞬时错误只累计计数，不降级状态、不重注册（RDC 不可达时重注册必败，且会卡死在 REGISTRATION_FAILED）；
+                // 保持 REGISTERED 让心跳续跑，RDC 恢复后由 TTL 过期触发的 404 分支完成重注册
                 int count = heartbeatFailureCount.merge(agentId, 1, Integer::sum);
-                if (count >= HEARTBEAT_MAX_FAILURES) {
-                    heartbeatFailureCount.remove(agentId);
-                    entity.setStatus(RegistrationStatus.REGISTRATION_FAILED);
-                    entity.setUpdatedOn(new java.util.Date());
-                    registrationMapper.updateStatusByAgentId(entity);
-                    log.warn("Heartbeat failed {} consecutive times for agentId={}, marking REGISTRATION_FAILED",
-                        HEARTBEAT_MAX_FAILURES, agentId);
-                    // 瞬时错误累计到阈值后触发自动重注册，避免故障恢复后仍需人工重试
-                    reRegister(agentId, entity.getAgentCardJson());
-                } else {
-                    log.warn("Heartbeat transient error for agentId={}, instanceId={}, failure count={}",
-                        agentId, instanceId, count);
-                }
+                log.warn("Heartbeat transient error for agentId={}, instanceId={}, consecutive failures={}",
+                    agentId, instanceId, count);
                 break;
             default:
                 break;

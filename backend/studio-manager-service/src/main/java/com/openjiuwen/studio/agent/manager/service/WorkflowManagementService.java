@@ -2226,7 +2226,7 @@ public class WorkflowManagementService implements IWorkflowManagementService {
     /**
      * FEAT-131: A2A 副作用钩子延迟到事务提交后执行，避免回滚时产生幽灵注册/注销。
      *
-     * <p>无活动事务同步时（仅出现在非事务代理的直接调用，如单元测试）退化为立即执行，
+     * <p>无活动事务同步时（非事务的生产路径，如旧版 publishWorkflow；或单元测试的直接调用）退化为立即执行，
      * 避免抛出 IllegalStateException。</p>
      */
     private void runA2aHookAfterCommit(Runnable hook) {

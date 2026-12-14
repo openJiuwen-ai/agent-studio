@@ -5,7 +5,7 @@
 import uuid
 
 from redis_spi import accessor
-from redis_spi.types import Duration
+from redis_spi.types import Duration, SetCondition
 
 from agent_runtime.serve.apis.publish_version_cache import PublishVersionCache
 
@@ -41,5 +41,17 @@ async def resolve_conversation_id(context_id: str, agent_id: str, metadata=None)
     if existing:
         return existing.decode() if isinstance(existing, bytes) else existing
     new_conv_id = str(uuid.uuid4())
-    await redis.set(key, new_conv_id, duration=Duration.seconds(CONTEXT_TTL_SECONDS))
+    # SET NX 原子写入：同一 contextId 并发首调时只有一个请求能创建映射，
+    # 其余请求回读已写入的 conversation_id，避免 get-then-set 覆盖导致会话上下文分裂
+    acquired = await redis.set(
+        key,
+        new_conv_id,
+        condition=SetCondition.NX,
+        duration=Duration.seconds(CONTEXT_TTL_SECONDS),
+    )
+    if acquired:
+        return new_conv_id
+    existing = await redis.get(key)
+    if existing:
+        return existing.decode() if isinstance(existing, bytes) else existing
     return new_conv_id

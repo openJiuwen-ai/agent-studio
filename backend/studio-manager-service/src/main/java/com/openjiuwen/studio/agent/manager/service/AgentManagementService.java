@@ -215,6 +215,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.regex.Pattern;
@@ -1072,11 +1073,14 @@ public class AgentManagementService implements IAgentManagementService {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
-                try {
-                    a2aRegistrationService.deregisterOnOffline(agentId);
-                } catch (Exception e) {
-                    log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
-                }
+                // 异步执行，避免 RDC 不可用时阻塞删除请求直至 HTTP 超时
+                CompletableFuture.runAsync(() -> {
+                    try {
+                        a2aRegistrationService.deregisterOnOffline(agentId);
+                    } catch (Exception e) {
+                        log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
+                    }
+                });
             }
         });
 
@@ -2580,11 +2584,14 @@ public class AgentManagementService implements IAgentManagementService {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
-                try {
-                    a2aRegistrationService.registerOnPublish(agentId, agentDescription, publishedVersionId, agentType);
-                } catch (Exception e) {
-                    log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
-                }
+                // 异步执行，避免 RDC 不可用时阻塞发布请求直至 HTTP 超时
+                CompletableFuture.runAsync(() -> {
+                    try {
+                        a2aRegistrationService.registerOnPublish(agentId, agentDescription, publishedVersionId, agentType);
+                    } catch (Exception e) {
+                        log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
+                    }
+                });
             }
         });
 
@@ -2911,12 +2918,15 @@ public class AgentManagementService implements IAgentManagementService {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
-                try {
-                    a2aRegistrationService.registerOnPublish(agentId, agentDescription,
-                        versionId, appType);
-                } catch (Exception e) {
-                    log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
-                }
+                // 异步执行，避免 RDC 不可用时阻塞发布请求直至 HTTP 超时
+                CompletableFuture.runAsync(() -> {
+                    try {
+                        a2aRegistrationService.registerOnPublish(agentId, agentDescription,
+                            versionId, appType);
+                    } catch (Exception e) {
+                        log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
+                    }
+                });
             }
         });
         return null;
@@ -3101,11 +3111,14 @@ public class AgentManagementService implements IAgentManagementService {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    try {
-                        a2aRegistrationService.deregisterOnOffline(agentId);
-                    } catch (Exception e) {
-                        log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
-                    }
+                    // 异步执行，避免 RDC 不可用时阻塞删除请求直至 HTTP 超时
+                    CompletableFuture.runAsync(() -> {
+                        try {
+                            a2aRegistrationService.deregisterOnOffline(agentId);
+                        } catch (Exception e) {
+                            log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
+                        }
+                    });
                 }
             });
         } else {
@@ -3142,12 +3155,15 @@ public class AgentManagementService implements IAgentManagementService {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    try {
-                        a2aRegistrationService.registerOnPublish(agentId, agentDescription,
-                            latestVersionId, agentType);
-                    } catch (Exception e) {
-                        log.warn("A2A re-registration hook error (non-blocking), agentId={}", agentId, e);
-                    }
+                    // 异步执行，避免 RDC 不可用时阻塞请求直至 HTTP 超时
+                    CompletableFuture.runAsync(() -> {
+                        try {
+                            a2aRegistrationService.registerOnPublish(agentId, agentDescription,
+                                latestVersionId, agentType);
+                        } catch (Exception e) {
+                            log.warn("A2A re-registration hook error (non-blocking), agentId={}", agentId, e);
+                        }
+                    });
                 }
             });
         }

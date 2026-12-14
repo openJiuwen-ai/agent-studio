@@ -28,7 +28,11 @@ from agent_runtime.serve.a2a.error_codes import make_rpc_error, A2aErrorCode
 from agent_runtime.serve.a2a.context_mapper import resolve_conversation_id
 from agent_runtime.serve.a2a.event_mapper import A2aEventMapper
 from agent_runtime.serve.apis.orchestration import execute_ir_events
-from agent_runtime.serve.apis.app_run import build_agent_ir_path, build_workflow_ir_path
+from agent_runtime.serve.apis.app_run import (
+    _load_conversation_data,
+    build_agent_ir_path,
+    build_workflow_ir_path,
+)
 from agent_runtime.serve.apis.publish_version_cache import PublishVersionCache
 from agent_runtime.serve.execution_events import ExecutionEventStream
 from agent_runtime.schemas.orchestration_mgr import (
@@ -249,6 +253,15 @@ async def handle_a2a(
     req_ctx = _request_ctx.get()
     user_id = req_ctx.user_id or "anonymous"
 
+    # 同一 contextId 的多轮调用需携带会话历史：复用 app_run 的会话数据加载通道
+    # （含对上一轮终态落库的有界等待），否则 runner 拿到的 conversation_history 为空
+    conversation_history: list = []
+    dialogue_count = 0
+    if not is_workflow:
+        conversation_history, dialogue_count = await _load_conversation_data(
+            conv_id, resolved_agent_id, user_id, version
+        )
+
     request.state.instance_id = resolved_agent_id
     request.state.entry_type = entry_type
     request.state.project_id = metadata.project_id or ""
@@ -263,8 +276,12 @@ async def handle_a2a(
         # 否则该参数会被 pydantic 静默丢弃
         exec_params = ExecutionParams(globalVariables={"query": user_text})
     else:
-        # AGENT/MULTI_AGENTS: message text → query
-        exec_params = ExecutionParams()
+        # AGENT/MULTI_AGENTS: message text → query，并携带同一 contextId 的会话历史
+        # ExecutionParams 未开启 populate_by_name，必须按别名传参
+        exec_params = ExecutionParams(
+            conversationHistory=conversation_history,
+            dialogueCount=dialogue_count,
+        )
 
     request_model = ExecutionRequest(
         conversationId=conv_id,
