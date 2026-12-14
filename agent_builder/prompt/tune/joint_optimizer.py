@@ -838,6 +838,15 @@ class JointOptimizer:
         # 避免续跑丢失跨进程去重记忆
         if progress_info is None:
             progress_info = ContextManager().load_context(task_id)
+        if progress_info is None:
+            progress_info = {
+                "id": task_id,
+                "error_msg": "Joint optimize continue_optimize failed: "
+                "checkpoint and store both empty",
+            }
+            progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
+            progress_info["run_time"] = 0
+            return progress_info
         progress_info["id"] = task_id
         ContextManager().set(task_id, progress_info)
         new_run_time = calc_run_time(progress_info.get("create_time"))
@@ -1276,6 +1285,9 @@ class JointOptimizer:
                         "guidance."
                     )
                     continue
+                # 重试耗尽仍重复：累加跳过计数（_refine_examples 不调 do_optimize，
+                # skip_rounds 未累加），return None 跳过本轮
+                self.selected_optimizer.skip_rounds += 1
                 logger.info(
                     "Refine examples skipped: examples duplicated with the "
                     "deployed/seen examples after retry."
@@ -1338,11 +1350,6 @@ class JointOptimizer:
                 record = self._refine_task_instruction(progress_info)
             else:
                 record = self._refine_examples(progress_info)
-                # 示例精炼重试耗尽返回 None 时累加跳过计数，
-                # _refine_examples 不调 do_optimize，skip_rounds 未累加
-                if record is None:
-                    self.selected_optimizer.skip_rounds += 1
-                    continue
 
             if self.acc_base >= self.params.early_stop_score:
                 logger.info(
