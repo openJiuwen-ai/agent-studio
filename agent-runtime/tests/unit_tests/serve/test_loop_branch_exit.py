@@ -847,7 +847,7 @@ def _final_chunks(chunks):
 
 
 class TestParallelJoinConvergence:
-    """并行车道汇聚回归（P0-1 / P0-2 / P0-3）。"""
+    """并行车道汇聚回归（P0-1 循环体内并行汇聚 / P0-2 车道末端异常分支）。"""
 
     @pytest.mark.asyncio
     async def test_lanes_inside_loop_join_after_both_lanes_each_round(
@@ -916,4 +916,89 @@ class TestParallelJoinConvergence:
         chunks = await _collect(wf, f"ut-lane-end-error-joins-{failing}")
         assert paced_code.count("E") == int(failing)
         assert paced_code.count("J") == 1, "车道末端节点走异常分支后汇聚节点未执行"
+        assert len(_final_chunks(chunks)) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", [False, True])
+    async def test_loop_entry_fork_with_lane_end_error_branch_waits_for_long_lane(
+        self, loop_ir, paced_code, failing
+    ):
+        """循环入口扇出 + 短车道末端异常分支：J 在长车道完成后执行且只执行一次。
+
+        车道边以 {loop}_input 为 fork source，循环计划必须把它当作 fork，
+        否则 T1 的异常路由正常目标不经 lane-done 改写，成功路径会提前触发 J。
+        """
+        loop = loop_ir["components"][2]
+        loop["configs"]["loopBody"] = ["T1", "T2", "T3", "T4", "T5", "E", "J"]
+        loop["configs"].pop("breakCondition", None)
+        loop["inputs"]["numLoopVar"] = 1
+        loop_id = loop["id"]
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end", "jiuwen.loop"}
+        ] + [
+            _paced_component("T1", raise_=failing, error_branch=True),
+            _paced_component("T2", slow=True),
+            _paced_component("T3", slow=True),
+            _paced_component("T4", slow=True),
+            _paced_component("T5", slow=True),
+            _paced_component("E"),
+            _paced_component("J"),
+        ]
+        loop_ir["connections"] = [
+            _edge("node_start", loop_id),
+            _edge(loop_id, "node_end"),
+            _parallel_edge(f"{loop_id}_input", "T1", fork=True),
+            _parallel_edge(f"{loop_id}_input", "T2", fork=True),
+            _parallel_edge("T1", "J", join=True),
+            _edge("T1", "E", "T1@@exception_1"),
+            _edge("E", "J"),
+            _edge("T2", "T3"),
+            _edge("T3", "T4"),
+            _edge("T4", "T5"),
+            _parallel_edge("T5", "J", join=True),
+            _edge("J", f"{loop_id}_output"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        chunks = await _collect(wf, f"ut-loop-entry-fork-error-branch-{failing}")
+        assert paced_code.count("E") == int(failing)
+        assert paced_code.count("J") == 1, "汇聚节点应只在全部车道完成后执行一次"
+        assert paced_code[-1] == "J", "汇聚节点在长车道完成前被提前触发"
+        assert len(_final_chunks(chunks)) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("marked", [False, True])
+    async def test_error_edge_directly_to_join_waits_for_other_lanes(
+        self, loop_ir, paced_code, marked
+    ):
+        """车道末端的异常边直连汇聚点：失败路径也要等另一条车道完成后触发 J。
+
+        marked 表示异常边的 target 是否带 parallelBranchId（前后端两种标注）。
+        """
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end"}
+        ] + [
+            _paced_component("T1", raise_=True, error_branch=True),
+            _paced_component("T2", slow=True),
+            _paced_component("T3", slow=True),
+            _paced_component("T4", slow=True),
+            _paced_component("T5", slow=True),
+            _paced_component("J"),
+        ]
+        loop_ir["connections"] = [
+            _parallel_edge("node_start", "T1", fork=True),
+            _parallel_edge("node_start", "T2", fork=True),
+            _parallel_edge("T1", "J", join=True),
+            _parallel_edge("T1", "J", branch_id="T1@@exception_1", join=marked),
+            _edge("T2", "T3"),
+            _edge("T3", "T4"),
+            _edge("T4", "T5"),
+            _parallel_edge("T5", "J", join=True),
+            _edge("J", "node_end"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        chunks = await _collect(wf, f"ut-error-edge-direct-to-join-{marked}")
+        assert paced_code.count("J") == 1, "汇聚节点应只执行一次"
+        assert paced_code[-1] == "J", "异常边直连汇聚时 J 在另一条车道完成前执行"
         assert len(_final_chunks(chunks)) == 1

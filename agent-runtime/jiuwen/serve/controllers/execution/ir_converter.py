@@ -1976,6 +1976,10 @@ class IRConverter:
                 _src = ((connection.get("source") or {}).get("componentId") or "").strip()
                 _tgt = ((connection.get("target") or {}).get("componentId") or "").strip()
                 if _src and _tgt and _src not in _loop_body_ids:
+                    # 车道末端的异常边直连汇聚点时同样经 lane-done 哨兵，
+                    # 失败路径不绕过车道完成信号（异常边无条件分支 ID，
+                    # 按无条件 lookup）。
+                    _tgt = parallel_join_plan.rewrite_target(_src, _tgt) or _tgt
                     error_branch_groups.setdefault(_src, []).append((_tgt, _bid))
 
         IRConverter._add_branch_connections_with_default_last(
@@ -2088,10 +2092,13 @@ class IRConverter:
                     _tgt_id = (target.get("componentId") or "").strip()
                     # 并行车道末端节点：正常目标需经 lane-done 哨兵改写，
                     # 否则 "True" 分支绕过哨兵直连汇聚，哨兵成孤儿，
-                    # 异常分支触发时汇聚永不满足。
-                    _normal_targets.append(
-                        parallel_join_plan.rewrite_target(_src_id, _tgt_id) or _tgt_id
-                    )
+                    # 异常分支触发时汇聚永不满足。混合车道下非流式终端
+                    # 与 Phase 2 同构：先接 sentinel（batch），再由 sentinel
+                    # 以流边汇入 lane-done，不能 batch 直连 TRANSFORM 哨兵。
+                    _rewritten = parallel_join_plan.rewrite_target(_src_id, _tgt_id)
+                    if _rewritten and _src_id in lane_sentinels:
+                        _rewritten = lane_sentinels[_src_id]
+                    _normal_targets.append(_rewritten or _tgt_id)
             if _normal_targets:
                 _branch_comp.add_branch("True", _normal_targets)
             workflow.add_workflow_comp(
@@ -2475,8 +2482,12 @@ class IRConverter:
             loop_parallel_join_nodes = collect_parallel_join_nodes(
                 _loop_plan_connections, node_by_id
             )
+            # 循环入口扇出的车道边以 {node_id}_input 为 fork source，默认的
+            # _input 跳过会让循环计划为空，这里显式放行当前循环的入口节点。
             loop_parallel_plan = build_parallel_join_plan(
-                _loop_plan_connections, node_by_id
+                _loop_plan_connections,
+                node_by_id,
+                fork_input_sources=frozenset({_loop_input_id}),
             )
 
             # Add loop body components
@@ -2534,8 +2545,13 @@ class IRConverter:
                 elif tgt not in loop_body_ids:
                     continue
                 # 汇聚边统一改写为 lane-done 哨兵（与顶层 rewrite_target 一致），
-                # 普通/条件/异常分支连线及异常分支的正常目标都经由同一份改写。
-                tgt = loop_parallel_plan.rewrite_target(src, tgt, bid or None) or tgt
+                # 普通/条件/异常分支连线及异常分支的正常目标都经由同一份改写；
+                # 异常边无条件分支 ID，按无条件 lookup 兜底。
+                tgt = (
+                    loop_parallel_plan.rewrite_target(src, tgt, bid or None)
+                    or loop_parallel_plan.rewrite_target(src, tgt)
+                    or tgt
+                )
                 if bid:
                     if "@@" in bid:
                         loop_error_branches.setdefault(src, []).append((tgt, bid))
