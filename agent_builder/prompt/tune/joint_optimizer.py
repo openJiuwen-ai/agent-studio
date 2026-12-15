@@ -936,6 +936,12 @@ class JointOptimizer:
                 self.evaluator = JointEvaluatorWithRef(
                     model_info, assistant_info, optimize_info, result_compare_prompt
                 )
+                # store 续跑恢复的 progress_info 不含 cancel_event（load_progress 不回填
+                # 且 get_checkpoint 的 threading.Event() 补丁不覆盖 store 路径）；
+                # OptimizeAlgoConfig.stop_event 非 Optional，缺则 pydantic ValidationError
+                # 或后续 _check_event 对 None 调 is_set 抛 AttributeError，续跑必 FAILED
+                if not progress_info.get(CANCEL_EVENT):
+                    progress_info[CANCEL_EVENT] = threading.Event()
                 optimize_algo_config = OptimizeAlgoConfig(
                     params=self.params,
                     model=self.gen_model,

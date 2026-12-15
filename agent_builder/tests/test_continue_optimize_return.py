@@ -154,4 +154,64 @@ class TestContinueOptimizeReturnConsistency:
         # 从 store 读回 STOPPED，非本地旧对象（仅置 RUNNING）
         assert result.get(TaskStatus.TASK_STATUS) == TaskStatus.TASK_STOPPED
 
+    @staticmethod
+    def test_iter_nonzero_store_resume_ensures_cancel_event_not_none():
+        """巡检 #13: store 续跑（iter_num>0）恢复的 progress_info 不含 cancel_event。"""
+        import threading as _threading
+
+        optimizer = JointOptimizer()
+        optimizer.iter_num = 1
+        setattr(optimizer, "load_state", MagicMock(return_value=True))
+        setattr(optimizer, "params", MagicMock())
+        setattr(optimizer, "prompt_pool", {"access_answer": "p"})
+        setattr(optimizer, "_build_opt_gen_model", MagicMock())
+        setattr(optimizer, "_get_full_prompt", MagicMock())
+        progress_info = {
+            "id": "job1",
+            "name": "test",
+            "desc": "desc",
+            "create_time": "2026-12-14 00:00:00",
+            "raw_templates": ["tpl"],
+            "optimize_info": MagicMock(
+                user_compare_options="objective",
+                user_compare_rules="",
+                optimize_algo="greedy",
+            ),
+            "model_info": {},
+            "assistant_info": {},
+        }
+        captured_stop_event = {}
+
+        class fake_cfg:
+            def __init__(self, **kwargs):
+                captured_stop_event["stop_event"] = kwargs.get("stop_event")
+
+        with patch(
+            "agent_builder.prompt.tune.joint_optimizer.ContextManager"
+        ) as mock_cm, patch(
+            "agent_builder.prompt.tune.joint_optimizer.LLMModelProcess"
+        ), patch(
+            "agent_builder.prompt.tune.joint_optimizer.JointEvaluatorWithRef"
+        ), patch(
+            "agent_builder.prompt.tune.joint_optimizer.OptimizeAlgoConfig", fake_cfg
+        ), patch(
+            "agent_builder.prompt.tune.joint_optimizer.get_selected_algorithm",
+            return_value=MagicMock(),
+        ), patch(
+            "agent_builder.prompt.tune.joint_optimizer.calc_run_time",
+            return_value="00:01:00",
+        ), patch(
+            "agent_builder.prompt.tune.joint_optimizer.check_not_none_with_alias"
+        ), patch(
+            "agent_builder.prompt.tune.joint_optimizer.CaseManager"
+        ), patch.object(optimizer, "_refine_task_iteratively"):
+            mock_cm.return_value.get_checkpoint.return_value = progress_info
+            mock_cm.return_value.get.return_value = progress_info
+            optimizer.continue_optimize("job1")
+
+        # stop_event 必须是 threading.Event 实例（非 None），否则续跑必 FAILED
+        assert isinstance(
+            captured_stop_event.get("stop_event"), _threading.Event
+        ), "store 续跑未补 cancel_event，OptimizeAlgoConfig.stop_event 非 Event"
+
 
