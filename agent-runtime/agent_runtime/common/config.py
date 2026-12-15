@@ -196,6 +196,27 @@ class SecuritySandboxSettings(BaseSettings):
     )
 
 
+class ReactSkillSettings(BaseSettings):
+    """ReAct 单智能体 skill 工具（read_file / execute_code / execute_cmd）执行模式。
+
+    REACT_SKILL_EXEC_MODE 控制 skill 工具的 SysOperation 运行模式：
+    - local（默认）: 宿主机本地执行，与历史行为完全一致（不读沙箱配置，
+      不加执行闸门与路径边界），保持既有部署兼容
+    - sandbox: 在沙箱内执行，需同时配置 SECURITY_SANDBOX_SERVER；未配置时
+      请求直接报错，不回退本地
+    - auto: 配置了 SECURITY_SANDBOX_SERVER 走沙箱，否则本地
+    """
+
+    exec_mode: Literal["local", "sandbox", "auto"] = Field(
+        default="local",
+        validation_alias="REACT_SKILL_EXEC_MODE",
+    )
+
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
 class WorkflowLogSettings(BaseSettings):
     """Workflow logger configuration."""
 
@@ -554,6 +575,7 @@ class Settings:
     object_storage = ObjectStorageSettings()
     health_check = HealthCheckSettings()
     security_sandbox = SecuritySandboxSettings()
+    react_skill = ReactSkillSettings()
     workflow_log = WorkflowLogSettings()
     llm_call_logging = LlmCallLoggingSettings()
     cache = CacheSettings()

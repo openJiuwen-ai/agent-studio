@@ -129,6 +129,11 @@ spec:
               value: '900'
             - name: SECURITY_SANDBOX_SCOPE
               value: 'system'
+            # 单智能体（ReAct）skill 工具执行模式：local / sandbox / auto
+            # local（默认）：宿主机本地执行，与历史行为一致；sandbox：skill 工具在沙箱内执行
+            # （需 SECURITY_SANDBOX_SERVER，未配置时请求报错）；auto：配了沙箱就走沙箱
+            - name: REACT_SKILL_EXEC_MODE
+              value: 'local'
             # 代码黑名单关键字（JSON 数组，由 flow_code._check_blacklist 的 json.loads 解析）
             - name: CODE_BLACK_LIST
               value: '["subprocess","os.system","os.popen","os.exec","os.spawn","os.fork","os.kill","os.remove","os.unlink","os.rmdir","os.rename","os.chmod","os.chown","__import__","importlib","ctypes","socket","shutil","multiprocessing"]'

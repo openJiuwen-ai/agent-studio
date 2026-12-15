@@ -14,6 +14,14 @@ from typing import AsyncGenerator, Optional, Dict
 
 from agent_runtime.runner.react_stream_data_adapter import ReactStreamDataAdapter
 from agent_runtime.runner.react_file_reader_adapter import ReactFileReaderAdapter
+from agent_runtime.runner.react_skill_sysop import (
+    EXEC_MODE_LOCAL,
+    EXEC_MODE_SANDBOX,
+    is_safe_skill_name,
+    register_skill_tools,
+    resolve_exec_mode,
+    sandbox_skill_dir,
+)
 from agent_runtime.runner.context import convert_conversation_history
 from agent_runtime.schemas.orchestration_mgr import ExecutionRequest
 from jiuwen.serve.controllers.execution.open_utils import async_ir_load
@@ -26,6 +34,7 @@ from agent_runtime.common.background_task import (
     backgrounding_enabled,
     run_in_background_tracked,
 )
+from agent_runtime.common.config import settings
 from openjiuwen.core.session.stream import BaseStreamMode
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
@@ -84,11 +93,20 @@ def _adapt_react_agent_config(ir_json: dict) -> dict:
     }
 
 
-def build_skills_prompt(ir_json: dict, skill_work_dir: str = "") -> str:
+def build_skills_prompt(
+    ir_json: dict,
+    skill_work_dir: str = "",
+    exec_mode: str = EXEC_MODE_LOCAL,
+) -> str:
     """构建 skill 提示词
 
     skill_work_dir 已包含 skill_dir 前缀时直接拼接 skill name，
     避免路径重复。路径分隔符统一为 /，避免 Windows \\ 与 / 混搭。
+
+    sandbox 模式下 skill_work_dir 传的是容器内目录，并追加沙箱执行提示：
+    沙箱里没有宿主机路径，且 execute_code / execute_cmd 的工作目录不是 skill
+    目录（框架 init_cwd 在沙箱下无效，沙箱 provider 的 execute_code 固定在
+    /tmp 或 . 执行），模型必须使用绝对路径或显式传 cwd。
     """
     import posixpath
 
@@ -102,9 +120,14 @@ def build_skills_prompt(ir_json: dict, skill_work_dir: str = "") -> str:
         return ""
 
     skills_info = []
-    for index, skill in enumerate(skill_info_list):
+    for skill in skill_info_list:
         name = skill.get("name", "")
         description = skill.get("description", "")
+        if not is_safe_skill_name(name):
+            # 名字不是单个路径片段时不对应真实 skill 目录，列进提示词只会引导
+            # 模型越出 skill 根目录（沙箱模式下还会让上传读到宿主机其他路径）。
+            workflow_logger.warning(f"Skip skill with unsafe name: {name!r}")
+            continue
         if skill_work_dir:
             # skill_work_dir 已包含 skill_dir 前缀，直接拼接 skill name
             skill_path = os.path.join(skill_work_dir, name)
@@ -113,11 +136,14 @@ def build_skills_prompt(ir_json: dict, skill_work_dir: str = "") -> str:
         else:
             skill_path = posixpath.join(skill_dir, name) if skill_dir else name
         skills_info.append(
-            f"{index + 1}. Skill name: {name}; "
+            f"{len(skills_info) + 1}. Skill name: {name}; "
             f"Skill description: {description}; "
             f"Skill directory file path: {skill_path}")
 
-    return (
+    if not skills_info:
+        return ""
+
+    prompt = (
             "\n\nYou are an agent equipped with various skills to solve problems.\n"
             "Before attempting any task, read the relevant skill document (SKILL.md) "
             "using read_file and follow its workflow.\n\n"
@@ -125,48 +151,35 @@ def build_skills_prompt(ir_json: dict, skill_work_dir: str = "") -> str:
             + "\n".join(skills_info)
             + "\nYou can use the read_file tool to read the corresponding SKILL.md file.\n"
     )
+    if exec_mode == EXEC_MODE_SANDBOX:
+        prompt += (
+            "The skill files are located inside an isolated sandbox. Always use the "
+            "absolute paths above.\n"
+            "The working directory of execute_code and execute_cmd is NOT the skill "
+            "directory: pass cwd explicitly or use absolute paths when running skill "
+            "scripts.\n"
+        )
+    return prompt
 
 
-def register_skill_tools(agent: ReActAgent, agent_id: str, skill_work_dir: str) -> None:
-    """注册 skill 所需的工具（基于 SysOperation local 模式）
+def resolve_skill_prompt_dir(
+    ir_json: dict,
+    skill_work_dir: str,
+    skill_info_list: list,
+) -> tuple[str, str]:
+    """解析 skill 工具运行模式与提示词中的 skill 目录，返回 (exec_mode, prompt_dir)。
 
-    与 Controller 模式对齐：创建 local SysOperationCard，
-    框架自动将 read_file/execute_code/execute_cmd 注册为 LocalFunction 工具，
-    再将工具的 ToolCard 添加到 ability_manager 供 LLM function calling 使用。
+    没有可用 skill（本地目录未下载到或 skill_info 为空）时返回 local + 空目录，
+    与历史行为一致（不注册 skill 工具）。sandbox 模式下本地盘路径在沙箱里不
+    存在，提示词改用容器内 per-agent 目录；显式 sandbox 但未配沙箱服务器时
+    resolve_exec_mode 抛错，由调用方转成请求错误。
     """
-    from openjiuwen.core.runner import Runner
-    from openjiuwen.core.sys_operation import SysOperationCard, OperationMode
-    from openjiuwen.core.sys_operation.cwd import init_cwd
-
-    try:
-        # 设置 read_file 的工作目录
-        if skill_work_dir:
-            init_cwd(skill_work_dir)
-
-        sys_op_id = f"react_skill_{agent_id}"
-        card = SysOperationCard(id=sys_op_id, mode=OperationMode.LOCAL)
-        add_result = Runner.resource_mgr.add_sys_operation(card, tag=agent_id)
-        if not add_result.is_ok() and "resource already exist" not in str(add_result.error()):
-            workflow_logger.warning(f"Failed to add sys_operation: {add_result.error()}")
-            return
-
-        # 框架自动注册了 read_file 等工具，将 skill 所需工具添加到 ability_manager
-        # 对齐 Controller 模式：注册 read_file、execute_code、execute_cmd
-        skill_tool_names = [
-            ("fs", "read_file"),
-            ("code", "execute_code"),
-            ("shell", "execute_cmd"),
-        ]
-        for op_type, method_name in skill_tool_names:
-            tool_id = SysOperationCard.generate_tool_id(sys_op_id, op_type, method_name)
-            tool = Runner.resource_mgr.get_tool(tool_id, tag=agent_id)
-            if tool is not None:
-                agent.ability_manager.add(tool.card)
-                workflow_logger.info(f"Registered skill tool: {tool_id}")
-            else:
-                workflow_logger.warning(f"Skill tool not found after sys_operation registration: {tool_id}")
-    except Exception as e:
-        workflow_logger.error(f"Failed to register skill tools: {e}", exc_info=True)
+    if not skill_work_dir or not skill_info_list:
+        return EXEC_MODE_LOCAL, ""
+    mode = resolve_exec_mode(settings)
+    if mode == EXEC_MODE_SANDBOX:
+        return mode, sandbox_skill_dir(ir_json.get("agentId", "react_agent"))
+    return mode, skill_work_dir
 
 
 class ReActAgentRunner:
@@ -263,6 +276,7 @@ class ReActAgentRunner:
         skill_work_dir: str = "",
         global_variables: dict = None,
         has_file_links: bool = False,
+        skill_exec_mode: str = EXEC_MODE_LOCAL,
     ) -> list[dict]:
         """解析 IR 中的提示词模板，添加工具使用说明和 skill 提示词"""
         configs = ir_json.get("configs", {})
@@ -279,7 +293,7 @@ class ReActAgentRunner:
         tool_instruction = "\n\n你可以通过调用工具来完成任务。可使用 available tools 中提供的工具，工具的参数优先结合上下文进行推断。"
 
         # 构建 skill 提示词（传入实际工作目录）
-        skills_prompt = self._build_skills_prompt(ir_json, skill_work_dir)
+        skills_prompt = self._build_skills_prompt(ir_json, skill_work_dir, skill_exec_mode)
 
         # 文件链接提示词
         file_links_prompt = self._build_file_links_prompt() if has_file_links else ""
@@ -301,9 +315,14 @@ class ReActAgentRunner:
             "read_file_from_url 为兜底工具，当其他工具无法处理文件内容或者处理失败时才能使用。\n"
         )
 
-    def _build_skills_prompt(self, ir_json: dict, skill_work_dir: str = "") -> str:
+    @staticmethod
+    def _build_skills_prompt(
+        ir_json: dict,
+        skill_work_dir: str = "",
+        exec_mode: str = EXEC_MODE_LOCAL,
+    ) -> str:
         """构建 skill 提示词"""
-        return build_skills_prompt(ir_json, skill_work_dir=skill_work_dir)
+        return build_skills_prompt(ir_json, skill_work_dir=skill_work_dir, exec_mode=exec_mode)
 
     def _parse_max_iterations(self, ir_json: dict) -> int:
         """解析最大迭代次数"""
@@ -583,7 +602,6 @@ class ReActAgentRunner:
 
         workflow_logger.info(f"[SkillDownload] skill_dir='{skill_dir}', skill_count={len(skill_info_list)}")
 
-        from agent_runtime.common.config import settings
         skill_storage_dir = settings.skill_storage.skill_storage_dir
 
         if skill_dir and not os.path.isabs(skill_dir):
@@ -675,9 +693,15 @@ class ReActAgentRunner:
             workflow_logger.error(f"Failed to register: {e}", exc_info=True)
 
     @staticmethod
-    def _register_skill_tools(agent: ReActAgent, agent_id: str, skill_work_dir: str) -> None:
-        """注册 skill 所需的 read_file 工具（基于 SysOperation local 模式）"""
-        register_skill_tools(agent, agent_id, skill_work_dir)
+    async def _register_skill_tools(
+        agent: ReActAgent,
+        agent_id: str,
+        skill_work_dir: str,
+        skill_info_list: list | None = None,
+        exec_mode: str | None = None,
+    ) -> None:
+        """注册 skill 所需的 read_file / execute_code / execute_cmd 工具"""
+        await register_skill_tools(agent, agent_id, skill_work_dir, skill_info_list, exec_mode)
 
     async def _register_skills(self, ir_json: dict, agent: ReActAgent, agent_id: str, skill_work_dir: str = "") -> None:
         """注册 Skill 工具和配置"""
@@ -712,17 +736,19 @@ class ReActAgentRunner:
         skill_work_dir: str = "",
         global_variables: dict = None,
         has_file_links: bool = False,
+        skill_exec_mode: str = EXEC_MODE_LOCAL,
     ) -> tuple[ReActAgent, str]:
         """根据 IR 配置创建 ReActAgent 实例
 
         Args:
             ir_json: IR 配置
-            skill_work_dir: skill 文件的实际工作目录
+            skill_work_dir: skill 文件的实际工作目录（sandbox 模式为容器内目录）
             global_variables: 全局变量（含用户入参变量）
             has_file_links: query 中是否包含文件链接
+            skill_exec_mode: skill 工具运行模式（local / sandbox）
         """
         prompt_template = self._parse_prompt_template(
-            ir_json, skill_work_dir, global_variables, has_file_links
+            ir_json, skill_work_dir, global_variables, has_file_links, skill_exec_mode
         )
         max_iterations = self._parse_max_iterations(ir_json)
         history_size = self._parse_history_size(ir_json)
@@ -797,6 +823,10 @@ class ReActAgentRunner:
         skills_conf = ir_json.get("configs", {}).get("skills", {})
         skill_work_dir = ""
         skill_info_list = []
+        # skill 工具运行模式与提示词中的 skill 路径：sandbox 模式下本地盘路径在
+        # 沙箱里不存在，提示词改用容器内目录（issue #1824）。
+        skill_exec_mode = EXEC_MODE_LOCAL
+        skill_prompt_dir = ""
         if skills_conf:
             skill_dir = skills_conf.get("skill_dir", "")
             skill_info_list = skills_conf.get("skill_info", [])
@@ -805,6 +835,19 @@ class ReActAgentRunner:
                 workflow_logger.info(f"[run_streaming] Skill download completed, skill_work_dir={skill_work_dir}")
             except Exception as e:
                 workflow_logger.error(f"[run_streaming] Skill download failed: {e}", exc_info=True)
+
+            if skill_work_dir and skill_info_list:
+                try:
+                    skill_exec_mode, skill_prompt_dir = resolve_skill_prompt_dir(
+                        ir_json, skill_work_dir, skill_info_list
+                    )
+                except Exception as e:
+                    workflow_logger.error(f"[run_streaming] Skill exec mode resolution failed: {e}")
+                    yield adapter.adapt_error(f"Failed to resolve skill execution mode: {e}")
+                    return
+                workflow_logger.info(
+                    f"[run_streaming] Skill exec mode={skill_exec_mode}, skill_prompt_dir={skill_prompt_dir}"
+                )
 
         # 获取 query 并检测文件链接
         query = self._resolve_user_query(req)
@@ -869,7 +912,7 @@ class ReActAgentRunner:
                         mcp_input_parameters[str(plugin_key)] = plugin_templates
             set_request_mcp_input_parameters(mcp_input_parameters)
             agent, agent_id = self._create_agent(
-                ir_json, skill_work_dir, global_variables, has_file_links
+                ir_json, skill_prompt_dir, global_variables, has_file_links, skill_exec_mode
             )
             agent.set_llm(llm)
         except Exception as e:
@@ -895,9 +938,12 @@ class ReActAgentRunner:
             )
             await self._register_workflows(ir_json, agent, agent_id)
             await self._register_skills(ir_json, agent, agent_id, skill_work_dir)
-            # 有 skill 配置时注册 read_file 工具（基于 SysOperation local 模式）
+            # 有 skill 配置时注册 skill 工具（local / sandbox 由 REACT_SKILL_EXEC_MODE 决定；
+            # sandbox 模式注册失败会让请求报错，不回退本地执行）
             if skills_conf and skill_work_dir and skill_info_list:
-                self._register_skill_tools(agent, agent_id, skill_work_dir)
+                await self._register_skill_tools(
+                    agent, agent_id, skill_work_dir, skill_info_list, skill_exec_mode
+                )
             # 有文件链接时注册读文件工具
             if has_file_links:
                 self._register_file_reader_tool(agent, agent_id)
@@ -965,7 +1011,7 @@ class ReActAgentRunner:
 
             # 构建 LLM inputs（用于事件记录）—— 包含系统提示词以便调试查看
             prompt_messages = self._parse_prompt_template(
-                ir_json, skill_work_dir, global_variables, has_file_links
+                ir_json, skill_prompt_dir, global_variables, has_file_links, skill_exec_mode
             )
             llm_inputs = list(prompt_messages) + [{"role": "user", "content": query}]
 
