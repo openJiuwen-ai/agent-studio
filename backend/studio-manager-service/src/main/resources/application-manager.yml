@@ -749,6 +749,8 @@ rdc:
   runtime-base-url: ${RDC_RUNTIME_BASE_URL:http://studio-runtime:31016}
   runtime-port: ${RDC_RUNTIME_PORT:31016}
   timeout-ms: ${RDC_TIMEOUT_MS:10000}
+  # 心跳请求超时需 ≤ 5000：外层 orTimeout(5s) 不会取消底层 HTTP 请求
+  heartbeat-timeout-ms: ${RDC_HEARTBEAT_TIMEOUT_MS:5000}
   endpoint-path: ${RDC_ENDPOINT_PATH:/a2a}
 
 # ========== 前端配置 ==========

@@ -39,7 +39,7 @@ from agent_runtime.serve.apis.run_check import (
     check_before_agent_run,
     check_before_workflow_run,
 )
-from agent_runtime.common.env_variables_loader import load_environment_variables
+from agent_runtime.common.env_variables_loader import _SECRET_ENV_KEYS_KEY, load_environment_variables
 from agent_runtime.serve.apis.publish_version_cache import PublishVersionCache
 from agent_runtime.serve.execution_events import ExecutionEventStream
 from agent_runtime.schemas.orchestration_mgr import (
@@ -331,7 +331,11 @@ async def handle_a2a(
     except Exception as e:
         workflow_logger.error(f"A2A environment variables loading failed: {e}", exc_info=True)
         env_vars = {}
+    # 与 app_run 对齐：先摘除 _SECRET_ENV_KEYS_KEY 标记再传入环境变量，标志位交给 secret_env_keys，
+    # 供日志脱敏与节点输出掩码使用；否则加密环境变量（如模型 API Key）可能明文进入日志与返回结果
+    secret_env_keys = env_vars.pop(_SECRET_ENV_KEYS_KEY, []) if env_vars else []
     req_ctx.env_variables = env_vars
+    req_ctx.secret_env_keys = secret_env_keys
 
     # 同一 contextId 的多轮调用需携带会话历史：复用 app_run 的会话数据加载通道
     # （含对上一轮终态落库的有界等待），否则 runner 拿到的 conversation_history 为空

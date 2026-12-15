@@ -96,11 +96,20 @@ def _run_with_adapter(host, port, adapter_port, app_path, log_level,
     server = uvicorn.Server(config)
 
     async def _run_both():
-        # 并行启动 uvicorn 和 adapter
-        await asyncio.gather(
-            server.serve(),
-            start_adapter(host, adapter_port, host, port),
+        # 并行启动 uvicorn 和 adapter。不能用 gather：uvicorn 收到 SIGTERM/SIGINT 后 serve() 会结束，
+        # 但 adapter 的 serve_forever 不会自行退出，gather 会一直等待导致在执行的请求被硬中断；
+        # 这里改为任一任务结束即退出，并取消另一个任务。
+        serve_task = asyncio.create_task(server.serve())
+        adapter_task = asyncio.create_task(start_adapter(host, adapter_port, host, port))
+        done, pending = await asyncio.wait(
+            {serve_task, adapter_task}, return_when=asyncio.FIRST_COMPLETED
         )
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        # adapter 启动失败（如端口被占用）时同样终止 uvicorn，保持启动期快速失败
+        for task in done:
+            task.result()
 
     _logger.info("Starting uvicorn on %s:%s + adapter on %s:%s",
                  host, port, host, adapter_port)

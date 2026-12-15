@@ -59,6 +59,11 @@ function build_adapter_args() {
       adapter_port=$((base_adapter_port + ${LB_WORKER_NUM:-1} + uvicorn_port - server_port))
     fi
     adapter_args="--with-adapter --adapter-port ${adapter_port}"
+    # LB 模式下各 worker 的 adapter 端口不同，而 RDC 侧只登记单一 RDC_RUNTIME_PORT，
+    # 会出现"注册成功但连接拒绝"；按开关矩阵 LB 模式应关闭 adapter（Nginx 已处理 h2c）
+    if [[ "${NGINX_LOAD_BALANCING,,}" == "true" ]]; then
+      echo "WARNING: NGINX_LOAD_BALANCING=true with A2A_ADAPTER_ENABLED=true; adapter ports differ per worker and only RDC_RUNTIME_PORT is registered to RDC. Set A2A_ADAPTER_ENABLED=false in LB mode." >&2
+    fi
     # 日志必须走 stderr：本函数的 stdout 会被调用方 $(...) 捕获为启动参数
     echo "A2A adapter enabled: uvicorn=${uvicorn_port}, adapter=${adapter_port}" >&2
   fi

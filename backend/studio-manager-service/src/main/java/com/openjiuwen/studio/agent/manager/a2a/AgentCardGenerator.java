@@ -47,7 +47,10 @@ public class AgentCardGenerator {
             return null;
         }
 
-        String endpointUrl = rdcProperties.getRuntimeBaseUrl() + rdcProperties.getEndpointPath();
+        // 卡片 url 自描述：runtime 的 POST /a2a 需要显式 agent_id，按标准 A2A 用法"取卡片 url 直接调用"
+        // 时通过查询参数携带，避免 Missing agent_id
+        String endpointUrl = rdcProperties.getRuntimeBaseUrl() + rdcProperties.getEndpointPath()
+            + "?agent_id=" + agentId;
 
         AgentCardDto.SupportedInterface supportedInterface = AgentCardDto.SupportedInterface.builder()
             .protocolBinding("JSONRPC")

@@ -385,15 +385,16 @@ public class A2aRegistrationService {
      * 校验 agent/workflow 是否属于指定 project，防止跨项目查询/操作
      *
      * <p>先查 t_agent 表，再查 t_workflow 表（工作流也走 A2A 注册流程）。</p>
-     * <p>workspaceId 从请求上下文获取，对工作流进行工作区级隔离校验。</p>
+     * <p>workspaceId 从请求上下文获取，对 agent 与工作流均进行工作区级隔离校验，
+     * 防止同项目下其他工作空间的用户凭 agentId 读取注册状态或触发重试。</p>
      */
     private void validateOwnership(String projectId, String agentId) {
-        // 先查 Agent 表
-        if (agentMapper.selectByPrimaryKey(projectId, agentId) != null) {
+        String workspaceId = RequestContextUtils.getRequestWorkspaceId();
+        // 先查 Agent 表（带工作区维度）
+        if (agentMapper.selectByProjectIdAndWorkspaceId(projectId, workspaceId, agentId) != null) {
             return;
         }
         // 再查 Workflow 表
-        String workspaceId = RequestContextUtils.getRequestWorkspaceId();
         WorkflowEntity wf = workflowMapper.selectByWorkflowId(projectId, workspaceId, agentId);
         if (wf != null) {
             return;
