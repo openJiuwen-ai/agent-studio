@@ -124,4 +124,34 @@ class TestContinueOptimizeReturnConsistency:
         # 从 store 读回最终态 FINISHED，非本地旧对象（仅置 RUNNING）
         assert result.get(TaskStatus.TASK_STATUS) == TaskStatus.TASK_FINISHED
 
+    @staticmethod
+    def test_iter_zero_store_mode_stop_returns_stopped_not_running():
+        """store 模式 do_optimize 被停止后从 store 读回 STOPPED 非 RUNNING。"""
+        optimizer = _make_optimizer()
+        progress_info = _progress_info()
+
+        def fake_do_optimize(task_info, *a, **k):
+            # do_optimize 的 OnStopException 路径：set_context_attr(STOPPED) + delete(cache)
+            mock_cm.return_value.get.return_value = None
+            mock_cm.return_value.load_context.return_value = {
+                "id": "job1",
+                TaskStatus.TASK_STATUS: TaskStatus.TASK_STOPPED,
+            }
+
+        optimizer.do_optimize = fake_do_optimize
+        with patch(
+            "agent_builder.prompt.tune.joint_optimizer.ContextManager"
+        ) as mock_cm, patch(
+            "agent_builder.prompt.tune.joint_optimizer.calc_run_time",
+            return_value="00:01:00",
+        ), patch(
+            "agent_builder.prompt.tune.joint_optimizer.check_not_none_with_alias"
+        ):
+            mock_cm.return_value.get_checkpoint.return_value = progress_info
+            mock_cm.return_value.has_store.return_value = True
+            result = optimizer.continue_optimize("job1")
+
+        # 从 store 读回 STOPPED，非本地旧对象（仅置 RUNNING）
+        assert result.get(TaskStatus.TASK_STATUS) == TaskStatus.TASK_STOPPED
+
 
