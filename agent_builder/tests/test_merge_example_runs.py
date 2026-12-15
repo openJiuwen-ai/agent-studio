@@ -31,7 +31,7 @@ class TestMergeExampleRuns:
 
     @staticmethod
     def test_all_fail_takes_fail_run_predict():
-        """全失败 run：chosen 取第一个失败 run（score<1）。"""
+        """全失败 run：chosen 取字典序最小的失败 run（score<1，predict 字典序）。"""
         run_results = [(_run(0, "fail-pred", "fail-reason"), 0), (_run(0, "other", "other"), 0)]
         merged = _merge(run_results)
         assert merged["predict"] == "fail-pred"
@@ -40,12 +40,12 @@ class TestMergeExampleRuns:
 
     @staticmethod
     def test_partial_fail_score_is_mean():
-        """部分失败 run：score 取均值，chosen 取第一个失败 run。"""
+        """部分失败 run：score 取均值，chosen 取字典序最小的失败 run。"""
         run_results = [(_run(1, "ok"), 1), (_run(0, "fail-pred", "fail-reason"), 0)]
         merged = _merge(run_results)
         # 均值 (1+0)/2 = 0.5
         assert merged["score"] == round(0.5, 4)
-        # chosen 取第一个失败 run
+        # chosen 取字典序最小的失败 run（实现按 (score, predict) 排序后取首个 score<1）
         assert merged["predict"] == "fail-pred"
 
     @staticmethod
