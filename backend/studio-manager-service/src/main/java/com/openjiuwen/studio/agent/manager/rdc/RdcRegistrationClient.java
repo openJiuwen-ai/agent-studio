@@ -137,7 +137,8 @@ public class RdcRegistrationClient {
                 .uri(URI.create(url))
                 .header("X-Tenant-ID", rdcProperties.getTenantId())
                 .header("Authorization", "Bearer " + rdcProperties.getToken())
-                .timeout(Duration.ofMillis(rdcProperties.getTimeoutMs()))
+                // 心跳超时独立配置：外层 orTimeout 不会取消底层请求，需保证 HTTP 超时 ≤ 外层超时
+                .timeout(Duration.ofMillis(rdcProperties.getHeartbeatTimeoutMs()))
                 .PUT(HttpRequest.BodyPublishers.noBody())
                 .build();
 

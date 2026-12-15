@@ -73,6 +73,19 @@ public class A2aRegistrationService {
         new ThreadPoolExecutor.DiscardPolicy()
     );
 
+    // 发布/下线后的注册钩子专用线程池：RDC 不可达时单次调用最长阻塞到 HTTP 超时，
+    // 不与公共 ForkJoinPool（commonPool）混用，避免拖慢其他异步任务。
+    // 钩子在 afterCommit 回调中提交，队列满时只记录告警、不抛异常，避免已提交的事务对用户表现为失败
+    private static final int HOOK_POOL_SIZE = 2;
+    private static final int HOOK_QUEUE_CAPACITY = 1000;
+    private final ExecutorService hookExecutor = new ThreadPoolExecutor(
+        HOOK_POOL_SIZE, HOOK_POOL_SIZE,
+        0L, TimeUnit.MILLISECONDS,
+        new ArrayBlockingQueue<>(HOOK_QUEUE_CAPACITY),
+        r -> { Thread t = new Thread(r, "a2a-hook"); t.setDaemon(true); return t; },
+        (r, executor) -> log.warn("A2A hook queue full ({}), hook dropped", HOOK_QUEUE_CAPACITY)
+    );
+
     private final ConcurrentHashMap<String, Integer> heartbeatFailureCount = new ConcurrentHashMap<>();
 
     public A2aRegistrationService(RdcProperties rdcProperties,
@@ -89,6 +102,18 @@ public class A2aRegistrationService {
         this.redisClient = redisClient;
         this.agentMapper = agentMapper;
         this.workflowMapper = workflowMapper;
+    }
+
+    /**
+     * 在专用线程池中异步执行 A2A 注册/注销钩子
+     *
+     * <p>供发布/下线等业务入口在事务提交后调用，替代 CompletableFuture.runAsync 的公共池。</p>
+     *
+     * @param task 钩子任务
+     * @return 钩子对应的 Future；队列满时任务被丢弃并记录告警，此时 Future 不会完成，调用方不应阻塞等待
+     */
+    public CompletableFuture<Void> runHookAsync(Runnable task) {
+        return CompletableFuture.runAsync(task, hookExecutor);
     }
 
     /**
@@ -494,13 +519,18 @@ public class A2aRegistrationService {
 
     @PreDestroy
     public void shutdown() {
-        heartbeatExecutor.shutdown();
+        shutdownExecutor(heartbeatExecutor);
+        shutdownExecutor(hookExecutor);
+    }
+
+    private void shutdownExecutor(ExecutorService executor) {
+        executor.shutdown();
         try {
-            if (!heartbeatExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
-                heartbeatExecutor.shutdownNow();
+            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
             }
         } catch (InterruptedException e) {
-            heartbeatExecutor.shutdownNow();
+            executor.shutdownNow();
             Thread.currentThread().interrupt();
         }
     }

@@ -46,6 +46,15 @@ public class RdcProperties {
     private int timeoutMs = 10000;
 
     /**
+     * 心跳请求 HTTP 超时（毫秒），独立于 timeoutMs
+     *
+     * <p>心跳由定时任务批量提交且有外层 5s 的 orTimeout 保护，但 Java HttpClient 的请求超时
+     * 不会被外层取消传递，若沿用 10s 的 timeoutMs，RDC 不可达时底层请求仍会占住连接直到超时，
+     * 因此心跳单独使用更短的超时。</p>
+     */
+    private int heartbeatTimeoutMs = 5000;
+
+    /**
      * runtime 对外可达地址（用于 Agent Card 的 url 字段）
      */
     private String runtimeBaseUrl;

@@ -232,6 +232,9 @@ spec:
               value: '31016'
             - name: RDC_TIMEOUT_MS
               value: '10000'
+            # 心跳请求超时（毫秒），需 ≤ 5000：外层 5s orTimeout 不会取消底层 HTTP 请求
+            - name: RDC_HEARTBEAT_TIMEOUT_MS
+              value: '5000'
             - name: RDC_ENDPOINT_PATH
               value: '/a2a'
           resources:

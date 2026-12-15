@@ -25,15 +25,26 @@ _H2C_STRIP_HEADERS = {b"upgrade", b"http2-settings"}
 _H2C_CONNECTION_TOKENS = {b"upgrade", b"http2-settings"}
 
 
-def _strip_h2c_headers(data: bytes) -> bytes:
+def _is_allowed_path(request_line: bytes) -> bool:
+    """请求行形如 ``POST /a2a HTTP/1.1``，仅放行 A2A 服务面路径（最小暴露面）。"""
+    parts = request_line.split(b" ")
+    if len(parts) < 2:
+        return False
+    path = parts[1].split(b"?", 1)[0]
+    if path == b"/a2a" or path.startswith(b"/a2a/"):
+        return True
+    return path == b"/.well-known/agent-card.json"
+
+
+def _strip_h2c_headers(data: bytes) -> bytes | None:
     """从原始 HTTP 请求数据中剥离 h2c 升级相关 headers。
 
     在 headers 区块（\\r\\n\\r\\n 之前）逐行过滤：
     - 删除 Upgrade: h2c 行
     - 删除 HTTP2-Settings: ... 行
-    - 从 Connection: ... 中移除 upgrade 和 http2-settings token
+    - Connection 统一改为 close（适配层按单连接单请求工作）
 
-    body 区块（\\r\\n\\r\\n 之后）原样保留。
+    body 区块（\\r\\n\\r\\n 之后）原样保留；非 A2A 路径返回 None，由调用方回 404 并关闭连接。
     """
     # 分离 headers 和 body
     header_end = data.find(b"\r\n\r\n")
@@ -47,6 +58,9 @@ def _strip_h2c_headers(data: bytes) -> bytes:
     # 按 \r\n 分割 headers
     lines = header_block.split(b"\r\n")
     request_line = lines[0]  # POST /a2a HTTP/1.1
+    if not _is_allowed_path(request_line):
+        _logger.warning("Adapter rejected non-A2A request: %r", request_line[:200])
+        return None
     filtered_lines = [request_line]
 
     for line in lines[1:]:
@@ -66,27 +80,30 @@ def _strip_h2c_headers(data: bytes) -> bytes:
             continue
 
         if header_name == b"connection":
-            # 从 Connection header 中移除 upgrade 和 http2-settings token
-            value = line[colon_pos + 1:].strip()
-            tokens = [t.strip() for t in value.split(b",")]
-            filtered_tokens = [t for t in tokens if t.lower() not in _H2C_CONNECTION_TOKENS]
-            if filtered_tokens:
-                filtered_lines.append(b"Connection: " + b", ".join(filtered_tokens))
-            # 如果所有 token 都被移除，跳过整个 header
+            # 丢弃原有 Connection（含 keep-alive / upgrade token），统一在末尾写 close
             continue
 
         filtered_lines.append(line)
+
+    # 适配层只处理每条连接的首个请求：显式 Connection: close，让 uvicorn 响应后关闭连接，
+    # 避免同一连接上的后续请求绕过 header 剥离
+    filtered_lines.append(b"Connection: close")
 
     # 重新组装
     new_header_block = b"\r\n".join(filtered_lines)
     return new_header_block + b"\r\n\r\n" + body
 
 
-async def _pipe_with_strip(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+async def _pipe_with_strip(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    client_writer: asyncio.StreamWriter,
+):
     """从 gateway 读取数据，剥离 h2c headers 后转发到 uvicorn。
 
     缓冲数据直到完整的 HTTP header 区块（\\r\\n\\r\\n）出现后再剥离，
     避免 TCP 分片导致 Upgrade 头跨块时被原样转发。
+    非白名单路径直接向网关侧回 404 并结束该连接。
     """
     buffer = b""
     headers_done = False
@@ -117,6 +134,16 @@ async def _pipe_with_strip(reader: asyncio.StreamReader, writer: asyncio.StreamW
 
             # header 完整了，剥离 h2c 头后转发整块
             cleaned = _strip_h2c_headers(buffer)
+            if cleaned is None:
+                # 非 A2A 路径：不转发到 uvicorn，向网关侧回 404 并关闭连接
+                body = b'{"error":"Adapter only forwards A2A routes"}'
+                client_writer.write(b"HTTP/1.1 404 Not Found\r\n"
+                                    b"Content-Type: application/json\r\n"
+                                    b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+                                    b"Connection: close\r\n"
+                                    b"\r\n" + body)
+                await client_writer.drain()
+                break
             writer.write(cleaned)
             await writer.drain()
             buffer = b""
@@ -179,7 +206,7 @@ async def _handle_connection(
     # gateway → adapter → uvicorn（剥离 h2c headers）
     # uvicorn → adapter → gateway（原样透传）
     await asyncio.gather(
-        _pipe_with_strip(client_reader, uvicorn_writer),
+        _pipe_with_strip(client_reader, uvicorn_writer, client_writer),
         _pipe_raw(uvicorn_reader, client_writer),
     )
 

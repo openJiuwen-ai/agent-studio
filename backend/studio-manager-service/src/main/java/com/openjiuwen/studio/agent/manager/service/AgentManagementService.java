@@ -215,7 +215,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.regex.Pattern;
@@ -1074,7 +1073,7 @@ public class AgentManagementService implements IAgentManagementService {
             @Override
             public void afterCommit() {
                 // 异步执行，避免 RDC 不可用时阻塞删除请求直至 HTTP 超时
-                CompletableFuture.runAsync(() -> {
+                a2aRegistrationService.runHookAsync(() -> {
                     try {
                         a2aRegistrationService.deregisterOnOffline(agentId);
                     } catch (Exception e) {
@@ -2576,24 +2575,7 @@ public class AgentManagementService implements IAgentManagementService {
         }
         appMapper.insert(app);
 
-        // FEAT-131: 发布后自动产卡 + A1 注册到 RDC（失败不阻断发布）
-        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册，也避免 RDC 调用占用数据库连接
-        final String agentDescription = agent.getDescription();
-        final String publishedVersionId = agentVersion.getVersionId();
-        final String agentType = agent.getType();
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                // 异步执行，避免 RDC 不可用时阻塞发布请求直至 HTTP 超时
-                CompletableFuture.runAsync(() -> {
-                    try {
-                        a2aRegistrationService.registerOnPublish(agentId, agentDescription, publishedVersionId, agentType);
-                    } catch (Exception e) {
-                        log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
-                    }
-                });
-            }
-        });
+        // FEAT-131: 旧版 publishAgent 无生产调用方，不接入 A2A 注册钩子（生产发布路径 createAgentVersion 已接入）
 
         return agent.convertToDto();
     }
@@ -2919,7 +2901,7 @@ public class AgentManagementService implements IAgentManagementService {
             @Override
             public void afterCommit() {
                 // 异步执行，避免 RDC 不可用时阻塞发布请求直至 HTTP 超时
-                CompletableFuture.runAsync(() -> {
+                a2aRegistrationService.runHookAsync(() -> {
                     try {
                         a2aRegistrationService.registerOnPublish(agentId, agentDescription,
                             versionId, appType);
@@ -3112,7 +3094,7 @@ public class AgentManagementService implements IAgentManagementService {
                 @Override
                 public void afterCommit() {
                     // 异步执行，避免 RDC 不可用时阻塞删除请求直至 HTTP 超时
-                    CompletableFuture.runAsync(() -> {
+                    a2aRegistrationService.runHookAsync(() -> {
                         try {
                             a2aRegistrationService.deregisterOnOffline(agentId);
                         } catch (Exception e) {
@@ -3156,7 +3138,7 @@ public class AgentManagementService implements IAgentManagementService {
                 @Override
                 public void afterCommit() {
                     // 异步执行，避免 RDC 不可用时阻塞请求直至 HTTP 超时
-                    CompletableFuture.runAsync(() -> {
+                    a2aRegistrationService.runHookAsync(() -> {
                         try {
                             a2aRegistrationService.registerOnPublish(agentId, agentDescription,
                                 latestVersionId, agentType);

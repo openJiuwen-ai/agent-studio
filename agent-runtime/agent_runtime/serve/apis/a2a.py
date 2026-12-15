@@ -25,14 +25,21 @@ from openjiuwen.core.common.logging import workflow_logger
 from redis_spi import accessor
 
 from agent_runtime.serve.a2a.error_codes import make_rpc_error, A2aErrorCode
-from agent_runtime.serve.a2a.context_mapper import resolve_conversation_id
+from agent_runtime.serve.a2a.context_mapper import DEFAULT_CALLER_ID, resolve_conversation_id
 from agent_runtime.serve.a2a.event_mapper import A2aEventMapper
 from agent_runtime.serve.apis.orchestration import execute_ir_events
 from agent_runtime.serve.apis.app_run import (
     _load_conversation_data,
+    _resolve_env_scope,
     build_agent_ir_path,
     build_workflow_ir_path,
 )
+from agent_runtime.serve.apis.run_check import (
+    RunCheckContext,
+    check_before_agent_run,
+    check_before_workflow_run,
+)
+from agent_runtime.common.env_variables_loader import load_environment_variables
 from agent_runtime.serve.apis.publish_version_cache import PublishVersionCache
 from agent_runtime.serve.execution_events import ExecutionEventStream
 from agent_runtime.schemas.orchestration_mgr import (
@@ -66,6 +73,65 @@ def _validate_a2a_auth(request: Request) -> bool:
         # 常量时间比较，避免普通字符串比较的时序侧信道
         return hmac.compare_digest(token.encode("utf-8"), _A2A_AUTH_TOKEN.encode("utf-8"))
     return False
+
+
+def _resolve_caller_id(params: dict, request: Request) -> str:
+    """解析调用方身份，用于把 contextId 绑定到调用方。
+
+    A2A 当前使用单一共享 Token 鉴权，无法从鉴权信息区分调用方，只能采用调用方自声明，
+    优先级：params.metadata.callerId / caller_id / userId / user_id → 请求头 X-A2A-Caller-Id。
+    未声明时回退为 DEFAULT_CALLER_ID（shared），此时 contextId 命名空间在所有调用方间共享。
+    """
+    meta = params.get("metadata") if isinstance(params, dict) else None
+    if isinstance(meta, dict):
+        for key in ("callerId", "caller_id", "userId", "user_id"):
+            value = meta.get(key)
+            if isinstance(value, (str, int)) and str(value).strip():
+                return str(value).strip()
+    header_value = request.headers.get("x-a2a-caller-id", "")
+    if header_value.strip():
+        return header_value.strip()
+    return DEFAULT_CALLER_ID
+
+
+def _frame_artifact_text(frame: dict) -> str:
+    """取帧 artifact.parts 中的全部文本（MESSAGE 帧携带的是增量分片）。"""
+    payload = frame.get("result") or frame.get("params") or {}
+    artifact = payload.get("artifact") or {}
+    return "".join(
+        p["text"] for p in (artifact.get("parts") or []) if isinstance(p, dict) and p.get("text")
+    )
+
+
+def _merge_terminal_text(accumulated: str, terminal_text: str) -> str:
+    """终态帧自带文本时与已累加的中间分片对账，避免丢字或重复。"""
+    if not accumulated or not terminal_text:
+        return accumulated or terminal_text
+    if accumulated in terminal_text:
+        return terminal_text  # done 携带完整答案
+    if accumulated.endswith(terminal_text):
+        return accumulated  # done 重复携带最后一个分片
+    return accumulated + terminal_text  # done 携带新的尾部分片
+
+
+def _reconcile_terminal_frame(frame: dict, accumulated: str) -> dict:
+    """COMPLETED 终态帧的 artifact 文本与中间累加文本对账（原地修改并返回）。"""
+    if not accumulated or "id" not in frame:
+        return frame
+    payload = frame.get("result") or frame.get("params") or {}
+    if payload.get("error") is not None:
+        return frame
+    status = payload.get("status")
+    if isinstance(status, dict):
+        status = status.get("state")
+    if status is not None and str(status).lower() != "completed":
+        return frame
+    artifact = payload.get("artifact") or {}
+    for part in artifact.get("parts") or []:
+        if isinstance(part, dict) and part.get("text"):
+            part["text"] = _merge_terminal_text(accumulated, part["text"])
+            break
+    return frame
 
 
 def _parse_stream_event(chunk) -> dict | None:
@@ -218,9 +284,13 @@ async def handle_a2a(
 
     # 7. Extract contextId → resolve conversation_id (reuse pre-fetched metadata)
     context_id = message.get("contextId", "")
+    # 映射键包含调用方身份：contextId 仅在同一调用方内复用，避免知道他人 contextId 即可命中同一会话
+    caller_id = _resolve_caller_id(body.get("params") or {}, request)
     try:
         if context_id:
-            conv_id = await resolve_conversation_id(context_id, resolved_agent_id, metadata)
+            conv_id = await resolve_conversation_id(
+                context_id, resolved_agent_id, metadata, caller_id
+            )
         else:
             conv_id = str(uuid.uuid4())
     except Exception as e:
@@ -252,11 +322,22 @@ async def handle_a2a(
     # 8. Set request.state for execution chain (same as app_run.py)
     req_ctx = _request_ctx.get()
     user_id = req_ctx.user_id or "anonymous"
+    # 与 app_run 对齐：加载环境变量供 ${_env.*} 占位符与环境密钥解析（A2A 调用取应用的默认环境作用域）
+    try:
+        environment_id, workspace_id = await _resolve_env_scope(
+            metadata.project_id or "", None, None, ir_path
+        )
+        env_vars = await load_environment_variables(environment_id, workspace_id)
+    except Exception as e:
+        workflow_logger.error(f"A2A environment variables loading failed: {e}", exc_info=True)
+        env_vars = {}
+    req_ctx.env_variables = env_vars
 
     # 同一 contextId 的多轮调用需携带会话历史：复用 app_run 的会话数据加载通道
     # （含对上一轮终态落库的有界等待），否则 runner 拿到的 conversation_history 为空
     conversation_history: list = []
-    dialogue_count = 0
+    # sys.dialogueCount 对工作流节点可见：app_run 各入口首轮均为 1，A2A 保持一致
+    dialogue_count = 1
     if not is_workflow:
         conversation_history, dialogue_count = await _load_conversation_data(
             conv_id, resolved_agent_id, user_id, version
@@ -269,16 +350,53 @@ async def handle_a2a(
     request.state.version_id = version or ""
     request.state.enable_history = True
 
+    # 与 app_run 对齐：执行前做 query 长度上限、chat/agent query 必填等校验，避免超大/空输入直达 runner
+    check_ctx = RunCheckContext(
+        query=user_text,
+        project_id=metadata.project_id or "",
+        ir_path=ir_path,
+        body_version=None,
+        has_published_version=True,
+        request=request,
+    )
+    try:
+        check_error = (
+            await check_before_workflow_run(check_ctx)
+            if is_workflow
+            else await check_before_agent_run(check_ctx)
+        )
+    except Exception as e:
+        workflow_logger.error(f"A2A pre-run check failed: {e}", exc_info=True)
+        return JSONResponse(
+            make_rpc_error(A2aErrorCode.INTERNAL_ERROR, "Pre-run check failed", request_id)
+        )
+    if check_error is not None:
+        try:
+            error_body = json.loads(check_error.body)
+        except Exception:
+            error_body = {}
+        return JSONResponse(
+            make_rpc_error(
+                A2aErrorCode.INVALID_PARAMS,
+                error_body.get("error_msg") or "Invalid params",
+                request_id,
+            )
+        )
+
     # 9. Construct ExecutionRequest
     if is_workflow:
         # WORKFLOW: map parts to global_variables (structured inputs)
         # ExecutionParams 未开启 populate_by_name，必须按别名 globalVariables 传参，
         # 否则该参数会被 pydantic 静默丢弃
-        exec_params = ExecutionParams(globalVariables={"query": user_text})
+        exec_params = ExecutionParams(
+            globalVariables={"query": user_text}, environmentVariables=env_vars
+        )
     else:
         # AGENT/MULTI_AGENTS: message text → query，并携带同一 contextId 的会话历史
         # ExecutionParams 未开启 populate_by_name，必须按别名传参
-        exec_params = ExecutionParams(conversationHistory=conversation_history)
+        exec_params = ExecutionParams(
+            conversationHistory=conversation_history, environmentVariables=env_vars
+        )
 
     # dialogueCount 定义在 ExecutionRequest 上（而非 ExecutionParams），传错位置会被 pydantic 静默丢弃
     request_model = ExecutionRequest(
@@ -337,13 +455,13 @@ async def _handle_sync_response(
                     continue
                 frame = mapper.map_event(event_dict, request_id)
                 if frame:
+                    if "id" in frame:
+                        # 终态帧自带文本时与中间累加文本对账（如 done 仅携带最后一个分片）
+                        frame = _reconcile_terminal_frame(frame, last_artifact_text)
+                    else:
+                        # MESSAGE 事件携带的是增量分片（前端同样是 += 累加），DONE 事件本身不带文本
+                        last_artifact_text += _frame_artifact_text(frame)
                     final_frame = frame
-                    payload = frame.get("result") or frame.get("params") or {}
-                    artifact = payload.get("artifact", {})
-                    for p in artifact.get("parts", []):
-                        if isinstance(p, dict) and p.get("text"):
-                            # MESSAGE 事件携带的是增量分片（前端同样是 += 累加），DONE 事件本身不带文本
-                            last_artifact_text += p["text"]
         elif isinstance(response, JSONResponse):
             # Error response from _execute_ir (IR load failure, pre-fetch failure)
             try:
@@ -375,13 +493,11 @@ async def _handle_sync_response(
                         event_data = json.loads(text[6:].strip())
                         frame = mapper.map_event(event_data, request_id)
                         if frame:
+                            if "id" in frame:
+                                frame = _reconcile_terminal_frame(frame, last_artifact_text)
+                            else:
+                                last_artifact_text += _frame_artifact_text(frame)
                             final_frame = frame
-                            payload = frame.get("result") or frame.get("params") or {}
-                            artifact = payload.get("artifact", {})
-                            for p in artifact.get("parts", []):
-                                if isinstance(p, dict) and p.get("text"):
-                                    # MESSAGE 事件携带的是增量分片（前端同样是 += 累加），DONE 事件本身不带文本
-                                    last_artifact_text += p["text"]
                     except json.JSONDecodeError:
                         pass
     except Exception as e:
@@ -423,15 +539,12 @@ async def _handle_streaming_response(
                     continue
                 frame = mapper.map_event(event_dict, request_id)
                 if frame:
-                    yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
                     if "id" in frame:
+                        frame = _reconcile_terminal_frame(frame, last_artifact_text)
                         terminal_frame_yielded = True
-                    payload = frame.get("result") or frame.get("params") or {}
-                    artifact = payload.get("artifact", {})
-                    for p in artifact.get("parts", []):
-                        if isinstance(p, dict) and p.get("text"):
-                            # MESSAGE 事件携带的是增量分片（前端同样是 += 累加），DONE 事件本身不带文本
-                            last_artifact_text += p["text"]
+                    else:
+                        last_artifact_text += _frame_artifact_text(frame)
+                    yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
         elif isinstance(response, JSONResponse):
             # Error — yield as failed frame
             try:
@@ -459,15 +572,12 @@ async def _handle_streaming_response(
                         event_data = json.loads(text[6:].strip())
                         frame = mapper.map_event(event_data, request_id)
                         if frame:
-                            yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
                             if "id" in frame:
+                                frame = _reconcile_terminal_frame(frame, last_artifact_text)
                                 terminal_frame_yielded = True
-                            payload = frame.get("result") or frame.get("params") or {}
-                            artifact = payload.get("artifact", {})
-                            for p in artifact.get("parts", []):
-                                if isinstance(p, dict) and p.get("text"):
-                                    # MESSAGE 事件携带的是增量分片（前端同样是 += 累加），DONE 事件本身不带文本
-                                    last_artifact_text += p["text"]
+                            else:
+                                last_artifact_text += _frame_artifact_text(frame)
+                            yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
                     except json.JSONDecodeError:
                         pass
 
