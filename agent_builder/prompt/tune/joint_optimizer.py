@@ -911,6 +911,10 @@ class JointOptimizer:
                         f"{load_err}\n{traceback.format_exc()}"
                     )
             if latest is not None:
+                # load_context 恢复的 context 不含 id（_load_job_info 不回填），
+                # 下游按 progress_info['id'] 取值会 KeyError，补齐（第11项字段比对）
+                if "id" not in latest:
+                    latest["id"] = task_id
                 progress_info = latest
         else:
             try:

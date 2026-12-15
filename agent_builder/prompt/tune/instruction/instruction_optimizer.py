@@ -244,6 +244,11 @@ class GreedyOptimizer(BasicOptimizer):
                 f"cumulative_skip_rounds={self._skip_rounds}); "
                 f"skipping evaluation this round."
             )
+            # 裁剪去重记忆：本方法开头已把基线写入 _seen_prompts/_seen_instructions，
+            # 跳过分支须同样裁剪（BeamSearch 对每父候选调本方法，全无效跳过时基线
+            # 随轮次/父候选持续增长，违背去重窗口 10 条 + 放大 O(n²) 比对）
+            self._seen_prompts = self._seen_prompts[-TuneConstant.DEDUP_MEMORY_MAX_SIZE:]
+            self._seen_instructions = self._seen_instructions[-TuneConstant.DEDUP_MEMORY_MAX_SIZE:]
             return OptimizeOutput(prompt=None, placeholder=None, score=None)
         optimized_full_prompt = self._get_full_prompt(prompt_update, placeholder_update)
         # 判重用 _fill_prompt（不含 examples 共享段）；evaluate 用完整 optimized_full_prompt

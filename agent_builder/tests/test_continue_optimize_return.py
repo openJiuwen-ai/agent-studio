@@ -102,9 +102,9 @@ class TestContinueOptimizeReturnConsistency:
         def fake_do_optimize(task_info, *a, **k):
             # store 模式 do_optimize 完成后 delete 缓存 → get 返回 None；
             # 最终态已落库，load_context 读回带 FINISHED 状态
+            # load_context 不回填 id（_load_job_info 不回填），验证补齐
             mock_cm.return_value.get.return_value = None
             mock_cm.return_value.load_context.return_value = {
-                "id": "job1",
                 TaskStatus.TASK_STATUS: TaskStatus.TASK_FINISHED,
             }
 
@@ -123,6 +123,8 @@ class TestContinueOptimizeReturnConsistency:
 
         # 从 store 读回最终态 FINISHED，非本地旧对象（仅置 RUNNING）
         assert result.get(TaskStatus.TASK_STATUS) == TaskStatus.TASK_FINISHED
+        # load_context 不回填 id，continue_optimize 须补齐（否则下游 progress_info['id'] KeyError）
+        assert result.get("id") == "job1"
 
     @staticmethod
     def test_iter_zero_store_mode_stop_returns_stopped_not_running():
