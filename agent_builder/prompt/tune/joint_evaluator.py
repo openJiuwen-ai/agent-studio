@@ -7,6 +7,7 @@ agentBuilder chain Template evaluator
 import ast
 import copy
 import json
+import random
 import re
 import threading
 import time
@@ -334,7 +335,24 @@ class JointEvaluatorWithRef:
             item for item in res_evaluation if item.get("score", 0) < 1
         ]
         res_eval = sorted(res_eval, key=lambda x: x.get("score", 0))
-        res_eval = res_eval[: TuneConstant.DEFAULT_EVAL_MAX_EXAMPLE_SAMPLE_NUM]
+        # 截断前对同分组（同 score）打乱：单次得分（execute_num=1）恒为 0/1，
+        # 稳定排序后同分样本保留下标顺序 → 每轮 critique 总是喂最靠前的失败样本，
+        # 反馈多样性下降且更易触发去重重试。同分组内 random.sample 兼顾"低分优先"
+        # + 组内随机（保持 merge-base 的随机抽取多样性，execute_num>1 时低分仍优先）
+        max_num = TuneConstant.DEFAULT_EVAL_MAX_EXAMPLE_SAMPLE_NUM
+        if len(res_eval) > max_num:
+            # 按分值分组，逐组 random.sample 直到达 max_num
+            grouped = {}
+            for item in res_eval:
+                grouped.setdefault(item.get("score", 0), []).append(item)
+            res_eval = []
+            for score in sorted(grouped):
+                if len(res_eval) >= max_num:
+                    break
+                remain = max_num - len(res_eval)
+                group = grouped[score]
+                res_eval.extend(random.sample(group, min(remain, len(group))))
+        res_eval = res_eval[:max_num]
 
         return accuracy, res_eval, res_evaluation
 

@@ -45,3 +45,29 @@ class TestEvaluateEmptyDataset:
         assert accuracy == 0
         assert res_eval == []
         assert res_evaluation == []
+
+
+class TestEvaluateSameScoreShuffle:
+    """巡检警告1：同分失败样本超 max_num 时组内随机，非按下标固定取前 N。"""
+
+    @staticmethod
+    def test_same_score_failure_samples_are_shuffled_within_group():
+        """同分失败样本超 max_num 时组内随机抽取，非按下标固定取前 N。"""
+        evaluator = _make_evaluator(llm_parallel=1, execute_num=1)
+        cancel_event = threading.Event()
+        # 15 个失败样本（全 score=0），max_num=10
+        dataset = [{"question": f"q{i}", "label": "l"} for i in range(15)]
+
+        def fake_process(idx, prompt, example, cancel):
+            return {"order": idx, "score": 0, "predict": f"p{idx}"}, 0, "r"
+
+        with patch.object(evaluator, "process_example", side_effect=fake_process):
+            results = set()
+            for _ in range(8):
+                _, res_eval, _ = evaluator.evaluate("prompt", dataset, cancel_event)
+                results.add(tuple(e["order"] for e in res_eval))
+
+        # 组内随机 → 多次 evaluate 应出现不止一种组合（非固定前 10 个下标）
+        assert len(results) > 1, (
+            f"同分失败样本应组内随机抽取，8 次只有 {len(results)} 种组合，疑似按下标固定"
+        )
