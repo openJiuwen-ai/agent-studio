@@ -648,16 +648,31 @@ class DbContextAccesser(BaseContextStoreAccesser):
         # _build_opt_gen_model 用 model_fields_set 判定是否覆盖，_load_job_info 重建
         # model_info 不带这两个字段会被强制覆盖 0.7/0.9，致首跑续跑采样分布不一致。
         # 旧库 extra_data 无该键时不动（保持默认 0.1，行为同旧版）
+        # 用构造参数恢复（显式传 temperature/top_p 进 model_fields_set）而非改
+        # pydantic 私有属性 __pydantic_fields_set__，避免依赖私有实现跨版本失效
         model_info = context.get("model_info")
         if model_info is not None:
             model_temp = extra_data.get("model_temperature")
             model_top_p = extra_data.get("model_top_p")
-            if model_temp is not None:
-                model_info.__pydantic_fields_set__.add("temperature")
-                model_info.temperature = model_temp
-            if model_top_p is not None:
-                model_info.__pydantic_fields_set__.add("top_p")
-                model_info.top_p = model_top_p
+            if model_temp is not None or model_top_p is not None:
+                # 重建 model_info，显式传 temperature/top_p 进 model_fields_set
+                init_kwargs = {
+                    "headers": model_info.headers,
+                    "url": model_info.url,
+                    "token": model_info.token,
+                    "model": model_info.model,
+                    "type": model_info.type,
+                    "timeout": model_info.timeout,
+                    "model_source": model_info.model_source,
+                    "api_key": model_info.api_key,
+                }
+                # 仅当首跑用户显式设过时传 temperature/top_p，否则不传（保持默认，
+                # 不进 model_fields_set，行为同旧版）
+                if model_temp is not None:
+                    init_kwargs["temperature"] = model_temp
+                if model_top_p is not None:
+                    init_kwargs["top_p"] = model_top_p
+                context["model_info"] = LLMModelInfo(**init_kwargs)
         context["raw_templates"] = [result.get("base_prompt")]
 
     def _load_job_info(self, context: Dict[str, Any], result: Dict[str, Any]) -> None:
