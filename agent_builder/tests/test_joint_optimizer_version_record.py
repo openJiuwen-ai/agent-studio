@@ -124,6 +124,30 @@ class TestRefineExamplesVersionRecord:
         assert len(getattr(optimizer, "_seen_example_parts")) <= TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE
 
 
+class TestRefineExamplesDedupAvoidSkip:
+    """_refine_examples 重复→避重→跳过路径（测试缺口：重复生成与已见示例 → 跳过本轮）。"""
+
+    @staticmethod
+    def test_duplicated_with_seen_examples_skips_and_counts_skip_rounds():
+        """生成示例与已见示例归一化相等 → 跳过本轮（return None）+ skip_rounds 累加。"""
+        optimizer = _make()
+        optimizer.acc_base = 0.8
+        optimizer.selected_optimizer = MagicMock()
+        optimizer.selected_optimizer.skip_rounds = 0
+        setattr(optimizer, "_prepare_example_strings", MagicMock(return_value="dup-example"))
+        setattr(optimizer, "_prepare_examples", MagicMock(return_value=["dup-example"]))
+        optimizer.prompt_combine = MagicMock(return_value="full prompt dup")
+        # 已见示例段含当前部署示例（current_example_part 与生成的 dup-example 归一化相等）
+        optimizer.params.examples = ["dup-example"]
+        optimizer.params.cot_examples = []
+        optimizer.select_best_examples = MagicMock(return_value=[{"b": 2}])
+        optimizer.generate_best_examples = MagicMock(return_value=[])
+        # current_example_part = dup-example，首次生成也是 dup-example → 与 current 重复
+        getattr(optimizer, "_refine_examples")({})
+        # 重复 → return None + skip_rounds 累加（不评估、不入历史）
+        assert optimizer.selected_optimizer.skip_rounds >= 1
+
+
 class TestSaveStateDedupe:
     """修改点 2：history 入库去重兜底"""
 

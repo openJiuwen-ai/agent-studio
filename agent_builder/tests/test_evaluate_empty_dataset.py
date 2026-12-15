@@ -71,3 +71,28 @@ class TestEvaluateSameScoreShuffle:
         assert len(results) > 1, (
             f"同分失败样本应组内随机抽取，8 次只有 {len(results)} 种组合，疑似按下标固定"
         )
+
+
+class TestEvaluateMultiRunMerge:
+    """execute_num>1 端到端合并：每样本多次执行取均值。"""
+
+    @staticmethod
+    def test_multi_run_score_is_mean():
+        """execute_num=3：每样本 3 次执行，样本得分取均值。"""
+        evaluator = _make_evaluator(llm_parallel=3, execute_num=3)
+        cancel_event = threading.Event()
+        # 单样本，3 次执行：2 成功 1 失败 → 均值 2/3
+        scores_cycle = iter([1, 1, 0])
+        results_cycle = iter([1, 1, 0])
+
+        def fake_process(idx, prompt, example, cancel):
+            return {"order": idx, "score": next(scores_cycle)}, next(results_cycle), "r"
+
+        with patch.object(evaluator, "process_example", side_effect=fake_process):
+            accuracy, res_eval, res_evaluation = evaluator.evaluate(
+                "prompt", [{"question": "q", "label": "l"}], cancel_event
+            )
+        # 3 次执行均值 (1+1+0)/3 ≈ 0.6667
+        assert abs(accuracy - round(2 / 3, 4)) < 0.001
+        # 单样本 3 次执行，合并后 res_evaluation 长度 1（合并后一个）
+        assert len(res_evaluation) == 1
