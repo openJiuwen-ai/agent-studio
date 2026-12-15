@@ -182,7 +182,7 @@ class TestContinueOptimizeReturnConsistency:
         }
         captured_stop_event = {}
 
-        class fake_cfg:
+        class FakeOptimizeAlgoConfig:
             def __init__(self, **kwargs):
                 captured_stop_event["stop_event"] = kwargs.get("stop_event")
 
@@ -193,7 +193,7 @@ class TestContinueOptimizeReturnConsistency:
         ), patch(
             "agent_builder.prompt.tune.joint_optimizer.JointEvaluatorWithRef"
         ), patch(
-            "agent_builder.prompt.tune.joint_optimizer.OptimizeAlgoConfig", fake_cfg
+            "agent_builder.prompt.tune.joint_optimizer.OptimizeAlgoConfig", FakeOptimizeAlgoConfig
         ), patch(
             "agent_builder.prompt.tune.joint_optimizer.get_selected_algorithm",
             return_value=MagicMock(),
