@@ -343,10 +343,15 @@ public class A2aRegistrationService {
     /**
      * 查询注册状态
      *
+     * <p>RDC 关闭时不维护注册记录，直接返回 null，避免列表页逐卡片查库。</p>
+     *
      * @param projectId 项目 ID
      * @param agentId 应用 ID
      */
     public AgentRdcRegistrationEntity getRegistration(String projectId, String agentId) {
+        if (!rdcProperties.isEnabled()) {
+            return null;
+        }
         validateOwnership(projectId, agentId);
         return registrationMapper.selectByAgentId(agentId);
     }

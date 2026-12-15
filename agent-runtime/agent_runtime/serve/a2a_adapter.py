@@ -161,8 +161,10 @@ async def _handle_connection(
         uvicorn_reader, uvicorn_writer = await asyncio.open_connection(
             internal_host, internal_port
         )
-    except ConnectionRefusedError:
-        _logger.warning("Cannot connect to uvicorn at %s:%s", internal_host, internal_port)
+    except OSError as e:
+        # 连接被拒绝、解析失败、超时等均视为上游不可达：返回 502 并关闭网关侧连接，
+        # 避免其他 OSError 逃出协程导致网关侧连接一直挂起
+        _logger.warning("Cannot connect to uvicorn at %s:%s: %s", internal_host, internal_port, e)
         body = b'{"error":"Adapter cannot reach uvicorn"}'
         client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n"
                             b"Content-Type: application/json\r\n"

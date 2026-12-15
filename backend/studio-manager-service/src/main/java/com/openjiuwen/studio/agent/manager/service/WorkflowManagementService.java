@@ -1235,14 +1235,15 @@ public class WorkflowManagementService implements IWorkflowManagementService {
         shareResourceManagerService.checkResourceSharedOrNot(projectId, workflowId);
 
         // FEAT-131: 权限校验通过后触发 A3 注销（失败不阻断删除，标记可重试）
-        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销
-        runA2aHookAfterCommit(() -> {
+        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销；并异步执行，
+        // 避免 RDC 不可用时阻塞删除请求直至超时
+        runA2aHookAfterCommit(() -> CompletableFuture.runAsync(() -> {
             try {
                 a2aRegistrationService.deregisterOnOffline(workflowId);
             } catch (Exception e) {
                 log.warn("A2A deregistration hook error (non-blocking), workflowId={}", workflowId, e);
             }
-        });
+        }));
         workflowEntity.setUpdatedAt(System.currentTimeMillis());
 
         // 调用九问接口删除记忆变量
@@ -1717,19 +1718,20 @@ public class WorkflowManagementService implements IWorkflowManagementService {
         workflowMapper.updateWorkflowEntity(projectId, workflowId, workflowEntity);
 
         // FEAT-131: 发布状态落库后自动产卡 + A1 注册到 RDC（失败不阻断发布）
-        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册；
+        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册；并异步执行，
+        // 避免 RDC 不可用时阻塞发布请求直至超时；
         // 非事务调用时退化为立即执行，避免 registerSynchronization 抛 IllegalStateException
         final String workflowDescription = workflowEntity.getDescription();
         final String workflowType = workflowEntity.getWorkflowType();
         final String finalReleaseVersionIds = releaseVersionIds;
-        runA2aHookAfterCommit(() -> {
+        runA2aHookAfterCommit(() -> CompletableFuture.runAsync(() -> {
             try {
                 a2aRegistrationService.registerOnPublish(workflowId, workflowDescription,
                     finalReleaseVersionIds, workflowType);
             } catch (Exception e) {
                 log.warn("A2A registration hook error (non-blocking), workflowId={}", workflowId, e);
             }
-        });
+        }));
 
         return releaseVersionIds;
     }
@@ -2161,14 +2163,15 @@ public class WorkflowManagementService implements IWorkflowManagementService {
             // 已发布版本快照为不可变历史记录，不改动（与deleteAgentVersion语义一致）
             mappingMapper.updateResourceVersionIfMatch(workflowId, versionId, null);
             // FEAT-131: 所有版本删除后触发 A3 注销（失败不阻断，标记可重试）
-            // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销
-            runA2aHookAfterCommit(() -> {
+            // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销；并异步执行，
+            // 避免 RDC 不可用时阻塞删除请求直至超时
+            runA2aHookAfterCommit(() -> CompletableFuture.runAsync(() -> {
                 try {
                     a2aRegistrationService.deregisterOnOffline(workflowId);
                 } catch (Exception e) {
                     log.warn("A2A deregistration hook error (non-blocking), workflowId={}", workflowId, e);
                 }
-            });
+            }));
         } else {
             // 取现存最新的版本，作为最新发布版本保存
             ReleaseVersion latestReleaseVersion =
@@ -2198,11 +2201,12 @@ public class WorkflowManagementService implements IWorkflowManagementService {
                 .build(), Constants.LATEST_PUBLISH_VERSION, obsService);
 
             // FEAT-131: 回退到其他版本时重新注册最新版本 Card
-            // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册
+            // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册；并异步执行，
+            // 避免 RDC 不可用时阻塞删除请求直至超时
             final String workflowDescription = workflowEntity.getDescription();
             final String workflowType = workflowEntity.getWorkflowType();
             final String latestVersionId = latestReleaseVersion.getVersionId();
-            runA2aHookAfterCommit(() -> {
+            runA2aHookAfterCommit(() -> CompletableFuture.runAsync(() -> {
                 try {
                     a2aRegistrationService.registerOnPublish(workflowId,
                         workflowDescription,
@@ -2211,7 +2215,7 @@ public class WorkflowManagementService implements IWorkflowManagementService {
                 } catch (Exception e) {
                     log.warn("A2A re-registration hook error (non-blocking), workflowId={}", workflowId, e);
                 }
-            });
+            }));
 
             // 若被删版本为最新版本，则将最新版本指针回退到现存最新版本（条件更新，删除中间版本时不生效）
             workflowMapper.updateLastVersionIdIfMatch(projectId, workflowId, versionId,
@@ -2228,6 +2232,9 @@ public class WorkflowManagementService implements IWorkflowManagementService {
      *
      * <p>无活动事务同步时（非事务的生产路径，如旧版 publishWorkflow；或单元测试的直接调用）退化为立即执行，
      * 避免抛出 IllegalStateException。</p>
+     *
+     * <p>afterCommit 在请求线程上执行，钩子内的 RDC/Redis 调用应用 CompletableFuture.runAsync 异步执行，
+     * 避免 RDC 不可用时阻塞请求直至超时。</p>
      */
     private void runA2aHookAfterCommit(Runnable hook) {
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
