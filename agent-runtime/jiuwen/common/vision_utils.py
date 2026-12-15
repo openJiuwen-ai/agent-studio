@@ -7,6 +7,7 @@ import asyncio
 import base64
 import ipaddress
 import os
+import ssl
 from typing import List, Optional, Set, Tuple, Union
 from urllib.parse import urlsplit, urlunsplit
 
@@ -273,6 +274,70 @@ async def _validated_download_target(url: str):
     return True, ips[0]
 
 
+def _is_tls_verify_error(exc: BaseException) -> bool:
+    """判断异常链中是否包含 TLS 证书校验失败。"""
+    seen = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return True
+        if "CERTIFICATE_VERIFY_FAILED" in str(current):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+async def _download_image(
+    url: str,
+    request_url: str,
+    headers,
+    extensions,
+    verify: Union[bool, str],
+    timeout: float,
+) -> str:
+    """按指定 TLS 校验策略下载图片并转 data URI；网络异常向上抛出。"""
+    import httpx
+
+    async with httpx.AsyncClient(verify=verify, timeout=timeout) as client:
+        async with client.stream(
+            "GET", request_url, headers=headers, extensions=extensions
+        ) as resp:
+            resp.raise_for_status()
+            content_type = (
+                resp.headers.get("content-type", "") or ""
+            ).split(";")[0].strip().lower()
+            if not _may_be_image(content_type):
+                logger.warning(
+                    "Skip non-image response for %s, content-type=%s",
+                    _safe_url(url),
+                    content_type or "<empty>",
+                )
+                return url
+            data = bytearray()
+            async for chunk in resp.aiter_bytes():
+                data.extend(chunk)
+                if len(data) > _MAX_IMAGE_BYTES:
+                    logger.warning(
+                        "Image exceeds %s bytes, using original URL: %s",
+                        _MAX_IMAGE_BYTES,
+                        _safe_url(url),
+                    )
+                    return url
+            image_type = _resolve_image_content_type(
+                content_type, bytes(data[:512])
+            )
+            if not image_type:
+                logger.warning(
+                    "Skip non-image payload for %s, content-type=%s",
+                    _safe_url(url),
+                    content_type or "<empty>",
+                )
+                return url
+            b64 = base64.b64encode(bytes(data)).decode("utf-8")
+            return f"data:{image_type};base64,{b64}"
+
+
 async def _resolve_image(url: str, timeout: float = 30) -> Tuple[str, bool]:
     """抓取图片并转 data URI。
 
@@ -294,48 +359,27 @@ async def _resolve_image(url: str, timeout: float = 30) -> Tuple[str, bool]:
     if pinned_ip:
         request_url, headers, extensions = _pinned_request(url, pinned_ip)
 
+    verify = _resolve_http_verify()
     try:
-        import httpx
-
-        async with httpx.AsyncClient(
-            verify=_resolve_http_verify(), timeout=timeout
-        ) as client:
-            async with client.stream(
-                "GET", request_url, headers=headers, extensions=extensions
-            ) as resp:
-                resp.raise_for_status()
-                content_type = (
-                    resp.headers.get("content-type", "") or ""
-                ).split(";")[0].strip().lower()
-                if not _may_be_image(content_type):
-                    logger.warning(
-                        "Skip non-image response for %s, content-type=%s",
-                        _safe_url(url),
-                        content_type or "<empty>",
-                    )
-                    return url, False
-                data = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    data.extend(chunk)
-                    if len(data) > _MAX_IMAGE_BYTES:
-                        logger.warning(
-                            "Image exceeds %s bytes, using original URL: %s",
-                            _MAX_IMAGE_BYTES,
-                            _safe_url(url),
-                        )
-                        return url, False
-                image_type = _resolve_image_content_type(
-                    content_type, bytes(data[:512])
+        try:
+            value = await _download_image(
+                url, request_url, headers, extensions, verify, timeout
+            )
+        except Exception as e:
+            if verify is True and _is_tls_verify_error(e):
+                # 既有部署的对象存储常用自签名证书：系统 CA 校验失败时
+                # 兼容旧行为降级重试一次，避免图片退回原始 URL 模型读不到。
+                logger.warning(
+                    "TLS verification failed for %s, retry without verification: %s",
+                    _safe_url(url),
+                    e,
                 )
-                if not image_type:
-                    logger.warning(
-                        "Skip non-image payload for %s, content-type=%s",
-                        _safe_url(url),
-                        content_type or "<empty>",
-                    )
-                    return url, False
-                b64 = base64.b64encode(bytes(data)).decode("utf-8")
-                return f"data:{image_type};base64,{b64}", False
+                value = await _download_image(
+                    url, request_url, headers, extensions, False, timeout
+                )
+            else:
+                raise
+        return value, False
     except Exception as e:
         logger.warning(
             "Failed to resolve image URL to base64, using original URL: %s, error: %s",

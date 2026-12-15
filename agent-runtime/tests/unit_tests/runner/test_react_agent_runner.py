@@ -599,7 +599,7 @@ class TestCreateLlmModelCapabilities:
             "agent_runtime.runner.react_agent_runner.Model",
             new=self._PlainModel,
         ):
-            return await runner._create_llm(ir_json)
+            return await getattr(runner, "_create_llm")(ir_json)
 
     @pytest.mark.asyncio
     async def test_vl_enable_attached_from_ir_extension(self):

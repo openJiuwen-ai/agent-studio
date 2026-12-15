@@ -300,7 +300,7 @@ class ReActAgentRunner:
         # 视觉能力标记与 Controller 规划器同一口径（extension.vl_enable →
         # model.vl_enable），附件注入据此判断能否发送结构化 content。
         model_config = (ir_json.get("configs") or {}).get("modelConfig") or {}
-        IRConverter._attach_model_capabilities(model, model_config)
+        IRConverter.attach_model_capabilities(model, model_config)
 
         from agent_runtime.common.request_scoped_model import bind_request_scoped_auth
 

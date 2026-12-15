@@ -4140,11 +4140,11 @@ class IRConverter:
                 **(model_configs.get("extension", {})),
                 **runtime_context,
             )
-        IRConverter._attach_model_capabilities(llm, model_configs)
+        IRConverter.attach_model_capabilities(llm, model_configs)
         return llm
 
     @staticmethod
-    def _attach_model_capabilities(model, model_configs: dict) -> None:
+    def attach_model_capabilities(model, model_configs: dict) -> None:
         """把 IR 中的模型能力标记挂到模型实例，供 Controller 规划器判断视觉输入。
 
         管理器在 IRUtils.adaptModelExtension 中为视觉模型写入 extension.vl_enable；

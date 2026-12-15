@@ -3,6 +3,7 @@
 """Tests for jiuwen.common.vision_utils."""
 
 import base64
+import ssl
 
 import httpx
 import pytest
@@ -141,6 +142,48 @@ async def test_download_failure_returns_original_url(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", _FailingClient)
     url = "http://minio.example/file/a.png"
     assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+
+
+@pytest.mark.asyncio
+async def test_tls_verify_failure_retries_without_verification(monkeypatch):
+    verify_attempts = []
+
+    class _SelfSignedClient(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            verify_attempts.append(kwargs.get("verify"))
+
+        def stream(self, method, url, **kwargs):
+            if type(self).last_kwargs.get("verify") is True:
+                raise RuntimeError("connect failed") from (
+                    ssl.SSLCertVerificationError("self signed certificate")
+                )
+            return super().stream(method, url, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _SelfSignedClient)
+    result = await vision_utils.resolve_image_url_to_data_uri(
+        "https://minio.example/file/a.png"
+    )
+    assert result == _PNG_DATA_URI
+    assert verify_attempts == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_non_tls_failure_does_not_disable_verification(monkeypatch):
+    verify_attempts = []
+
+    class _FailingClient(_FakeClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            verify_attempts.append(kwargs.get("verify"))
+
+        def stream(self, method, url, **kwargs):
+            raise RuntimeError("network down")
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FailingClient)
+    url = "https://minio.example/file/a.png"
+    assert await vision_utils.resolve_image_url_to_data_uri(url) == url
+    assert verify_attempts == [True]
 
 
 @pytest.mark.asyncio

@@ -70,6 +70,34 @@ class TestMultimodalGate:
         assert "files" not in prompt[0]
 
     @pytest.mark.asyncio
+    async def test_vision_model_does_not_forward_video_files(self, monkeypatch):
+        captured = []
+
+        async def fake_build(prompt_item):
+            captured.append(prompt_item)
+            return [{"type": "text", "text": prompt_item.get("content") or ""}]
+
+        monkeypatch.setattr(mod, "build_multimodal_content", fake_build)
+        module = _module_with(SimpleNamespace(vl_enable=True))
+        video_file = {
+            "type": "video_url",
+            "video_url": {"url": "https://obs.example.com/a.mp4"},
+        }
+        prompt = [
+            {
+                "role": "user",
+                "content": "看视频",
+                "files": [_IMAGE_FILE, video_file],
+            }
+        ]
+
+        await _apply_multimodal_files(module, prompt)
+
+        assert captured[0]["files"] == [_IMAGE_FILE]
+        assert prompt[0]["content"] == [{"type": "text", "text": "看视频"}]
+        assert "files" not in prompt[0]
+
+    @pytest.mark.asyncio
     async def test_prompt_without_files_is_untouched(self, monkeypatch):
         async def fail_build(prompt_item):
             raise AssertionError("should not convert prompts without files")

@@ -12,7 +12,7 @@ import pytest
 from jiuwen.serve.controllers.execution.ir_converter import IRConverter
 
 _attach_model_capabilities = getattr(
-    IRConverter, "_attach_model_capabilities"
+    IRConverter, "attach_model_capabilities"
 )
 
 
