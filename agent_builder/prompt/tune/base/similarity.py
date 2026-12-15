@@ -44,14 +44,42 @@ def is_duplicate(
     text_b: str,
     threshold: float = TuneConstant.PROMPT_DEDUP_SIMILARITY_THRESHOLD,
 ) -> bool:
-    """判断两段文本是否视为重复：归一化后相等，或相似度不低于阈值。"""
+    """判断两段文本是否视为重复：归一化后相等，或相似度不低于阈值。
+
+    两端归一化均为空（纯标点/空白/emoji）视为相等（判重）；仅一端为空
+    视为不重复（空文本与非空文本不同），返回 False。
+    """
     norm_a = normalize_text(text_a)
     norm_b = normalize_text(text_b)
+    if not norm_a and not norm_b:
+        # 两端归一化均空：按"归一化后相等即判重"，空串相等返回 True
+        return True
     if not norm_a or not norm_b:
         return False
     if norm_a == norm_b:
         return True
     return text_similarity(norm_a, norm_b) >= threshold
+
+
+def is_duplicate_equal(text_a: str, text_b: str) -> bool:
+    """仅判归一化相等（不走相似度阈值），用于占位符改写豁免相似度但仍拦相同候选。
+
+    占位符改写候选豁免相似度阈值误判（指令本体相同、placeholder 小幅改写
+    归一化相似度高但属有效候选），但**不豁免归一化相等**（指令+placeholder
+    完全相同=已评估过的候选，不应再次评估）。两端归一化均空视为相等。
+    """
+    norm_a = normalize_text(text_a)
+    norm_b = normalize_text(text_b)
+    if not norm_a and not norm_b:
+        return True
+    if not norm_a or not norm_b:
+        return False
+    return norm_a == norm_b
+
+
+def is_duplicate_equal_in(candidate: str, baseline_list) -> bool:
+    """判断候选是否与集合中任意一个归一化相等（不走相似度阈值）。"""
+    return any(is_duplicate_equal(candidate, item) for item in baseline_list)
 
 
 def is_append_only_rewrite(candidate: str, base: str) -> bool:

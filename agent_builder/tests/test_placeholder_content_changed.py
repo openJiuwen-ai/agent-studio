@@ -121,3 +121,52 @@ def test_do_optimize_accepts_placeholder_only_rewrite():
     assert isinstance(result, OptimizeOutput)
     assert result.prompt is not None, "指令本体不变+placeholder 改写的候选应被接受，不应被指令本体判重/append-only 误拒"
     assert opt.skip_rounds == 0, "有效候选不应触发 _skip_rounds 递增"
+
+
+def test_placeholder_changed_still_blocks_identical_candidate():
+    """巡检 #14: placeholder_changed=True 时仍拦归一化相等的已评估候选。"""
+    # 旧实现 placeholder_changed 直接 or 短路跳过完整提示词判重，致指令+placeholder
+    # 完全相同的候选被当新候选重复评估。修复后 placeholder_changed 仅豁免相似度阈值，
+    # 仍拦归一化相等（is_duplicate_equal_in）。
+    from agent_builder.prompt.tune.instruction.base_optimizer import OptimizeOutput
+
+    opt = object.__new__(GreedyOptimizer)
+    original_placeholder = [{"name": "tone", "content": "friendly"}]
+    setattr(opt, "_params", SimpleNamespace(
+        external_knowledge=None, placeholder=original_placeholder,
+    ))
+    setattr(opt, "_tools", None)
+    import threading
+    setattr(opt, "_stop_event", threading.Event())
+    setattr(opt, "_prompt_pool", {
+        "append_retry_guidance": "guidance-append",
+        "dedup_retry_guidance": "guidance-dedup",
+    })
+    setattr(opt, "_get_textual_gradient", lambda prompt, bad_cases, ext: ("", ""))
+
+    # _fill_prompt 返回固定串（指令+placeholder 填充后），用于判重
+    setattr(opt, "_fill_prompt", staticmethod(lambda p, ph: "identical-filled-prompt"))
+    # _seen_prompts 已含该候选 → placeholder_changed=True 时仍应判重拒绝
+    setattr(opt, "_seen_prompts", ["identical-filled-prompt"])
+    setattr(opt, "_seen_instructions", ["baseline-instruction"])
+    setattr(opt, "_skip_rounds", 0)
+    # placeholder content 实质改写（触发 placeholder_changed=True）
+    rewritten_placeholder = [{"name": "tone", "content": "formal"}]
+    setattr(
+        opt,
+        "_process_with_placeholder",
+        lambda instruction, example_string, critique_text, tools, extra_guidance=None, placeholder=None: (
+            "baseline-instruction",
+            rewritten_placeholder,
+        ),
+    )
+    setattr(opt, "_evaluator", SimpleNamespace(
+        evaluate=lambda prompt, dataset, stop_event: (0.9, [], []),
+    ))
+
+    result = opt.do_optimize("baseline-instruction", [], [])
+
+    # placeholder_changed=True 但候选与 _seen_prompts 归一化相等 → 重试耗尽返回 None
+    assert result.prompt is None, (
+        "placeholder_changed=True 时仍应拦归一化相等的已评估候选，不应跳过判重当新候选"
+    )

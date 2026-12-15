@@ -13,6 +13,7 @@ from agent_builder.prompt.tune.base.constant import TuneConstant
 from agent_builder.prompt.tune.base.similarity import (
     is_append_only_rewrite,
     is_duplicate,
+    is_duplicate_equal_in,
     is_duplicate_in,
 )
 from agent_builder.prompt.tune.instruction.base_optimizer import (
@@ -207,18 +208,19 @@ class GreedyOptimizer(BasicOptimizer):
                 prompt_update = None
                 continue
             # 判重用 _fill_prompt（不含 examples 共享段），避免共享段抬高 ratio 误判；
-            # 占位符改写时跳过完整提示词判重（指令本体相同、placeholder 小幅改写，
-            # 归一化相似度仍高于阈值，但属有效候选，不应判重）
+            # 占位符改写时豁免相似度阈值误判（指令本体相同、placeholder 小幅改写，
+            # 归一化相似度高于阈值但属有效候选），但**不豁免归一化相等**——
+            # 指令+placeholder 完全相同=已评估过的候选，不应再次评估（巡检 #14）
             candidate_full_prompt = self._fill_prompt(
                 prompt_update, placeholder_update
             )
-            if placeholder_changed or not is_duplicate_in(
-                candidate_full_prompt,
-                [
-                    *rejected_full_prompts,
-                    *self._seen_prompts,
-                ],
-            ):
+            seen_list = [*rejected_full_prompts, *self._seen_prompts]
+            is_dup = (
+                is_duplicate_equal_in(candidate_full_prompt, seen_list)
+                if placeholder_changed
+                else is_duplicate_in(candidate_full_prompt, seen_list)
+            )
+            if not is_dup:
                 logger.info(
                     f"Refine attempt {attempt + 1}: time_cost={attempt_time:.2f}s, "
                     f"accepted."
