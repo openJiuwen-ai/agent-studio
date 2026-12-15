@@ -236,6 +236,21 @@ services:
       enable_tool_url_check: ${ENABLE_TOOL_URL_CHECK:-true}
       # 审计日志开关，设为 true 开启，默认 false。详见 docs/zh/how-to/audit-log-guide.md
       studio_operationLog_switch: ${STUDIO_OPERATION_LOG_SWITCH:-false}
+      # ===== FEAT-130: RemoteAgent 节点（低码调用高码 Agent）— RDC 选卡模式接入，由 studio-manager 读取 =====
+      # RDC 接入开关，false（默认）时选卡模式不可用（目录接口返回未配置提示），直连模式不受影响
+      studio_remote_agent_rdc_enabled: ${STUDIO_REMOTE_AGENT_RDC_ENABLED:-false}
+      # RDC V2 API 地址（D1~D4 接口），启用选卡模式时必填
+      studio_remote_agent_rdc_endpoint: ${STUDIO_REMOTE_AGENT_RDC_ENDPOINT:-}
+      # 统一租户 ID，须与高码 Agent 注册所在租户一致，否则目录为空；默认 default
+      studio_remote_agent_rdc_tenant_id: ${STUDIO_REMOTE_AGENT_RDC_TENANT_ID:-default}
+      # 网关统一鉴权凭证引用（凭证中心 ID），须在 .env 中配置，禁止填写明文
+      studio_remote_agent_rdc_credential_ref: ${STUDIO_REMOTE_AGENT_RDC_CREDENTIAL_REF:-}
+      # RDC 查询 / 健康检查超时（毫秒），默认 5000
+      studio_remote_agent_rdc_timeout_ms: ${STUDIO_REMOTE_AGENT_RDC_TIMEOUT_MS:-5000}
+      studio_remote_agent_rdc_health_check_timeout_ms: ${STUDIO_REMOTE_AGENT_RDC_HEALTH_CHECK_TIMEOUT_MS:-5000}
+      # A2A 治理网关地址，启用选卡模式时必填。必须包含 /a2a 路径（runtime 原样作为 POST 地址，
+      # 不会自动拼接），缺少时请求打到网关根路径返回 404，节点报 102001
+      studio_remote_agent_gateway_endpoint: ${STUDIO_REMOTE_AGENT_GATEWAY_ENDPOINT:-}
       # Redisson codec 反序列化允许的最大字符串长度(字符数)，覆盖 Jackson 2.18 默认 20MB 限制，用于反序列化调用链缓存等大字符串值。默认 100MB
       redis_max_string_length: ${REDIS_MAX_STRING_LENGTH:-100000000}
       # 写入 Redis 前对单条消息内容做截断的长度(字符数)，超过则截断并追加 [TRUNCATED] 标记。设为 -1 不截断。默认 -1
