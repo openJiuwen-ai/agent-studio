@@ -41,6 +41,35 @@ function env_init(){
   fi
 }
 
+# FEAT-131: 构建 A2A 适配层启动参数
+# 当 A2A_ADAPTER_ENABLED=true 时，在 uvicorn 前启动 TCP 适配层，剥离高码网关 h2c 升级头
+# 非 LB 模式下需要启用（高码 gateway 直连 runtime）；LB 模式下 Nginx 已处理协议兼容，通常无需启用
+# 多 worker（LB 模式）时按 worker 偏移量自动计算独立 adapter 端口，避免冲突
+# 注意：worker uvicorn 端口为 PORT+1..PORT+N，adapter 端口整体上移 N+1，保证两段端口不重叠
+function build_adapter_args() {
+  local uvicorn_port=$1
+  local adapter_args=""
+  if [[ "${A2A_ADAPTER_ENABLED,,}" == "true" ]]; then
+    local base_adapter_port=${A2A_ADAPTER_PORT:-31016}
+    local server_port=${PORT:-8000}
+    local adapter_port=${base_adapter_port}
+    # LB 模式下多 worker 各需独立 adapter 端口：base + worker_num + (worker_port - server_port)
+    # 直接用 base + 偏移量会与第 N+1 个 worker 的 uvicorn 端口撞车（如 base=31016=PORT+2 时）
+    if [[ "${uvicorn_port}" != "${server_port}" ]]; then
+      adapter_port=$((base_adapter_port + ${LB_WORKER_NUM:-1} + uvicorn_port - server_port))
+    fi
+    adapter_args="--with-adapter --adapter-port ${adapter_port}"
+    # LB 模式下各 worker 的 adapter 端口不同，而 RDC 侧只登记单一 RDC_RUNTIME_PORT，
+    # 会出现"注册成功但连接拒绝"；按开关矩阵 LB 模式应关闭 adapter（Nginx 已处理 h2c）
+    if [[ "${NGINX_LOAD_BALANCING,,}" == "true" ]]; then
+      echo "WARNING: NGINX_LOAD_BALANCING=true with A2A_ADAPTER_ENABLED=true; adapter ports differ per worker and only RDC_RUNTIME_PORT is registered to RDC. Set A2A_ADAPTER_ENABLED=false in LB mode." >&2
+    fi
+    # 日志必须走 stderr：本函数的 stdout 会被调用方 $(...) 捕获为启动参数
+    echo "A2A adapter enabled: uvicorn=${uvicorn_port}, adapter=${adapter_port}" >&2
+  fi
+  echo "${adapter_args}"
+}
+
 function server_start(){
   # 先全部停掉
   ps -ef | grep EIStart |grep -v grep | awk '{print $2}' | xargs -r kill -9
@@ -50,8 +79,9 @@ function server_start(){
 
   port=${PORT:-8000}
   base_port=$((${port}))
-  echo "nohup python -u ${server_path} --host 0.0.0.0 --port ${base_port} >> ${LOGGING_LOG_PATH}/common.log 2>&1 &"
-  nohup python -u ${server_path} --host 0.0.0.0 --port ${base_port} >> ${LOGGING_LOG_PATH}/common.log 2>&1 &
+  adapter_args=$(build_adapter_args ${base_port})
+  echo "nohup python -u ${server_path} --host 0.0.0.0 --port ${base_port} ${adapter_args} >> ${LOGGING_LOG_PATH}/common.log 2>&1 &"
+  nohup python -u ${server_path} --host 0.0.0.0 --port ${base_port} ${adapter_args} >> ${LOGGING_LOG_PATH}/common.log 2>&1 &
 }
 
 function start_all(){
@@ -71,7 +101,8 @@ function start_sub_process(){
 
   env_init
 
-  nohup python -u ${server_path} --host 0.0.0.0 --port ${server_port} >> ${LOGGING_LOG_PATH}/common.log 2>&1 &
+  adapter_args=$(build_adapter_args ${server_port})
+  nohup python -u ${server_path} --host 0.0.0.0 --port ${server_port} ${adapter_args} >> ${LOGGING_LOG_PATH}/common.log 2>&1 &
 }
 
 function main(){

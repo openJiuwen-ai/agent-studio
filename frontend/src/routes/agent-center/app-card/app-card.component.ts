@@ -93,6 +93,7 @@ export class AppCardComponent implements OnInit, OnDestroy {
   public isOpAccount = false;
   TabIndex = TabIndex;
   public channelTypeNew = [];
+  public retryLoading = false;
 
   public get isApplication() {
     return (
@@ -177,6 +178,7 @@ export class AppCardComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.initCardActions();
+    this.fetchRegistrationStatus();
   }
 
   ngOnChanges() {
@@ -491,6 +493,75 @@ export class AppCardComponent implements OnInit, OnDestroy {
 
   deploy() {
     this.router.navigate(["/home/agent-observatory/agentDeployment"]);
+  }
+
+  /** FEAT-131: 获取 A2A 注册状态（仅发布态应用才可能注册过 A2A，避免列表 N+1 请求） */
+  private fetchRegistrationStatus() {
+    const agentId = this.data.agent_id || this.data.workflow_id || this.data.id;
+    if (!agentId) return;
+    if (this.data?.status !== "published" && this.data?.status !== 1) return;
+    this.service.getRegistrationStatus(agentId).then((res: any) => {
+      if (res?.status) {
+        this.data.registration_status = res.status;
+        this.cdr.detectChanges();
+      }
+    }).catch(() => {
+      // 注册状态查询失败不阻断卡片渲染
+    });
+  }
+
+  /** FEAT-131: 重试 A2A 注册 */
+  public retryRegistration(event: Event) {
+    event.stopPropagation();
+    const agentId = this.data.agent_id || this.data.workflow_id || this.data.id;
+    if (!agentId) return;
+    this.retryLoading = true;
+    this.service.retryRegistration(agentId).then((res: any) => {
+      // 后端以 success/message 区分"重试成功 / 重试失败 / 无需重试"，按结果提示用户
+      if (res?.success) {
+        MessageComponent.showSuccess(res.message || this.i18n.transform("retry_success"));
+      } else {
+        MessageComponent.showError(res?.message || this.i18n.transform("retry_failed"));
+      }
+      this.service.getRegistrationStatus(agentId).then((statusRes: any) => {
+        if (statusRes?.status) {
+          this.data.registration_status = statusRes.status;
+          this.cdr.detectChanges();
+        }
+      }).catch(() => {
+        // 重试后状态刷新失败不阻断，保持当前展示
+      });
+    }).catch(() => {
+      this.data.registration_status = 'REGISTRATION_FAILED';
+      MessageComponent.showError(this.i18n.transform("retry_failed"));
+      this.cdr.detectChanges();
+    }).finally(() => {
+      this.retryLoading = false;
+      this.cdr.detectChanges();
+    });
+  }
+
+  /** FEAT-131: 重试 A2A 注销（注销失败态与注册失败态互斥，复用 retryLoading） */
+  public retryDeregistration(event: Event) {
+    event.stopPropagation();
+    const agentId = this.data.agent_id || this.data.workflow_id || this.data.id;
+    if (!agentId) return;
+    this.retryLoading = true;
+    this.service.retryDeregistration(agentId).then((res: any) => {
+      if (res?.success) {
+        // 注销成功后记录已删除，不再展示任何注册状态角标
+        this.data.registration_status = undefined;
+        MessageComponent.showSuccess(res.message || this.i18n.transform("retry_success"));
+      } else {
+        MessageComponent.showError(res?.message || this.i18n.transform("retry_failed"));
+      }
+      this.cdr.detectChanges();
+    }).catch(() => {
+      MessageComponent.showError(this.i18n.transform("retry_failed"));
+    }).finally(() => {
+      this.retryLoading = false;
+      this.cdr.detectChanges();
+    });
   }
 
   public export() {
