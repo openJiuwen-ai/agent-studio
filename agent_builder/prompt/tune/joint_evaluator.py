@@ -257,7 +257,9 @@ class JointEvaluatorWithRef:
         run_results = {}
         run_durations = {}
         total_tasks = len(dataset) * self.execute_num
-        num_thread = min(self.llm_parallel, total_tasks)
+        # 空数据集时 total_tasks=0 → num_thread=0 → ThreadPoolExecutor 抛 ValueError；
+        # 下限 1 保证至少 1 个 worker（空数据集不进循环，executor 不会真正执行任务）
+        num_thread = max(1, min(self.llm_parallel, total_tasks))
 
         def timed_process_example(example_idx, prompt_arg, example, cancel):
             run_start = time.perf_counter()
