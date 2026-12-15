@@ -65,6 +65,11 @@ class TuneConstant:
     # 补充约束/角色/边界等小膨胀不判。阈值 3.0：新增内容 >= 3 倍原文长度
     # 才判（短文本一句约束膨胀比 < 1.0 不判，长文本追加大段示例膨胀 >= 3.0 才判）
     APPEND_ONLY_NEW_CONTENT_RATIO: float = 3.0
+    # append-only 原文最小长度：原文短于此长度时不判 append-only。短原文（如 20 字）
+    # 即使新增 3 倍内容（60 字）也可能是补充角色/执行步骤/输出格式的实质性扩展，
+    # 固定膨胀比会误拒有效候选；仅长原文（已含足够上下文）的大段追加才判无效。
+    # 阈值 50：50 字以上原文的新增大段内容才可能是"仅追加"的无效改写
+    APPEND_ONLY_MIN_BASE_LEN: int = 50
     # 示例轮避重指引中列出的近期已生成示例段数量上限（避免提示过长）
     EXAMPLE_SEEN_MEMORY_SIZE: int = 5
     # 去重记忆窗口：seen_prompts/seen_instructions 只保留最近 N 条，避免无界累积

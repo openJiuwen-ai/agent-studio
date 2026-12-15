@@ -14,11 +14,20 @@ class TestIsAppendOnlyRewrite:
 
     @staticmethod
     def test_large_append_judged_append_only():
-        """大占比追加（原指令 + 大段示例）：判 append-only。"""
-        base = "你是一个助手"
-        # 追加大段示例，新增占比 > 0.5
-        candidate = base + "。示例1：xxx。示例2：yyy。示例3：zzz。示例4：www。"
+        """大占比追加（长原指令 + 大段示例）：判 append-only。"""
+        # 长原文（norm >= APPEND_ONLY_MIN_BASE_LEN=50），大段追加才判 append-only
+        base = "你是一个专业的智能助手需要根据用户的提问提供准确详细的回答同时保持礼貌专业的语气并且用中文回答请务必注意"
+        candidate = base + "示例回答请用户注意。" * 40
         assert is_append_only_rewrite(candidate, base) is True
+
+    @staticmethod
+    def test_short_base_large_append_not_append_only():
+        """短原文（< APPEND_ONLY_MIN_BASE_LEN）大段追加不判 append-only（实质扩展）。"""
+        # 短原文 20 字，新增 60+ 字（>= 3 倍），但短原文大段追加可能是
+        # 补充角色/步骤/格式的实质性扩展，不判 append-only
+        base = "你是一个助手"
+        candidate = base + "。示例1：xxx。示例2：yyy。示例3：zzz。示例4：www。"
+        assert is_append_only_rewrite(candidate, base) is False
 
     @staticmethod
     def test_small_supplement_not_append_only():

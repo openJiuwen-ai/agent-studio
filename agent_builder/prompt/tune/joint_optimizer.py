@@ -1337,7 +1337,8 @@ class JointOptimizer:
                     continue
                 # 重试耗尽仍重复：累加跳过计数（_refine_examples 不调 do_optimize，
                 # skip_rounds 未累加），return None 跳过本轮
-                self.selected_optimizer.skip_rounds += 1
+                if self.selected_optimizer is not None:
+                    self.selected_optimizer.skip_rounds += 1
                 logger.info(
                     "Refine examples skipped: examples duplicated with the "
                     "deployed/seen examples after retry."

@@ -91,14 +91,20 @@ def is_append_only_rewrite(candidate: str, base: str) -> bool:
     命中子串检查，不会误伤。
 
     仅当新增内容膨胀比 >= APPEND_ONLY_NEW_CONTENT_RATIO（默认 3.0，即新增内容
-    >= 3 倍原文长度，追加大段示例/格式说明）才判 append-only；补充约束/角色/
-    边界等小膨胀实质改写不判，避免误拒有效候选。
+    >= 3 倍原文长度，追加大段示例/格式说明）且原文长度 >= APPEND_ONLY_MIN_BASE_LEN
+    （默认 50，短原文的大段追加也可能是实质性扩展，不判）才判 append-only；
+    补充约束/角色/边界等小膨胀或短原文扩展不判，避免误拒有效候选。
     """
     norm_candidate = normalize_text(candidate)
     norm_base = normalize_text(base)
     if not norm_candidate or not norm_base:
         return False
     if len(norm_candidate) <= len(norm_base) or norm_base not in norm_candidate:
+        return False
+    # 原文短于最小长度不判：短原文（如 20 字）即使新增 3 倍内容也可能是
+    # 补充角色/执行步骤/输出格式的实质性扩展，固定膨胀比会误拒有效候选；
+    # 仅长原文（已含足够上下文）的大段追加才判"仅追加"的无效改写
+    if len(norm_base) < TuneConstant.APPEND_ONLY_MIN_BASE_LEN:
         return False
     # 新增内容相对原文的膨胀比 = (候选长 - 原文长) / 原文长；仅当新增内容 >=
     # 3 倍原文长度（追加大段示例/格式说明，膨胀比 >= 3.0）才判 append-only；
