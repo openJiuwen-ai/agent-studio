@@ -39,6 +39,13 @@ class BaseAnalyzer(Modifier):
         """Run analysis by LLM. Extract `summary` text as feedback message."""
         placeholders = self.create_placeholders()
         llm_response = self.run(placeholders)
+        if llm_response.get("code") != 0:
+            raise JiuWenBaseException(
+                error_code=StatusCode.PROMPT_OPTIMIZE_BAD_CASE_ERROR.code,
+                message=StatusCode.PROMPT_OPTIMIZE_BAD_CASE_ERROR.errmsg.format(
+                    error_msg="Bad-case analysis model call failed"
+                ),
+            )
         intent = re.findall(
             r"<intent>((?:(?!<intent>).)*?)</intent>",
             llm_response.get("data", ""),
