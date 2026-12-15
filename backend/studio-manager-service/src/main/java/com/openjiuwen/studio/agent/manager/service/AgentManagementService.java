@@ -674,6 +674,7 @@ public class AgentManagementService implements IAgentManagementService {
         newAgent.setSchedulingMode(oldAgent.getSchedulingMode());
         newAgent.setDslPath(oldAgent.getDslPath());
         newAgent.setMemoryConfig(oldAgent.getMemoryConfig());
+        newAgent.setContextCompression(oldAgent.getContextCompression());
         newAgent.setDeleted(false);
         AgentType agentType = AgentType.naValueOf(oldAgent.getType());
 
@@ -2404,6 +2405,8 @@ public class AgentManagementService implements IAgentManagementService {
 
         // 记忆配置
         newAgent.setMemoryConfig(body.getMemoryConfig());
+        // 超长上下文压缩配置（Issue #1475）
+        newAgent.setContextCompression(body.getContextCompression());
         newAgent.setWorkflowSwitchEnabled(body.isWorkflowSwitchEnabled());
         newAgent.setSchedulingMode(
             Optional.ofNullable(body.getSchedulingMode())

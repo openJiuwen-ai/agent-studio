@@ -2912,6 +2912,13 @@ public class IrAdapterService {
         // 12. is_template
         configs.put("is_template", Boolean.TRUE.equals(agent.isIsTemplate()));
 
+        // 13. context：超长上下文压缩配置（Issue #1475）——深度研究 Agent 与普通链路口径一致，
+        // 已保存的压缩配置不再在 IR 中被静默丢弃；未配置时不写 context 键，
+        // 深度研究 IR 既有结构不变（运行时校验器只校验已知键，忽略新增键）
+        if (agent.getContextCompression() != null) {
+            configs.put("context", IrContext.builder().compression(agent.getContextCompression()).build());
+        }
+
         // 处理 configs 部分结束
 
         // 现在处理根级别的字段，按照要求的顺序
@@ -3583,6 +3590,8 @@ public class IrAdapterService {
                 .build())
             .toList();
         context.setConversationVariables(variables);
+        // 超长上下文压缩配置（Issue #1475）：null 安全透传，未配置时运行时按关闭处理
+        context.setCompression(agent.getContextCompression());
         return context;
     }
 

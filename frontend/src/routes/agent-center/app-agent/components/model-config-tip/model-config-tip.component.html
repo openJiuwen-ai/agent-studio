@@ -145,6 +145,113 @@
         </div>
       </nz-form-control>
     </nz-form-item>
+    <!-- 上下文压缩（Issue #1475）：Agent 级配置，仅在非规划模型模式下展示 -->
+    <nz-form-item *ngIf="!isPlan">
+      <nz-form-label>
+        {{'model_context_compression'|i18nextEager}}
+        <nz-icon
+          nzType="question-circle"
+          nzTheme="outline"
+          class="common-tip-config"
+          nz-tooltip
+          [nzTooltipTitle]="compressionDescTip"
+        />
+      </nz-form-label>
+      <nz-form-control>
+        <nz-switch [(ngModel)]="compressionEnable"
+                   (ngModelChange)="changeCompression()">
+        </nz-switch>
+      </nz-form-control>
+    </nz-form-item>
+    <ng-container *ngIf="!isPlan && compressionEnable">
+      <nz-form-item>
+        <nz-form-label>
+          {{'compression_tokens_threshold'|i18nextEager}}
+          <nz-icon
+            nzType="question-circle"
+            nzTheme="outline"
+            class="common-tip-config"
+            nz-tooltip
+            [nzTooltipTitle]="compressionTokensThresholdDescTip"
+          />
+        </nz-form-label>
+        <nz-form-control>
+          <nz-input-number class="spinner compression-input"
+                      [nzMin]="compressionTokensThresholdRange[0]"
+                      [nzMax]="compressionTokensThresholdRange[1]"
+                      [nzStep]="500"
+                      [(ngModel)]="compressionTokensThreshold"
+                      (ngModelChange)="changeCompression()"
+                      >
+          </nz-input-number>
+        </nz-form-control>
+      </nz-form-item>
+      <nz-form-item>
+        <nz-form-label>
+          {{'compression_messages_to_keep'|i18nextEager}}
+          <nz-icon
+            nzType="question-circle"
+            nzTheme="outline"
+            class="common-tip-config"
+            nz-tooltip
+            [nzTooltipTitle]="compressionMessagesToKeepDescTip"
+          />
+        </nz-form-label>
+        <nz-form-control>
+          <nz-input-number class="spinner compression-input"
+                      [nzMin]="compressionMessagesToKeepRange[0]"
+                      [nzMax]="compressionMessagesToKeepRange[1]"
+                      [nzStep]="1"
+                      [(ngModel)]="compressionMessagesToKeep"
+                      (ngModelChange)="changeCompression()"
+                      >
+          </nz-input-number>
+        </nz-form-control>
+      </nz-form-item>
+      <nz-form-item>
+        <nz-form-label>
+          {{'compression_target_tokens'|i18nextEager}}
+          <nz-icon
+            nzType="question-circle"
+            nzTheme="outline"
+            class="common-tip-config"
+            nz-tooltip
+            [nzTooltipTitle]="compressionTargetTokensDescTip"
+          />
+        </nz-form-label>
+        <nz-form-control>
+          <nz-input-number class="spinner compression-input"
+                      [nzMin]="compressionTargetTokensRange[0]"
+                      [nzMax]="compressionTargetTokensRange[1]"
+                      [nzStep]="100"
+                      [(ngModel)]="compressionTargetTokens"
+                      (ngModelChange)="changeCompression()"
+                      >
+          </nz-input-number>
+        </nz-form-control>
+      </nz-form-item>
+      <nz-form-item>
+        <nz-form-label>
+          {{'compression_summary_prompt'|i18nextEager}}
+          <nz-icon
+            nzType="question-circle"
+            nzTheme="outline"
+            class="common-tip-config"
+            nz-tooltip
+            [nzTooltipTitle]="compressionSummaryPromptDescTip"
+          />
+        </nz-form-label>
+        <nz-form-control>
+          <textarea nz-input
+                    class="compression-prompt"
+                    rows="2"
+                    [placeholder]="compressionSummaryPromptPlaceholder"
+                    [(ngModel)]="compressionSummaryPrompt"
+                    (ngModelChange)="changeCompression()">
+          </textarea>
+        </nz-form-control>
+      </nz-form-item>
+    </ng-container>
     <nz-form-item>
       <nz-form-label>
         {{'model_max_reply_length'|i18nextEager}}
@@ -214,6 +321,7 @@
   <!-- 2. 根据 useModelMode 展示不同配置 -->
   <div class="model-select-container">
     <div class="arrow" [style]="arrowStyle"></div>
+    <div class="scrollable-content">
     <!-- 合一模型模式 -->
     <div *ngIf="modelConfigTipService.useModelMode === 'one'" class="unify-mode">
       <div class="item-container flex" style="margin-bottom: 24px" *ngIf="isShowLLMSelect && false">
@@ -333,6 +441,7 @@
           </div>
         </div>
       </div>
+    </div>
     </div>
   </div>
 </div>

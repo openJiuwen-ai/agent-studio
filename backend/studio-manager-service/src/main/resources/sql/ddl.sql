@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS `t_agent` (
     `domain_id`                   VARCHAR(64)   NULL     COMMENT '租户ID',
     `agent_variables`             MEDIUMTEXT    NULL     COMMENT 'Agent自定义变量列表',
     `memory_config`               MEDIUMTEXT    NULL     COMMENT 'Agent记忆配置',
+    `context_compression`         MEDIUMTEXT    NULL     COMMENT '超长上下文压缩配置(JSON)',
     `plan_qa_independent`         TINYINT(1)    NULL     COMMENT '规划与问答模型是否独立配置',
     `plan_model`                  VARCHAR(64)   NULL     COMMENT '规划模型资产名称',
     `plan_model_deployment_id`    VARCHAR(128)  NULL     COMMENT '规划模型的deployment_id',

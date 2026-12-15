@@ -153,6 +153,7 @@ CREATE TABLE IF NOT EXISTS t_agent (
     domain_id                   VARCHAR(64)   NULL,
     agent_variables             TEXT    NULL,
     memory_config               TEXT    NULL,
+    context_compression         TEXT    NULL,
     plan_qa_independent         BOOLEAN    NULL,
     plan_model                  VARCHAR(64)   NULL,
     plan_model_deployment_id    VARCHAR(128)  NULL,
