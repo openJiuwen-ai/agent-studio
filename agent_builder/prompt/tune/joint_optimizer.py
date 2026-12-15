@@ -819,6 +819,11 @@ class JointOptimizer:
                 )
                 check_point[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
                 check_point["run_time"] = calc_run_time(check_point["create_time"])
+                # 同步 error_msg 到本地 progress_info：get_checkpoint 返回深拷贝，
+                # error_msg 只写 check_point 会让缓存中的 progress_info 保留旧
+                # error_msg（空），iter_num==0 路径 get 读回缓存会丢失败原因（巡检 #24）
+                if check_point is not progress_info:
+                    progress_info["error_msg"] = check_point["error_msg"]
                 if ContextManager().has_store():
                     try:
                         ContextManager().store_context(task_info.task_id, check_point)
