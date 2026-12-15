@@ -182,8 +182,9 @@ data:
             # 引入 resolver（必须在 server 块内）
             include /home/conf/resolver.conf;
     
-            location / {
-                rewrite ^/$ /openjiuwen/ permanent;
+            location = / {
+                absolute_redirect off;
+                return 301 /openjiuwen/$is_args$args;
             }
     
             location /actuator/health {
@@ -192,7 +193,8 @@ data:
             }
     
             location = /openjiuwen {
-                rewrite ^/openjiuwen$ /openjiuwen/ permanent;
+                absolute_redirect off;
+                return 301 /openjiuwen/$is_args$args;
             }
     
             location ~* /openjiuwen/(.+\.(js|css|jpeg|jpg|png|svg|webp))$ {
