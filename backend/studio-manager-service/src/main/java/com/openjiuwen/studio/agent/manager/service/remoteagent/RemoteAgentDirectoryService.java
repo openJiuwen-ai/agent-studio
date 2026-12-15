@@ -37,9 +37,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * 远程Agent目录服务实现
@@ -63,10 +65,18 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
     @Value("${studio.remote-agent.rdc.timeout-ms:5000}")
     private int rdcTimeoutMs;
 
+    /** 目录健康实例数检查的总等待预算；超时未完成的智能体健康状态按"未知"返回（healthyInstances=null） */
+    @Value("${studio.remote-agent.rdc.health-check-timeout-ms:5000}")
+    private int healthCheckTimeoutMs;
+
     @Value("${studio.remote-agent.rdc.credential-ref:}")
     private String rdcCredentialRef;
 
+    /** 访问 RDC 的客户端：RDC 地址由运维配置，保留默认的自动重定向 */
     private OkHttpClient httpClient;
+
+    /** 直连模式测试连接专用客户端：关闭自动重定向，避免 30x 把已通过内网校验的请求带到其他目标 */
+    private OkHttpClient directHttpClient;
 
     /** 目录健康实例数并行探测线程池（避免逐个智能体串行探测） */
     private ExecutorService healthCheckExecutor;
@@ -77,9 +87,16 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
             // 去除配置末尾的 "/"，避免拼接路径出现双斜杠
             rdcEndpoint = rdcEndpoint.replaceAll("/+$", "");
         }
+        // RDC 地址由运维配置，可能位于会做 301/302 跳转的网关之后，保留默认的自动重定向。
+        // 直连模式请求的是用户填写的地址：从同一客户端派生一个关闭重定向的实例（共享连接池），
+        // 避免 30x 把已通过内网校验的请求带到其他目标
         httpClient = new OkHttpClient.Builder()
             .connectTimeout(rdcTimeoutMs, TimeUnit.MILLISECONDS)
             .readTimeout(rdcTimeoutMs, TimeUnit.MILLISECONDS)
+            .build();
+        directHttpClient = httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build();
         healthCheckExecutor = Executors.newFixedThreadPool(8, r -> {
             Thread t = new Thread(r, "remote-agent-health-check");
@@ -119,6 +136,9 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
                     CompletableFuture.supplyAsync(() -> queryHealthyInstances(agentId), healthCheckExecutor));
             }
 
+            // 健康实例数只是目录的辅助信息：限定总等待时间，避免 RDC 实例接口挂起时拖住整个目录查询
+            awaitHealthChecks(healthFutures);
+
             List<RemoteAgentDirectoryItemDto> items = new ArrayList<>();
 
             for (Map<String, Object> agent : agents) {
@@ -132,28 +152,17 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
                     item.setName((String) card.getOrDefault("name", agentId));
                     item.setDescription((String) card.get("description"));
                     item.setCardVersion((String) card.get("version"));
-                    // skills
-                    List<?> skills = (List<?>) card.get("skills");
-                    if (skills != null) {
-                        List<String> skillNames = new ArrayList<>();
-                        for (Object skill : skills) {
-                            if (skill instanceof Map) {
-                                skillNames.add((String) ((Map<?, ?>) skill).get("name"));
-                            } else {
-                                skillNames.add(String.valueOf(skill));
-                            }
-                        }
-                        item.setSkills(skillNames);
-                    }
+                    item.setSkills(extractSkillNames(card));
                 }
 
-                // 2. 调D1: GET /v2/agents/{agentId}/instances 取健康实例数
-                CompletableFuture<Integer> healthFuture = healthFutures.get(agentId);
-                int healthyCount = healthFuture != null ? healthFuture.join() : 0;
+                // 调D1: GET /v2/agents/{agentId}/instances 取健康实例数（未在预算内完成的按"未知"处理，不与真实的 0 个实例混淆）
+                Integer healthyCount = healthyCountOrUnknown(healthFutures.get(agentId));
                 item.setHealthyInstances(healthyCount);
 
                 // 状态标识
-                if (healthyCount > 0) {
+                if (healthyCount == null) {
+                    item.setStatus("health_check_unknown");
+                } else if (healthyCount > 0) {
                     item.setStatus("online");
                 } else {
                     item.setStatus("no_instances");
@@ -239,7 +248,7 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
         }
 
         long startTime = System.currentTimeMillis();
-        try (Response response = httpClient.newCall(reqBuilder.build()).execute()) {
+        try (Response response = directHttpClient.newCall(reqBuilder.build()).execute()) {
             long latency = System.currentTimeMillis() - startTime;
 
             if (!response.isSuccessful()) {
@@ -254,36 +263,45 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
                     resp.setReason("auth_failed");
                 } else if (response.code() == 404) {
                     resp.setReason("not_a2a_endpoint");
+                } else if (response.code() >= 300 && response.code() < 400) {
+                    // 客户端已禁用重定向，3xx 不跟随，按非 A2A 端点处理
+                    resp.setReason("not_a2a_endpoint");
                 } else {
                     resp.setReason("unreachable");
                 }
                 return resp;
             }
 
-            // 解析agent-card
-            String body = response.body() != null ? response.body().string() : "{}";
-            Map<String, Object> card = JSON.parseObject(body, new TypeReference<Map<String, Object>>() {});
+            // 解析agent-card：空响应、非 JSON（如反向代理默认页）或字段类型不符都说明目标不是 A2A 端点，
+            // 按业务失败返回，不让解析异常穿透到全局异常处理器变成 400/500
+            resp.setLatencyMs(latency);
+            Map<String, Object> card = null;
+            String agentName = null;
+            List<String> skills = null;
+            try {
+                String body = response.body() != null ? response.body().string() : null;
+                card = body == null ? null : JSON.parseObject(body, new TypeReference<Map<String, Object>>() {});
+                if (card != null) {
+                    agentName = (String) card.getOrDefault("name", "Unknown");
+                    skills = extractSkillNames(card);
+                }
+            } catch (RuntimeException e) {
+                log.warn("testDirectConnection got invalid agent card, host={}, error={}",
+                    endpointHost(endpoint), e.getClass().getSimpleName());
+                card = null;
+            }
+            if (card == null) {
+                resp.setSuccess(false);
+                resp.setReason("not_a2a_endpoint");
+                return resp;
+            }
 
             resp.setSuccess(true);
             if (authByRuntime) {
                 resp.setAuthVerified(false);
             }
-            resp.setAgentName((String) card.getOrDefault("name", "Unknown"));
-            resp.setLatencyMs(latency);
-
-            // 提取skills
-            List<?> skills = (List<?>) card.get("skills");
-            if (skills != null) {
-                List<String> skillNames = new ArrayList<>();
-                for (Object skill : skills) {
-                    if (skill instanceof Map) {
-                        skillNames.add((String) ((Map<?, ?>) skill).get("name"));
-                    } else {
-                        skillNames.add(String.valueOf(skill));
-                    }
-                }
-                resp.setSkills(skillNames);
-            }
+            resp.setAgentName(agentName);
+            resp.setSkills(skills);
 
             return resp;
         } catch (IOException e) {
@@ -352,20 +370,7 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
             resp.setSuccess(true);
             resp.setAgentName((String) card.getOrDefault("name", agentId));
             resp.setHealthyInstances(healthyCount);
-
-            // 提取skills
-            List<?> skills = (List<?>) card.get("skills");
-            if (skills != null) {
-                List<String> skillNames = new ArrayList<>();
-                for (Object skill : skills) {
-                    if (skill instanceof Map) {
-                        skillNames.add((String) ((Map<?, ?>) skill).get("name"));
-                    } else {
-                        skillNames.add(String.valueOf(skill));
-                    }
-                }
-                resp.setSkills(skillNames);
-            }
+            resp.setSkills(extractSkillNames(card));
 
             return resp;
         } catch (Exception e) {
@@ -483,5 +488,54 @@ public class RemoteAgentDirectoryService implements IRemoteAgentDirectoryService
             }
         }
         return labels;
+    }
+
+    /**
+     * 等待全部健康检查完成，总等待时间不超过 healthCheckTimeoutMs。
+     * 超时后不再等待（线程池中的请求会在自身超时后结束），未完成的智能体健康状态按"未知"返回。
+     */
+    private void awaitHealthChecks(Map<String, CompletableFuture<Integer>> healthFutures) {
+        if (healthFutures.isEmpty()) {
+            return;
+        }
+        CompletableFuture<?>[] futures = healthFutures.values().toArray(new CompletableFuture<?>[0]);
+        try {
+            CompletableFuture.allOf(futures).get(healthCheckTimeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            long pending = healthFutures.values().stream().filter(f -> !f.isDone()).count();
+            log.warn("listDirectory health check timed out after {}ms, pending={}", healthCheckTimeoutMs, pending);
+            healthFutures.values().forEach(f -> f.cancel(true));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            healthFutures.values().forEach(f -> f.cancel(true));
+        } catch (ExecutionException e) {
+            // queryHealthyInstances 内部已吞并所有异常，此处仅作防御
+            log.warn("listDirectory health check failed", e.getCause());
+        }
+    }
+
+    /** 读取健康检查结果；未完成、已取消或异常结束的返回 null，表示健康状态未知 */
+    private static Integer healthyCountOrUnknown(CompletableFuture<Integer> future) {
+        if (future == null || !future.isDone() || future.isCompletedExceptionally()) {
+            return null;
+        }
+        return future.getNow(null);
+    }
+
+    /** 提取 agent card 中的技能名列表；无 skills 字段时返回 null */
+    private static List<String> extractSkillNames(Map<String, Object> card) {
+        Object skills = card.get("skills");
+        if (!(skills instanceof List)) {
+            return null;
+        }
+        List<String> skillNames = new ArrayList<>();
+        for (Object skill : (List<?>) skills) {
+            if (skill instanceof Map) {
+                skillNames.add((String) ((Map<?, ?>) skill).get("name"));
+            } else {
+                skillNames.add(String.valueOf(skill));
+            }
+        }
+        return skillNames;
     }
 }

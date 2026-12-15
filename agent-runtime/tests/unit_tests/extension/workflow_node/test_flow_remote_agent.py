@@ -13,7 +13,10 @@ FlowRemoteAgent(configs, metadata=metadata) 构造，曾因 __init__ 不接受 k
 2. 输入序列化: dict/list 转 JSON，None/空串跳过。
 3. 输出映射: result（或第一个输出参数）与 taskId 的填充。
 4. SSE 解析: 多行 data、事件边界、末尾无空行、非 JSON 跳过、非 2xx 报错。
-5. 流式帧: 产出带 __stream_metadata__ 的字典帧，末帧 messages_type=finish，并写入末帧通道。
+5. 流式帧: 产出带 __stream_metadata__ 的字典帧，末帧 messages_type=finish，并写入末帧通道；
+   远端未下发终态帧时兜底写入末帧通道。
+6. 非流式调用: httpx 超时映射为 TIMEOUT_ERROR(102003)。
+7. contextId: follow_lowcode 按节点隔离并在同一会话内复用，always_new 每次生成新值。
 """
 
 # pylint: disable=protected-access  # 单测需直接调用组件内部方法（仓库既有惯例）
@@ -170,17 +173,18 @@ class TestIterSseEvents:
         assert "[102002]" in str(exc_info.value)
 
 
-class TestStream:
-    @pytest.fixture
-    def patched_target(self, monkeypatch):
-        monkeypatch.setattr(
-            FlowRemoteAgent,
-            "_resolve_target",
-            lambda self, session, streaming=False: ("https://agent.example.com/a2a", {}),
-        )
-        monkeypatch.setattr(FlowRemoteAgent, "_resolve_context_id", lambda self, session: "ctx-1")
-        monkeypatch.setattr(FlowRemoteAgent, "_build_jsonrpc_body", lambda self, **kwargs: {"jsonrpc": "2.0"})
+@pytest.fixture
+def patched_target(monkeypatch):
+    monkeypatch.setattr(
+        FlowRemoteAgent,
+        "_resolve_target",
+        lambda self, session, streaming=False: ("https://agent.example.com/a2a", {}),
+    )
+    monkeypatch.setattr(FlowRemoteAgent, "_resolve_context_id", lambda self, session: "ctx-1")
+    monkeypatch.setattr(FlowRemoteAgent, "_build_jsonrpc_body", lambda self, **kwargs: {"jsonrpc": "2.0"})
 
+
+class TestStream:
     @pytest.fixture
     def mock_transport(self, monkeypatch):
         def _install(sse_text: str):
@@ -238,3 +242,75 @@ class TestStream:
 
         assert len(frames) == 1
         assert frames[-1][USER_FIELDS] == {"result": "done", "taskId": "t1"}
+
+    @pytest.mark.asyncio
+    @staticmethod
+    async def test_stream_without_completed_status_falls_back_to_last_artifact(patched_target, mock_transport):
+        # 远端下发两段增量后直接关闭流，没有终态帧
+        mock_transport(_artifact_event("He", append=True) + _artifact_event("llo", append=True))
+
+        frames = [f async for f in _component().stream(inputs={USER_FIELDS: {}}, session=None, context=None)]
+
+        # 兜底只写入末帧通道，不额外追加输出帧（避免正文重复）
+        assert [f[USER_FIELDS]["result"] for f in frames] == ["He", "llo"]
+        assert all(f["__stream_metadata__"]["messages_type"] == "streaming" for f in frames)
+        assert get_stream_final_output() == {USER_FIELDS: {"result": "Hello", "taskId": "t1"}}
+
+
+class TestInvoke:
+    @pytest.fixture
+    def timeout_transport(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("read timed out", request=request)
+
+        monkeypatch.setattr(
+            flow_remote_agent.httpx,
+            "AsyncClient",
+            functools.partial(httpx.AsyncClient, transport=httpx.MockTransport(handler)),
+        )
+
+    @pytest.mark.asyncio
+    @staticmethod
+    async def test_non_streaming_timeout_maps_to_timeout_error(patched_target, timeout_transport):
+        with pytest.raises(JiuWenBaseException) as exc_info:
+            await _component().invoke(inputs={USER_FIELDS: {"query": "hi"}}, session=None, context=None)
+
+        assert "[102003]" in str(exc_info.value)
+
+
+class _FakeSession:
+    """最小化的会话桩：只提供 global_state 读写，用于验证 contextId 的存储与复用"""
+
+    def __init__(self):
+        self._state = {}
+
+    def get_global_state(self, key=None):
+        return self._state.get(key) if key is not None else dict(self._state)
+
+    def update_global_state(self, update):
+        self._state.update(update)
+
+
+class TestResolveContextId:
+    @staticmethod
+    def test_follow_lowcode_reuses_context_id_per_node():
+        session = _FakeSession()
+        node_a = FlowRemoteAgent({"id": "node-a"})
+        node_b = FlowRemoteAgent({"id": "node-b"})
+
+        first = node_a._resolve_context_id(session)
+        second = node_a._resolve_context_id(session)
+        other = node_b._resolve_context_id(session)
+
+        # 同一节点在同一会话内复用 contextId；不同节点互不串用
+        assert first == second
+        assert first != other
+        assert set(session.get_global_state()) == {node_a._context_storage_key(), node_b._context_storage_key()}
+
+    @staticmethod
+    def test_always_new_generates_fresh_context_id():
+        session = _FakeSession()
+        node = FlowRemoteAgent({"id": "node-c", "session_strategy": "always_new"})
+
+        assert node._resolve_context_id(session) != node._resolve_context_id(session)
+        assert session.get_global_state() == {}

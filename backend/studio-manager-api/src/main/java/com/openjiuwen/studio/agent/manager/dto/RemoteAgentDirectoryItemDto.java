@@ -47,11 +47,11 @@ public class RemoteAgentDirectoryItemDto implements Serializable {
     private String owner = null;
 
     @JsonProperty("healthy_instances")
-    @Schema(description = "健康实例数", example = "3")
+    @Schema(description = "健康实例数；健康检查超时未完成时为 null", example = "3")
     private Integer healthyInstances = null;
 
     @JsonProperty("status")
-    @Schema(description = "状态：online/offline/no_instances", example = "online")
+    @Schema(description = "状态：online/offline/no_instances/health_check_unknown（健康检查超时未完成）", example = "online")
     private String status = null;
 
     @JsonProperty("version_labels")

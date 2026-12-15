@@ -146,6 +146,7 @@ studio:
       tenant-id: ${studio_remote_agent_rdc_tenant_id:default}
       credential-ref: ${studio_remote_agent_rdc_credential_ref:}
       timeout-ms: ${studio_remote_agent_rdc_timeout_ms:5000}
+      health-check-timeout-ms: ${studio_remote_agent_rdc_health_check_timeout_ms:5000}
     gateway:
       endpoint: ${studio_remote_agent_gateway_endpoint:}
 
