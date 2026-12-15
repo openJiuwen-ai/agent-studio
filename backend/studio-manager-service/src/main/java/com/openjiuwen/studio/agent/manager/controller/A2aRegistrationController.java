@@ -33,7 +33,7 @@ import java.util.Map;
  */
 @Slf4j
 @RestController
-@RequestMapping("/{project_id}/agent-manager")
+@RequestMapping("/v1/{project_id}/agent-manager")
 public class A2aRegistrationController {
 
     @Autowired
