@@ -916,6 +916,16 @@ class JointOptimizer:
                 if "id" not in latest:
                     latest["id"] = task_id
                 progress_info = latest
+            elif ContextManager().has_store():
+                # store 模式 do_optimize 已 delete 缓存且 load_context 读回失败，
+                # 本地 progress_info 仅 TASK_RUNNING 无最终态——标 FAILED 避免误报 RUNNING
+                # （非 store 模式 get 读回 None 是正常完成未留缓存，保留本地 RUNNING）
+                progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
+                progress_info["error_msg"] = (
+                    progress_info.get("error_msg", "")
+                    or "continue_optimize: load final state from store failed"
+                )
+                progress_info["run_time"] = calc_run_time(progress_info.get("create_time"))
         else:
             try:
                 self.model = LLMModelProcess(model_info)
