@@ -980,7 +980,12 @@ class JointOptimizer:
                 self.variable = self._get_variable_from_dataset(
                     self.dataset, raw_templates[0]
                 )
-                progress_info[CANCEL_EVENT] = threading.Event()
+                # 复用上文 line 948 已补的 cancel_event（若已存在），不新建 Event：
+                # selected_optimizer._stop_event 已持有 line 952 传入的 Event，
+                # 新建会致 _check_event 与 _stop_event 各持不同 Event，用户停止置位后者
+                # 但前者永不被置位，取消检查失效（巡检 #20）
+                if not progress_info.get(CANCEL_EVENT):
+                    progress_info[CANCEL_EVENT] = threading.Event()
                 logger.info(f"restart task: {task_id}")
                 self._refine_task_iteratively(progress_info, self.iter_num)
             except OnStopException:

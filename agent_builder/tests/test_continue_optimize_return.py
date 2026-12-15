@@ -215,5 +215,12 @@ class TestContinueOptimizeReturnConsistency:
         assert isinstance(
             captured_stop_event.get("stop_event"), _threading.Event
         ), "store 续跑未补 cancel_event，OptimizeAlgoConfig.stop_event 非 Event"
+        # 巡检 #20：selected_optimizer._stop_event 持有的 Event（line 948/952）须与
+        # _refine_task_iteratively 后读的 progress_info[CANCEL_EVENT]（line 987）
+        # 是同一个 Event，否则用户停止置位后者但前者永不被置位，取消检查失效
+        assert (
+            captured_stop_event.get("stop_event")
+            is progress_info.get("cancel_event")
+        ), "selected_optimizer._stop_event 与 _check_event 读的 cancel_event 须是同一 Event"
 
 

@@ -289,7 +289,7 @@ class GreedyOptimizer(BasicOptimizer):
 
         仅优化占位符的候选（指令本体未变、placeholder content 改写）是有效候选，
         不应被指令本体判重误拒。比较 new_placeholders 与 original_placeholders
-        中各占位符的 content，任一不同即视为实质改写。
+        中各占位符的 content，任一不同、或数量增减，即视为实质改写。
         """
         if not new_placeholders:
             return False
@@ -298,6 +298,10 @@ class GreedyOptimizer(BasicOptimizer):
             for p in (original_placeholders or [])
             if isinstance(p, dict)
         }
+        # 数量变化（新列表比原列表多/少占位符）视为实质改写：
+        # 模型漏输出或新增占位符都是 placeholder 集合变化，应豁免指令级判重
+        if len(new_placeholders) != len(original_placeholders or []):
+            return True
         for p in new_placeholders:
             if not isinstance(p, dict):
                 continue
