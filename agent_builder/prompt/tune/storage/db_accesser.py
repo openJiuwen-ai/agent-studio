@@ -412,6 +412,9 @@ class DbContextAccesser(BaseContextStoreAccesser):
         查询列是否存在失败、ADD COLUMN 执行失败均重抛：旧库缺列时若任一静默失败，
         后续 store/load 会以 Unknown column 报错，问题被推迟到任务运行期才暴露且
         更难定位（巡检 #7）。存量兼容不靠静默吞异常，让缺列/权限问题即时可见。
+        唯一容忍：多副本/多 worker 并发启动时 check 与 ALTER 间的 TOCTOU 窗口——
+        对端已补列致本端 ALTER 报 duplicate column，重检列已存在则降级为 warning
+        （列已在即可），其余 ALTER 异常照旧重抛（巡检 #7 重提：修复过正）。
         """
         if not table_name or not column_name:
             return
@@ -423,10 +426,24 @@ class DbContextAccesser(BaseContextStoreAccesser):
         exists = bool(result and int(result[0][0]) > 0) if result else False
         if not exists:
             add_sql = d.add_column_sql(table_name, column_name, column_type)
-            DBUtil.execute(add_sql)
-            logger.info(
-                f"Added missing column {column_name} ({column_type}) to {table_name}."
-            )
+            try:
+                DBUtil.execute(add_sql)
+                logger.info(
+                    f"Added missing column {column_name} ({column_type}) to {table_name}."
+                )
+            except Exception as add_err:
+                # 并发对端可能已补列（TOCTOU）：重检列是否已存在，已存在则降级 warning
+                recheck = DBUtil.execute(check_sql)
+                recheck_exists = (
+                    bool(recheck and int(recheck[0][0]) > 0) if recheck else False
+                )
+                if recheck_exists:
+                    logger.warning(
+                        f"Column {column_name} in {table_name} added concurrently "
+                        f"(original ALTER failed: {add_err}); treating as present."
+                    )
+                    return
+                raise
 
     def fix_stale_tasks(self):
         """Fix stale running/stopping tasks left from previous process crash/restart"""
