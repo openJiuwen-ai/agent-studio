@@ -37,6 +37,7 @@ import com.openjiuwen.studio.agent.manager.model.ExecuteParams;
 import com.openjiuwen.studio.agent.manager.rce.client.AgentRuntimeClient;
 import com.openjiuwen.studio.agent.manager.service.proxy.AgentServiceProxyService;
 import com.openjiuwen.studio.agent.manager.service.proxy.AsyncWorkflowListener;
+import com.openjiuwen.studio.agent.manager.service.remoteagent.RemoteAgentRuntimeParams;
 
 import com.openjiuwen.studio.agent.manager.utils.JsonUtils;
 import lombok.extern.slf4j.Slf4j;
@@ -550,6 +551,7 @@ public class TaskRuntimeService {
     private WorkflowRunReq buildWorkflowRunReq(ExecuteParams executeParams) {
         WorkflowRunReq reqBody = new WorkflowRunReq();
         reqBody.setInputs(executeParams.getInputs());
+        RemoteAgentRuntimeParams.inject(reqBody);
         return reqBody;
     }
 
