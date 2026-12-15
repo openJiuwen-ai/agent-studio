@@ -105,3 +105,58 @@ class TestUserFilesMultimodalRail:
         await rail.before_model_call(ctx)
 
         assert ctx.context.messages == []
+
+    @pytest.mark.asyncio
+    async def test_video_files_are_not_injected(self, monkeypatch):
+        """与 Controller 一致：仅支持图像输入的视觉模型不得收到 video_url。"""
+
+        async def fail_build(_prompt):
+            raise AssertionError("video attachments must not be converted")
+
+        from agent_runtime.runner import user_files_multimodal_rail as rail_module
+
+        monkeypatch.setattr(rail_module, "build_multimodal_content", fail_build)
+
+        video_file = {
+            "type": "video_url",
+            "video_url": {"url": "https://obs.example.com/a.mp4"},
+        }
+        rail = UserFilesMultimodalRail([video_file], vl_enable=True)
+        ctx = _make_ctx()
+
+        await rail.before_model_call(ctx)
+
+        assert ctx.context.messages == []
+
+    @pytest.mark.asyncio
+    async def test_mixed_files_only_inject_images(self, monkeypatch):
+        captured = []
+
+        async def fake_build(prompt_item):
+            captured.append(prompt_item)
+            return [
+                {"type": "text", "text": prompt_item.get("content") or ""},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AAAA"},
+                },
+            ]
+
+        from agent_runtime.runner import user_files_multimodal_rail as rail_module
+
+        monkeypatch.setattr(rail_module, "build_multimodal_content", fake_build)
+
+        video_file = {
+            "type": "video_url",
+            "video_url": {"url": "https://obs.example.com/a.mp4"},
+        }
+        rail = UserFilesMultimodalRail(
+            [_image_file(), video_file], vl_enable=True
+        )
+        ctx = _make_ctx()
+
+        await rail.before_model_call(ctx)
+
+        assert captured[0]["files"] == [_image_file()]
+        assert len(ctx.context.messages) == 1
+        assert ctx.context.messages[0].content[1]["type"] == "image_url"

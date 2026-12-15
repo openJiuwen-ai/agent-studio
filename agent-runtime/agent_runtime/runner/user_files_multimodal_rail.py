@@ -21,15 +21,22 @@ class UserFilesMultimodalRail(AgentRail):
     ``req.params.files`` 不会进入对话；单智能体预览因此看不到图片附件。
     这里把 files 中的图片下载为 data URI（模型服务端访问不到对象存储内网签名
     URL），作为独立的 user message 补进本轮上下文。仅视觉模型（``vl_enable``）
-    才注入，避免向文本模型发送其无法识别的结构化 content。
+    才注入，且与 Controller 规划链一致只处理图片附件，避免向文本模型或仅支持
+    图像输入的模型发送其无法识别的结构化 content。
     """
 
     priority = 90
 
     def __init__(self, files: List[Dict[str, Any]], vl_enable: bool = False):
-        self._files = [file for file in (files or []) if isinstance(file, dict)]
-        # 与 Controller 的 LLMModule 同一门禁：非视觉模型收到结构化
-        # image_url/video_url content 时，模型服务可能直接拒绝整轮请求。
+        image_files = []
+        for file in files or []:
+            if not isinstance(file, dict):
+                continue
+            if file.get("type") == "image_url":
+                image_files.append(file)
+        self._files = image_files
+        # 与 Controller 的 LLMModule 同一门禁：非视觉模型或仅支持图像输入的
+        # 模型收到结构化 content（如 video_url）时，可能直接拒绝整轮请求。
         self._vl_enable = bool(vl_enable)
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
@@ -43,7 +50,7 @@ class UserFilesMultimodalRail(AgentRail):
             {"content": _TEXT, "files": self._files}
         )
         if len(content) <= 1:
-            # 没有可用的图片/视频片段，保持原对话不变。
+            # 没有可用的图片片段，保持原对话不变。
             return
         context = getattr(ctx, "context", None)
         if context is None:

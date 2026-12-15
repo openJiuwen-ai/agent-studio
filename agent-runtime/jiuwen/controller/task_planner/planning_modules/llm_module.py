@@ -234,12 +234,12 @@ class LLMModule:
                 # 与改造前保持一致：Controller 规划链只转换图片附件。
                 # vl_enable 来自 IMAGE_TO_TEXT 模型类型，未必支持视频输入，
                 # 透传 video_url 可能被模型服务整轮拒绝。
-                image_files = [
-                    file
-                    for file in files
-                    if isinstance(file, dict)
-                    and file.get("type") == "image_url"
-                ]
+                image_files = []
+                for file in files:
+                    if not isinstance(file, dict):
+                        continue
+                    if file.get("type") == "image_url":
+                        image_files.append(file)
                 prompt[i]["content"] = await build_multimodal_content(
                     {**prompt_item, "files": image_files}
                 )
