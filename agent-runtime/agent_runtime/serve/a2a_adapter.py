@@ -163,8 +163,12 @@ async def _handle_connection(
         )
     except ConnectionRefusedError:
         _logger.warning("Cannot connect to uvicorn at %s:%s", internal_host, internal_port)
-        client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"
-                            b'{"error":"Adapter cannot reach uvicorn"}')
+        body = b'{"error":"Adapter cannot reach uvicorn"}'
+        client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n"
+                            b"Content-Type: application/json\r\n"
+                            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+                            b"Connection: close\r\n"
+                            b"\r\n" + body)
         await client_writer.drain()
         client_writer.close()
         await client_writer.wait_closed()

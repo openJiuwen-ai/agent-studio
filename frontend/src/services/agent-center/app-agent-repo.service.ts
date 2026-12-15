@@ -211,6 +211,13 @@ export class AppAgentRepoService {
     });
   }
 
+  /** 重试 A2A 注销 (FEAT-131) */
+  public retryDeregistration(agent_id: string): Promise<any> {
+    return this.http.postAsync({
+      url: `${this.prefix}/agents/${agent_id}/deregistration/retry`,
+    });
+  }
+
   /** 导入知识型Agent */
   public importAgents(formatData: FormData): Promise<any> {
     return this.http.postAsync({

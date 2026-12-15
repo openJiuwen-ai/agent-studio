@@ -278,17 +278,16 @@ async def handle_a2a(
     else:
         # AGENT/MULTI_AGENTS: message text → query，并携带同一 contextId 的会话历史
         # ExecutionParams 未开启 populate_by_name，必须按别名传参
-        exec_params = ExecutionParams(
-            conversationHistory=conversation_history,
-            dialogueCount=dialogue_count,
-        )
+        exec_params = ExecutionParams(conversationHistory=conversation_history)
 
+    # dialogueCount 定义在 ExecutionRequest 上（而非 ExecutionParams），传错位置会被 pydantic 静默丢弃
     request_model = ExecutionRequest(
         conversationId=conv_id,
         userId=user_id,
         irPath=ir_path,
         query=user_text,
         responseMode=ResponseMode.STREAMING,
+        dialogueCount=dialogue_count,
         params=exec_params,
     )
 
@@ -343,7 +342,8 @@ async def _handle_sync_response(
                     artifact = payload.get("artifact", {})
                     for p in artifact.get("parts", []):
                         if isinstance(p, dict) and p.get("text"):
-                            last_artifact_text = p["text"]
+                            # MESSAGE 事件携带的是增量分片（前端同样是 += 累加），DONE 事件本身不带文本
+                            last_artifact_text += p["text"]
         elif isinstance(response, JSONResponse):
             # Error response from _execute_ir (IR load failure, pre-fetch failure)
             try:
@@ -380,7 +380,8 @@ async def _handle_sync_response(
                             artifact = payload.get("artifact", {})
                             for p in artifact.get("parts", []):
                                 if isinstance(p, dict) and p.get("text"):
-                                    last_artifact_text = p["text"]
+                                    # MESSAGE 事件携带的是增量分片（前端同样是 += 累加），DONE 事件本身不带文本
+                                    last_artifact_text += p["text"]
                     except json.JSONDecodeError:
                         pass
     except Exception as e:
@@ -429,7 +430,8 @@ async def _handle_streaming_response(
                     artifact = payload.get("artifact", {})
                     for p in artifact.get("parts", []):
                         if isinstance(p, dict) and p.get("text"):
-                            last_artifact_text = p["text"]
+                            # MESSAGE 事件携带的是增量分片（前端同样是 += 累加），DONE 事件本身不带文本
+                            last_artifact_text += p["text"]
         elif isinstance(response, JSONResponse):
             # Error — yield as failed frame
             try:
@@ -464,7 +466,8 @@ async def _handle_streaming_response(
                             artifact = payload.get("artifact", {})
                             for p in artifact.get("parts", []):
                                 if isinstance(p, dict) and p.get("text"):
-                                    last_artifact_text = p["text"]
+                                    # MESSAGE 事件携带的是增量分片（前端同样是 += 累加），DONE 事件本身不带文本
+                                    last_artifact_text += p["text"]
                     except json.JSONDecodeError:
                         pass
 

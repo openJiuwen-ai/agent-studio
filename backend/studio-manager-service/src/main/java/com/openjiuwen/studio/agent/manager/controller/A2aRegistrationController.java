@@ -4,6 +4,7 @@
 
 package com.openjiuwen.studio.agent.manager.controller;
 
+import com.openjiuwen.studio.agent.common.a2a.enums.RegistrationStatus;
 import com.openjiuwen.studio.agent.common.utils.ResponseModel;
 import com.openjiuwen.studio.agent.manager.a2a.A2aRegistrationService;
 import com.openjiuwen.studio.agent.manager.entity.AgentRdcRegistrationEntity;
@@ -70,14 +71,21 @@ public class A2aRegistrationController {
         @Parameter(in = ParameterIn.PATH, name = "project_id") @PathVariable("project_id") String projectId,
         @Parameter(in = ParameterIn.PATH, name = "agent_id") @PathVariable("agent_id") String agentId) {
 
-        boolean success = a2aRegistrationService.retryRegistration(projectId, agentId);
+        // 先区分"无需重试"与"重试失败"，避免把记录不存在/状态不符也报成"重试注册失败"
+        AgentRdcRegistrationEntity existing = a2aRegistrationService.getRegistration(projectId, agentId);
+        boolean success = false;
+        String message;
+        if (existing == null) {
+            message = "注册记录不存在，无需重试";
+        } else if (existing.getStatus() != RegistrationStatus.REGISTRATION_FAILED) {
+            message = "当前注册状态为 " + existing.getStatus() + "，仅注册失败状态可重试";
+        } else {
+            success = a2aRegistrationService.retryRegistration(projectId, agentId);
+            message = success ? "重试注册成功" : "重试注册失败，请稍后再试";
+        }
         Map<String, Object> result = new HashMap<>();
         result.put("success", success);
-        if (success) {
-            result.put("message", "重试注册成功");
-        } else {
-            result.put("message", "重试注册失败，请稍后再试");
-        }
+        result.put("message", message);
         return ResponseModel.success(result);
     }
 
@@ -90,14 +98,22 @@ public class A2aRegistrationController {
         @Parameter(in = ParameterIn.PATH, name = "project_id") @PathVariable("project_id") String projectId,
         @Parameter(in = ParameterIn.PATH, name = "agent_id") @PathVariable("agent_id") String agentId) {
 
-        boolean success = a2aRegistrationService.retryDeregistration(projectId, agentId);
+        AgentRdcRegistrationEntity existing = a2aRegistrationService.getRegistration(projectId, agentId);
+        boolean success = false;
+        String message;
+        if (existing == null) {
+            // 无记录即视为已注销，保持与 service 一致的幂等语义
+            success = true;
+            message = "注册记录不存在，无需重试";
+        } else if (existing.getStatus() != RegistrationStatus.DEREGISTRATION_FAILED) {
+            message = "当前注册状态为 " + existing.getStatus() + "，仅注销失败状态可重试";
+        } else {
+            success = a2aRegistrationService.retryDeregistration(projectId, agentId);
+            message = success ? "重试注销成功" : "重试注销失败，请稍后再试";
+        }
         Map<String, Object> result = new HashMap<>();
         result.put("success", success);
-        if (success) {
-            result.put("message", "重试注销成功");
-        } else {
-            result.put("message", "重试注销失败，请稍后再试");
-        }
+        result.put("message", message);
         return ResponseModel.success(result);
     }
 }

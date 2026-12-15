@@ -255,7 +255,8 @@ spec:
             - name: A2A_ENABLED
               value: 'false'
             # 适配层监听端口（RDC 注册地址应指向此端口），默认 31016
-            # LB 模式下多 Worker 自动按偏移量分配独立端口：31016+1, 31016+2, ...
+            # LB 模式下多 Worker 自动按偏移量分配独立端口：31016+N+1, 31016+N+2, ...（N 为 Worker 数，
+            # 整体上移以避开 Worker 自身的 uvicorn 端口段 PORT+1..PORT+N）
             - name: A2A_ADAPTER_PORT
               value: '31016'
             - name: A2A_AUTH_TOKEN

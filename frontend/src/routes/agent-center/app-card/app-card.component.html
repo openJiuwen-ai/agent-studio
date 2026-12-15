@@ -41,9 +41,12 @@
         @if (data.registration_status === 'DEREGISTRATION_FAILED') {
           <nz-tag
             nzColor="error"
-            class="!rounded-[4px] text-[12px]"
+            class="!rounded-[4px] text-[12px] cursor-pointer"
+            [class.cursor-not-allowed]="retryLoading"
+            [class.opacity-60]="retryLoading"
+            (click)="!retryLoading && retryDeregistration($event)"
           >
-            {{ 'deregistration_failed' | i18nextEager }}
+            {{ (retryLoading ? 'retrying' : 'deregistration_failed') | i18nextEager }}
           </nz-tag>
         }
       </div>

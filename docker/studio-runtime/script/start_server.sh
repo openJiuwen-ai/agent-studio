@@ -45,6 +45,7 @@ function env_init(){
 # 当 A2A_ADAPTER_ENABLED=true 时，在 uvicorn 前启动 TCP 适配层，剥离高码网关 h2c 升级头
 # 非 LB 模式下需要启用（高码 gateway 直连 runtime）；LB 模式下 Nginx 已处理协议兼容，通常无需启用
 # 多 worker（LB 模式）时按 worker 偏移量自动计算独立 adapter 端口，避免冲突
+# 注意：worker uvicorn 端口为 PORT+1..PORT+N，adapter 端口整体上移 N+1，保证两段端口不重叠
 function build_adapter_args() {
   local uvicorn_port=$1
   local adapter_args=""
@@ -52,12 +53,14 @@ function build_adapter_args() {
     local base_adapter_port=${A2A_ADAPTER_PORT:-31016}
     local server_port=${PORT:-8000}
     local adapter_port=${base_adapter_port}
-    # LB 模式下多 worker 各需独立 adapter 端口：base + (worker_port - server_port)
+    # LB 模式下多 worker 各需独立 adapter 端口：base + worker_num + (worker_port - server_port)
+    # 直接用 base + 偏移量会与第 N+1 个 worker 的 uvicorn 端口撞车（如 base=31016=PORT+2 时）
     if [[ "${uvicorn_port}" != "${server_port}" ]]; then
-      adapter_port=$((base_adapter_port + uvicorn_port - server_port))
+      adapter_port=$((base_adapter_port + ${LB_WORKER_NUM:-1} + uvicorn_port - server_port))
     fi
     adapter_args="--with-adapter --adapter-port ${adapter_port}"
-    echo "A2A adapter enabled: uvicorn=${uvicorn_port}, adapter=${adapter_port}"
+    # 日志必须走 stderr：本函数的 stdout 会被调用方 $(...) 捕获为启动参数
+    echo "A2A adapter enabled: uvicorn=${uvicorn_port}, adapter=${adapter_port}" >&2
   fi
   echo "${adapter_args}"
 }

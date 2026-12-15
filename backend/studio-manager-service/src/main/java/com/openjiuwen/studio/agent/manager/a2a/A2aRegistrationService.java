@@ -181,6 +181,7 @@ public class A2aRegistrationService {
         switch (status) {
             case SUCCESS:
                 heartbeatFailureCount.remove(agentId);
+                refreshAgentCardTtl(entity);
                 break;
             case NOT_FOUND:
                 heartbeatFailureCount.remove(agentId);
@@ -200,6 +201,21 @@ public class A2aRegistrationService {
                 break;
             default:
                 break;
+        }
+    }
+
+    /**
+     * 心跳成功时续期 Redis 中的 Agent Card。
+     *
+     * <p>Agent Card 仅在注册时写入并带 10 天 TTL；实例在 RDC 侧靠心跳长期存活，
+     * 若不随心跳续期，长期在线的应用会在 RDC 仍为 REGISTERED 时 card 接口返回 404。</p>
+     */
+    private void refreshAgentCardTtl(AgentRdcRegistrationEntity entity) {
+        String cardKey = AGENT_CARD_REDIS_PREFIX + entity.getAgentId();
+        if (!redisClient.expire(cardKey, Duration.ofDays(AGENT_CARD_TTL_DAYS))
+            && entity.getAgentCardJson() != null) {
+            // 卡已过期（如心跳中断超过 TTL），用库中快照重建
+            redisClient.set(cardKey, entity.getAgentCardJson(), Duration.ofDays(AGENT_CARD_TTL_DAYS));
         }
     }
 
