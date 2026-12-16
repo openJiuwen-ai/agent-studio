@@ -345,7 +345,7 @@ class JointEvaluatorWithRef:
             grouped.setdefault(item.get("score", 0), []).append(item)
         res_eval = []
         for score in sorted(grouped):
-            group = grouped[score]
+            group = grouped.get(score, [])
             res_eval.extend(random.sample(group, len(group)))
             if len(res_eval) >= max_num:
                 break
