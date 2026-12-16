@@ -641,8 +641,14 @@ class DbContextAccesser(BaseContextStoreAccesser):
         opt_info.external_knowledge = extra_data.get("external_knowledge")
         # eval_execute_num 续跑回填：旧库 extra_data 无该键（None）时保持 OptimizeInfo 默认值，
         # 避免续跑后 execute_num 静默回落为 1（用户传 5 续跑变 1，前后轮评估口径不一致）
-        opt_info.eval_execute_num = (
+        # 属性赋值不经 OptimizeInfo 的 ge/le 校验，clamp 到 [MIN, MAX] 防越界值（如 999）
+        # 致 evaluate 对每样本提交远超预期的并发/串行调用（放大模型调用成本与任务耗时）
+        raw_eval_execute_num = (
             extra_data.get("eval_execute_num") or opt_info.eval_execute_num
+        )
+        opt_info.eval_execute_num = max(
+            TuneConstant.MIN_EVAL_EXECUTE_NUM,
+            min(TuneConstant.MAX_EVAL_EXECUTE_NUM, raw_eval_execute_num),
         )
         # 续跑恢复 model_info 的 temperature/top_p（首跑用户显式设过的值）：
         # _build_opt_gen_model 用 model_fields_set 判定是否覆盖，_load_job_info 重建

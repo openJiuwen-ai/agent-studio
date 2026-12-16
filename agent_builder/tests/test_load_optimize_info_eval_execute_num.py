@@ -75,3 +75,15 @@ class TestLoadOptimizeInfoEvalExecuteNum:
         """extra_data eval_execute_num=None（旧库 NULL）：or 默认值，不透传 None。"""
         opt_info = _load(_result_with_extra(_base_extra(None)))
         assert opt_info.eval_execute_num == TuneConstant.DEFAULT_EVAL_EXECUTE_NUM
+
+    @staticmethod
+    def test_load_over_max_clamped_to_max():
+        """extra_data eval_execute_num 越界（999）：clamp 到 MAX_EVAL_EXECUTE_NUM。"""
+        opt_info = _load(_result_with_extra(_base_extra(999)))
+        assert opt_info.eval_execute_num == TuneConstant.MAX_EVAL_EXECUTE_NUM
+
+    @staticmethod
+    def test_load_under_min_clamped_to_min():
+        """extra_data eval_execute_num 越界（0）：clamp 到 MIN_EVAL_EXECUTE_NUM。"""
+        opt_info = _load(_result_with_extra(_base_extra(0)))
+        assert opt_info.eval_execute_num == TuneConstant.MIN_EVAL_EXECUTE_NUM

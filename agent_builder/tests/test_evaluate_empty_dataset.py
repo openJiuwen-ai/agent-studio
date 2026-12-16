@@ -72,6 +72,28 @@ class TestEvaluateSameScoreShuffle:
             f"同分失败样本应组内随机抽取，8 次只有 {len(results)} 种组合，疑似按下标固定"
         )
 
+    @staticmethod
+    def test_same_score_failure_samples_shuffled_when_under_max_num():
+        """同分失败样本 < max_num=10 时也组内随机（不只在超 max_num 时打乱）。"""
+        evaluator = _make_evaluator(llm_parallel=1, execute_num=1)
+        cancel_event = threading.Event()
+        # 5 个失败样本（< max_num=10），全 score=0
+        dataset = [{"question": f"q{i}", "label": "l"} for i in range(5)]
+
+        def fake_process(idx, prompt, example, cancel):
+            return {"order": idx, "score": 0, "predict": f"p{idx}"}, 0, "r"
+
+        with patch.object(evaluator, "process_example", side_effect=fake_process):
+            results = set()
+            for _ in range(8):
+                _, res_eval, _ = evaluator.evaluate("prompt", dataset, cancel_event)
+                results.add(tuple(e["order"] for e in res_eval))
+
+        # < max_num 时也应组内随机（不止一种组合）
+        assert len(results) > 1, (
+            f"< max_num 同分失败样本也应组内随机，8 次只有 {len(results)} 种组合"
+        )
+
 
 class TestEvaluateMultiRunMerge:
     """execute_num>1 端到端合并：每样本多次执行取均值。"""
