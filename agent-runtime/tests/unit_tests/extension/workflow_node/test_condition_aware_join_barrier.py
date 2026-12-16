@@ -422,15 +422,18 @@ class _MockState:
 
 
 class _MockCheckpointer:
-    def graph_store(self):
+    @staticmethod
+    def graph_store():
         return None
 
 
 class _MockSession:
-    def state(self):
+    @staticmethod
+    def state():
         return _MockState()
 
-    def checkpointer(self):
+    @staticmethod
+    def checkpointer():
         return _MockCheckpointer()
 
 

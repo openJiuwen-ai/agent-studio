@@ -1638,6 +1638,7 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
 
     return compiled
 
+
 def _compile_with_reporter_init(self, session, **kwargs):
     """Patched ``PregelGraph.compile`` — initialize reporter vertices.
 
