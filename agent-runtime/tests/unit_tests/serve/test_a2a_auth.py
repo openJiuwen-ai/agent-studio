@@ -1,18 +1,32 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""a2a._validate_a2a_auth 鉴权头取值单测。
+"""a2a.handle_a2a 鉴权行为单测。
 
 覆盖 PR #2898 评审建议：网关转发时把 Authorization 改名为 x-origin-authorization，
 runtime 需同时接受两个头，且任一头携带合法 token 即通过（另一头为非 A2A 凭据时不得遮蔽）。
+
+通过公开入口 handle_a2a 验证（不访问受保护成员）：请求体使用不支持的方法 Foo，
+鉴权通过后会被方法白名单拦截返回 -32601，鉴权失败则返回 -32004，且不会触发工作流执行。
 """
 from __future__ import annotations
+
+import asyncio
+import json
 
 import pytest
 from starlette.requests import Request
 
+from agent_runtime.serve.a2a.error_codes import A2aErrorCode
 from agent_runtime.serve.apis import a2a
 
 TOKEN = "local-dev-token"
+REQUEST_ID = "auth-test"
+
+
+async def _receive():
+    """模拟 ASGI receive：一次性给出 JSON-RPC 请求体。"""
+    body = json.dumps({"jsonrpc": "2.0", "id": REQUEST_ID, "method": "Foo"}).encode("utf-8")
+    return {"type": "http.request", "body": body, "more_body": False}
 
 
 def _request(*headers: tuple[str, str]) -> Request:
@@ -25,9 +39,16 @@ def _request(*headers: tuple[str, str]) -> Request:
         "type": "http",
         "method": "POST",
         "path": "/a2a",
+        "query_string": b"",
         "headers": [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers],
     }
-    return Request(scope)
+    return Request(scope, _receive)
+
+
+def _rpc_error_code(*headers: tuple[str, str]) -> int:
+    """经公开入口 handle_a2a 发起调用，返回 JSON-RPC 错误码。"""
+    response = asyncio.run(a2a.handle_a2a(_request(*headers), agent_id=None))
+    return json.loads(response.body)["error"]["code"]
 
 
 @pytest.fixture
@@ -56,7 +77,8 @@ def configured_token(monkeypatch):
     ],
 )
 def test_valid_token_in_either_header_passes(configured_token, headers):
-    assert a2a._validate_a2a_auth(_request(*headers)) is True
+    # 鉴权通过后请求被方法白名单拦截（-32601），而不是 -32004
+    assert _rpc_error_code(*headers) == A2aErrorCode.METHOD_NOT_FOUND
 
 
 @pytest.mark.parametrize(
@@ -73,7 +95,7 @@ def test_valid_token_in_either_header_passes(configured_token, headers):
     ],
 )
 def test_invalid_credentials_rejected(configured_token, headers):
-    assert a2a._validate_a2a_auth(_request(*headers)) is False
+    assert _rpc_error_code(*headers) == A2aErrorCode.UNAUTHORIZED
 
 
 @pytest.mark.parametrize(
@@ -85,4 +107,4 @@ def test_invalid_credentials_rejected(configured_token, headers):
 )
 def test_unconfigured_token_fails_closed(monkeypatch, headers):
     monkeypatch.setattr(a2a, "_A2A_AUTH_TOKEN", "")
-    assert a2a._validate_a2a_auth(_request(*headers)) is False
+    assert _rpc_error_code(*headers) == A2aErrorCode.UNAUTHORIZED
