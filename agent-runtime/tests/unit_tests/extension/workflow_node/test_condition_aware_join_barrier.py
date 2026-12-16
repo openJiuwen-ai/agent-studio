@@ -502,3 +502,77 @@ def test_duplicate_barrier_message_idempotent():
     assert ch.accept(BarrierMessage(sender=reporter, target=ch.key))
     assert not ch.accept(BarrierMessage(sender=reporter, target=ch.key))
     assert len(ch.received) == 1
+
+
+def test_standalone_pred_join_keeps_static_cnf():
+    """含 standalone 前驱的 defective join 回退静态 CNF（P2-2）。"""
+    # parallel patch 已将 standalone 独立成 AND 组（S-only 不就绪）；
+    # 动态 barrier 的 is_ready 在 standalone 先到、无 reporter 时会提前就绪
+    # → join 提前执行丢数据，故含 standalone 前驱时保守回退静态 CNF。
+    g = _build_overlapping_topology()
+    g.add_node("S", _FakeExec())
+    g.add_edge("ctx", "S")
+    g.add_edge("S", "JOIN")
+    compiled = g._compile()
+    join_std = [
+        ch for ch in compiled.channels
+        if isinstance(ch, BarrierChannel)
+        and not isinstance(ch, _ConditionAwareBarrierChannel)
+        and ch.node_name == "JOIN"
+    ]
+    assert join_std, "standalone+defective join should keep standard BarrierChannel"
+    assert not [
+        ch for ch in compiled.channels
+        if isinstance(ch, _ConditionAwareBarrierChannel)
+    ]
+    assert not [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)]
+
+
+def _build_overlapping_with_dup_cond_targets():
+    """defective join(L1/F 共触发) + intent b3/b4 条件目标重叠(L3)。"""
+    g = _make_graph(
+        ["ctx", "cur", "intent", "L1", "L2", "L3", "F1", "F2", "F3",
+         "F", "JOIN", "END", "dead_end"],
+        wait_for_all_ids={"JOIN"},
+    )
+    r_ctx = BranchRouter()
+    r_ctx.add_branch("ctx_if()", ["cur"], branch_id="ctx-if")
+    r_ctx.add_branch("True", ["intent"], branch_id="ctx-default")
+    g.add_conditional_edges("ctx", r_ctx)
+    g.register_branch_targets("ctx", {"cur", "intent"})
+    r_intent = BranchRouter()
+    r_intent.add_branch("b0()", ["L2"], branch_id="intent-b0")
+    r_intent.add_branch("b3()", ["L3", "F2"], branch_id="intent-b3")
+    r_intent.add_branch("b4()", ["L3", "F3"], branch_id="intent-b4")
+    r_intent.add_branch("True", ["dead_end"], branch_id="intent-b1")
+    g.add_conditional_edges("intent", r_intent)
+    g.register_branch_targets("intent", {"L2", "L3", "F2", "F3", "dead_end"})
+    g.add_edge("cur", "L1")
+    g.add_edge("cur", "F1")
+    g.add_edge("L1", "JOIN")
+    g.add_edge("L2", "JOIN")
+    g.add_edge("L3", "JOIN")
+    g.add_edge("F1", "F")
+    g.add_edge("F2", "F")
+    g.add_edge("F3", "F")
+    g.add_edge("F", "JOIN")
+    g.add_edge("JOIN", "END")
+    return g
+
+
+def test_overlapping_cond_targets_keeps_static_cnf():
+    """defective join + 条件目标重叠 → 回退静态 CNF（P2-1a）。"""
+    # _make_reporter_augmented_selector 用目标集求交反推条件，重叠时
+    # 选中某条件会错播其他条件的 reporter；保守回退静态 CNF。
+    g = _build_overlapping_with_dup_cond_targets()
+    compiled = g._compile()
+    assert not [
+        ch for ch in compiled.channels
+        if isinstance(ch, _ConditionAwareBarrierChannel)
+    ], "overlapping cond targets should skip dynamic takeover (P2-1a)"
+    assert [
+        ch for ch in compiled.channels
+        if isinstance(ch, BarrierChannel)
+        and not isinstance(ch, _ConditionAwareBarrierChannel)
+        and ch.node_name == "JOIN"
+    ]

@@ -921,6 +921,29 @@ def _plan_single_dynamic_barrier(
     if not defective:
         return None
 
+    # 保守回退保护：以下三类边界拓扑回退静态 CNF（parallel patch 已正确处理
+    # standalone/互斥前驱），避免动态 barrier 的 is_ready/augment 在这些边界
+    # 出错（提前就绪丢数据 / 错播 reporter / defer 死锁）。
+    # P2-2: 含 standalone 前驱（不归属任何条件）的 join。parallel patch 将其
+    # 独立成 AND 组（S-only 不就绪）；动态 barrier 的 is_ready 在 standalone
+    # 先到、无 reporter 时会提前就绪 → join 提前执行丢数据。
+    standalone_preds = {p for p in preds if not cond_owned[p]}
+    if standalone_preds:
+        _bug_fix_log(
+            "dyn-barrier skip: join_target=%s standalone_preds=%s → keep CNF",
+            join_id, sorted(standalone_preds))
+        return None
+    # P2-1a: 同一分支节点的条件目标集两两重叠。_make_reporter_augmented_selector
+    # 用目标集求交反推条件，重叠时选中某条件会错播其他条件的 reporter。
+    for bn in relevant_bns:
+        cond_target_sets = [set(ts) for ts in cond_targets[bn].values()]
+        for _i in range(len(cond_target_sets)):
+            for _j in range(_i + 1, len(cond_target_sets)):
+                if cond_target_sets[_i] & cond_target_sets[_j]:
+                    _bug_fix_log(
+                        "dyn-barrier skip: join_target=%s branch=%s "
+                        "cond targets overlap → keep CNF", join_id, bn)
+                    return None
     # 为所有相关分支节点的全部条件创建播报节点（包括不通往前驱的条件：
     # 选中它们时也要解除 defer，让闭包沿真实走向收敛）。
     reporter_to_cond: dict[str, tuple[str, str]] = {}
