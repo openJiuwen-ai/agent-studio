@@ -825,6 +825,9 @@ class _ConditionReporterComponent(WorkflowComponent):
     # invoke 返回空 dict；播报靠 reporter→join 边触发的 BarrierRouter：
     # Vertex.call 执行完 reporter 后调 BarrierRouter.route 生成
     # BarrierMessage(sender=reporter)，故 invoke 本身只须不抛异常。
+    # 返回空 dict 而非 None：reporter 作为 join 的 regular 前驱，其输出会
+    # 进入 join 输入聚合；空 dict 在 dict 合并中是 no-op（不新增键），不污染
+    # 聚合 join 的合并结果（None 无 dict 合并语义，可能被当缺失项）。
 
     def skip_trace(self) -> bool:
         return True
@@ -839,6 +842,7 @@ def _plan_single_dynamic_barrier(
     preds: set[str],
     cond_targets: dict[str, dict[str, set[str]]],
     regular_adj: dict[str, set[str]],
+    skip_targets: dict[str, set[str]] | None = None,
 ) -> dict | None:
     """判定一个 wait join 是否需要条件感知动态 barrier，返回构建 spec。
 
@@ -898,6 +902,22 @@ def _plan_single_dynamic_barrier(
                 _bug_fix_log("dyn-barrier skip: join_target=%s branch=%s on cycle → keep CNF",
                              join_id, bn)
                 return None
+
+    # Step3 过滤保护（Medium#2）：某相关分支的某条件若其全部目标都被 Step 3
+    # 过滤掉（skip_targets），选中该条件时 selector 返回空，_augment 不会
+    # 追加该 reporter → 该分支条件永不播报 → 若该分支在闭包中 is_ready defer
+    # 永久阻塞（死锁）。保守回退 CNF（reporter 不可达则不动态接管）。
+    if skip_targets:
+        for bn in relevant_bns:
+            targets_to_skip = skip_targets.get(bn, set())
+            if not targets_to_skip:
+                continue
+            for _cond_id, cond_tset in cond_targets[bn].items():
+                if cond_tset and cond_tset <= targets_to_skip:
+                    _bug_fix_log(
+                        "dyn-barrier skip: join_target=%s branch=%s "
+                        "cond targets all filtered → keep CNF", join_id, bn)
+                    return None
 
     resolved = self._resolve_barrier_groups(join_id, [{p} for p in preds])
     defective = False
@@ -989,7 +1009,7 @@ def _plan_single_dynamic_barrier(
     }
 
 
-def _plan_dynamic_condition_barriers(self) -> dict[str, dict]:
+def _plan_dynamic_condition_barriers(self, skip_targets=None) -> dict[str, dict]:
     """为所有满足条件的 wait join 规划条件感知动态 barrier。"""
     cond_targets = _build_condition_targets(self)
     if not cond_targets:
@@ -1026,7 +1046,7 @@ def _plan_dynamic_condition_barriers(self) -> dict[str, dict]:
     plans: dict[str, dict] = {}
     for join_id, preds in wait_sources.items():
         spec = _plan_single_dynamic_barrier(
-            self, join_id, preds, cond_targets, regular_adj
+            self, join_id, preds, cond_targets, regular_adj, skip_targets
         )
         if spec is not None:
             plans[join_id] = spec
@@ -1167,6 +1187,9 @@ def _make_reporter_augmented_selector(
         targets = list(targets or [])
         target_set = set(targets)
         for cond_id, cond_target_set in bn_cond_targets.items():
+            # 选中某条件 = selector 返回值含该条件的至少一个目标。即便 Step 3
+            # 过滤把该条件全部目标滤掉，条件仍被选中，其 reporter 仍须触发
+            # （否则闭包中该分支缺播报 → defer 死锁）。此处取交集判选中。
             if cond_target_set & target_set:
                 for reporter in cond_reporters.get(cond_id, ()):
                     if reporter not in targets:
@@ -1588,7 +1611,7 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
     # fires per late arrival — 智能调阅 "组装未来交通 executed after 合并相同
     # event ids, output missing a part"). Planning happens after Step 1.5/1.6
     # so those safety checks see the unmodified graph.
-    dyn_plans = _plan_dynamic_condition_barriers(self)
+    dyn_plans = _plan_dynamic_condition_barriers(self, skip_targets)
     reporter_augmentation: dict[str, dict[str, list[str]]] = defaultdict(
         lambda: defaultdict(list)
     )

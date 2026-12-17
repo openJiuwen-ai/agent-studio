@@ -612,3 +612,53 @@ def test_sanitized_reporter_ids_do_not_collide():
     # 下划线转义不与字段分隔符 __ 冲突（分隔符不出现在转义字段内）
     assert "__" not in _sanitize_barrier_id("join-a")
     assert "__" not in _sanitize_barrier_id("join_a")
+
+
+def _build_overlapping_with_waitnode_cond_target():
+    """defective join + 某分支条件目标全是 wait 节点（被 Step3 过滤）。
+
+    在 _build_overlapping_topology 基础上，把 ctx-if 的目标 cur 改成 JOIN
+    （wait 节点）→ Step3 过滤掉 cur → ctx-if 的 reporter 永不触发。
+    """
+    g = _make_graph(
+        ["ctx", "cur", "intent", "L1", "L2", "L3", "F1", "F2", "F3",
+         "F", "JOIN", "END", "dead_end"],
+        wait_for_all_ids={"JOIN"},
+    )
+    r_ctx = BranchRouter()
+    # ctx-if 直接指向 JOIN（wait 节点，会被 Step3 过滤）
+    r_ctx.add_branch("ctx_if()", ["JOIN"], branch_id="ctx-if")
+    r_ctx.add_branch("True", ["intent"], branch_id="ctx-default")
+    g.add_conditional_edges("ctx", r_ctx)
+    g.register_branch_targets("ctx", {"JOIN", "intent"})
+    r_intent = BranchRouter()
+    r_intent.add_branch("b0()", ["L2"], branch_id="intent-b0")
+    r_intent.add_branch("b3()", ["L3", "F2"], branch_id="intent-b3")
+    r_intent.add_branch("b4()", ["F3"], branch_id="intent-b4")
+    r_intent.add_branch("True", ["dead_end"], branch_id="intent-b1")
+    g.add_conditional_edges("intent", r_intent)
+    g.register_branch_targets("intent", {"L2", "L3", "F2", "F3", "dead_end"})
+    g.add_edge("cur", "L1")
+    g.add_edge("cur", "F1")
+    g.add_edge("L1", "JOIN")
+    g.add_edge("L2", "JOIN")
+    g.add_edge("L3", "JOIN")
+    g.add_edge("F1", "F")
+    g.add_edge("F2", "F")
+    g.add_edge("F3", "F")
+    g.add_edge("F", "JOIN")
+    g.add_edge("JOIN", "END")
+    return g
+
+
+def test_waitnode_cond_target_keeps_static_cnf():
+    """相关分支条件目标全被 Step3 过滤 → 回退静态 CNF（Medium#2）。"""
+    # ctx-if 目标 JOIN（wait 节点）被 Step3 过滤 → ctx-if reporter 永不触发；
+    # 若接管，is_ready 会 defer 等 ctx-if 播报 → 死锁。保守回退静态 CNF。
+    g = _build_overlapping_with_waitnode_cond_target()
+    compiled = g._compile()
+    assert not [
+        ch for ch in compiled.channels
+        if isinstance(ch, _ConditionAwareBarrierChannel)
+    ], "wait-node cond target should skip dynamic takeover (Medium#2)"
+
