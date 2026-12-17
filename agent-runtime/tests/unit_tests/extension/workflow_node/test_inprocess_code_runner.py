@@ -251,4 +251,10 @@ class TestInprocessCodeRunnerConcurrencyIsolation:
         await runner.run_with_log(user_code=code, inputs={})
         # 运行结束后 stdout 不应停留在用户代码覆盖的值上
         assert sys.stdout is not None
-        print("stdout restored")
+        # 后续执行中的 print 仍能被正常捕获（stdout 代理已恢复）
+        result, log = await runner.run_with_log(
+            user_code="def main(args):\n    print('stdout restored')\n    return {'ok': True}",
+            inputs={},
+        )
+        assert result == {"ok": True}
+        assert "stdout restored" in log

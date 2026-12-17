@@ -90,10 +90,10 @@ class _RestrictedOsModule(types.ModuleType):
 def _make_import(os_proxy):
     """构造 exec 命名空间专用的 __import__：拦截 os 模块，其余透传真实导入。"""
 
-    def _import(name, globals=None, locals=None, fromlist=(), level=0):
+    def _import(name, global_ns=None, local_ns=None, fromlist=(), level=0):
         if level == 0 and (name in ("os", "posix", "nt") or name.startswith("os.")):
             return os_proxy
-        return _real_import(name, globals, locals, fromlist, level)
+        return _real_import(name, global_ns, local_ns, fromlist, level)
 
     return _import
 

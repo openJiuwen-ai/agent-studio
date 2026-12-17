@@ -367,12 +367,12 @@ class TestConcurrentFlowCodeIsolation:
             assert _final_payload(chunks).get("answer") == query, (
                 f"执行 {i} 终结帧 answer 未回显本路 query——并发串扰"
             )
-            logs = [
-                entry.get("function_log")
-                for c in chunks
-                for entry in (getattr(c, "payload", None) or {}).get("onInvokeData", []) or []
-                if "function_log" in entry
-            ]
+            logs = []
+            for chunk in chunks:
+                payload = getattr(chunk, "payload", None) or {}
+                for entry in payload.get("onInvokeData", []) or []:
+                    if "function_log" in entry:
+                        logs.append(entry.get("function_log"))
             assert f"tok:{query}\n" in logs, (
                 f"执行 {i} function_log 未捕获本路输出: {logs}"
             )
