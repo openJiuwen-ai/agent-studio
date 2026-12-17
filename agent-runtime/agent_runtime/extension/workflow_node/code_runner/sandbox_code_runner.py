@@ -19,14 +19,18 @@ class SandboxCodeRunner(CodeRunner):
 
     def __init__(self, sys_operation):
         self._sys_operation = sys_operation
-        self.function_log: str = ""
 
     async def run(self, user_code: str, inputs: dict, timeout: int = 300) -> dict:
+        result_dict, _log = await self.run_with_log(user_code, inputs, timeout)
+        return result_dict
+
+    async def run_with_log(
+        self, user_code: str, inputs: dict, timeout: int = 300
+    ) -> tuple[dict, str]:
         wrapped_code = build_wrapped_code(user_code, inputs)
         workflow_logger.warning("[SandboxCodeRunner] Executing code in sandbox mode")
         result = await self._execute_wrapped_code(wrapped_code, timeout)
-        result_dict, self.function_log = parse_execution_result(result, runner_name="Sandbox code")
-        return result_dict
+        return parse_execution_result(result, runner_name="Sandbox code")
 
     async def _execute_wrapped_code(self, wrapped_code: str, timeout: int) -> Any:
         code_op = self._sys_operation.code()
