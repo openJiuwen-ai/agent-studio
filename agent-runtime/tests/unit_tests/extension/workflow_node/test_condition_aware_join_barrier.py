@@ -741,3 +741,28 @@ def test_empty_cond_target_keeps_static_cnf():
     assert not _join_dyn_channel(compiled), (
         "empty cond target should skip dynamic takeover (Low 917)")
     assert _join_std_channel(compiled)
+
+
+def test_cyclic_topology_branch_keeps_static_cnf():
+    """环上相关分支 → 回退静态 CNF（Medium 901，SCC 级判环）。"""
+    # bn → (if:C,F)/(default:D)；C,F,D → JOIN；JOIN→E→A→bn 构成环。
+    # bn 在环上 → 条件可达性被污染 → SCC 级判环回退静态 CNF。
+    from openjiuwen.core.graph.graph import PregelGraph
+    g = PregelGraph()
+    for nid in ["A", "bn", "C", "D", "F", "JOIN", "E"]:
+        g.add_node(nid, _FakeExec(), wait_for_all=(nid == "JOIN"))
+    r = BranchRouter()
+    r.add_branch("cond()", ["C", "F"], branch_id="bn-if")
+    r.add_branch("True", ["D"], branch_id="bn-default")
+    g.add_conditional_edges("bn", r)
+    g.register_branch_targets("bn", {"C", "D", "F"})
+    g.add_edge("A", "bn")
+    g.add_edge("C", "JOIN")
+    g.add_edge("D", "JOIN")
+    g.add_edge("F", "JOIN")
+    g.add_edge("JOIN", "E")
+    g.add_edge("E", "A")  # 环：JOIN→E→A→bn
+    compiled = g._compile()
+    assert not _join_dyn_channel(compiled), (
+        "cyclic branch should skip dynamic takeover (Medium 901)")
+    assert _join_std_channel(compiled)

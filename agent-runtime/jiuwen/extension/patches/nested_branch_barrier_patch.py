@@ -894,14 +894,17 @@ def _plan_single_dynamic_barrier(
         for (bn, _cond) in cond_owned[p]:
             relevant_bns.add(bn)
 
-    # 环拓扑保护（与 _always_executes 同判据）：分支节点从自身条件目标可达
-    # 说明存在 loop，条件可达性被污染，运行时播报也不可靠，回退 CNF。
+    # 环拓扑保护（与 _always_executes 同判据）：相关分支落在环上时条件可达性
+    # 被污染（_forward_reachable 穿越普通/条件边，环上节点可互相可达 → cond_owned
+    # 归类失真 → 错误接管 join → 动态 barrier 依据错误前驱集合触发或 defer 死锁）。
+    # 用 SCC 级 _get_cyclic_nodes（同 _always_executes）判环，覆盖经普通出边参与
+    # 回环但自身条件目标不沿回边回到自身的分支（旧 `bn in nodes` 单点检查漏判）。
+    cyclic_nodes = _get_cyclic_nodes(self)
     for bn in relevant_bns:
-        for (cbn, _cond_id, _t), nodes in reachable_cond.items():
-            if cbn == bn and bn in nodes:
-                _bug_fix_log("dyn-barrier skip: join_target=%s branch=%s on cycle → keep CNF",
-                             join_id, bn)
-                return None
+        if bn in cyclic_nodes:
+            _bug_fix_log("dyn-barrier skip: join_target=%s branch=%s on cycle → keep CNF",
+                         join_id, bn)
+            return None
 
     # 不可播报条件保护（Medium#2 + Low 917）：某相关分支的某条件若其目标集为
     # 空，或全部目标被 Step 3 过滤掉（skip_targets），选中该条件时 selector 返回
@@ -1121,11 +1124,13 @@ class _ConditionAwareBarrierChannel:
         closure = self._activated_closure(taken)
         # defer：闭包中存在已激活但尚未决策的相关分支，其子树可能激活
         # 更多前驱；分支节点一旦执行必然播报（default 兜底），不会死锁。
-        # 前提（Low 1117）：相关分支须有每次运行必触发的条件（default/True 臂）。
-        # _plan_single_dynamic_barrier 的 Medium#2 guard 已过滤掉"条件目标全被
-        # Step3 过滤"的分支（reporter 不可达）；生产分支通常带 True 默认臂，
-        # 选中必有 reporter。若分支无默认臂且 selector 返回空 → 该分支永不播报
-        # → defer 死锁（已知局限，需分支定义保证有默认臂）。
+        # 前提（Medium 1129 / Low 1117）：相关分支须有每次运行必触发的条件。
+        # 已有三层防护保证该前提：(1) BranchRouter.__call__ 无分支匹配时 raise
+        # （不返回空列表），故分支执行必选中某条件、必播报其 reporter；
+        # (2) Low 917 guard 过滤"条件目标集为空"的分支（空目标臂 reporter 不触发）；
+        # (3) Medium#2 guard 过滤"条件目标全被 Step3 过滤"的分支。三者覆盖
+        # reporter 不可达的所有可静态判定情形。剩余风险：分支条件运行时均不匹配
+        # 且无 default → __call__ raise（工作流失败，非 defer 死锁）。
         for bn in self._relevant_bns:
             if bn in closure and bn not in taken:
                 return False
@@ -1721,17 +1726,21 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
         # 属性）或未注入 reporter 的图，此时清理是 no-op，不抛 AttributeError。
         self_nodes = getattr(self, "nodes", None)
         if isinstance(self_nodes, dict):
-            reporter_ids = {rid for rid in self_nodes
-                             if isinstance(rid, str)
-                             and rid.startswith(_COND_REPORTER_PREFIX)}
+            reporter_ids = set()
+            for rid in self_nodes:
+                if isinstance(rid, str) and rid.startswith(_COND_REPORTER_PREFIX):
+                    reporter_ids.add(rid)
             for rid in reporter_ids:
                 self_nodes.pop(rid, None)
         self_edges = getattr(self, "edges", None)
         if isinstance(self_edges, list):
-            self.edges = [
-                (src, tgt) for (src, tgt) in self_edges
-                if not (isinstance(src, str) and src.startswith(_COND_REPORTER_PREFIX))
-            ]
+            kept_edges = []
+            for _edge in self_edges:
+                src = _edge[0] if isinstance(_edge, tuple) else _edge
+                if isinstance(src, str) and src.startswith(_COND_REPORTER_PREFIX):
+                    continue
+                kept_edges.append(_edge)
+            self.edges = kept_edges
         if hasattr(self, "_structure_cache"):
             self._structure_cache = None  # type: ignore[attr-defined]
 
