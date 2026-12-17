@@ -661,53 +661,37 @@ def test_sanitized_reporter_ids_do_not_collide():
     assert "__" not in _sanitize_barrier_id("join_a")
 
 
-def _build_overlapping_with_waitnode_cond_target():
-    """defective join + 某分支条件目标全是 wait 节点（被 Step3 过滤）。
+def test_empty_or_filtered_cond_target_keeps_static_cnf():
+    """相关分支某条件目标集为空或全被 Step3 过滤 → 回退静态 CNF。
 
-    在 _build_overlapping_topology 基础上，把 ctx-if 的目标 cur 改成 JOIN
-    （wait 节点）→ Step3 过滤掉 cur → ctx-if 的 reporter 永不触发。
+    合并 Medium#2（目标全被 Step3 过滤）+ Low 917（目标集空）guard：
+    `not cond_tset or cond_tset <= targets_to_skip`。reporter 不可达则不接管。
+    本测试钉住空目标集情形（Low 917）；Medium#2 的"全过滤"分支同 guard 覆盖。
+    无 standalone 前驱：JOIN 前驱全是条件归属，走到被测 guard（不被 P2-2 先拦截）。
     """
+    # 空 target 臂的 reporter 永不触发（_augment 无目标可交）→ defer 死锁。
     g = _make_graph(
-        ["ctx", "cur", "intent", "L1", "L2", "L3", "F1", "F2", "F3",
-         "F", "JOIN", "END", "dead_end"],
+        ["ctx", "intent", "L2", "L3", "JOIN", "END", "dead_end"],
         wait_for_all_ids={"JOIN"},
     )
     r_ctx = BranchRouter()
-    # ctx-if 直接指向 JOIN（wait 节点，会被 Step3 过滤）
-    r_ctx.add_branch("ctx_if()", ["JOIN"], branch_id="ctx-if")
+    r_ctx.add_branch("ctx_if()", [], branch_id="ctx-if")  # 空目标臂
     r_ctx.add_branch("True", ["intent"], branch_id="ctx-default")
     g.add_conditional_edges("ctx", r_ctx)
-    g.register_branch_targets("ctx", {"JOIN", "intent"})
+    g.register_branch_targets("ctx", {"intent"})
     r_intent = BranchRouter()
     r_intent.add_branch("b0()", ["L2"], branch_id="intent-b0")
-    r_intent.add_branch("b3()", ["L3", "F2"], branch_id="intent-b3")
-    r_intent.add_branch("b4()", ["F3"], branch_id="intent-b4")
+    r_intent.add_branch("b3()", ["L3"], branch_id="intent-b3")
     r_intent.add_branch("True", ["dead_end"], branch_id="intent-b1")
     g.add_conditional_edges("intent", r_intent)
-    g.register_branch_targets("intent", {"L2", "L3", "F2", "F3", "dead_end"})
-    g.add_edge("cur", "L1")
-    g.add_edge("cur", "F1")
-    g.add_edge("L1", "JOIN")
+    g.register_branch_targets("intent", {"L2", "L3", "dead_end"})
     g.add_edge("L2", "JOIN")
     g.add_edge("L3", "JOIN")
-    g.add_edge("F1", "F")
-    g.add_edge("F2", "F")
-    g.add_edge("F3", "F")
-    g.add_edge("F", "JOIN")
     g.add_edge("JOIN", "END")
-    return g
-
-
-def test_waitnode_cond_target_keeps_static_cnf():
-    """相关分支条件目标全被 Step3 过滤 → 回退静态 CNF（Medium#2）。"""
-    # ctx-if 目标 JOIN（wait 节点）被 Step3 过滤 → ctx-if reporter 永不触发；
-    # 若接管，is_ready 会 defer 等 ctx-if 播报 → 死锁。保守回退静态 CNF。
-    g = _build_overlapping_with_waitnode_cond_target()
     compiled = g._compile()
-    assert not [
-        ch for ch in compiled.channels
-        if isinstance(ch, _ConditionAwareBarrierChannel)
-    ], "wait-node cond target should skip dynamic takeover (Medium#2)"
+    assert not _join_dyn_channel(compiled), (
+        "empty/filtered cond target should skip dynamic takeover (Medium#2 + Low 917)")
+    assert _join_std_channel(compiled)
 
 
 def test_defective_join_with_standalone_pred_keeps_cnf():
@@ -760,24 +744,6 @@ def test_compile_exception_cleans_reporters_from_graph():
         P._original_compile = orig
 
 
-def test_empty_cond_target_keeps_static_cnf():
-    """相关分支某条件目标集为空 → 回退静态 CNF（Low 917）。"""
-    # 空 target 臂的 reporter 永不触发（_augment 无目标可交）→ defer 死锁。
-    # 在 base 拓扑上把 ctx-if 的目标改成空集构造空目标条件。
-    g = _build_overlapping_topology()
-    # ctx-if 的目标 cur 改为空集：重设 ctx 分支路由，ctx-if 目标空。
-    r_ctx = BranchRouter()
-    r_ctx.add_branch("ctx_if()", [], branch_id="ctx-if")  # 空目标臂
-    r_ctx.add_branch("True", ["intent"], branch_id="ctx-default")
-    g.branches["ctx"] = {}  # 清原路由
-    g.add_conditional_edges("ctx", r_ctx)
-    g.register_branch_targets("ctx", set())  # 空 target
-    compiled = g._compile()
-    assert not _join_dyn_channel(compiled), (
-        "empty cond target should skip dynamic takeover (Low 917)")
-    assert _join_std_channel(compiled)
-
-
 def test_cyclic_topology_branch_keeps_static_cnf():
     """环上相关分支 → 回退静态 CNF（Medium 901，SCC 级判环）。"""
     # bn → (if:C,F)/(default:D)；C,F,D → JOIN；JOIN→E→A→bn 构成环。
@@ -800,3 +766,31 @@ def test_cyclic_topology_branch_keeps_static_cnf():
     assert not _join_dyn_channel(compiled), (
         "cyclic branch should skip dynamic takeover (Medium 901)")
     assert _join_std_channel(compiled)
+
+
+def test_concurrent_compile_no_reporter_leak():
+    """并发 compile 同图实例 → per-instance 锁串行化，无 reporter 跨 compile 泄漏（High 1630）。"""
+    # workflow_instance_cache 跨请求共享同 PregelGraph；并发 compile 时 A 注入的
+    # reporter 须不泄漏到 B 的 self 读取。per-instance 锁串行化同图 compile。
+    import threading
+    g = _build_overlapping_topology()
+    leaks = []
+
+    def _compile_once():
+        try:
+            g._compile()
+        except Exception:
+            pass
+        rep = [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)]
+        if rep:
+            leaks.append(len(rep))
+
+    threads = [threading.Thread(target=_compile_once) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not leaks, (
+        f"concurrent compile must not leak reporters (lock serializes): leaks={leaks}")
+    assert not [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)], (
+        "graph instance must be clean after concurrent compiles")

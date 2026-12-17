@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import itertools
-import re
+import threading
 
 from collections import defaultdict, deque
 from typing import Any
@@ -42,20 +42,20 @@ def _bug_fix_log(msg: str, *args) -> None:
 
 
 def _sanitize_barrier_id(value: str) -> str:
-    # 无碰撞清洗：每个非 [0-9a-zA-Z_] 字符映射为 "_" + 两位 hex（单下划线
-    # 前缀），字段分隔符用 "__"（双下划线）。单下划线转义不会在字段内产生
-    # "__"，故分隔符与转义不冲突 → join-a 与 join_a 清洗后分别为 join_2da、
-    # join_5fa，不再碰撞（碰撞时第二个 reporter 不 add_node/add_edge 但
-    # reporter_to_cond 已建映射 → 该条件播报永不达 join → 死锁）。
+    # 无碰撞清洗：每个非 [0-9a-zA-Z] 字符（含下划线）映射为 "_" + 定长 4 位 hex
+    # （_ + 4 hex digits）。定长 4 位消除多字节字符的歧义（如全角"，" 0xFF0C 与
+    # ࿰+"c" 不再碰撞；emoji 0x1F600 定长 _1f60 也不碰撞）。转义序列是
+    # "_"+4 hex，hex 不含 "_"，故转义字段内不会出现 "__"（字段分隔符），分隔符
+    # 与转义不冲突 → join-a 与 join_a 清洗后不同，不碰撞（碰撞时第二个 reporter
+    # 不 add_node/add_edge 但 reporter_to_cond 已建映射 → 该条件播报永不达 join
+    # → 死锁）。
     s = value or ""
     out = []
     for ch in s:
         if ch.isalnum():
             out.append(ch)
-        elif ch == "_":
-            out.append("_5f")
         else:
-            out.append(f"_{ord(ch):02x}")
+            out.append(f"_{ord(ch):04x}")
     result = "".join(out)
     return result or "unknown"
 
@@ -1095,6 +1095,12 @@ class _ConditionAwareBarrierChannel:
         return taken
 
     def _activated_closure(self, taken: dict[str, set[str]]) -> set[str]:
+        # 闭包从已播报条件的目标出发，沿普通边扩展（分支节点只沿已播报条件的
+        # 条件边），得到本次运行真正激活的节点集合。在到达 join（self.name）时
+        # 停止扩展：join 是本 barrier 的归属节点，其出边（如 JOIN→R→A 回边）
+        # 指向 join 执行后才可能触发的节点，越过 join 会把"join 执行后才可达"
+        # 的前驱（如 A 经 JOIN→R→A）误纳入闭包 → required 含 A 但 A 永不可达
+        # → 死锁（与 _pred_covers 在 join 处截断同判据）。
         closure: set[str] = set()
         queue: deque[str] = deque()
         for bn, conds in taken.items():
@@ -1107,6 +1113,9 @@ class _ConditionAwareBarrierChannel:
             if node in closure:
                 continue
             closure.add(node)
+            # 到达 join 不再扩展其出边（join 出边指向 join 后才可达的节点）
+            if node == self.name:
+                continue
             for nxt in self._regular_adj.get(node, ()):
                 if nxt not in closure:
                     queue.append(nxt)
@@ -1237,6 +1246,22 @@ def _make_filtered_selector(original_selector, skip_targets: set[str]):
     return _filtered
 
 
+def _get_dyn_barrier_lock(self) -> threading.Lock:
+    """获取/创建 PregelGraph 实例级的动态 barrier 编译锁（per-instance）。
+
+    workflow_instance_cache 跨请求共享同一 PregelGraph 实例（LazyWorkflow 缓存），
+    并发 compile 同一图时，A 注入的 reporter 会泄漏到 B 的 Step 1/1.5 读取的
+    self.edges/self.nodes（reporter 是 per-compile 临时写回 self 的产物）。
+    per-instance 锁串行化同图的 compile（不同图不互斥），消除并发 race。
+    锁存实例属性 _dyn_barrier_lock（双检锁，apply 期不保证图已构造）。
+    """
+    lock = getattr(self, "_dyn_barrier_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        self._dyn_barrier_lock = lock  # type: ignore[attr-defined]
+    return lock
+
+
 def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=None):
     """Patched ``PregelGraph._compile`` — skip redundant conditional edges to
     multi-input join nodes.
@@ -1274,162 +1299,212 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
     Branches without ``branch_id`` are skipped (matching
     ``_build_condition_targets``) to avoid merging unidentified conditions.
     """
-    original_waits: set[str] = set(self.waits)
+    with _get_dyn_barrier_lock(self):
+        original_waits: set[str] = set(self.waits)
 
-    # Step 1: Detect targets with both conditional and regular incoming edges.
-    # self.edges 在每次 _compile 起始时不含 reporter：reporter 是 per-compile 临时
-    # 产物（Step 1.7 注入、Step 6 清理），下次 compile 起始 self 已干净。故
-    # regular_pred_map / regular_targets / source_list 等本步 self.edges 读者
-    # 不会见到 reporter，无须逐个过滤（reader 逐个过滤是 round1-3 的打地鼠法，
-    # round4 改根治：消除 reporter 持久化本身）。详见 Step 6 清理 + 记忆
-    # fixreview-many-rounds-root-cause。
-    regular_pred_map: dict[str, set[str]] = defaultdict(set)
-    for (src, tgt) in self.edges:
-        if isinstance(tgt, str):
-            if isinstance(src, str):
-                regular_pred_map[tgt].add(src)
-            elif isinstance(src, list):
-                for s in src:
-                    regular_pred_map[tgt].add(s)
+        # Step 1: Detect targets with both conditional and regular incoming edges.
+        # self.edges 在每次 _compile 起始时不含 reporter：reporter 是 per-compile 临时
+        # 产物（Step 1.7 注入、Step 6 清理），下次 compile 起始 self 已干净。故
+        # regular_pred_map / regular_targets / source_list 等本步 self.edges 读者
+        # 不会见到 reporter，无须逐个过滤（reader 逐个过滤是 round1-3 的打地鼠法，
+        # round4 改根治：消除 reporter 持久化本身）。详见 Step 6 清理 + 记忆
+        # fixreview-many-rounds-root-cause。
+        regular_pred_map: dict[str, set[str]] = defaultdict(set)
+        for (src, tgt) in self.edges:
+            if isinstance(tgt, str):
+                if isinstance(src, str):
+                    regular_pred_map[tgt].add(src)
+                elif isinstance(src, list):
+                    for s in src:
+                        regular_pred_map[tgt].add(s)
 
-    mixed_targets: dict[str, set[str]] = defaultdict(set)
-    for branch_node, routers in self.branches.items():
-        for _name, br in routers.items():
-            router = getattr(br, "condition", None)
-            if router is None:
-                continue
-            branches_list = getattr(router, "_branches", None)
-            if not branches_list:
-                continue
-            for b in branches_list:
-                tgt = b.target
-                if isinstance(tgt, str):
-                    tgt = [tgt]
-                for t in tgt or []:
-                    if t in regular_pred_map:
-                        mixed_targets[branch_node].add(t)
-
-    # Step 1.5: Safety check — only add to self.waits if filtering is safe.
-    # _resolve_barrier_groups does not depend on self.waits (takes source_list
-    # as parameter), so we can call it before _original_compile.
-    cond_targets = _build_condition_targets(self)
-
-    reachable_cond: dict[tuple[str, str, str], set[str]] = {}
-    for bn, cond_map in cond_targets.items():
-        for cond_id, targets in cond_map.items():
-            for t in targets:
-                reachable_cond[(bn, cond_id, t)] = self._forward_reachable(t)
-
-    reachable_legacy: dict[tuple[str, str], set[str]] = {}
-    for bn, targets in self.branch_targets.items():
-        if bn in cond_targets:
-            continue
-        for t in targets:
-            reachable_legacy[(bn, t)] = self._forward_reachable(t)
-
-    # Forward map of regular (non-conditional) edge targets per source node.
-    # Used by _pred_covers BFS to avoid traversing other branch nodes'
-    # conditional edges (which are non-deterministic at runtime).
-    regular_targets: dict[str, set[str]] = defaultdict(set)
-    for (src, tgt) in self.edges:
-        if isinstance(tgt, str):
-            if isinstance(src, str):
-                regular_targets[src].add(tgt)
-            elif isinstance(src, list):
-                for s in src:
-                    regular_targets[s].add(tgt)
-
-    # Reverse conditional edge map: target -> set of branch nodes with
-    # conditional edges to it. Used by _pred_covers to detect independent
-    # incoming edges to b_node that bypass bn entirely.
-    cond_pred_map: dict[str, set[str]] = defaultdict(set)
-    for bn_id, routers in self.branches.items():
-        for _name, br in routers.items():
-            router = getattr(br, "condition", None)
-            if router is None:
-                continue
-            bl = getattr(router, "_branches", None)
-            if not bl:
-                continue
-            for b in bl:
-                tgt = b.target
-                if isinstance(tgt, str):
-                    tgt = [tgt]
-                for t in tgt or []:
-                    cond_pred_map[t].add(bn_id)
-
-    branch_node_ids: set[str] = set(self.branches.keys())
-
-    def _pred_covers(p: str, b_node: str, c_id: str, join_target: str) -> bool:
-        """True if regular pred *p* fires when condition (b_node, c_id) is taken.
-
-        A pred can be owned by multiple conditions (reachable from multiple
-        branch targets). It fires when ANY owning condition co-occurs with
-        (b_node, c_id) AND has a path to *p* that does not pass through
-        b_node\'s other conditions\' conditional edges. The path check
-        prevents false positives where ownership is transitive through a
-        mutually-exclusive branch (e.g. P-default -> B -> B-if -> C, where
-        C is only reachable if B takes B-if, not B-default).
-
-        Additional safety checks:
-        - BFS does not traverse OTHER branch nodes\' conditional edges
-          (only regular edges), preventing false positives when the path
-          passes through a downstream branch node whose specific condition
-          may not be taken at runtime.
-        - Co-occurrence check verifies b_node has no independent incoming
-          edges that bypass bn entirely. If b_node can be reached without
-          bn, it may fire without bn taking cond_id, so p is not guaranteed.
-        - BFS stops expanding the join target\'s outgoing edges when
-          reached. This prevents false positives in cyclic topologies where
-          the join target has a back edge to p (e.g. J -> A where A is a
-          regular predecessor of J). Without this, BFS would traverse
-          J\'s back edge and find p, claiming coverage when p actually
-          fires after J — causing a barrier deadlock.
-        """
-        p_conds: set[tuple[str, str]] = set()
-        for (bn, cond_id, _t), nodes in reachable_cond.items():
-            if p in nodes:
-                p_conds.add((bn, cond_id))
-        p_legacy: set[str] = set()
-        for (bn, _t), nodes in reachable_legacy.items():
-            if p in nodes:
-                p_legacy.add(bn)
-        if not p_conds and not p_legacy:
-            return True
-        if p_legacy:
-            return False
-        # Collect b_node other conditions' targets to exclude from BFS.
-        excluded_targets: set[str] = set()
-        for _name, br in self.branches.get(b_node, {}).items():
-            router = getattr(br, "condition", None)
-            if router is None:
-                continue
-            bl = getattr(router, "_branches", None)
-            if not bl:
-                continue
-            for b in bl:
-                cid = getattr(b, "branch_id", None) or ""
-                if cid != c_id:
+        mixed_targets: dict[str, set[str]] = defaultdict(set)
+        for branch_node, routers in self.branches.items():
+            for _name, br in routers.items():
+                router = getattr(br, "condition", None)
+                if router is None:
+                    continue
+                branches_list = getattr(router, "_branches", None)
+                if not branches_list:
+                    continue
+                for b in branches_list:
                     tgt = b.target
                     if isinstance(tgt, str):
                         tgt = [tgt]
-                    excluded_targets.update(tgt or [])
-        adj = getattr(self, "_adj_cache", None)
-        if adj is None:
-            adj = _build_adjacency_list(self)
-            self._adj_cache = adj
-        for (bn, cond_id) in p_conds:
-            if bn == b_node:
-                if cond_id != c_id:
+                    for t in tgt or []:
+                        if t in regular_pred_map:
+                            mixed_targets[branch_node].add(t)
+
+        # Step 1.5: Safety check — only add to self.waits if filtering is safe.
+        # _resolve_barrier_groups does not depend on self.waits (takes source_list
+        # as parameter), so we can call it before _original_compile.
+        cond_targets = _build_condition_targets(self)
+
+        reachable_cond: dict[tuple[str, str, str], set[str]] = {}
+        for bn, cond_map in cond_targets.items():
+            for cond_id, targets in cond_map.items():
+                for t in targets:
+                    reachable_cond[(bn, cond_id, t)] = self._forward_reachable(t)
+
+        reachable_legacy: dict[tuple[str, str], set[str]] = {}
+        for bn, targets in self.branch_targets.items():
+            if bn in cond_targets:
+                continue
+            for t in targets:
+                reachable_legacy[(bn, t)] = self._forward_reachable(t)
+
+        # Forward map of regular (non-conditional) edge targets per source node.
+        # Used by _pred_covers BFS to avoid traversing other branch nodes'
+        # conditional edges (which are non-deterministic at runtime).
+        regular_targets: dict[str, set[str]] = defaultdict(set)
+        for (src, tgt) in self.edges:
+            if isinstance(tgt, str):
+                if isinstance(src, str):
+                    regular_targets[src].add(tgt)
+                elif isinstance(src, list):
+                    for s in src:
+                        regular_targets[s].add(tgt)
+
+        # Reverse conditional edge map: target -> set of branch nodes with
+        # conditional edges to it. Used by _pred_covers to detect independent
+        # incoming edges to b_node that bypass bn entirely.
+        cond_pred_map: dict[str, set[str]] = defaultdict(set)
+        for bn_id, routers in self.branches.items():
+            for _name, br in routers.items():
+                router = getattr(br, "condition", None)
+                if router is None:
                     continue
+                bl = getattr(router, "_branches", None)
+                if not bl:
+                    continue
+                for b in bl:
+                    tgt = b.target
+                    if isinstance(tgt, str):
+                        tgt = [tgt]
+                    for t in tgt or []:
+                        cond_pred_map[t].add(bn_id)
+
+        branch_node_ids: set[str] = set(self.branches.keys())
+
+        def _pred_covers(p: str, b_node: str, c_id: str, join_target: str) -> bool:
+            """True if regular pred *p* fires when condition (b_node, c_id) is taken.
+
+            A pred can be owned by multiple conditions (reachable from multiple
+            branch targets). It fires when ANY owning condition co-occurs with
+            (b_node, c_id) AND has a path to *p* that does not pass through
+            b_node\'s other conditions\' conditional edges. The path check
+            prevents false positives where ownership is transitive through a
+            mutually-exclusive branch (e.g. P-default -> B -> B-if -> C, where
+            C is only reachable if B takes B-if, not B-default).
+
+            Additional safety checks:
+            - BFS does not traverse OTHER branch nodes\' conditional edges
+              (only regular edges), preventing false positives when the path
+              passes through a downstream branch node whose specific condition
+              may not be taken at runtime.
+            - Co-occurrence check verifies b_node has no independent incoming
+              edges that bypass bn entirely. If b_node can be reached without
+              bn, it may fire without bn taking cond_id, so p is not guaranteed.
+            - BFS stops expanding the join target\'s outgoing edges when
+              reached. This prevents false positives in cyclic topologies where
+              the join target has a back edge to p (e.g. J -> A where A is a
+              regular predecessor of J). Without this, BFS would traverse
+              J\'s back edge and find p, claiming coverage when p actually
+              fires after J — causing a barrier deadlock.
+            """
+            p_conds: set[tuple[str, str]] = set()
+            for (bn, cond_id, _t), nodes in reachable_cond.items():
+                if p in nodes:
+                    p_conds.add((bn, cond_id))
+            p_legacy: set[str] = set()
+            for (bn, _t), nodes in reachable_legacy.items():
+                if p in nodes:
+                    p_legacy.add(bn)
+            if not p_conds and not p_legacy:
+                return True
+            if p_legacy:
+                return False
+            # Collect b_node other conditions' targets to exclude from BFS.
+            excluded_targets: set[str] = set()
+            for _name, br in self.branches.get(b_node, {}).items():
+                router = getattr(br, "condition", None)
+                if router is None:
+                    continue
+                bl = getattr(router, "_branches", None)
+                if not bl:
+                    continue
+                for b in bl:
+                    cid = getattr(b, "branch_id", None) or ""
+                    if cid != c_id:
+                        tgt = b.target
+                        if isinstance(tgt, str):
+                            tgt = [tgt]
+                        excluded_targets.update(tgt or [])
+            adj = getattr(self, "_adj_cache", None)
+            if adj is None:
+                adj = _build_adjacency_list(self)
+                self._adj_cache = adj
+            for (bn, cond_id) in p_conds:
+                if bn == b_node:
+                    if cond_id != c_id:
+                        continue
+                    for ct in cond_targets.get(bn, {}).get(cond_id, set()):
+                        visited_b: set[str] = set()
+                        queue_b: deque[str] = deque([ct])
+                        while queue_b:
+                            node = queue_b.popleft()
+                            if node in visited_b:
+                                continue
+                            visited_b.add(node)
+                            if node == p:
+                                return True
+                            if node == join_target:
+                                continue
+                            for neighbor in adj.get(node, []):
+                                if node == b_node:
+                                    if neighbor in excluded_targets:
+                                        continue
+                                elif node in branch_node_ids:
+                                    if neighbor not in regular_targets.get(node, set()):
+                                        continue
+                                if neighbor not in visited_b:
+                                    queue_b.append(neighbor)
+                    continue
+                cond_reaches = False
+                other_reaches = False
+                for cid, cts in cond_targets.get(bn, {}).items():
+                    for ct in cts:
+                        nodes = reachable_cond.get((bn, cid, ct), set())
+                        if b_node in nodes:
+                            if cid == cond_id:
+                                cond_reaches = True
+                            else:
+                                other_reaches = True
+                if not (cond_reaches and not other_reaches):
+                    continue
+                # Check for independent incoming edges to b_node that bypass
+                # bn entirely. If b_node has any predecessor not reachable
+                # from bn's conditions, b_node can fire without bn taking
+                # cond_id, so p is not guaranteed.
+                bn_all_reachable: set[str] = set()
+                for cid, cts in cond_targets.get(bn, {}).items():
+                    for ct in cts:
+                        bn_all_reachable |= reachable_cond.get((bn, cid, ct), set())
+                b_preds = (regular_pred_map.get(b_node, set())
+                           | cond_pred_map.get(b_node, set()))
+                if any(pr != bn and pr not in bn_all_reachable for pr in b_preds):
+                    continue
+                # Co-occurs. Verify p is reachable from cond_id's targets
+                # without traversing b_node's other conditions' edges or
+                # other branch nodes' conditional edges.
                 for ct in cond_targets.get(bn, {}).get(cond_id, set()):
-                    visited_b: set[str] = set()
-                    queue_b: deque[str] = deque([ct])
-                    while queue_b:
-                        node = queue_b.popleft()
-                        if node in visited_b:
+                    visited: set[str] = set()
+                    queue: deque[str] = deque([ct])
+                    while queue:
+                        node = queue.popleft()
+                        if node in visited:
                             continue
-                        visited_b.add(node)
+                        visited.add(node)
                         if node == p:
                             return True
                         if node == join_target:
@@ -1441,310 +1516,261 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
                             elif node in branch_node_ids:
                                 if neighbor not in regular_targets.get(node, set()):
                                     continue
-                            if neighbor not in visited_b:
-                                queue_b.append(neighbor)
-                continue
-            cond_reaches = False
-            other_reaches = False
-            for cid, cts in cond_targets.get(bn, {}).items():
-                for ct in cts:
-                    nodes = reachable_cond.get((bn, cid, ct), set())
-                    if b_node in nodes:
-                        if cid == cond_id:
-                            cond_reaches = True
-                        else:
-                            other_reaches = True
-            if not (cond_reaches and not other_reaches):
-                continue
-            # Check for independent incoming edges to b_node that bypass
-            # bn entirely. If b_node has any predecessor not reachable
-            # from bn's conditions, b_node can fire without bn taking
-            # cond_id, so p is not guaranteed.
-            bn_all_reachable: set[str] = set()
-            for cid, cts in cond_targets.get(bn, {}).items():
-                for ct in cts:
-                    bn_all_reachable |= reachable_cond.get((bn, cid, ct), set())
-            b_preds = (regular_pred_map.get(b_node, set())
-                       | cond_pred_map.get(b_node, set()))
-            if any(pr != bn and pr not in bn_all_reachable for pr in b_preds):
-                continue
-            # Co-occurs. Verify p is reachable from cond_id's targets
-            # without traversing b_node's other conditions' edges or
-            # other branch nodes' conditional edges.
-            for ct in cond_targets.get(bn, {}).get(cond_id, set()):
-                visited: set[str] = set()
-                queue: deque[str] = deque([ct])
-                while queue:
-                    node = queue.popleft()
-                    if node in visited:
-                        continue
-                    visited.add(node)
-                    if node == p:
-                        return True
-                    if node == join_target:
-                        continue
-                    for neighbor in adj.get(node, []):
-                        if node == b_node:
-                            if neighbor in excluded_targets:
-                                continue
-                        elif node in branch_node_ids:
-                            if neighbor not in regular_targets.get(node, set()):
-                                continue
-                        if neighbor not in visited:
-                            queue.append(neighbor)
-        return False
+                            if neighbor not in visited:
+                                queue.append(neighbor)
+            return False
 
-    skip_targets: dict[str, set[str]] = defaultdict(set)
-    for branch_node, targets in mixed_targets.items():
-        if branch_node not in cond_targets:
-            continue
-        bn_conds = cond_targets[branch_node]
-        for t in targets:
-            regular_preds = regular_pred_map.get(t, set())
-            if not regular_preds:
+        skip_targets: dict[str, set[str]] = defaultdict(set)
+        for branch_node, targets in mixed_targets.items():
+            if branch_node not in cond_targets:
                 continue
-            targeting_conds = [
-                cid for cid, cts in bn_conds.items() if t in cts
-            ]
-            if not targeting_conds:
-                continue
-            source_list: list[set[str]] = []
-            for (src, tgt) in self.edges:
-                if tgt == t:
-                    if isinstance(src, str):
-                        source_list.append({src})
-                    elif isinstance(src, list):
-                        for s in src:
-                            source_list.append({s})
-            if not source_list:
-                continue
-            groups = self._resolve_barrier_groups(t, source_list)
+            bn_conds = cond_targets[branch_node]
+            for t in targets:
+                regular_preds = regular_pred_map.get(t, set())
+                if not regular_preds:
+                    continue
+                targeting_conds = [
+                    cid for cid, cts in bn_conds.items() if t in cts
+                ]
+                if not targeting_conds:
+                    continue
+                source_list: list[set[str]] = []
+                for (src, tgt) in self.edges:
+                    if tgt == t:
+                        if isinstance(src, str):
+                            source_list.append({src})
+                        elif isinstance(src, list):
+                            for s in src:
+                                source_list.append({s})
+                if not source_list:
+                    continue
+                groups = self._resolve_barrier_groups(t, source_list)
 
-            safe = True
-            # 环回边保护：若 t 可达 branch_node，则 bn->t 是环的一部分
-            # （t 是循环回边目标，如 dryrun 转账"转账主控_意图识别"复合循环：
-            # 环尾分支 -default-> 环首分支，环首另有 cycle_begin 常驻入边）。
-            # 此时"常驻前驱必然先触发、条件边冗余"的论证只在第一圈成立——
-            # 循环再次进入 t 只能靠这条条件边，过滤后第二圈起迭代失效
-            # （工作流提前结束/下一轮重启）。故判不安全，不做过滤。
-            if branch_node in self._forward_reachable(t):
-                safe = False
-            elif len(groups) <= 1:
-                # Single group: verify co-occurrence for targeting conditions.
-                # J is only reached when a group member fires, so the group
-                # is automatically satisfied.
-                for c_id in targeting_conds:
-                    for g in groups:
-                        if not any(
-                            _pred_covers(p, branch_node, c_id, t) for p in g
-                        ):
+                safe = True
+                # 环回边保护：若 t 可达 branch_node，则 bn->t 是环的一部分
+                # （t 是循环回边目标，如 dryrun 转账"转账主控_意图识别"复合循环：
+                # 环尾分支 -default-> 环首分支，环首另有 cycle_begin 常驻入边）。
+                # 此时"常驻前驱必然先触发、条件边冗余"的论证只在第一圈成立——
+                # 循环再次进入 t 只能靠这条条件边，过滤后第二圈起迭代失效
+                # （工作流提前结束/下一轮重启）。故判不安全，不做过滤。
+                if branch_node in self._forward_reachable(t):
+                    safe = False
+                elif len(groups) <= 1:
+                    # Single group: verify co-occurrence for targeting conditions.
+                    # J is only reached when a group member fires, so the group
+                    # is automatically satisfied.
+                    for c_id in targeting_conds:
+                        for g in groups:
+                            if not any(
+                                _pred_covers(p, branch_node, c_id, t) for p in g
+                            ):
+                                safe = False
+                                break
+                        if not safe:
+                            break
+                else:
+                    # Multiple CNF groups (e.g. nested-diamond cartesian pairing
+                    # [{D1,DD},{D2,DD}]). The legacy "every group must contain a
+                    # standalone member" contract rejects the new pairing outright
+                    # (in a nested diamond every predecessor is condition-owned),
+                    # silently abandoning the barrier upgrade.
+                    #
+                    # Per-arm group-coverage instead. For EACH arm c of branch_node
+                    # count the groups that contain a predecessor guaranteed to
+                    # fire on that arm (_pred_covers):
+                    # - targeting arm (bears the direct conditional edge to t,
+                    #   which selector filtering removes): t must still be reached
+                    #   via regular preds, so EVERY group must be covered —
+                    #   otherwise filtering loses t on that arm;
+                    # - non-targeting arm: t can only be reached via regular preds.
+                    #   Either no group fires (t simply not reached on this arm) or
+                    #   EVERY group fires — a partial coverage means t is reached
+                    #   while some group can never complete (e.g. arm B-if reaches
+                    #   J only via a standalone pred Z, while the {C} group is
+                    #   exclusive to B-default) → barrier deadlock.
+                    for c_id in bn_conds:
+                        covered = 0
+                        for g in groups:
+                            if any(
+                                _pred_covers(p, branch_node, c_id, t) for p in g
+                            ):
+                                covered += 1
+                        if c_id in targeting_conds:
+                            if covered != len(groups):
+                                safe = False
+                                break
+                        elif 0 < covered < len(groups):
                             safe = False
                             break
-                    if not safe:
-                        break
+
+                if safe:
+                    skip_targets[branch_node].add(t)
+
+        # Step 1.6: Global per-target decision. A target t may have conditional
+        # edges from multiple branch nodes. self.waits.add(t) is a global side
+        # effect — if any branch's conditional edge to t is NOT filtered, its
+        # TriggerMessage bypasses the BarrierChannel and causes premature
+        # execution. Therefore, only promote t to barrier mode when ALL branch
+        # nodes targeting t are safe (or t was already a barrier node).
+        for t in {t for targets in mixed_targets.values() for t in targets}:
+            safe_branches = {bn for bn, skip in skip_targets.items() if t in skip}
+            all_safe = bool(safe_branches)
+            if all_safe:
+                # Verify every branch_node with a conditional edge to t is safe.
+                for bn, targets in mixed_targets.items():
+                    if t in targets:
+                        if bn not in safe_branches:
+                            all_safe = False
+                            break
+            if all_safe:
+                self.waits.add(t)
+            elif t not in original_waits:
+                # Not all safe and t was not already a barrier node — do NOT
+                # promote to barrier mode and do NOT filter any selector.
+                for bn in list(skip_targets.keys()):
+                    skip_targets[bn].discard(t)
+            # else: t was already in original_waits (pre-existing barrier node).
+            # Keep partial filtering — filter safe selectors, leave unsafe ones.
+
+        # Step 1.7: Plan condition-aware dynamic barriers for wait joins whose
+        # static CNF OR-group provably merges co-firing predecessors (predecessors
+        # owned by overlapping-but-different branch conditions fire in run-
+        # dependent subsets; CNF cannot express "wait for the subset that this run
+        # actually activates" and fires the join on the first arrival, then re-
+        # fires per late arrival — 智能调阅 "组装未来交通 executed after 合并相同
+        # event ids, output missing a part"). Planning happens after Step 1.5/1.6
+        # so those safety checks see the unmodified graph.
+        dyn_plans = _plan_dynamic_condition_barriers(self, skip_targets)
+        reporter_augmentation: dict[str, dict[str, list[str]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        dyn_cond_targets: dict[str, dict[str, set[str]]] = {}
+        # Step 2-5 任一环节抛异常（如 _original_compile 编译失败）都须清理 Step 1.7
+        # 注入的 reporter，否则 reporter 残留在可复用 self 上污染下次 compile 规划
+        # （loop body 图每轮 compile）。故清理放 finally，异常路径也还原图实例。
+        try:
+            if dyn_plans:
+                for join_id, spec in dyn_plans.items():
+                    for reporter, (bn, cond) in spec["reporter_to_cond"].items():
+                        if reporter not in self.nodes:
+                            self.add_node(reporter, _ConditionReporterComponent())
+                            # Reporter → join regular edge: the join is a wait node,
+                            # so the reporter becomes a barrier sender. The compiled
+                            # BarrierChannel is swapped for the condition-aware one
+                            # in Step 4 (same router key, BarrierRouter 不变)。
+                            self.add_edge(reporter, join_id)
+                        # compile() 注入的 fresh_nodes 在 Step 1.7 之前建好,不含
+                        # Step 1.7 动态注册的 reporter;原始 _compile 用 fresh_nodes
+                        # 构建 builder.nodes,reporter 缺失会让 builder.add_edge
+                        # (reporter→join) 抛 KeyError。_compile() 直接调用时
+                        # nodes=None,原始 _compile 回退到 self.nodes(Step 1.7 已加
+                        # reporter),无需注入。
+                        if nodes is not None and reporter not in nodes:
+                            from openjiuwen.core.graph.vertex import Vertex
+                            src = self.nodes[reporter]
+                            fresh = Vertex(reporter, getattr(src, "_executable"))
+                            fresh.is_end_node = src.is_end_node
+                            nodes[reporter] = fresh
+                        reporter_augmentation[bn][cond].append(reporter)
+                    for bn, cond_map in spec["cond_targets"].items():
+                        dyn_cond_targets.setdefault(bn, {}).update(cond_map)
+            # Step 2: Run original _compile (only safe targets are in self.waits).
+            # core d8cd86e12（0.1.17_hotfix 线）给 PregelGraph._compile 加了 nodes
+            # 形参且 compile() 以关键字传入；本补丁整体替换 _compile，签名不同步
+            # 会让工作流在编译期 TypeError（表现为点执行无响应）。develop 线 core
+            # 尚无该形参，探测后按需转发，两条 core 线都可加载本补丁
+            # （test_nested_branch_barrier_compile_sync 钉住转发语义）。
+            if "nodes" in inspect.signature(_original_compile).parameters:
+                compiled = _original_compile(
+                    self, graph_store=graph_store, step_callback=step_callback, nodes=nodes
+                )
             else:
-                # Multiple CNF groups (e.g. nested-diamond cartesian pairing
-                # [{D1,DD},{D2,DD}]). The legacy "every group must contain a
-                # standalone member" contract rejects the new pairing outright
-                # (in a nested diamond every predecessor is condition-owned),
-                # silently abandoning the barrier upgrade.
-                #
-                # Per-arm group-coverage instead. For EACH arm c of branch_node
-                # count the groups that contain a predecessor guaranteed to
-                # fire on that arm (_pred_covers):
-                # - targeting arm (bears the direct conditional edge to t,
-                #   which selector filtering removes): t must still be reached
-                #   via regular preds, so EVERY group must be covered —
-                #   otherwise filtering loses t on that arm;
-                # - non-targeting arm: t can only be reached via regular preds.
-                #   Either no group fires (t simply not reached on this arm) or
-                #   EVERY group fires — a partial coverage means t is reached
-                #   while some group can never complete (e.g. arm B-if reaches
-                #   J only via a standalone pred Z, while the {C} group is
-                #   exclusive to B-default) → barrier deadlock.
-                for c_id in bn_conds:
-                    covered = 0
-                    for g in groups:
-                        if any(
-                            _pred_covers(p, branch_node, c_id, t) for p in g
-                        ):
-                            covered += 1
-                    if c_id in targeting_conds:
-                        if covered != len(groups):
-                            safe = False
-                            break
-                    elif 0 < covered < len(groups):
-                        safe = False
-                        break
-
-            if safe:
-                skip_targets[branch_node].add(t)
-
-    # Step 1.6: Global per-target decision. A target t may have conditional
-    # edges from multiple branch nodes. self.waits.add(t) is a global side
-    # effect — if any branch's conditional edge to t is NOT filtered, its
-    # TriggerMessage bypasses the BarrierChannel and causes premature
-    # execution. Therefore, only promote t to barrier mode when ALL branch
-    # nodes targeting t are safe (or t was already a barrier node).
-    for t in {t for targets in mixed_targets.values() for t in targets}:
-        safe_branches = {bn for bn, skip in skip_targets.items() if t in skip}
-        all_safe = bool(safe_branches)
-        if all_safe:
-            # Verify every branch_node with a conditional edge to t is safe.
-            for bn, targets in mixed_targets.items():
-                if t in targets:
-                    if bn not in safe_branches:
-                        all_safe = False
-                        break
-        if all_safe:
-            self.waits.add(t)
-        elif t not in original_waits:
-            # Not all safe and t was not already a barrier node — do NOT
-            # promote to barrier mode and do NOT filter any selector.
-            for bn in list(skip_targets.keys()):
-                skip_targets[bn].discard(t)
-        # else: t was already in original_waits (pre-existing barrier node).
-        # Keep partial filtering — filter safe selectors, leave unsafe ones.
-
-    # Step 1.7: Plan condition-aware dynamic barriers for wait joins whose
-    # static CNF OR-group provably merges co-firing predecessors (predecessors
-    # owned by overlapping-but-different branch conditions fire in run-
-    # dependent subsets; CNF cannot express "wait for the subset that this run
-    # actually activates" and fires the join on the first arrival, then re-
-    # fires per late arrival — 智能调阅 "组装未来交通 executed after 合并相同
-    # event ids, output missing a part"). Planning happens after Step 1.5/1.6
-    # so those safety checks see the unmodified graph.
-    dyn_plans = _plan_dynamic_condition_barriers(self, skip_targets)
-    reporter_augmentation: dict[str, dict[str, list[str]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
-    dyn_cond_targets: dict[str, dict[str, set[str]]] = {}
-    # Step 2-5 任一环节抛异常（如 _original_compile 编译失败）都须清理 Step 1.7
-    # 注入的 reporter，否则 reporter 残留在可复用 self 上污染下次 compile 规划
-    # （loop body 图每轮 compile）。故清理放 finally，异常路径也还原图实例。
-    try:
-        if dyn_plans:
-            for join_id, spec in dyn_plans.items():
-                for reporter, (bn, cond) in spec["reporter_to_cond"].items():
-                    if reporter not in self.nodes:
-                        self.add_node(reporter, _ConditionReporterComponent())
-                        # Reporter → join regular edge: the join is a wait node,
-                        # so the reporter becomes a barrier sender. The compiled
-                        # BarrierChannel is swapped for the condition-aware one
-                        # in Step 4 (same router key, BarrierRouter 不变)。
-                        self.add_edge(reporter, join_id)
-                    # compile() 注入的 fresh_nodes 在 Step 1.7 之前建好,不含
-                    # Step 1.7 动态注册的 reporter;原始 _compile 用 fresh_nodes
-                    # 构建 builder.nodes,reporter 缺失会让 builder.add_edge
-                    # (reporter→join) 抛 KeyError。_compile() 直接调用时
-                    # nodes=None,原始 _compile 回退到 self.nodes(Step 1.7 已加
-                    # reporter),无需注入。
-                    if nodes is not None and reporter not in nodes:
-                        from openjiuwen.core.graph.vertex import Vertex
-                        src = self.nodes[reporter]
-                        fresh = Vertex(reporter, getattr(src, "_executable"))
-                        fresh.is_end_node = src.is_end_node
-                        nodes[reporter] = fresh
-                    reporter_augmentation[bn][cond].append(reporter)
-                for bn, cond_map in spec["cond_targets"].items():
-                    dyn_cond_targets.setdefault(bn, {}).update(cond_map)
-        # Step 2: Run original _compile (only safe targets are in self.waits).
-        # core d8cd86e12（0.1.17_hotfix 线）给 PregelGraph._compile 加了 nodes
-        # 形参且 compile() 以关键字传入；本补丁整体替换 _compile，签名不同步
-        # 会让工作流在编译期 TypeError（表现为点执行无响应）。develop 线 core
-        # 尚无该形参，探测后按需转发，两条 core 线都可加载本补丁
-        # （test_nested_branch_barrier_compile_sync 钉住转发语义）。
-        if "nodes" in inspect.signature(_original_compile).parameters:
-            compiled = _original_compile(
-                self, graph_store=graph_store, step_callback=step_callback, nodes=nodes
-            )
-        else:
-            compiled = _original_compile(
-                self, graph_store=graph_store, step_callback=step_callback
-            )
-
-        # Step 3: Replace ConditionalRouter selectors on safe branch nodes.
-        for branch_node, targets_to_skip in skip_targets.items():
-            if not targets_to_skip:
-                continue
-            node = compiled.nodes.get(branch_node)
-            if node is None:
-                continue
-            for router in node.routers:
-                selector = getattr(router, "selector", None)
-                if selector is None:
-                    continue
-                router.selector = _make_filtered_selector(
-                    selector, targets_to_skip
+                compiled = _original_compile(
+                    self, graph_store=graph_store, step_callback=step_callback
                 )
 
-        # Step 4: Swap the standard BarrierChannel of each planned join for the
-        # condition-aware dynamic channel (same key → message routing unchanged).
-        if dyn_plans:
-            for idx, ch in enumerate(compiled.channels):
-                join_id = getattr(ch, "node_name", None)
-                if join_id not in dyn_plans or not isinstance(ch, BarrierChannel):
+            # Step 3: Replace ConditionalRouter selectors on safe branch nodes.
+            for branch_node, targets_to_skip in skip_targets.items():
+                if not targets_to_skip:
                     continue
-                spec = dyn_plans[join_id]
-                compiled.channels[idx] = _ConditionAwareBarrierChannel(
-                    node_name=join_id,
-                    key=ch.key,
-                    preds=spec["preds"],
-                    standalone_preds=spec["standalone_preds"],
-                    cond_targets=spec["cond_targets"],
-                    reporter_to_cond=spec["reporter_to_cond"],
-                    relevant_bns=spec["relevant_bns"],
-                    regular_adj=spec["regular_adj"],
-                )
-                _bug_fix_log("dyn-barrier applied: join_target=%s channel swapped",
-                             join_id)
+                node = compiled.nodes.get(branch_node)
+                if node is None:
+                    continue
+                for router in node.routers:
+                    selector = getattr(router, "selector", None)
+                    if selector is None:
+                        continue
+                    router.selector = _make_filtered_selector(
+                        selector, targets_to_skip
+                    )
 
-        # Step 5: Augment branch selectors so taking a condition also triggers
-        # its reporter nodes. Applied after Step 3's filtered selectors so both
-        # wrappers compose (filter first, then append reporters).
-        for bn, cond_reporters in reporter_augmentation.items():
-            node = compiled.nodes.get(bn)
-            if node is None:
-                continue
-            bn_cond_targets = dyn_cond_targets.get(bn, {})
-            for router in node.routers:
-                selector = getattr(router, "selector", None)
-                if selector is None:
-                    continue
-                router.selector = _make_reporter_augmented_selector(
-                    selector, bn_cond_targets, dict(cond_reporters)
-                )
-    finally:
-        # Step 6: Clean up injected reporter nodes/edges from the reusable
-        # graph. reporters 是 per-compile 产物：compiled Pregel 已持其 fresh
-        # vertex + 通道 + 选择器增强（步骤 4/5），图实例 self 不须保留。放
-        # finally 保证异常路径也还原——否则 Step 2-5 抛异常时 reporter 残留
-        # 在 self 上，下次 compile（loop body 图每轮 compile）漏进 wait_sources
-        # / source_list / regular_pred_map 等 reader → 污染、死锁（review
-        # round 1-4 反复出现的根因）。reader 不必逐个过滤 reporter（根治）。
-        # getattr 防御：self 可能是测试用的最小替身（SimpleNamespace，无 nodes
-        # 属性）或未注入 reporter 的图，此时清理是 no-op，不抛 AttributeError。
-        self_nodes = getattr(self, "nodes", None)
-        if isinstance(self_nodes, dict):
-            reporter_ids = set()
-            for rid in self_nodes:
-                if isinstance(rid, str) and rid.startswith(_COND_REPORTER_PREFIX):
-                    reporter_ids.add(rid)
-            for rid in reporter_ids:
-                self_nodes.pop(rid, None)
-        self_edges = getattr(self, "edges", None)
-        if isinstance(self_edges, list):
-            kept_edges = []
-            for _edge in self_edges:
-                src = _edge[0] if isinstance(_edge, tuple) else _edge
-                if isinstance(src, str) and src.startswith(_COND_REPORTER_PREFIX):
-                    continue
-                kept_edges.append(_edge)
-            self.edges = kept_edges
-        if hasattr(self, "_structure_cache"):
-            self._structure_cache = None  # type: ignore[attr-defined]
+            # Step 4: Swap the standard BarrierChannel of each planned join for the
+            # condition-aware dynamic channel (same key → message routing unchanged).
+            if dyn_plans:
+                for idx, ch in enumerate(compiled.channels):
+                    join_id = getattr(ch, "node_name", None)
+                    if join_id not in dyn_plans or not isinstance(ch, BarrierChannel):
+                        continue
+                    spec = dyn_plans[join_id]
+                    compiled.channels[idx] = _ConditionAwareBarrierChannel(
+                        node_name=join_id,
+                        key=ch.key,
+                        preds=spec["preds"],
+                        standalone_preds=spec["standalone_preds"],
+                        cond_targets=spec["cond_targets"],
+                        reporter_to_cond=spec["reporter_to_cond"],
+                        relevant_bns=spec["relevant_bns"],
+                        regular_adj=spec["regular_adj"],
+                    )
+                    _bug_fix_log("dyn-barrier applied: join_target=%s channel swapped",
+                                 join_id)
 
-    return compiled
+            # Step 5: Augment branch selectors so taking a condition also triggers
+            # its reporter nodes. Applied after Step 3's filtered selectors so both
+            # wrappers compose (filter first, then append reporters).
+            for bn, cond_reporters in reporter_augmentation.items():
+                node = compiled.nodes.get(bn)
+                if node is None:
+                    continue
+                bn_cond_targets = dyn_cond_targets.get(bn, {})
+                for router in node.routers:
+                    selector = getattr(router, "selector", None)
+                    if selector is None:
+                        continue
+                    router.selector = _make_reporter_augmented_selector(
+                        selector, bn_cond_targets, dict(cond_reporters)
+                    )
+        finally:
+            # Step 6: Clean up injected reporter nodes/edges from the reusable
+            # graph. reporters 是 per-compile 产物：compiled Pregel 已持其 fresh
+            # vertex + 通道 + 选择器增强（步骤 4/5），图实例 self 不须保留。放
+            # finally 保证异常路径也还原——否则 Step 2-5 抛异常时 reporter 残留
+            # 在 self 上，下次 compile（loop body 图每轮 compile）漏进 wait_sources
+            # / source_list / regular_pred_map 等 reader → 污染、死锁（review
+            # round 1-4 反复出现的根因）。reader 不必逐个过滤 reporter（根治）。
+            # getattr 防御：self 可能是测试用的最小替身（SimpleNamespace，无 nodes
+            # 属性）或未注入 reporter 的图，此时清理是 no-op，不抛 AttributeError。
+            self_nodes = getattr(self, "nodes", None)
+            if isinstance(self_nodes, dict):
+                reporter_ids = set()
+                for rid in self_nodes:
+                    if isinstance(rid, str) and rid.startswith(_COND_REPORTER_PREFIX):
+                        reporter_ids.add(rid)
+                for rid in reporter_ids:
+                    self_nodes.pop(rid, None)
+            self_edges = getattr(self, "edges", None)
+            if isinstance(self_edges, list):
+                kept_edges = []
+                for _edge in self_edges:
+                    src = _edge[0] if isinstance(_edge, tuple) else _edge
+                    if isinstance(src, str) and src.startswith(_COND_REPORTER_PREFIX):
+                        continue
+                    kept_edges.append(_edge)
+                self.edges = kept_edges
+            if hasattr(self, "_structure_cache"):
+                self._structure_cache = None  # type: ignore[attr-defined]
+
+        return compiled
 
 
 def _compile_with_reporter_init(self, session, **kwargs):
