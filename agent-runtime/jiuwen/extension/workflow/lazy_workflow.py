@@ -46,10 +46,13 @@ class-level ``_STREAM_SOURCE_IDS`` was removed by commit 216a5323), multiple
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, AsyncIterator, Optional
 
 from openjiuwen.core.graph.executable import Input, Output
 from openjiuwen.core.workflow import Workflow, WorkflowCard
+
+logger = logging.getLogger(__name__)
 
 
 class LazyWorkflow(Workflow):
@@ -108,15 +111,30 @@ class LazyWorkflow(Workflow):
 
     @staticmethod
     def _template_mode_enabled() -> bool:
-        """读取 WORKFLOW_TEMPLATE_MODE（默认 on；off 回退旧共享实例行为）。"""
+        """读取 WORKFLOW_TEMPLATE_MODE（默认 on；off 回退旧共享实例行为）。
+
+        仅显式 off/false/0/no 视为关闭；其余取值（含未识别值）默认开启并
+        打 warning，避免拼写/空白等误配置静默回落到旧共享实例模式。
+        """
         try:
             from agent_runtime.common.config import settings
 
-            return str(
-                getattr(settings.cache, "workflow_template_mode", "on")
-            ).lower() == "on"
+            raw = getattr(settings.cache, "workflow_template_mode", "on")
         except Exception:  # noqa: BLE001 - 配置不可用时按默认开启
+            logger.warning(
+                "workflow_template_mode config unavailable, defaulting to on"
+            )
             return True
+        if isinstance(raw, bool):
+            return raw
+        value = str(raw).strip().lower()
+        if value in ("off", "false", "0", "no"):
+            return False
+        if value not in ("on", "true", "1", "yes"):
+            logger.warning(
+                "unknown WORKFLOW_TEMPLATE_MODE=%r, defaulting to on", raw
+            )
+        return True
 
     async def instantiate(self) -> Workflow:
         """Create a fresh executable Workflow for a single execution.
@@ -179,10 +197,27 @@ class LazyWorkflow(Workflow):
                     template = WorkflowTemplate.try_from_workflow(proto)
                     self._template = template
                     self._template_ready = True
+                    if template is None:
+                        logger.warning(
+                            "WorkflowTemplate unavailable for %s; fallback to "
+                            "full IR build per request",
+                            self._ir_path or self._ir_data.get("workflowId", ""),
+                        )
                     return proto
 
         if self._template is not None:
-            return await self._template.instantiate()
+            template = self._template
+            try:
+                return await template.instantiate()
+            except Exception:  # noqa: BLE001 - 实例化失败降级为整图构建
+                logger.warning(
+                    "WorkflowTemplate instantiate failed for %s; falling back "
+                    "to full IR build per request",
+                    self._ir_path or self._ir_data.get("workflowId", ""),
+                    exc_info=True,
+                )
+                if self._template is template:
+                    self._template = None
 
         from jiuwen.serve.controllers.execution.ir_converter import IRConverter
 

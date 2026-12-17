@@ -27,12 +27,12 @@ async def ensure_openjiuwen_workflow_registered(
     deferred to the first ``stream``/``invoke`` call (see ``LazyWorkflow``).
 
     The shell is resolved through ``aget_or_create_workflow_instance``: for
-    published IR the *same* shell is handed out across requests, so the
-    expensive ``build_openjiuwen_workflow_from_ir`` runs once per
-    (ir_path, IR content) instead of once per request. Cross-request reuse of
-    the built graph is safe because execution-time state is sessionized by the
-    static_graph_patch set; unpublished IR and the downgraded path still build
-    a fresh shell every call.
+    published IR the *same* shell is handed out across requests, so IR parsing
+    and template extraction run once per ir_path. In template mode each
+    ``stream``/``invoke`` instantiates a fresh Workflow and fresh components
+    from the read-only ``WorkflowTemplate``; ``WORKFLOW_TEMPLATE_MODE=off``
+    falls back to the legacy shared-instance behavior. Unpublished IR and the
+    downgraded path still build a fresh shell every call.
 
     The registry entry is still removed-and-reregistered per request so a
     stale entry never outlives the IR it was built from.

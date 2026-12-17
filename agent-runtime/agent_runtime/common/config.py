@@ -331,9 +331,11 @@ class CacheSettings(BaseSettings):
         default=100, ge=1, validation_alias="WORKFLOW_INSTANCE_CACHE_NUM"
     )
     # Workflow 静态图模板模式（静态图复用缓存后续）：
-    # - "on"（默认）：缓存只读 WorkflowTemplate，每请求从模板新建 Workflow/组件实例，
-    #   避免共享可变组件实例导致跨请求串扰；
-    # - "off"：回退旧共享实例行为（LazyWorkflow 缓存首个已建 Workflow），用于灰度回退。
+    # - "on"（默认；也接受 true/1/yes，忽略大小写与空白）：缓存只读
+    #   WorkflowTemplate，每请求从模板新建 Workflow/组件实例，避免共享可变
+    #   组件实例导致跨请求串扰；
+    # - "off"（或 false/0/no）：回退旧共享实例行为（LazyWorkflow 缓存首个
+    #   已建 Workflow），用于灰度回退；未识别取值按 on 处理并打 warning。
     workflow_template_mode: str = Field(
         default="on", validation_alias="WORKFLOW_TEMPLATE_MODE"
     )

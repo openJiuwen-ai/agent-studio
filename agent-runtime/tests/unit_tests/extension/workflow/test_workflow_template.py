@@ -322,6 +322,294 @@ async def test_template_preserves_list_barrier_edges():
     assert flat_to_join == []
 
 
+@pytest.mark.asyncio
+async def test_replay_edges_handles_str_start_and_multi_source_end():
+    """START/END 特殊边兼容裸字符串源与多源 END 边，不静默接错边。"""
+    from openjiuwen.core.graph.pregel import END, START
+    from openjiuwen.core.workflow import Workflow, WorkflowCard
+    from jiuwen.extension.workflow.workflow_template import (
+        _normalize_edges,
+        record_component,
+    )
+
+    class _Dummy:
+        def add_component(self, graph, node_id, wait_for_all=False):
+            graph.add_node(node_id, self, wait_for_all=wait_for_all)
+
+    wf = Workflow(card=WorkflowCard(name="wf", id="wf-special", version="1.0"))
+    wf.add_workflow_comp("a", record_component(_Dummy()))
+    wf.add_workflow_comp("b", record_component(_Dummy()))
+    wf._internal.start_comp("a")
+    wf._internal.start_comp("b")
+    wf._internal.end_comp("a")
+    wf._internal.end_comp("b")
+    normalized_proto_edges = sorted(
+        _normalize_edges(wf._internal._graph.edges)
+    )
+    # 构造裸字符串 START 源 + 多源 list END 边
+    new_edges = []
+    for source, target in wf._internal._graph.edges:
+        if target == END:
+            continue
+        if isinstance(source, list) and source == [START]:
+            new_edges.append((START, target))
+        else:
+            new_edges.append((source, target))
+    new_edges.append((["a", "b"], END))
+    wf._internal._graph.edges = new_edges
+
+    tpl = WorkflowTemplate.try_from_workflow(wf)
+    assert tpl is not None
+    clone = await tpl.instantiate()
+    assert sorted(_normalize_edges(clone._internal._graph.edges)) == (
+        normalized_proto_edges
+    )
+    for node_id in ("a", "b"):
+        assert clone._internal._graph.nodes[node_id].is_end_node is True
+
+
+@pytest.mark.asyncio
+async def test_recipe_schema_and_extra_attrs_isolated_per_instance():
+    """构造配方 / schema / 构建期属性按实例复制，不跨请求共享可变容器。"""
+    from openjiuwen.core.workflow import Workflow, WorkflowCard
+    from jiuwen.extension.workflow.workflow_template import record_component
+
+    class _Dummy:
+        def __init__(self, conf):
+            self.conf = conf
+
+        def add_component(self, graph, node_id, wait_for_all=False):
+            graph.add_node(node_id, self, wait_for_all=wait_for_all)
+
+    config = {"nested": {"items": ["seed"]}}
+    schema = {"userFields": {"q": {"nested": "v"}}}
+    wf = Workflow(card=WorkflowCard(name="wf", id="wf-copy", version="1.0"))
+    proto_comp = record_component(_Dummy(config), _Dummy, config)
+    proto_comp._node_def = {"nested": {"x": 1}}
+    proto_comp._workflow_node_ids = {"d"}
+    proto_comp._batch_input_refs = {"out": "${d.userFields.q}"}
+    wf.add_workflow_comp("d", proto_comp, inputs_schema=schema)
+    wf._internal.start_comp("d")
+    wf._internal.end_comp("d")
+
+    tpl = WorkflowTemplate.try_from_workflow(wf)
+    assert tpl is not None
+    wf1 = await tpl.instantiate()
+    wf2 = await tpl.instantiate()
+    c1 = wf1._internal._graph.nodes["d"]._executable
+    c2 = wf2._internal._graph.nodes["d"]._executable
+    assert c1 is not proto_comp and c2 is not proto_comp and c1 is not c2
+
+    # 构造参数（含嵌套容器）逐实例隔离
+    assert c1.conf is not c2.conf
+    assert c1.conf is not config
+    assert c1.conf["nested"] is not c2.conf["nested"]
+    c1.conf["nested"]["items"].append("mutated")
+    assert c2.conf["nested"]["items"] == ["seed"]
+    assert config["nested"]["items"] == ["seed"]
+
+    # schema / 构建期属性逐实例隔离
+    spec1 = wf1._internal._workflow_config.spec.comp_configs["d"]
+    spec2 = wf2._internal._workflow_config.spec.comp_configs["d"]
+    assert spec1.io_configs.inputs_schema is not spec2.io_configs.inputs_schema
+    spec1.io_configs.inputs_schema["userFields"]["q"]["nested"] = "changed"
+    assert spec2.io_configs.inputs_schema["userFields"]["q"]["nested"] == "v"
+    assert c1._node_def is not c2._node_def
+    assert c1._node_def["nested"] is not c2._node_def["nested"]
+    c1._node_def["nested"]["x"] = 2
+    assert c2._node_def["nested"]["x"] == 1
+    # _workflow_node_ids 为模板冻结的只读快照：实例共享同一份，但不与原型共享
+    assert c1._workflow_node_ids is c2._workflow_node_ids
+    assert c1._workflow_node_ids is not proto_comp._workflow_node_ids
+    assert c1._batch_input_refs is not c2._batch_input_refs
+
+
+def test_branch_snapshot_normalizes_string_target():
+    """branch.target 为字符串时快照不能拆成字符列表。"""
+    from types import SimpleNamespace
+    from openjiuwen.core.workflow.components.flow.branch_router import BranchRouter
+    from jiuwen.extension.workflow.workflow_template import (
+        _restore_branch_specs,
+        _snapshot_branch_specs,
+    )
+
+    router = BranchRouter()
+    router._branches.append(
+        SimpleNamespace(_condition=lambda: True, target="node_1", branch_id="b1")
+    )
+    snapshot = _snapshot_branch_specs(SimpleNamespace(_router=router))
+    branches = snapshot["branches"]
+    assert len(branches) == 1
+    assert branches[0][1] == ["node_1"]
+    assert branches[0][2] == "b1"
+
+    restored = SimpleNamespace(_router=BranchRouter())
+    _restore_branch_specs(restored, snapshot)
+    assert restored._router._branches[0].target == ["node_1"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("on", True),
+        (" ON ", True),
+        ("true", True),
+        ("1", True),
+        (True, True),
+        ("off", False),
+        (" OFF ", False),
+        ("false", False),
+        ("0", False),
+        (False, False),
+        ("enabled", True),
+        (None, True),
+    ],
+)
+def test_template_mode_enabled_normalization(monkeypatch, raw, expected):
+    from agent_runtime.common.config import settings
+    from jiuwen.extension.workflow.lazy_workflow import LazyWorkflow
+
+    monkeypatch.setattr(
+        settings.cache, "workflow_template_mode", raw, raising=False
+    )
+    assert LazyWorkflow._template_mode_enabled() is expected
+
+
+@pytest.mark.asyncio
+async def test_loop_group_card_id_stable_across_builds_and_template_instances():
+    """LoopGroup card.id 必须稳定，避免跨请求 checkpoint scope 漂移。"""
+    from openjiuwen.core.workflow.components.flow.loop.loop_comp import LoopComponent
+
+    def _loop_card_ids(wf):
+        ids = []
+        for vertex in wf._internal._graph.nodes.values():
+            comp = vertex._executable
+            if isinstance(comp, LoopComponent):
+                ids.append(comp._loop_group.config().card.id)
+        return ids
+
+    proto1 = await _build("workflow_loop.json")
+    proto2 = await _build("workflow_loop.json")
+    ids1 = _loop_card_ids(proto1)
+    ids2 = _loop_card_ids(proto2)
+    assert ids1 and ids1 == ids2
+    tpl = WorkflowTemplate.try_from_workflow(proto1)
+    assert tpl is not None
+    wf1 = await tpl.instantiate()
+    wf2 = await tpl.instantiate()
+    assert _loop_card_ids(wf1) == ids1
+    assert _loop_card_ids(wf2) == ids1
+
+
+@pytest.mark.asyncio
+async def test_template_instantiate_failure_falls_back_to_full_build(monkeypatch):
+    """模板实例化抛错时清空模板并降级整图构建，避免后续请求持续踩雷。"""
+    lazy = await IRConverter.async_ir_to_workflow(_load_ir("workflow_message.json"))
+    wf1 = await lazy.instantiate()
+    wf2 = await lazy.instantiate()
+    assert wf1 is not wf2
+    assert lazy._template is not None
+
+    async def _broken_instantiate(self):
+        raise RuntimeError("template instantiate broken")
+
+    monkeypatch.setattr(WorkflowTemplate, "instantiate", _broken_instantiate)
+    wf3 = await lazy.instantiate()
+    assert lazy._template is None
+    assert wf3 is not wf2
+    wf4 = await lazy.instantiate()
+    assert wf4 is not wf3
+    for comp_id in wf3._internal._graph.nodes:
+        assert (
+            wf3._internal._graph.nodes[comp_id]._executable
+            is not wf4._internal._graph.nodes[comp_id]._executable
+        )
+
+
+def test_flow_agent_template_clone_factory_isolated():
+    """FlowAgent 模板克隆工厂：配置逐实例复制，model/tools 只读共享。"""
+    from jiuwen.extension.workflow_node.flow_agent import (
+        FlowAgent,
+        FlowAgentConfig,
+    )
+
+    cfg = FlowAgentConfig(system_prompt="prompt", max_iteration=3)
+    model = object()
+    tool = object()
+    agent = FlowAgent(config=cfg, tools=[tool], model=model)
+    factory = agent.template_clone_factory()
+    clone1 = factory()
+    clone2 = factory()
+    assert clone1 is not agent and clone2 is not agent and clone1 is not clone2
+    assert clone1._config is not cfg
+    assert clone1._config == cfg
+    assert clone1._config is not clone2._config
+    assert clone1._tools == [tool]
+    assert clone1._tools is not agent._tools
+    assert clone1._tools is not clone2._tools
+    assert clone1._model is model and clone2._model is model
+
+
+@pytest.mark.asyncio
+async def test_llm_react_template_instantiate_reuses_converted_parts(monkeypatch):
+    """LLMReAct 模板克隆不重跑 provider/工具加载，每请求仍为全新 FlowAgent。"""
+    from unittest.mock import AsyncMock, MagicMock
+    from openjiuwen.core.workflow import Workflow, WorkflowCard
+    from jiuwen.serve.controllers.execution import ir_converter as ic
+    from jiuwen.extension.workflow_node.flow_agent import FlowAgent
+
+    configs = {
+        "systemPrompt": "p",
+        "model": {
+            "modelName": "m",
+            "extension": {"authId": "a"},
+            "modelType": "LLM",
+        },
+        "plugins": [],
+    }
+    provider = AsyncMock()
+    llm_conf = MagicMock()
+    llm_conf.model_client_config.request_scoped_auth = False
+    provider.get_llm_config = AsyncMock(return_value=llm_conf)
+    model_obj = MagicMock()
+    import openjiuwen.core.foundation.llm as llm_module
+    import agent_runtime.common.trace_compat as trace_compat
+
+    monkeypatch.setattr(ic, "_get_model_config_provider", lambda: provider)
+    monkeypatch.setattr(
+        llm_module, "Model", lambda *a, **kwargs: model_obj
+    )
+    monkeypatch.setattr(
+        trace_compat,
+        "build_traced_model",
+        lambda model, **kwargs: model,
+    )
+
+    component_info = await IRConverter._create_component(
+        {"id": "agent", "name": "Agent", "type": "jiuwen.LLMReAct",
+         "configs": configs},
+        None,
+    )
+    component = component_info[0]
+    wf = Workflow(card=WorkflowCard(name="wf", id="wf-react", version="1.0"))
+    wf.add_workflow_comp("agent", component)
+    wf._internal.start_comp("agent")
+    wf._internal.end_comp("agent")
+
+    tpl = WorkflowTemplate.try_from_workflow(wf)
+    assert tpl is not None
+    w1 = await tpl.instantiate()
+    w2 = await tpl.instantiate()
+    assert provider.get_llm_config.await_count == 1
+    c1 = w1._internal._graph.nodes["agent"]._executable
+    c2 = w2._internal._graph.nodes["agent"]._executable
+    assert isinstance(c1, FlowAgent)
+    assert isinstance(c2, FlowAgent)
+    assert c1 is not component and c2 is not component and c1 is not c2
+    assert c1._config is not c2._config
+    assert c1._model is model_obj and c2._model is model_obj
+
+
 def test_create_component_returns_all_record_recipes():
     """_create_component 的每个 return 分支都必须记录组件克隆配方（loop 由模板特判）。"""
     import ast
@@ -344,6 +632,7 @@ def test_create_component_returns_all_record_recipes():
         rendered = ast.unparse(node)
         assert (
             "record_component" in call_names
+            or "attach_clone_factory" in call_names
             or "LoopComponent" in call_names
             or "loop_comp" in rendered
         ), f"return 分支缺少 record_component: {rendered}"

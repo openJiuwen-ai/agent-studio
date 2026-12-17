@@ -23,8 +23,10 @@ import functools
 import inspect
 import logging
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass
 from typing import Any, Callable, Optional
+
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,36 @@ def freeze_recipe_value(value: Any) -> Any:
         return copy.deepcopy(value)
     except Exception:  # noqa: BLE001 - 无法深拷贝的对象原样保留
         return value
+
+
+def copy_recipe_value(value: Any) -> Any:
+    """按实例复制配方中的可变容器，叶子对象保持原引用。
+
+    用于实例化阶段隔离每个请求的组件构造参数 / schema / 构建期属性：
+    dict/list/tuple/set 递归重建，pydantic 配置模型按实例深拷贝，其余对象
+    （模型、工具、函数等定义级只读对象）保持共享引用。
+    """
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {key: copy_recipe_value(val) for key, val in value.items()}
+    if isinstance(value, list):
+        return [copy_recipe_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(copy_recipe_value(item) for item in value)
+    if isinstance(value, set):
+        return {copy_recipe_value(item) for item in value}
+    if isinstance(value, BaseModel):
+        try:
+            return value.model_copy(deep=True)
+        except Exception:  # noqa: BLE001 - 复制失败时保留原对象
+            return value
+    if is_dataclass(value) and not isinstance(value, type):
+        try:
+            return copy.deepcopy(value)
+        except Exception:  # noqa: BLE001 - 复制失败时保留原对象
+            return value
+    return value
 
 
 class _ComponentCallRecipe:
@@ -123,7 +155,13 @@ class _FrozenCallRecipe:
         self.kwargs = kwargs
 
     async def build(self) -> Any:
-        result = self.factory(*self.args, **self.kwargs)
+        # 每个实例使用独立的可变容器副本，避免组件构造/执行期原地修改
+        # 污染模板冻结数据或其他并发请求的实例配置。
+        args = tuple(copy_recipe_value(arg) for arg in self.args)
+        kwargs = {
+            key: copy_recipe_value(val) for key, val in self.kwargs.items()
+        }
+        result = self.factory(*args, **kwargs)
         if inspect.isawaitable(result):
             result = await result
         return result
@@ -178,8 +216,15 @@ def _snapshot_branch_specs(component: Any) -> Optional[dict]:
         return None
     branches = []
     for branch in router._branches:  # pylint: disable=protected-access
+        raw_target = branch.target
+        if raw_target is None:
+            targets = []
+        elif isinstance(raw_target, (list, tuple)):
+            targets = list(raw_target)
+        else:
+            targets = [raw_target]
         branches.append(
-            (branch._condition, list(branch.target or []), branch.branch_id)  # pylint: disable=protected-access
+            (branch._condition, targets, branch.branch_id)  # pylint: disable=protected-access
         )
     return {
         "branches": branches,
@@ -212,8 +257,10 @@ def _extract_extra_attrs(component: Any) -> dict:
         except Exception:  # noqa: BLE001
             extra["_node_def"] = component._node_def  # pylint: disable=protected-access
     if hasattr(component, "_workflow_node_ids"):
-        # 所有组件共享同一只读 node_id 集合；模板层共享引用，不再逐节点深拷贝
-        extra["_workflow_node_ids"] = component._workflow_node_ids  # pylint: disable=protected-access
+        # 模板提取时复制一次；实例化时再按实例共享只读快照，避免与原型共享
+        extra["_workflow_node_ids"] = copy_recipe_value(
+            component._workflow_node_ids  # pylint: disable=protected-access
+        )
     if hasattr(component, "_expect_mix"):
         extra["_expect_mix"] = component._expect_mix  # pylint: disable=protected-access
     if hasattr(component, "_batch_input_refs"):
@@ -226,11 +273,13 @@ def _extract_extra_attrs(component: Any) -> dict:
 
 def _apply_extra_attrs(component: Any, extra: dict) -> None:
     for attr, value in extra.items():
-        if attr == "_batch_input_refs":
-            # 每个实例持有独立 dict，避免跨实例共享可变容器
-            setattr(component, attr, dict(value or {}))
-        else:
+        if attr in ("_expect_mix", "_workflow_node_ids"):
+            # _workflow_node_ids 是模板冻结的只读全量节点 id 快照（O(节点数)），
+            # 读取侧只做 key 判断，逐实例复制代价高；模板提取时已与原型隔离。
             setattr(component, attr, value)
+        else:
+            # 每个实例持有独立可变容器，避免跨实例共享
+            setattr(component, attr, copy_recipe_value(value))
 
 
 def _freeze_component_recipe(component: Any) -> Optional[Any]:
@@ -357,11 +406,22 @@ class _BaseWorkflowTemplate:
     start_nodes: list
     end_nodes: list
     is_loop: bool
+    card_id: Optional[str] = None
 
     async def instantiate_loop_group(self) -> Any:
         from openjiuwen.core.workflow.components.flow.loop.loop_comp import LoopGroup
 
         loop_group = LoopGroup()
+        if self.card_id:
+            try:
+                # 循环体 checkpoint scope 含 LoopGroup 的 card.id；必须与原型
+                # 保持一致，否则跨请求中断恢复会命中不同 checkpoint ns。
+                loop_group.config().card.id = self.card_id
+            except Exception:  # noqa: BLE001 - 引擎配置结构变化时保留默认 id
+                logger.warning(
+                    "failed to restore loop group card id %r", self.card_id,
+                    exc_info=True,
+                )
         await _instantiate_base(loop_group, self)
         return loop_group
 
@@ -372,15 +432,22 @@ def _extract_nodes(base: Any, is_loop: bool) -> Optional[list]:
     workflow_config = getattr(base, "_workflow_config", None)
     spec = getattr(workflow_config, "spec", None)
     if graph is None or spec is None:
+        logger.warning("workflow template extraction skipped: graph/spec missing")
         return None
     spec_configs = getattr(spec, "comp_configs", None) or {}
     if set(graph.nodes) != set(spec_configs):
+        logger.warning(
+            "workflow template extraction skipped: graph nodes != spec comp_configs"
+        )
         return None
 
     node_ids = getattr(base, "_node_ids", None) if is_loop else None
     ordered_ids = list(graph.nodes.keys())
     if node_ids:
         if set(node_ids) != set(ordered_ids):
+            logger.warning(
+                "workflow template extraction skipped: loop node ids mismatch"
+            )
             return None
         ordered_ids = list(node_ids)
 
@@ -391,6 +458,11 @@ def _extract_nodes(base: Any, is_loop: bool) -> Optional[list]:
         component = vertex._executable  # pylint: disable=protected-access
         recipe = _freeze_node_recipe(component)
         if recipe is None:
+            logger.warning(
+                "workflow template extraction skipped: no clone recipe for %s (%s)",
+                comp_id,
+                type(component).__name__,
+            )
             return None
         node_spec = spec_configs[comp_id]
         io_configs = node_spec.io_configs
@@ -445,6 +517,9 @@ def _try_build_base_template(base: Any, is_loop: bool) -> Optional["_BaseWorkflo
                 if getattr(vertex, "is_end_node", False)
             ]
         if not _check_graph_edges_consistent(internal, spec, start_nodes, end_nodes):
+            logger.warning(
+                "workflow template extraction skipped: graph edges mismatch"
+            )
             return None
         # 直接捕获 graph.edges 的原始形态（含 list 源）。list 源在 PregelGraph
         # 中代表 AND barrier 边：[done_a, done_b, ...] -> join；若按 spec.edges
@@ -456,6 +531,12 @@ def _try_build_base_template(base: Any, is_loop: bool) -> Optional["_BaseWorkflo
         stream_edges = {
             src: list(targets) for src, targets in (spec.stream_edges or {}).items()
         }
+        card_id = None
+        if is_loop:
+            try:
+                card_id = getattr(internal.config().card, "id", None)
+            except Exception:  # noqa: BLE001 - 结构不完整时按无 card_id 处理
+                card_id = None
         return _BaseWorkflowTemplate(
             nodes=nodes,
             edges=edges,
@@ -463,6 +544,7 @@ def _try_build_base_template(base: Any, is_loop: bool) -> Optional["_BaseWorkflo
             start_nodes=start_nodes,
             end_nodes=end_nodes,
             is_loop=is_loop,
+            card_id=card_id,
         )
     except Exception:  # noqa: BLE001 - 提取失败回退原构建路径
         logger.warning("workflow template extraction failed", exc_info=True)
@@ -476,21 +558,18 @@ async def _instantiate_nodes(base: Any, template: _BaseWorkflowTemplate) -> None
         component = await entry.recipe.build()
         _restore_branch_specs(component, entry.branch_specs)
         _apply_extra_attrs(component, entry.extra_attrs)
-        name_kwargs = {}
+        add_kwargs = {
+            "wait_for_all": entry.wait_for_all,
+            "inputs_schema": copy_recipe_value(entry.inputs_schema),
+            "outputs_schema": copy_recipe_value(entry.outputs_schema),
+            "stream_inputs_schema": copy_recipe_value(entry.stream_inputs_schema),
+            "stream_outputs_schema": copy_recipe_value(entry.stream_outputs_schema),
+            "comp_ability": list(entry.abilities) if entry.abilities else None,
+        }
         if entry.name is not None and supports_name:
-            name_kwargs["name"] = entry.name
+            add_kwargs["name"] = entry.name
         if is_loop:
-            base.add_workflow_comp(
-                entry.comp_id,
-                component,
-                wait_for_all=entry.wait_for_all,
-                inputs_schema=entry.inputs_schema,
-                outputs_schema=entry.outputs_schema,
-                stream_inputs_schema=entry.stream_inputs_schema,
-                stream_outputs_schema=entry.stream_outputs_schema,
-                comp_ability=list(entry.abilities) if entry.abilities else None,
-                **name_kwargs,
-            )
+            base.add_workflow_comp(entry.comp_id, component, **add_kwargs)
             # LoopGroup.add_workflow_comp 不接收 timeout/exception 参数，
             # 直接回填 NodeSpec 字段（与 _add_workflow_comp_with_exception 等价）
             spec_cfgs = getattr(
@@ -498,24 +577,18 @@ async def _instantiate_nodes(base: Any, template: _BaseWorkflowTemplate) -> None
             )
             if spec_cfgs and entry.comp_id in spec_cfgs:
                 node_cfg = spec_cfgs[entry.comp_id]
-                node_cfg.exception_config = entry.exception_config
+                node_cfg.exception_config = copy_recipe_value(
+                    entry.exception_config
+                )
                 node_cfg.timeout = entry.timeout
                 node_cfg.max_retries = entry.max_retries
         else:
-            base.add_workflow_comp(
-                entry.comp_id,
-                component,
-                wait_for_all=entry.wait_for_all,
-                inputs_schema=entry.inputs_schema,
-                outputs_schema=entry.outputs_schema,
-                stream_inputs_schema=entry.stream_inputs_schema,
-                stream_outputs_schema=entry.stream_outputs_schema,
-                comp_ability=list(entry.abilities) if entry.abilities else None,
-                max_retries=entry.max_retries,
-                timeout=entry.timeout,
-                exception_config=entry.exception_config,
-                **name_kwargs,
+            add_kwargs["max_retries"] = entry.max_retries
+            add_kwargs["timeout"] = entry.timeout
+            add_kwargs["exception_config"] = copy_recipe_value(
+                entry.exception_config
             )
+            base.add_workflow_comp(entry.comp_id, component, **add_kwargs)
 
 
 async def _replay_edges(target: Any, template: _BaseWorkflowTemplate, is_loop: bool) -> None:
@@ -529,14 +602,12 @@ async def _replay_edges(target: Any, template: _BaseWorkflowTemplate, is_loop: b
             stream_remaining[(source, target_id)] += 1
     for raw_source, target_id in template.edges:
         source = list(raw_source) if isinstance(raw_source, list) else raw_source
+        sources = source if isinstance(source, list) else [source]
         if target_id == END:
-            internal.end_comp(source[0])
+            for node_id in sources:
+                internal.end_comp(node_id)
             continue
-        if (
-            isinstance(source, list)
-            and len(source) == 1
-            and source[0] == START
-        ):
+        if sources == [START]:
             internal.start_comp(target_id)
             continue
         if (
@@ -575,6 +646,12 @@ class WorkflowTemplate:
         try:
             base_template = _try_build_base_template(workflow, is_loop=False)
             if base_template is None:
+                card = getattr(workflow, "_card", None)
+                logger.warning(
+                    "workflow template unavailable, fallback to full IR build per "
+                    "request: workflow=%s",
+                    getattr(card, "id", "") or "",
+                )
                 return None
             card = copy.deepcopy(getattr(workflow, "_card", None))
             return cls(

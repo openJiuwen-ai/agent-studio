@@ -82,6 +82,7 @@ from jiuwen.extension.workflow_node.sub_workflow import SubWorkflow
 from jiuwen.extension.workflow.lazy_workflow import LazyWorkflow
 from jiuwen.extension.workflow.workflow_template import (
     attach_clone_factory,
+    copy_recipe_value,
     freeze_recipe_value,
     record_component,
 )
@@ -2857,15 +2858,7 @@ class IRConverter:
             _identity = _TRACE_IDENTITY.get()
             component = await _convert_llm_react_node(configs, node_id, identity=_identity)
             return (
-                record_component(
-                    component,
-                    lambda cfg, nid, identity: _convert_llm_react_node(
-                        cfg, nid, identity=identity
-                    ),
-                    configs,
-                    node_id,
-                    _identity,
-                ),
+                attach_clone_factory(component, component.template_clone_factory()),
                 node_type,
                 configs,
             )
@@ -2875,7 +2868,7 @@ class IRConverter:
             return (
                 record_component(
                     SubWorkflow({**configs, "node_id": node_id}),
-                    lambda cfg: SubWorkflow(dict(cfg)),
+                    lambda cfg: SubWorkflow(copy_recipe_value(cfg)),
                     _sub_configs,
                 ),
                 node_type,
@@ -2901,6 +2894,15 @@ class IRConverter:
 
         if node_type == "jiuwen.loop":
             loop_group = LoopGroup()
+            # 循环体 checkpoint scope 使用 LoopGroup card.id；派生自父工作流 + 节点
+            # 的稳定 id，保证中断恢复跨请求命中同一 checkpoint ns（不能留随机 uuid）。
+            _loop_identity = _TRACE_IDENTITY.get() or {}
+            _loop_scope = _loop_identity.get("workflow_id") or "workflow"
+            if node_id:
+                try:
+                    loop_group.config().card.id = f"{_loop_scope}:{node_id}"
+                except Exception:  # noqa: BLE001 - 测试桩或引擎结构差异保留默认 id
+                    logger.debug("failed to set stable loop group card id", exc_info=True)
             loop_body = configs.get("loopBody") or []
 
             # Resolve string IDs to full node objects
@@ -3407,7 +3409,9 @@ class IRConverter:
 
             def _freeze_sub_factory(cfg=sub_configs, child=child_workflow):
                 frozen_cfg = freeze_recipe_value(cfg)
-                return lambda: SubWorkflow(dict(frozen_cfg), sub_workflow=child)
+                return lambda: SubWorkflow(
+                    copy_recipe_value(frozen_cfg), sub_workflow=child
+                )
 
             component = attach_clone_factory(
                 SubWorkflow(
@@ -3418,7 +3422,7 @@ class IRConverter:
                 # 实例化全新子图（子壳未物化模板前同样不共享已建 Workflow）。
                 # 配置深拷贝推迟到模板提取阶段，避免试运行等不走缓存路径的构建开销。
                 lambda cfg=sub_configs, child=child_workflow: SubWorkflow(
-                    dict(cfg), sub_workflow=child
+                    copy_recipe_value(cfg), sub_workflow=child
                 ),
                 freeze=_freeze_sub_factory,
             )

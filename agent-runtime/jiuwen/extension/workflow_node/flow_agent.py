@@ -166,6 +166,25 @@ class FlowAgent(WorkflowComponent):
         # 不得重复建 ReActAgent / 重复注册工具与 rail
         self._init_lock: asyncio.Lock = asyncio.Lock()
 
+    def template_clone_factory(self):
+        """返回无参模板克隆工厂：重建 FlowAgent 实例（配置逐实例拷贝）。
+
+        模型与工具作定义级只读对象共享（token 由 request_scoped_model 按请求
+        注入）；避免模板每次实例化重跑模型构建与工具注册。
+        """
+        config = self._config
+        tools = list(self._tools)
+        model = self._model
+
+        def _clone() -> "FlowAgent":
+            return FlowAgent(
+                config=config.model_copy(deep=True),
+                tools=list(tools),
+                model=model,
+            )
+
+        return _clone
+
     # =========================================================================
     # 初始化与 Agent 创建
     # =========================================================================

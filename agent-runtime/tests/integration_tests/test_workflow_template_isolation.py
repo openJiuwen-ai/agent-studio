@@ -15,11 +15,14 @@ from agent_runtime.common.config import settings
 from jiuwen.extension.workflow.workflow_template import WorkflowTemplate
 from jiuwen.serve.controllers.execution import workflow_instance_cache as wic
 from jiuwen.serve.controllers.execution.ir_converter import IRConverter
+from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.workflow import create_workflow_session
 
 _IR_DIR = Path(__file__).resolve().parents[1] / "resource" / "ir_file"
 CODE_IR_PATH = _IR_DIR / "workflow_code.json"
 MESSAGE_IR_PATH = _IR_DIR / "workflow_message.json"
+LOOP_IR_PATH = _IR_DIR / "workflow_loop.json"
+QA_IR_PATH = _IR_DIR / "workflow_qa.json"
 
 
 @pytest.fixture(autouse=True)
@@ -147,3 +150,93 @@ async def test_cached_shell_each_stream_instantiates_fresh_workflow(monkeypatch)
                     wf._internal._graph.nodes[comp_id]._executable
                     is not other._internal._graph.nodes[comp_id]._executable
                 )
+
+
+def _loop_qa_ir() -> dict:
+    """构造循环体内含 FlowQA（needReply）的 IR，用于循环中断恢复测试。"""
+    import copy
+
+    loop_ir = json.loads(LOOP_IR_PATH.read_text(encoding="utf-8"))
+    qa_ir = json.loads(QA_IR_PATH.read_text(encoding="utf-8"))
+    qa_node = next(c for c in qa_ir["components"] if c["type"] == "EI.qa")
+    qa_node = copy.deepcopy(qa_node)
+    body_id = "node_1781166714859"
+    qa_node["id"] = body_id
+    qa_node["name"] = "问答"
+    qa_node["inputs"] = {
+        "userFields": {"user_input": "${node_start.systemFields.query}"}
+    }
+    components = []
+    for comp in loop_ir["components"]:
+        if comp["type"] == "jiuwen.message":
+            continue
+        if comp["type"] == "jiuwen.loop":
+            comp = copy.deepcopy(comp)
+            comp["inputs"]["numLoopVar"] = 1
+            comp["inputs"]["intermediateLoopVar"]["out_middle"] = (
+                "${node_start.systemFields.query}"
+            )
+        components.append(comp)
+    components.append(qa_node)
+    loop_ir["components"] = components
+    return loop_ir
+
+
+async def _drive_inputs(workflow, session, inputs):
+    chunks = []
+    async for chunk in workflow.stream(inputs, session):
+        chunks.append(chunk)
+    return chunks
+
+
+def _has_final(chunks) -> bool:
+    return any(getattr(c, "type", None) == "workflow_final" for c in chunks)
+
+
+def _has_interaction(chunks) -> bool:
+    return any(
+        isinstance(getattr(c, "type", None), str)
+        and "__interaction__" in c.type
+        for c in chunks
+    )
+
+
+@pytest.mark.asyncio
+async def test_loop_qa_interrupt_resume_across_template_instances():
+    """循环内 QA 中断-恢复跨原型/模板实例可用（LoopGroup card.id 稳定）。"""
+    lazy = await IRConverter.async_ir_to_workflow(_loop_qa_ir())
+
+    # 第 1 次请求：新构建原型，循环内 QA 中断
+    wf1 = await lazy.instantiate()
+    out1 = await _drive_inputs(
+        wf1, create_workflow_session(session_id="loop-qa-proto"),
+        {"query": "hello"},
+    )
+    assert _has_interaction(out1)
+    assert not _has_final(out1)
+
+    # 第 2 次请求：重新构建原型并提取模板，恢复上一轮中断
+    wf2 = await lazy.instantiate()
+    out2 = await _drive_inputs(
+        wf2, create_workflow_session(session_id="loop-qa-proto"),
+        InteractiveInput(raw_inputs="yes"),
+    )
+    assert _has_final(out2)
+    assert not _has_interaction(out2)
+
+    # 第 3/4 次请求：模板实例克隆（全新 Workflow/组件）跨请求中断恢复
+    wf3 = await lazy.instantiate()
+    out3 = await _drive_inputs(
+        wf3, create_workflow_session(session_id="loop-qa-template"),
+        {"query": "again"},
+    )
+    assert _has_interaction(out3)
+    assert not _has_final(out3)
+
+    wf4 = await lazy.instantiate()
+    out4 = await _drive_inputs(
+        wf4, create_workflow_session(session_id="loop-qa-template"),
+        InteractiveInput(raw_inputs="done"),
+    )
+    assert _has_final(out4)
+    assert not _has_interaction(out4)
