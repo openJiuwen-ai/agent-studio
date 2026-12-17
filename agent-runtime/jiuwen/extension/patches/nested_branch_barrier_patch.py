@@ -42,8 +42,22 @@ def _bug_fix_log(msg: str, *args) -> None:
 
 
 def _sanitize_barrier_id(value: str) -> str:
-    sanitized = re.sub(r"[^0-9a-zA-Z_]+", "_", value or "")
-    return sanitized.strip("_") or "unknown"
+    # 无碰撞清洗：每个非 [0-9a-zA-Z_] 字符映射为 "_" + 两位 hex（单下划线
+    # 前缀），字段分隔符用 "__"（双下划线）。单下划线转义不会在字段内产生
+    # "__"，故分隔符与转义不冲突 → join-a 与 join_a 清洗后分别为 join_2da、
+    # join_5fa，不再碰撞（碰撞时第二个 reporter 不 add_node/add_edge 但
+    # reporter_to_cond 已建映射 → 该条件播报永不达 join → 死锁）。
+    s = value or ""
+    out = []
+    for ch in s:
+        if ch.isalnum():
+            out.append(ch)
+        elif ch == "_":
+            out.append("_5f")
+        else:
+            out.append(f"_{ord(ch):02x}")
+    result = "".join(out)
+    return result or "unknown"
 
 
 def _compute_scc(adj: dict[str, list[str]]) -> dict[str, int]:
@@ -994,9 +1008,20 @@ def _plan_dynamic_condition_barriers(self) -> dict[str, dict]:
     for (src, tgt) in self.edges:
         if isinstance(tgt, str) and tgt in self.waits:
             if isinstance(src, str):
+                # 过滤本补丁前次 compile 注入的 reporter 节点：reporter 是
+                # build 期产物，被持久写回 self.edges（同 PregelGraph 可被
+                # 反复 compile，如 loop body 图每轮 compile 一次）。若计入
+                # wait_sources 当作 join 前驱，reporter 无条件归属会被归入
+                # standalone_preds，使 is_ready 的 required 恒含全部 reporter
+                # → join 永不就绪（死锁）。reporter 本是被动消息源，非 join
+                # 的逻辑前驱，规划时一律剔除。
+                if src.startswith(_COND_REPORTER_PREFIX):
+                    continue
                 wait_sources[tgt].add(src)
             elif isinstance(src, list):
-                wait_sources[tgt].update(src)
+                wait_sources[tgt].update(
+                    s for s in src if not s.startswith(_COND_REPORTER_PREFIX)
+                )
 
     plans: dict[str, dict] = {}
     for join_id, preds in wait_sources.items():

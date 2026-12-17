@@ -130,7 +130,8 @@ def _find_dyn_channel(compiled):
 
 
 def _reporter_id(g, join, bn, cond):
-    # 与生产 reporter id 构造一致：bn/cond 经 _sanitize_barrier_id（横线等转下划线）。
+    # 与生产 reporter id 构造一致：bn/cond 经 _sanitize_barrier_id（不可逆，
+    # - → _2d，_ → _5f），故 cond 参数须用生产 branch_id 原值（连字符 ctx-if）。
     prefix = (
         f"{_COND_REPORTER_PREFIX}{_sanitize_barrier_id(join)}"
         f"__{_sanitize_barrier_id(bn)}__{_sanitize_barrier_id(cond)}"
@@ -179,7 +180,7 @@ def test_ctx_if_run_waits_for_all_activated_preds():
     compiled = g._compile()
     ch = _find_dyn_channel(compiled)
 
-    r_ctx_if = _reporter_id(g, "JOIN", "ctx", "ctx_if")
+    r_ctx_if = _reporter_id(g, "JOIN", "ctx", "ctx-if")
     _accept(ch, r_ctx_if)
 
     _accept(ch, "L1")
@@ -197,8 +198,8 @@ def test_intent_b0_run_waits_for_loops_only():
     compiled = g._compile()
     ch = _find_dyn_channel(compiled)
 
-    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx_default"))
-    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent_b0"))
+    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx-default"))
+    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent-b0"))
     _accept(ch, "L2")
     assert ch.is_ready(), "L2 is the only activated predecessor"
 
@@ -209,8 +210,8 @@ def test_intent_b4_run_waits_for_f_only():
     compiled = g._compile()
     ch = _find_dyn_channel(compiled)
 
-    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx_default"))
-    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent_b4"))
+    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx-default"))
+    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent-b4"))
     _accept(ch, "F")
     assert ch.is_ready(), "F is the only activated predecessor"
 
@@ -221,8 +222,8 @@ def test_dead_branch_run_never_ready():
     compiled = g._compile()
     ch = _find_dyn_channel(compiled)
 
-    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx_default"))
-    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent_b1"))
+    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx-default"))
+    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent-b1"))
     assert not ch.is_ready()
 
 
@@ -232,10 +233,10 @@ def test_unreported_relevant_branch_defers_readiness():
     compiled = g._compile()
     ch = _find_dyn_channel(compiled)
 
-    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx_default"))
+    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx-default"))
     _accept(ch, "L2")
     assert not ch.is_ready(), "intent still pending — defer"
-    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent_b0"))
+    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent-b0"))
     assert ch.is_ready()
 
 
@@ -259,7 +260,7 @@ def test_no_activated_pred_keeps_barrier_silent():
     assert dyn, "JOIN must still be dynamically managed"
     ch = dyn[0]
 
-    _accept(ch, _reporter_id(g, "JOIN", "counter", "counter_default"))
+    _accept(ch, _reporter_id(g, "JOIN", "counter", "counter-default"))
     assert not ch.is_ready(), (
         "no predecessor activated — barrier must stay silent so the join "
         "fires exactly once via the conditional TriggerMessage"
@@ -329,8 +330,8 @@ def test_consume_rearms_and_late_irrelevant_pred_does_not_refire():
     compiled = g._compile()
     ch = _find_dyn_channel(compiled)
 
-    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx_default"))
-    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent_b0"))
+    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx-default"))
+    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent-b0"))
     _accept(ch, "L2")
     assert ch.is_ready()
     ch.consume()
@@ -467,14 +468,14 @@ def test_loop_multi_round_ready_consume_reready():
     g = _build_overlapping_topology()
     ch = _find_dyn_channel(g._compile())
     # 第1轮:intent-b0(仅 L2 激活)
-    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx_default"))
-    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent_b0"))
+    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx-default"))
+    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent-b0"))
     _accept(ch, "L2")
     assert ch.is_ready(), "round 1 (intent-b0) ready"
     ch.consume()
     # 第2轮:intent-b4(仅 F 激活),验证 consume 未泄漏上轮 reporter/前驱
-    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx_default"))
-    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent_b4"))
+    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx-default"))
+    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent-b4"))
     assert not ch.is_ready(), "round 2: F not arrived yet"
     _accept(ch, "F")
     assert ch.is_ready(), "round 2 (intent-b4) ready after consume"
@@ -484,12 +485,12 @@ def test_restore_preserves_received_across_resume():
     """snapshot/restore 跨 resume 保持 received,恢复后可继续就绪。"""
     g = _build_overlapping_topology()
     ch = _find_dyn_channel(g._compile())
-    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx_default"))
+    _accept(ch, _reporter_id(g, "JOIN", "ctx", "ctx-default"))
     snap = ch.snapshot()
     ch.consume()
     assert not ch.is_ready(), "consumed — not ready"
     ch.restore(snap)
-    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent_b0"))
+    _accept(ch, _reporter_id(g, "JOIN", "intent", "intent-b0"))
     _accept(ch, "L2")
     assert ch.is_ready(), "restored state must allow ready"
 
@@ -498,7 +499,7 @@ def test_duplicate_barrier_message_idempotent():
     """重复 BarrierMessage(同 sender)不重复加,received 保持单元素。"""
     g = _build_overlapping_topology()
     ch = _find_dyn_channel(g._compile())
-    reporter = _reporter_id(g, "JOIN", "ctx", "ctx_default")
+    reporter = _reporter_id(g, "JOIN", "ctx", "ctx-default")
     assert ch.accept(BarrierMessage(sender=reporter, target=ch.key))
     assert not ch.accept(BarrierMessage(sender=reporter, target=ch.key))
     assert len(ch.received) == 1
@@ -576,3 +577,38 @@ def test_overlapping_cond_targets_keeps_static_cnf():
         and not isinstance(ch, _ConditionAwareBarrierChannel)
         and ch.node_name == "JOIN"
     ]
+
+
+def test_repeated_compile_keeps_takeover_and_no_deadlock():
+    """同图反复 compile 不污染规划（Medium）：reporter 不被当作 join 前驱。"""
+    # loop body 图被每轮 compile 一次；reporter 持久写回 self.edges 后，
+    # 若计入 wait_sources 当 join 前驱，会归入 standalone_preds 致死锁。
+    # 修复：规划时从 wait_sources 剔除 reporter 前驱 → 反复 compile 规划一致。
+    g = _build_overlapping_topology()
+    g._compile()
+    compiled = g._compile()
+    dyn = [
+        ch for ch in compiled.channels
+        if isinstance(ch, _ConditionAwareBarrierChannel)
+        and ch.node_name == "JOIN"
+    ]
+    assert dyn, "2nd compile must still take over (reporters not counted as preds)"
+    ch = dyn[0]
+    assert not [
+        p for p in ch._preds if p.startswith(_COND_REPORTER_PREFIX)
+    ], "reporters must not be counted as join predecessors"
+    # ctx-if run: only ctx-if reporter + activated preds arrive → not deadlocked
+    rid = _reporter_id(g, "JOIN", "ctx", "ctx-if")
+    for s in [rid, "L1", "L2", "L3", "F"]:
+        ch.accept(BarrierMessage(sender=s, target=ch.key))
+    assert ch.is_ready(), "2nd-compile ctx-if run must not deadlock"
+
+
+def test_sanitized_reporter_ids_do_not_collide():
+    """仅清洗字符不同的 join id 不碰撞（Low）：join-a 与 join_a 可区分。"""
+    a = _sanitize_barrier_id("join-a")
+    b = _sanitize_barrier_id("join_a")
+    assert a != b, f"join-a and join_a must not collide: {a!r}"
+    # 下划线转义不与字段分隔符 __ 冲突（分隔符不出现在转义字段内）
+    assert "__" not in _sanitize_barrier_id("join-a")
+    assert "__" not in _sanitize_barrier_id("join_a")
