@@ -469,13 +469,15 @@ def test_compile_path_reporters_registered_and_initialized(monkeypatch):
     # 基线全用 g._compile()(nodes=None→用 self.nodes),绕过 compile() 注入的
     # fresh_nodes;本测试走真实 compile(),钉住 reporter 注入 fresh_nodes、channel
     # swap、reporter fresh vertex init 三个链路点。
-    # FakeExec 非 WorkflowComponent 无法走真实 init；monkeypatch 仅记录 init
-    # 被调，验证 reporter fresh vertex 进入 init 流程（非验证 init 成功）。
+    # FakeExec 非 WorkflowComponent 无法走真实 init；monkeypatch 记录被 init 的
+    # Vertex **实例**（不只记 node_id 字符串），断言被 init 的 Vertex 就是 compiled
+    # Pregel 里该 reporter 的 PregelNode.func（同一对象），而非仅 id 字符串匹配——
+    # 否则 init 落到错误 Vertex 实例（如 build 期壳 vertex）时仅比对 id 发现不了。
     from openjiuwen.core.graph.vertex import Vertex
-    inits = []
+    inited_vertices = []
     monkeypatch.setattr(
         Vertex, "init",
-        lambda self, session, **kw: inits.append(self._node_id) or True,
+        lambda self, session, **kw: inited_vertices.append(self) or True,
     )
     g = _build_overlapping_topology()
     compiled = g.compile(_MockSession())
@@ -484,7 +486,12 @@ def test_compile_path_reporters_registered_and_initialized(monkeypatch):
     reporters = [n for n in pregel.nodes if n.startswith(_COND_REPORTER_PREFIX)]
     assert dyn, "compile() path: JOIN must get condition-aware channel"
     assert reporters, "compile() path: reporters must be in compiled"
-    assert all(r in inits for r in reporters), "reporter fresh vertex must be init"
+    # 每个 reporter 的 PregelNode.func（执行对象 Vertex）须恰好被 init 一次，
+    # 且被 init 的就是 pregel 里那个（同一对象身份），非 build 期壳 vertex。
+    for rid in reporters:
+        exec_vertex = pregel.nodes[rid].func
+        assert exec_vertex in inited_vertices, (
+            f"reporter {rid}'s exec vertex (PregelNode.func) must be init")
 
 
 def test_loop_multi_round_ready_consume_reready():

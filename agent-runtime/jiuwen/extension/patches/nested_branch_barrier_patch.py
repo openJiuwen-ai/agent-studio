@@ -1766,6 +1766,11 @@ def _compile_with_reporter_init(self, session, **kwargs):
     """
     compiled = _original_compile_entry(self, session, **kwargs)
     pregel = getattr(compiled, "_pregel", None)
+    # 签名对等：原 compile(self, session, **kwargs)（graph.py:258，无 *args），
+    # 原 compile 对每个 fresh vertex 调 fresh.init(session, **kwargs)（graph.py:274）。
+    # 本函数签名 (self, session, **kwargs) 与原 compile 一致（未收窄），透传
+    # **kwargs 给 Vertex.init 与原 compile 对普通节点的做法一致（Vertex.init
+    # 接 session + **kwargs，graph.py:274 / vertex.py:90）。
     # compile() 可能返回不含 _pregel 的对象（缓存/降级/不同 core 线）。reporter
     # 节点仅由 _compile_nested_patched 注入到 self → 经 _compile → 进入 compiled
     # 的 _pregel.nodes；不含 _pregel 的返回对象不持有 reporter，无 reporter 须
