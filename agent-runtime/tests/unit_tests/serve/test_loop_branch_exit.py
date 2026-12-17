@@ -1026,6 +1026,13 @@ class TestLoopNestedBranchDynamicBarrier:
         # nb-if(1==1 恒真)路径只激活 lane_a;inner_branch 未达故 lane_b/lane_c
         # 不激活。动态 barrier 只等激活的前驱(lane_a + _loop_exit),join 执行
         # 一次不重复——这正是生产故障(join 提前/重复执行)的修复验证。
-        assert _stub_code.count("lane_a") == 1, "lane_a 应执行一次"
+        # 注："lane_b not in _stub_code" 恒真（nb-if 路径本就不激活 lane_b），
+        # 不能检测 join 重复触发；改用 lane_a 执行次数 + 代码节点总调用数
+        # 检测：join 若重复触发会让循环多跑轮次或 lane_a 多跑，故
+        # count("lane_a")==1 且总调用数==1（仅 lane_a）共同钉死单轮单次。
+        assert _stub_code.count("lane_a") == 1, "lane_a 应执行一次（join 不重复触发）"
+        assert len(_stub_code) == 1, (
+            f"loop body 应仅 lane_a 单次执行（join 不重复），实际调用={_stub_code}")
+        # lane_b/lane_c 不在 nb-if 激活路径（恒真断言，但保留作为路径锚点）
         assert "lane_b" not in _stub_code, "nb-if 路径不激活 lane_b"
         assert "lane_c" not in _stub_code, "nb-if 路径不激活 lane_c"
