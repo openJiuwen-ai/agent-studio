@@ -19,6 +19,7 @@ End._mix、Extractor.model_map、KB token、IR 模型 token 等）。
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
 import logging
 from collections import Counter
@@ -324,7 +325,6 @@ class _NodeTemplate:
     comp_id: str
     recipe: Any
     wait_for_all: bool
-    is_end_node: bool
     inputs_schema: Any
     outputs_schema: Any
     stream_inputs_schema: Any
@@ -336,6 +336,17 @@ class _NodeTemplate:
     name: Optional[str]
     branch_specs: Optional[dict]
     extra_attrs: dict = field(default_factory=dict)
+
+
+@functools.lru_cache(maxsize=None)
+def _supports_add_comp_name(workflow_type: type) -> bool:
+    """探测 add_workflow_comp 是否支持 name 形参（与 ir_converter 兼容守卫一致）。"""
+    try:
+        return "name" in inspect.signature(
+            workflow_type.add_workflow_comp
+        ).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 @dataclass
@@ -389,7 +400,6 @@ def _extract_nodes(base: Any, is_loop: bool) -> Optional[list]:
                 comp_id=comp_id,
                 recipe=recipe,
                 wait_for_all=bool(comp_id in graph.waits),
-                is_end_node=bool(getattr(vertex, "is_end_node", False)),
                 inputs_schema=io_configs.inputs_schema if io_configs else None,
                 outputs_schema=io_configs.outputs_schema if io_configs else None,
                 stream_inputs_schema=(
@@ -461,10 +471,14 @@ def _try_build_base_template(base: Any, is_loop: bool) -> Optional["_BaseWorkflo
 
 async def _instantiate_nodes(base: Any, template: _BaseWorkflowTemplate) -> None:
     is_loop = template.is_loop
+    supports_name = _supports_add_comp_name(type(base))
     for entry in template.nodes:
         component = await entry.recipe.build()
         _restore_branch_specs(component, entry.branch_specs)
         _apply_extra_attrs(component, entry.extra_attrs)
+        name_kwargs = {}
+        if entry.name is not None and supports_name:
+            name_kwargs["name"] = entry.name
         if is_loop:
             base.add_workflow_comp(
                 entry.comp_id,
@@ -475,7 +489,7 @@ async def _instantiate_nodes(base: Any, template: _BaseWorkflowTemplate) -> None
                 stream_inputs_schema=entry.stream_inputs_schema,
                 stream_outputs_schema=entry.stream_outputs_schema,
                 comp_ability=list(entry.abilities) if entry.abilities else None,
-                name=entry.name,
+                **name_kwargs,
             )
             # LoopGroup.add_workflow_comp 不接收 timeout/exception 参数，
             # 直接回填 NodeSpec 字段（与 _add_workflow_comp_with_exception 等价）
@@ -500,7 +514,7 @@ async def _instantiate_nodes(base: Any, template: _BaseWorkflowTemplate) -> None
                 max_retries=entry.max_retries,
                 timeout=entry.timeout,
                 exception_config=entry.exception_config,
-                name=entry.name,
+                **name_kwargs,
             )
 
 

@@ -15,17 +15,24 @@ Design
 ------
 ``LazyWorkflow`` subclasses ``Workflow`` but only initializes a lightweight
 ``WorkflowCard`` in its constructor — no nodes/connections are built. The full
-graph is materialized on first ``invoke``/``stream`` by calling
-``IRConverter.build_openjiuwen_workflow_from_ir`` and caching the result in
-``self._workflow``. Subsequent calls reuse the cached executable instance.
+graph (nodes, connections, branch finalization) is built lazily inside
+:meth:`instantiate`, which is triggered automatically by the first
+``invoke``/``stream`` call.
+
+Template mode (default, ``WORKFLOW_TEMPLATE_MODE=on``): the first call returns
+a freshly built prototype directly; the second call builds another prototype,
+extracts a read-only ``WorkflowTemplate`` from it and returns that prototype;
+subsequent calls instantiate a brand-new ``Workflow`` and fresh component
+instances from the template (never shared across requests). ``off`` falls back
+to the legacy behavior that caches and reuses a single executable
+``self._workflow`` instance.
 
 The shell transparently delegates ``invoke``/``stream`` (and any ``is_sub`` /
-``reset_sub_outputs`` / ``skip_inputs_validate`` kwargs) to the cached
-``_workflow``. Because ``SubWorkflow.__init__`` stores the ``sub_workflow``
-argument directly in ``self._workflow_instance`` and
-``_get_workflow_instance`` returns it unchanged, injecting a ``LazyWorkflow``
-as the ``sub_workflow`` argument makes child-workflow construction lazy without
-any change to ``SubWorkflow``.
+``reset_sub_outputs`` / ``skip_inputs_validate`` kwargs) to the instantiated
+workflow. Because ``SubWorkflow.__init__`` stores the ``sub_workflow`` argument
+directly in ``self._workflow_instance`` and ``_get_workflow_instance`` returns
+it unchanged, injecting a ``LazyWorkflow`` as the ``sub_workflow`` argument
+makes child-workflow construction lazy without any change to ``SubWorkflow``.
 
 Concurrency
 -----------
@@ -60,8 +67,11 @@ class LazyWorkflow(Workflow):
         _build_kwargs: Extra kwargs forwarded to
             ``IRConverter.build_openjiuwen_workflow_from_ir`` (e.g. parent
             context).
-        _workflow: Cached executable Workflow, ``None`` until first
+        _workflow: Legacy shared executable Workflow
+            (``WORKFLOW_TEMPLATE_MODE=off``), ``None`` until first
             instantiation.
+        _template: Read-only ``WorkflowTemplate`` extracted on the second
+            instantiation (template mode), ``None`` until then.
         _instantiate_lock: Serializes concurrent first-time instantiations.
     """
 
