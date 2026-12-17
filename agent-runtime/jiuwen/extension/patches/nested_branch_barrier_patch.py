@@ -971,9 +971,9 @@ def _plan_single_dynamic_barrier(
     # 用目标集求交反推条件，重叠时选中某条件会错播其他条件的 reporter。
     for bn in relevant_bns:
         cond_target_sets = [set(ts) for ts in cond_targets[bn].values()]
-        for _i in range(len(cond_target_sets)):
-            for _j in range(_i + 1, len(cond_target_sets)):
-                if cond_target_sets[_i] & cond_target_sets[_j]:
+        for _i, _set_i in enumerate(cond_target_sets):
+            for _set_j in cond_target_sets[_i + 1:]:
+                if _set_i & _set_j:
                     _bug_fix_log(
                         "dyn-barrier skip: join_target=%s branch=%s "
                         "cond targets overlap → keep CNF", join_id, bn)
