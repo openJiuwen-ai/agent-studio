@@ -107,6 +107,12 @@ spec:
               value: 'false'
             - name: SECURITY_SANDBOX_IDLE_TTL
               value: '600'
+            - name: LOCAL_CODE_EXEC_MODE
+              value: 'inprocess'
+            - name: CODE_THREADPOOL_WORKERS
+              value: '8'
+            - name: CODE_THREADPOOL_QUEUE_SIZE
+              value: '16'
             - name: SECURITY_SANDBOX_TIMEOUT
               value: '300'
             - name: SECURITY_SANDBOX_SCOPE

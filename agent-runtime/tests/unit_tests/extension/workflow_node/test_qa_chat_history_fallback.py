@@ -41,6 +41,24 @@ import jiuwen.extension.patches.workflow_sub_stream_patch  # noqa: F401
 pytestmark = pytest.mark.asyncio
 
 
+@pytest.fixture(autouse=True)
+def _restore_patch_chain(monkeypatch):
+    # Reapplying the QA patch also replaces the static graph session wrapper.
+    from openjiuwen.core.graph.graph import CompiledGraph
+    from openjiuwen.core.workflow.workflow import Workflow
+    from jiuwen.extension.patches import workflow_sub_stream_patch as module
+    from agent_runtime.extension.workflow_node.questioner import QuestionerDirectReplyHandler
+
+    for owner, name in (
+        (module, "_PATCH_APPLIED"),
+        (CompiledGraph, "_invoke"),
+        (Workflow, "_sub_stream"),
+        (Workflow, "_sub_invoke"),
+        (QuestionerDirectReplyHandler, "_get_latest_chat_history"),
+    ):
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+
+
 def _make_handler(session, query="", with_chat_history=False):
     """构造一个最小可用的 QuestionerDirectReplyHandler 实例。"""
     from agent_runtime.extension.workflow_node.questioner import (

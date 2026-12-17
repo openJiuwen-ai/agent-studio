@@ -327,7 +327,7 @@ class CheckpointerSettings(BaseSettings):
 class CodeExecutionSettings(BaseSettings):
     """代码节点本地执行模式配置。"""
 
-    local_exec_mode: Literal["inprocess", "subprocess"] = Field(
+    local_exec_mode: Literal["inprocess", "subprocess", "threadpool"] = Field(
         default="inprocess",
         validation_alias="LOCAL_CODE_EXEC_MODE",
     )
