@@ -330,6 +330,13 @@ class CacheSettings(BaseSettings):
     workflow_instance_cache_num: int = Field(
         default=100, ge=1, validation_alias="WORKFLOW_INSTANCE_CACHE_NUM"
     )
+    # Workflow 静态图模板模式（静态图复用缓存后续）：
+    # - "on"（默认）：缓存只读 WorkflowTemplate，每请求从模板新建 Workflow/组件实例，
+    #   避免共享可变组件实例导致跨请求串扰；
+    # - "off"：回退旧共享实例行为（LazyWorkflow 缓存首个已建 Workflow），用于灰度回退。
+    workflow_template_mode: str = Field(
+        default="on", validation_alias="WORKFLOW_TEMPLATE_MODE"
+    )
     agent_cache_ttl_seconds: int = Field(
         default=24 * 60 * 60, validation_alias="AGENT_CACHE_TTL_SECONDS", ge=1
     )

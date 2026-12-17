@@ -77,6 +77,9 @@ class LazyWorkflow(Workflow):
         self._ir_path = ir_path
         self._build_kwargs = dict(build_kwargs) if build_kwargs else {}
         self._workflow: Optional[Workflow] = None
+        self._template: Optional[Any] = None
+        self._template_ready: bool = False
+        self._direct_proto_used: bool = False
         self._instantiate_lock = asyncio.Lock()
 
         # Lightweight card init only — no nodes/connections are built here.
@@ -93,30 +96,89 @@ class LazyWorkflow(Workflow):
         )
         super().__init__(card=card)
 
-    async def instantiate(self) -> Workflow:
-        """Idempotently materialize the underlying executable Workflow.
+    @staticmethod
+    def _template_mode_enabled() -> bool:
+        """读取 WORKFLOW_TEMPLATE_MODE（默认 on；off 回退旧共享实例行为）。"""
+        try:
+            from agent_runtime.common.config import settings
 
-        First call builds the graph via ``build_openjiuwen_workflow_from_ir``
-        and caches it. Subsequent calls return the cached instance directly.
-        Concurrent first-time calls are serialized by ``_instantiate_lock``
-        with double-checked locking, so only one build happens.
+            return str(
+                getattr(settings.cache, "workflow_template_mode", "on")
+            ).lower() == "on"
+        except Exception:  # noqa: BLE001 - 配置不可用时按默认开启
+            return True
+
+    async def instantiate(self) -> Workflow:
+        """Create a fresh executable Workflow for a single execution.
+
+        Template mode (default):
+        - First call builds a prototype Workflow from IR and returns it directly
+          (never shared/cached). This keeps one-shot paths — unpublished dry-run
+          requests that bypass the instance cache — at baseline build cost,
+          paying no template extraction cost.
+        - Second call builds a fresh prototype once more, extracts a
+          ``WorkflowTemplate`` from it and returns that prototype directly
+          (the template freezes its own copies first, so the prototype is safe
+          to execute).
+        - Subsequent calls instantiate a brand-new Workflow/component set from
+          the template.
+
+        If template extraction is unavailable (unsupported component), fall
+        back to building a fresh Workflow from IR per call; a built executable
+        instance is never cached/shared across requests.
 
         Returns:
-            The cached executable Workflow instance.
+            A fresh executable Workflow instance.
         """
-        if self._workflow is not None:
-            return self._workflow
-        async with self._instantiate_lock:
+        if not self._template_mode_enabled():
             if self._workflow is not None:
                 return self._workflow
-            # Deferred import to avoid circular dependency: ir_converter.py
-            # imports lazy_workflow at module load time.
-            from jiuwen.serve.controllers.execution.ir_converter import IRConverter
+            async with self._instantiate_lock:
+                if self._workflow is not None:
+                    return self._workflow
+                from jiuwen.serve.controllers.execution.ir_converter import (
+                    IRConverter,
+                )
 
-            self._workflow = await IRConverter.build_openjiuwen_workflow_from_ir(
-                self._ir_data, **self._build_kwargs
-            )
-        return self._workflow
+                self._workflow = await IRConverter.build_openjiuwen_workflow_from_ir(
+                    self._ir_data, **self._build_kwargs
+                )
+            return self._workflow
+
+        if not self._template_ready:
+            async with self._instantiate_lock:
+                if not self._template_ready:
+                    # Deferred import to avoid circular dependency: ir_converter.py
+                    # imports lazy_workflow at module load time.
+                    from jiuwen.serve.controllers.execution.ir_converter import (
+                        IRConverter,
+                    )
+
+                    proto = await IRConverter.build_openjiuwen_workflow_from_ir(
+                        self._ir_data, **self._build_kwargs
+                    )
+                    if not self._direct_proto_used:
+                        # 首请求直接用本次新构建的原型，不做模板提取，避免
+                        # 试运行（未发布不走缓存）等一次性路径产生额外开销。
+                        self._direct_proto_used = True
+                        return proto
+                    from jiuwen.extension.workflow.workflow_template import (
+                        WorkflowTemplate,
+                    )
+
+                    template = WorkflowTemplate.try_from_workflow(proto)
+                    self._template = template
+                    self._template_ready = True
+                    return proto
+
+        if self._template is not None:
+            return await self._template.instantiate()
+
+        from jiuwen.serve.controllers.execution.ir_converter import IRConverter
+
+        return await IRConverter.build_openjiuwen_workflow_from_ir(
+            self._ir_data, **self._build_kwargs
+        )
 
     async def invoke(
         self,

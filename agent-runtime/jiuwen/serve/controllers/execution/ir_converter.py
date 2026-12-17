@@ -80,6 +80,11 @@ from jiuwen.extension.workflow_node.loop_set_variable import LoopSetVariable
 from jiuwen.extension.workflow_node.start import Start
 from jiuwen.extension.workflow_node.sub_workflow import SubWorkflow
 from jiuwen.extension.workflow.lazy_workflow import LazyWorkflow
+from jiuwen.extension.workflow.workflow_template import (
+    attach_clone_factory,
+    freeze_recipe_value,
+    record_component,
+)
 from jiuwen.extension.wrapper.single_component_debug_wrapper import SingleComponentInfo
 from jiuwen.multi_agent.agent_group.config import AgentGroupConfig, GroupSettings
 from jiuwen.multi_agent.agent_group.hierarchical_group.agent_group import (
@@ -2165,7 +2170,7 @@ class IRConverter:
                 continue
             stream_inputs_schema = parallel_stream_done_inputs.get(done_node_id)
             if stream_inputs_schema:
-                lane_done = _ParallelTransformLaneDoneComponent()
+                lane_done = record_component(_ParallelTransformLaneDoneComponent())
                 workflow.add_workflow_comp(
                     done_node_id,
                     lane_done,
@@ -2174,7 +2179,7 @@ class IRConverter:
                     wait_for_all=True,
                 )
             else:
-                lane_done = _ParallelInvokeLaneDoneComponent()
+                lane_done = record_component(_ParallelInvokeLaneDoneComponent())
                 workflow.add_workflow_comp(done_node_id, lane_done, inputs_schema={})
             component_by_id[done_node_id] = lane_done
 
@@ -2190,7 +2195,7 @@ class IRConverter:
         for skip in effective_lane_skips:
             if skip.skip_node in component_by_id:
                 continue
-            lane_skip = _LaneSkipComponent()
+            lane_skip = record_component(_LaneSkipComponent())
             workflow.add_workflow_comp(skip.skip_node, lane_skip, inputs_schema={})
             component_by_id[skip.skip_node] = lane_skip
         _lane_skip_done_edges = {(s.skip_node, s.done_node) for s in effective_lane_skips}
@@ -2202,7 +2207,7 @@ class IRConverter:
         # merges it with the LLM sibling into an OR-group.
         sentinel_done_targets: dict[str, str] = {}
         for terminal_source, sentinel_id in lane_sentinels.items():
-            sentinel = _LaneSentinelComponent()
+            sentinel = record_component(_LaneSentinelComponent())
             workflow.add_workflow_comp(sentinel_id, sentinel, comp_ability=[ComponentAbility.STREAM])
             component_by_id[sentinel_id] = sentinel
             # Resolve this terminal's lane-done (the done_node the terminal
@@ -2373,7 +2378,7 @@ class IRConverter:
             _source_node = node_by_id.get(_src_id) or {}
             _source_type = _source_node.get("type", "")
             # 普通节点和 CID 共用节点级异常路由组件，成功/失败互斥。
-            _branch_comp = _ExecutionScopedBranchComponent()
+            _branch_comp = record_component(_ExecutionScopedBranchComponent())
             _branch_node_id = f"{_src_id}_error_branch"
             _outer_targets: dict[str, list[str]] = {}
             for _target, _branch_id in _branches:
@@ -2700,16 +2705,25 @@ class IRConverter:
                     for user_field, value in output_user_fields.items():
                         inputs_schema["userFields"]["#end_" + user_field] = value
         if node_type == "jiuwen.start":
-            result = Start(configs)
-            return result, node_type, configs
+            return record_component(Start(configs), Start, configs), node_type, configs
 
         if node_type == "jiuwen.end":
-            result = End(_normalize_end_config(configs))
-            return result, node_type, configs
+            return (
+                record_component(
+                    End(_normalize_end_config(configs)),
+                    lambda cfg: End(_normalize_end_config(cfg)),
+                    configs,
+                ),
+                node_type,
+                configs,
+            )
 
         if node_type == "jiuwen.message":
-            result = Message(configs)
-            return result, node_type, configs
+            return (
+                record_component(Message(configs), Message, configs),
+                node_type,
+                configs,
+            )
 
         if node_type in {
             "jiuwen.llm",
@@ -2726,11 +2740,22 @@ class IRConverter:
                     "hyperParameters": configs.pop("hyperParameters", {}),
                     "extension": configs.pop("extension", {}),
                 }
-            result = LLMChain(configs)
-            return result, node_type, configs
+            return (
+                record_component(LLMChain(configs), LLMChain, configs),
+                node_type,
+                configs,
+            )
 
         if node_type == "jiuwen.questioner":
-            return Questioner(_build_questioner_config(configs)), node_type, configs
+            return (
+                record_component(
+                    Questioner(_build_questioner_config(configs)),
+                    lambda cfg: Questioner(_build_questioner_config(cfg)),
+                    configs,
+                ),
+                node_type,
+                configs,
+            )
 
         if node_type == "EI.qa":
             user_fields_config = configs.get("userFields")
@@ -2742,72 +2767,134 @@ class IRConverter:
                 user_field_inputs,
                 configs.get("struct_input_schemas") or {},
             )
-            return FlowQA(configs), node_type, configs
+            return record_component(FlowQA(configs), FlowQA, configs), node_type, configs
 
         if node_type == "EI.ParamOutput":
-            return ParamOutput(configs), node_type, configs
+            return record_component(ParamOutput(configs), ParamOutput, configs), node_type, configs
 
         if node_type == "jiuwen.code":
-            return FlowCode(configs), node_type, configs
+            return record_component(FlowCode(configs), FlowCode, configs), node_type, configs
 
         if node_type == "jiuwen.templateTransform":
-            return FlowTemplateTransform(configs), node_type, configs
+            return (
+                record_component(FlowTemplateTransform(configs), FlowTemplateTransform, configs),
+                node_type,
+                configs,
+            )
 
         if node_type == "jiuwen.knowledgeRetrieval":
-            return FlowKnowledgeRetrieval(configs), node_type, configs
+            return (
+                record_component(FlowKnowledgeRetrieval(configs), FlowKnowledgeRetrieval, configs),
+                node_type,
+                configs,
+            )
 
         if node_type == "jiuwen.intentDetection":
             return (
-                _RoutedIntentDetection(_normalize_intent_detection_config(configs)),
+                record_component(
+                    _RoutedIntentDetection(_normalize_intent_detection_config(configs)),
+                    lambda cfg: _RoutedIntentDetection(
+                        _normalize_intent_detection_config(cfg)
+                    ),
+                    configs,
+                ),
                 node_type,
                 configs,
             )
 
         if node_type == "jiuwen.branch":
-            return BranchComponent(), node_type, configs
+            return record_component(BranchComponent()), node_type, configs
 
         if node_type in {"jiuwen.input", "jiuwen.flowInput"}:
-            return FlowInput(configs), node_type, configs
+            return record_component(FlowInput(configs), FlowInput, configs), node_type, configs
 
         if node_type in {
             "jiuwen.aggregate",
             "jiuwen.flowAggregate",
             "jiuwen.aggregation",
         }:
-            return Aggregate(configs), node_type, configs
+            return record_component(Aggregate(configs), Aggregate, configs), node_type, configs
 
         if node_type in {"jiuwen.card", "jiuwen.flowCard"}:
-            return FlowCard(FlowCardConfig.model_validate(configs)), node_type, configs
+            return (
+                record_component(
+                    FlowCard(FlowCardConfig.model_validate(configs)),
+                    lambda cfg: FlowCard(FlowCardConfig.model_validate(cfg)),
+                    configs,
+                ),
+                node_type,
+                configs,
+            )
 
         if node_type in {"jiuwen.extractor", "jiuwen.infoExtraction"}:
-            return Extractor(), node_type, configs
+            return record_component(Extractor()), node_type, configs
 
         if node_type in {"jiuwen.plugin", "jiuwen.api", "jiuwen.flowApi"}:
             call_mode = configs.get("callMode", "api")
             if call_mode == "custom":
-                return FlowCustomApi(configs), node_type, configs
-            return FlowApi(configs), node_type, configs
+                return (
+                    record_component(FlowCustomApi(configs), FlowCustomApi, configs),
+                    node_type,
+                    configs,
+                )
+            return record_component(FlowApi(configs), FlowApi, configs), node_type, configs
 
         if node_type in {"jiuwen.mcp", "jiuwen.flowMcp"}:
-            return FlowMcp(configs), node_type, configs
+            return record_component(FlowMcp(configs), FlowMcp, configs), node_type, configs
 
         if node_type in {"jiuwen.agent", "jiuwen.flowAgent"}:
             return (
-                FlowAgent(FlowAgentConfig.model_validate(configs)),
+                record_component(
+                    FlowAgent(FlowAgentConfig.model_validate(configs)),
+                    lambda cfg: FlowAgent(FlowAgentConfig.model_validate(cfg)),
+                    configs,
+                ),
                 node_type,
                 configs,
             )
 
         if node_type == "jiuwen.LLMReAct":
-            component = await _convert_llm_react_node(configs, node_id, identity=_TRACE_IDENTITY.get())
-            return component, node_type, configs
+            _identity = _TRACE_IDENTITY.get()
+            component = await _convert_llm_react_node(configs, node_id, identity=_identity)
+            return (
+                record_component(
+                    component,
+                    lambda cfg, nid, identity: _convert_llm_react_node(
+                        cfg, nid, identity=identity
+                    ),
+                    configs,
+                    node_id,
+                    _identity,
+                ),
+                node_type,
+                configs,
+            )
 
         if node_type in {"jiuwen.subWorkflow", "jiuwen.workflowComposite"}:
-            return SubWorkflow({**configs, "node_id": node_id}), node_type, configs
+            _sub_configs = {**configs, "node_id": node_id}
+            return (
+                record_component(
+                    SubWorkflow({**configs, "node_id": node_id}),
+                    lambda cfg: SubWorkflow(dict(cfg)),
+                    _sub_configs,
+                ),
+                node_type,
+                configs,
+            )
 
         if node_type == "EI.ComplexIntentDetection":
             return (
-                ComplexIntentDetection(configs, node_id=node_id, node_name=configs.get("name", "")),
+                record_component(
+                    ComplexIntentDetection(
+                        configs, node_id=node_id, node_name=configs.get("name", "")
+                    ),
+                    lambda cfg, nid, nname: ComplexIntentDetection(
+                        cfg, node_id=nid, node_name=nname
+                    ),
+                    configs,
+                    node_id,
+                    configs.get("name", ""),
+                ),
                 node_type,
                 configs,
             )
@@ -2939,7 +3026,7 @@ class IRConverter:
             # 出口组件在末端集合确定前注册；轮末判断统一在下方完成。
             if _need_loop_exit_node:
                 loop_group.add_workflow_comp(
-                    loop_exit_node_id, _LoopPassThroughComponent()
+                    loop_exit_node_id, record_component(_LoopPassThroughComponent())
                 )
 
             # 已有条件路由的节点（branch / intentDetection / CID）在延迟注册前
@@ -2992,7 +3079,7 @@ class IRConverter:
                             normal_targets.extend(targets)
                         else:
                             normal_targets.append(targets)
-                error_component = _ExecutionScopedBranchComponent()
+                error_component = record_component(_ExecutionScopedBranchComponent())
                 _grouped_error_targets: dict[str, list[str]] = {}
                 for target, branch_id in branches:
                     _grouped_error_targets.setdefault(branch_id, []).append(target)
@@ -3063,20 +3150,24 @@ class IRConverter:
                 # Use standard BranchComponent with two branches:
                 # 1. break_expr → LoopBreakComponent (break)
                 # 2. lambda: True → pass_through (continue, always matches as fallback)
-                branch_comp = BranchComponent()
+                branch_comp = record_component(BranchComponent())
                 branch_comp.add_branch(break_expr, [break_comp_id])
                 branch_comp.add_branch(lambda: True, [pass_through_id])
 
                 loop_group.add_workflow_comp(branch_id, branch_comp)
-                loop_group.add_workflow_comp(break_comp_id, LoopBreakComponent())
                 loop_group.add_workflow_comp(
-                    pass_through_id, _LoopPassThroughComponent()
+                    break_comp_id, record_component(LoopBreakComponent())
+                )
+                loop_group.add_workflow_comp(
+                    pass_through_id, record_component(_LoopPassThroughComponent())
                 )
 
                 # 所有末端先汇合到本轮唯一轮末入口；退出条件只从该入口触发。
                 round_end_id = f"_round_end_{node_id}"
                 loop_group.add_workflow_comp(
-                    round_end_id, _LoopPassThroughComponent(), wait_for_all=True
+                    round_end_id,
+                    record_component(_LoopPassThroughComponent()),
+                    wait_for_all=True,
                 )
                 for end_id in end_nodes or []:
                     loop_group.add_connection(end_id, round_end_id)
@@ -3129,14 +3220,25 @@ class IRConverter:
                         _convert_reference_value(v)
                     )
             return (
-                LoopSetVariable(variable_mapping, operator_mapping),
+                record_component(
+                    LoopSetVariable(variable_mapping, operator_mapping),
+                    LoopSetVariable,
+                    variable_mapping,
+                    operator_mapping,
+                ),
                 node_type,
                 configs,
             )
 
         if node_type == "jiuwen.exception":
             return (
-                ExceptionInfo(
+                record_component(
+                    ExceptionInfo(
+                        node_id=node_id,
+                        node_name=configs.get("name") or node_id,
+                        node_type=node_type,
+                    ),
+                    ExceptionInfo,
                     node_id=node_id,
                     node_name=configs.get("name") or node_id,
                     node_type=node_type,
@@ -3151,10 +3253,19 @@ class IRConverter:
                 node_type=node_type,
                 node_name=configs.get("name") or node_id,
             )
-            return FlowStreamTransform(configs, metadata), node_type, configs
+            return (
+                record_component(
+                    FlowStreamTransform(configs, metadata),
+                    FlowStreamTransform,
+                    configs,
+                    metadata,
+                ),
+                node_type,
+                configs,
+            )
 
         if node_type == "jiuwen.sql":
-            return FlowSql(configs), node_type, configs
+            return record_component(FlowSql(configs), FlowSql, configs), node_type, configs
 
         if node_type == "EI.http":
             from openjiuwen.core.workflow.components.tool.http import (
@@ -3187,7 +3298,15 @@ class IRConverter:
                 body=body_config,
             )
             http_config = HttpComponentConfig(request_params=http_params)
-            return HttpObservedComponent(http_config), node_type, configs
+            return (
+                record_component(
+                    HttpObservedComponent(http_config),
+                    HttpObservedComponent,
+                    http_config,
+                ),
+                node_type,
+                configs,
+            )
 
         if node_type == "jiuwen.remoteAgent":
             from jiuwen.extension.workflow_node.flow_remote_agent import FlowRemoteAgent
@@ -3197,7 +3316,16 @@ class IRConverter:
                 node_type=node_type,
                 node_name=configs.get("name") or node_id,
             )
-            return FlowRemoteAgent(configs, metadata=metadata), node_type, configs
+            return (
+                record_component(
+                    FlowRemoteAgent(configs, metadata=metadata),
+                    FlowRemoteAgent,
+                    configs,
+                    metadata=metadata,
+                ),
+                node_type,
+                configs,
+            )
 
         raise ValueError(
             f"unsupported workflow component type for openjiuwen workflow: {node_type}"
@@ -3275,9 +3403,24 @@ class IRConverter:
             child_workflow = await IRConverter._try_load_sub_workflow(
                 configs, parent_global_var_mappings=global_var_mappings
             )
-            component = SubWorkflow(
-                {**configs, "node_id": node_id},
-                sub_workflow=child_workflow,
+            sub_configs = {**configs, "node_id": node_id}
+
+            def _freeze_sub_factory(cfg=sub_configs, child=child_workflow):
+                frozen_cfg = freeze_recipe_value(cfg)
+                return lambda: SubWorkflow(dict(frozen_cfg), sub_workflow=child)
+
+            component = attach_clone_factory(
+                SubWorkflow(
+                    sub_configs,
+                    sub_workflow=child_workflow,
+                ),
+                # 子 LazyWorkflow 壳共享但本身无状态：每次 stream/invoke 都从模板
+                # 实例化全新子图（子壳未物化模板前同样不共享已建 Workflow）。
+                # 配置深拷贝推迟到模板提取阶段，避免试运行等不走缓存路径的构建开销。
+                lambda cfg=sub_configs, child=child_workflow: SubWorkflow(
+                    dict(cfg), sub_workflow=child
+                ),
+                freeze=_freeze_sub_factory,
             )
             _add_workflow_comp_with_exception(
                 workflow,
@@ -3292,10 +3435,18 @@ class IRConverter:
         # ComplexIntentDetection 组件
         if node_type in {"EI.ComplexIntentDetection", "EI.complexIntentDetection"}:
             configs = dict(node.get("configs") or {})
-            component = ComplexIntentDetection(
+            component = record_component(
+                ComplexIntentDetection(
+                    configs,
+                    node_id=node_id,
+                    node_name=configs.get("name", ""),
+                ),
+                lambda cfg, nid, nname: ComplexIntentDetection(
+                    cfg, node_id=nid, node_name=nname
+                ),
                 configs,
-                node_id=node_id,
-                node_name=configs.get("name", ""),
+                node_id,
+                configs.get("name", ""),
             )
             _add_workflow_comp_with_exception(
                 workflow,
@@ -3768,7 +3919,7 @@ class IRConverter:
                 done_id = lane.done_node
                 if done_id in loop_component_by_id:
                     continue
-                lane_done = _ParallelInvokeLaneDoneComponent()
+                lane_done = record_component(_ParallelInvokeLaneDoneComponent())
                 loop_group.add_workflow_comp(done_id, lane_done, inputs_schema={})
                 loop_component_by_id[done_id] = lane_done
 
@@ -3798,7 +3949,7 @@ class IRConverter:
                 # Compensates a streaming/non-managed lane: unsupported here.
                 continue
             if skip.skip_node not in loop_component_by_id:
-                lane_skip = _LaneSkipComponent()
+                lane_skip = record_component(_LaneSkipComponent())
                 loop_group.add_workflow_comp(
                     skip.skip_node, lane_skip, inputs_schema={}
                 )
