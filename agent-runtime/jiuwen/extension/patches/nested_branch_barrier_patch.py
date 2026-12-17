@@ -1028,20 +1028,9 @@ def _plan_dynamic_condition_barriers(self, skip_targets=None) -> dict[str, dict]
     for (src, tgt) in self.edges:
         if isinstance(tgt, str) and tgt in self.waits:
             if isinstance(src, str):
-                # 过滤本补丁前次 compile 注入的 reporter 节点：reporter 是
-                # build 期产物，被持久写回 self.edges（同 PregelGraph 可被
-                # 反复 compile，如 loop body 图每轮 compile 一次）。若计入
-                # wait_sources 当作 join 前驱，reporter 无条件归属会被归入
-                # standalone_preds，使 is_ready 的 required 恒含全部 reporter
-                # → join 永不就绪（死锁）。reporter 本是被动消息源，非 join
-                # 的逻辑前驱，规划时一律剔除。
-                if src.startswith(_COND_REPORTER_PREFIX):
-                    continue
                 wait_sources[tgt].add(src)
             elif isinstance(src, list):
-                wait_sources[tgt].update(
-                    s for s in src if not s.startswith(_COND_REPORTER_PREFIX)
-                )
+                wait_sources[tgt].update(src)
 
     plans: dict[str, dict] = {}
     for join_id, preds in wait_sources.items():
@@ -1134,6 +1123,11 @@ class _ConditionAwareBarrierChannel:
         closure = self._activated_closure(taken)
         # defer：闭包中存在已激活但尚未决策的相关分支，其子树可能激活
         # 更多前驱；分支节点一旦执行必然播报（default 兜底），不会死锁。
+        # 前提（Low 1117）：相关分支须有每次运行必触发的条件（default/True 臂）。
+        # _plan_single_dynamic_barrier 的 Medium#2 guard 已过滤掉"条件目标全被
+        # Step3 过滤"的分支（reporter 不可达）；生产分支通常带 True 默认臂，
+        # 选中必有 reporter。若分支无默认臂且 selector 返回空 → 该分支永不播报
+        # → defer 死锁（已知局限，需分支定义保证有默认臂）。
         for bn in self._relevant_bns:
             if bn in closure and bn not in taken:
                 return False
@@ -1707,6 +1701,25 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
                 selector, bn_cond_targets, dict(cond_reporters)
             )
 
+    # Step 6: Clean up injected reporter nodes/edges from the reusable graph.
+    # reporters 是 per-compile 产物：本次 compile 的 compiled Pregel 已持其
+    # fresh vertex + 通道 + 选择器增强（步骤 4/5），图实例 self 不须保留。
+    # 持久写回会让同 PregelGraph 再次 compile（loop body 图每轮 compile 一次）
+    # 时 reporter 漏进 wait_sources / source_list / regular_pred_map 等所有
+    # self.edges 读者，规划被污染、死锁（review round 1-4 反复出现的根因）。
+    # 编译后从 self 移除全部 reporter，失效 _structure_cache，下次 compile 从
+    # 干净图起步——reader 不必逐个过滤 reporter（根治而非打地鼠）。
+    if dyn_plans:
+        reporter_ids = {rid for rid in self.nodes
+                        if rid.startswith(_COND_REPORTER_PREFIX)}
+        for rid in reporter_ids:
+            self.nodes.pop(rid, None)
+        self.edges = [
+            (src, tgt) for (src, tgt) in self.edges
+            if not (isinstance(src, str) and src.startswith(_COND_REPORTER_PREFIX))
+        ]
+        self._structure_cache = None  # type: ignore[attr-defined]
+
     return compiled
 
 
@@ -1728,7 +1741,11 @@ def _compile_with_reporter_init(self, session, **kwargs):
     透传，否则 Vertex.call 报未初始化。
     """
     compiled = _original_compile_entry(self, session, **kwargs)
-    pregel = getattr(compiled, "_pregel")
+    pregel = getattr(compiled, "_pregel", None)
+    # compile() 可能返回不含 _pregel 的对象（缓存/降级/不同 core 线）；
+    # 无 _pregel 则无 reporter 须 init，直接返回，不抛 AttributeError。
+    if pregel is None:
+        return compiled
     for node_id, pnode in pregel.nodes.items():
         if node_id.startswith(_COND_REPORTER_PREFIX):
             pnode.func.init(session, **kwargs)

@@ -132,14 +132,12 @@ def _find_dyn_channel(compiled):
 def _reporter_id(g, join, bn, cond):
     # 与生产 reporter id 构造一致：bn/cond 经 _sanitize_barrier_id（不可逆，
     # - → _2d，_ → _5f），故 cond 参数须用生产 branch_id 原值（连字符 ctx-if）。
-    prefix = (
+    # reporter id 是确定性的（join/bn/cond 拼接），无须扫 g.nodes（编译后
+    # reporter 已从图实例清理，只在 compiled Pregel 里）。
+    return (
         f"{_COND_REPORTER_PREFIX}{_sanitize_barrier_id(join)}"
         f"__{_sanitize_barrier_id(bn)}__{_sanitize_barrier_id(cond)}"
     )
-    for nid in g.nodes:
-        if nid == prefix or nid.startswith(prefix):
-            return nid
-    raise AssertionError(f"reporter not found for ({bn}, {cond})")
 
 
 def _accept(ch, sender):
@@ -147,20 +145,24 @@ def _accept(ch, sender):
 
 
 def test_join_gets_condition_aware_channel_and_reporters():
-    """compile 后：JOIN 的 BarrierChannel 被替换，reporter 节点已注册。"""
+    """compile 后：JOIN 的 BarrierChannel 被替换，reporter 节点在 compiled Pregel。"""
     g = _build_overlapping_topology()
     compiled = g._compile()
 
     dyn = _find_dyn_channel(compiled)
     assert dyn.node_name == "JOIN"
-    reporters = [n for n in g.nodes if n.startswith("_cond_reporter__")]
-    assert reporters, "reporter nodes must be registered on the graph"
-
-    # 关闭包使用的 join 边仍然存在（reporter → JOIN）
+    # reporter 是 per-compile 产物：编译后从图实例 self 清理，只在 compiled
+    # Pregel 里（fresh vertex + 通道 + 选择器增强）。图实例 self 须干净，
+    # 下次 compile 从干净图起步（review round 1-4 持久化污染根因）。
+    reporters = [n for n in compiled.nodes if n.startswith("_cond_reporter__")]
+    assert reporters, "reporter nodes must be in the compiled Pregel"
+    # 图实例 reporter 已清理（不持久）
+    assert not [n for n in g.nodes if n.startswith("_cond_reporter__")], (
+        "graph instance must be clean of reporters after compile (ephemeral)")
+    # compiled Pregel 的 channel 里 JOIN 已被替换为条件感知通道
     assert any(
-        src.startswith("_cond_reporter__") and tgt == "JOIN"
-        for (src, tgt) in g.edges
-        if isinstance(src, str)
+        isinstance(ch, _ConditionAwareBarrierChannel) and ch.node_name == "JOIN"
+        for ch in compiled.channels
     )
 
 
@@ -583,16 +585,23 @@ def test_repeated_compile_keeps_takeover_and_no_deadlock():
     """同图反复 compile 不污染规划（Medium）：reporter 不被当作 join 前驱。"""
     # loop body 图被每轮 compile 一次；reporter 持久写回 self.edges 后，
     # 若计入 wait_sources 当 join 前驱，会归入 standalone_preds 致死锁。
-    # 修复：规划时从 wait_sources 剔除 reporter 前驱 → 反复 compile 规划一致。
+    # 修复（round4 根因）：reporter 改 per-compile 临时——编译后从 self.nodes/
+    # self.edges 清除，下次 compile 从干净图起步（reader 不必逐个过滤 reporter）。
     g = _build_overlapping_topology()
     g._compile()
     compiled = g._compile()
+    # 图实例 reporter 已清理（不持久），下次 compile 从干净图起步
+    assert not [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)], (
+        "graph instance must be clean of reporters after compile (ephemeral)")
+    assert not [s for (s, _t) in g.edges
+                if isinstance(s, str) and s.startswith(_COND_REPORTER_PREFIX)], (
+        "graph instance edges must be clean of reporters after compile")
     dyn = [
         ch for ch in compiled.channels
         if isinstance(ch, _ConditionAwareBarrierChannel)
         and ch.node_name == "JOIN"
     ]
-    assert dyn, "2nd compile must still take over (reporters not counted as preds)"
+    assert dyn, "2nd compile must still take over (graph clean → not polluted)"
     ch = dyn[0]
     assert not [
         p for p in ch._preds if p.startswith(_COND_REPORTER_PREFIX)
@@ -661,4 +670,29 @@ def test_waitnode_cond_target_keeps_static_cnf():
         ch for ch in compiled.channels
         if isinstance(ch, _ConditionAwareBarrierChannel)
     ], "wait-node cond target should skip dynamic takeover (Medium#2)"
+
+
+def test_defective_join_with_standalone_pred_keeps_cnf():
+    """defective join + 真实 standalone 前驱 → 回退静态 CNF（High 1074 不可达性）。
+
+    is_ready 允许 standalone 前驱到达替代 closure 到达 join，理论上会提前执行；
+    但 P2-2 guard（含 standalone 前驱 → 回退 CNF）使此类 join 不被接管，
+    is_ready 在该路径上不被执行 → 1074 不可达。本测试钉住该不可达性：
+    含 standalone 前驱的 defective join 走静态 CNF（不接管），无提前执行风险。
+    """
+    g = _build_overlapping_topology()
+    g.add_node("S", _FakeExec())
+    g.add_edge("ctx", "S")
+    g.add_edge("S", "JOIN")  # S 是真实 standalone 前驱（不归属任何条件）
+    compiled = g._compile()
+    assert not [
+        ch for ch in compiled.channels
+        if isinstance(ch, _ConditionAwareBarrierChannel)
+    ], "defective join + standalone pred should keep static CNF (P2-2 guard)"
+    assert [
+        ch for ch in compiled.channels
+        if isinstance(ch, BarrierChannel)
+        and not isinstance(ch, _ConditionAwareBarrierChannel)
+        and ch.node_name == "JOIN"
+    ], "JOIN must use standard BarrierChannel (not condition-aware)"
 
