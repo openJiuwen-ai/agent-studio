@@ -348,7 +348,33 @@ async def test_inherited_deadline(pool):
         workflow_deadline.reset(token)
 
 
-async def test_fifo_and_task_isolation(pool):
+async def test_fifo_order(pool):
+    await stop_pool()
+    single_pool = start_pool(CodeThreadPoolSettings(workers=1, queue_size=3))
+    release = threading.Event()
+    executed = []
+
+    def record(tag):
+        def task(stop, deadline):
+            executed.append(tag)
+            return tag
+
+        return task
+
+    first = asyncio.create_task(single_pool.submit(lambda *_: release.wait(2), 3))
+    await asyncio.sleep(0)
+    queued = [
+        asyncio.create_task(single_pool.submit(record(tag), 3)) for tag in (1, 2, 3)
+    ]
+    await asyncio.sleep(0)
+    assert single_pool.snapshot()["queued"] == 3
+    release.set()
+    results = await asyncio.gather(first, *queued)
+    assert results[1:] == [1, 2, 3]
+    assert executed == [1, 2, 3]
+
+
+async def test_input_snapshot_isolation(pool):
     release = threading.Event()
 
     async def block():
