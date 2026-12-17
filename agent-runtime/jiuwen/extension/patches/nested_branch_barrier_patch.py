@@ -903,21 +903,19 @@ def _plan_single_dynamic_barrier(
                              join_id, bn)
                 return None
 
-    # Step3 过滤保护（Medium#2）：某相关分支的某条件若其全部目标都被 Step 3
-    # 过滤掉（skip_targets），选中该条件时 selector 返回空，_augment 不会
-    # 追加该 reporter → 该分支条件永不播报 → 若该分支在闭包中 is_ready defer
-    # 永久阻塞（死锁）。保守回退 CNF（reporter 不可达则不动态接管）。
-    if skip_targets:
-        for bn in relevant_bns:
-            targets_to_skip = skip_targets.get(bn, set())
-            if not targets_to_skip:
-                continue
-            for _cond_id, cond_tset in cond_targets[bn].items():
-                if cond_tset and cond_tset <= targets_to_skip:
-                    _bug_fix_log(
-                        "dyn-barrier skip: join_target=%s branch=%s "
-                        "cond targets all filtered → keep CNF", join_id, bn)
-                    return None
+    # 不可播报条件保护（Medium#2 + Low 917）：某相关分支的某条件若其目标集为
+    # 空，或全部目标被 Step 3 过滤掉（skip_targets），选中该条件时 selector 返回
+    # 空，_augment 不会追加该 reporter → 该分支条件永不播报 → 若该分支在闭包中
+    # is_ready defer 永久阻塞（死锁）。保守回退 CNF（reporter 不可达则不接管）。
+    for bn in relevant_bns:
+        targets_to_skip = skip_targets.get(bn, set()) if skip_targets else set()
+        for _cond_id, cond_tset in cond_targets[bn].items():
+            # 空目标集（Low 917）或全部被 Step3 过滤（Medium#2）均不可播报。
+            if not cond_tset or cond_tset <= targets_to_skip:
+                _bug_fix_log(
+                    "dyn-barrier skip: join_target=%s branch=%s "
+                    "cond targets empty/filtered → keep CNF", join_id, bn)
+                return None
 
     resolved = self._resolve_barrier_groups(join_id, [{p} for p in preds])
     defective = False
@@ -1616,108 +1614,111 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
         lambda: defaultdict(list)
     )
     dyn_cond_targets: dict[str, dict[str, set[str]]] = {}
-    if dyn_plans:
-        for join_id, spec in dyn_plans.items():
-            for reporter, (bn, cond) in spec["reporter_to_cond"].items():
-                if reporter not in self.nodes:
-                    self.add_node(reporter, _ConditionReporterComponent())
-                    # Reporter → join regular edge: the join is a wait node,
-                    # so the reporter becomes a barrier sender. The compiled
-                    # BarrierChannel is swapped for the condition-aware one in
-                    # Step 4 (same router key, so BarrierRouter routing is
-                    # unchanged).
-                    self.add_edge(reporter, join_id)
-                # compile() 注入的 fresh_nodes 在 Step 1.7 之前建好,不含
-                # Step 1.7 动态注册的 reporter;原始 _compile 用 fresh_nodes 构建
-                # builder.nodes,reporter 缺失会让 builder.add_edge(reporter→
-                # join) 抛 KeyError。_compile() 直接调用时 nodes=None,原始
-                # _compile 回退到 self.nodes(Step 1.7 已加 reporter),无需注入。
-                if nodes is not None and reporter not in nodes:
-                    from openjiuwen.core.graph.vertex import Vertex
-                    src = self.nodes[reporter]
-                    fresh = Vertex(reporter, getattr(src, "_executable"))
-                    fresh.is_end_node = src.is_end_node
-                    nodes[reporter] = fresh
-                reporter_augmentation[bn][cond].append(reporter)
-            for bn, cond_map in spec["cond_targets"].items():
-                dyn_cond_targets.setdefault(bn, {}).update(cond_map)
-    # Step 2: Run original _compile (only safe targets are in self.waits).
-    # core d8cd86e12（0.1.17_hotfix 线）给 PregelGraph._compile 加了 nodes
-    # 形参且 compile() 以关键字传入；本补丁整体替换 _compile，签名不同步
-    # 会让工作流在编译期 TypeError（表现为点执行无响应）。develop 线 core
-    # 尚无该形参，探测后按需转发，两条 core 线都可加载本补丁
-    # （test_nested_branch_barrier_compile_sync 钉住转发语义）。
-    if "nodes" in inspect.signature(_original_compile).parameters:
-        compiled = _original_compile(
-            self, graph_store=graph_store, step_callback=step_callback, nodes=nodes
-        )
-    else:
-        compiled = _original_compile(
-            self, graph_store=graph_store, step_callback=step_callback
-        )
-
-    # Step 3: Replace ConditionalRouter selectors on safe branch nodes.
-    for branch_node, targets_to_skip in skip_targets.items():
-        if not targets_to_skip:
-            continue
-        node = compiled.nodes.get(branch_node)
-        if node is None:
-            continue
-        for router in node.routers:
-            selector = getattr(router, "selector", None)
-            if selector is None:
-                continue
-            router.selector = _make_filtered_selector(
-                selector, targets_to_skip
+    # Step 2-5 任一环节抛异常（如 _original_compile 编译失败）都须清理 Step 1.7
+    # 注入的 reporter，否则 reporter 残留在可复用 self 上污染下次 compile 规划
+    # （loop body 图每轮 compile）。故清理放 finally，异常路径也还原图实例。
+    try:
+        if dyn_plans:
+            for join_id, spec in dyn_plans.items():
+                for reporter, (bn, cond) in spec["reporter_to_cond"].items():
+                    if reporter not in self.nodes:
+                        self.add_node(reporter, _ConditionReporterComponent())
+                        # Reporter → join regular edge: the join is a wait node,
+                        # so the reporter becomes a barrier sender. The compiled
+                        # BarrierChannel is swapped for the condition-aware one
+                        # in Step 4 (same router key, BarrierRouter 不变)。
+                        self.add_edge(reporter, join_id)
+                    # compile() 注入的 fresh_nodes 在 Step 1.7 之前建好,不含
+                    # Step 1.7 动态注册的 reporter;原始 _compile 用 fresh_nodes
+                    # 构建 builder.nodes,reporter 缺失会让 builder.add_edge
+                    # (reporter→join) 抛 KeyError。_compile() 直接调用时
+                    # nodes=None,原始 _compile 回退到 self.nodes(Step 1.7 已加
+                    # reporter),无需注入。
+                    if nodes is not None and reporter not in nodes:
+                        from openjiuwen.core.graph.vertex import Vertex
+                        src = self.nodes[reporter]
+                        fresh = Vertex(reporter, getattr(src, "_executable"))
+                        fresh.is_end_node = src.is_end_node
+                        nodes[reporter] = fresh
+                    reporter_augmentation[bn][cond].append(reporter)
+                for bn, cond_map in spec["cond_targets"].items():
+                    dyn_cond_targets.setdefault(bn, {}).update(cond_map)
+        # Step 2: Run original _compile (only safe targets are in self.waits).
+        # core d8cd86e12（0.1.17_hotfix 线）给 PregelGraph._compile 加了 nodes
+        # 形参且 compile() 以关键字传入；本补丁整体替换 _compile，签名不同步
+        # 会让工作流在编译期 TypeError（表现为点执行无响应）。develop 线 core
+        # 尚无该形参，探测后按需转发，两条 core 线都可加载本补丁
+        # （test_nested_branch_barrier_compile_sync 钉住转发语义）。
+        if "nodes" in inspect.signature(_original_compile).parameters:
+            compiled = _original_compile(
+                self, graph_store=graph_store, step_callback=step_callback, nodes=nodes
+            )
+        else:
+            compiled = _original_compile(
+                self, graph_store=graph_store, step_callback=step_callback
             )
 
-    # Step 4: Swap the standard BarrierChannel of each planned join for the
-    # condition-aware dynamic channel (same key → message routing unchanged).
-    if dyn_plans:
-        for idx, ch in enumerate(compiled.channels):
-            join_id = getattr(ch, "node_name", None)
-            if join_id not in dyn_plans or not isinstance(ch, BarrierChannel):
+        # Step 3: Replace ConditionalRouter selectors on safe branch nodes.
+        for branch_node, targets_to_skip in skip_targets.items():
+            if not targets_to_skip:
                 continue
-            spec = dyn_plans[join_id]
-            compiled.channels[idx] = _ConditionAwareBarrierChannel(
-                node_name=join_id,
-                key=ch.key,
-                preds=spec["preds"],
-                standalone_preds=spec["standalone_preds"],
-                cond_targets=spec["cond_targets"],
-                reporter_to_cond=spec["reporter_to_cond"],
-                relevant_bns=spec["relevant_bns"],
-                regular_adj=spec["regular_adj"],
-            )
-            _bug_fix_log("dyn-barrier applied: join_target=%s channel swapped", join_id)
-
-    # Step 5: Augment branch selectors so taking a condition also triggers
-    # its reporter nodes. Applied after Step 3's filtered selectors so both
-    # wrappers compose (filter first, then append reporters).
-    for bn, cond_reporters in reporter_augmentation.items():
-        node = compiled.nodes.get(bn)
-        if node is None:
-            continue
-        bn_cond_targets = dyn_cond_targets.get(bn, {})
-        for router in node.routers:
-            selector = getattr(router, "selector", None)
-            if selector is None:
+            node = compiled.nodes.get(branch_node)
+            if node is None:
                 continue
-            router.selector = _make_reporter_augmented_selector(
-                selector, bn_cond_targets, dict(cond_reporters)
-            )
+            for router in node.routers:
+                selector = getattr(router, "selector", None)
+                if selector is None:
+                    continue
+                router.selector = _make_filtered_selector(
+                    selector, targets_to_skip
+                )
 
-    # Step 6: Clean up injected reporter nodes/edges from the reusable graph.
-    # reporters 是 per-compile 产物：本次 compile 的 compiled Pregel 已持其
-    # fresh vertex + 通道 + 选择器增强（步骤 4/5），图实例 self 不须保留。
-    # 持久写回会让同 PregelGraph 再次 compile（loop body 图每轮 compile 一次）
-    # 时 reporter 漏进 wait_sources / source_list / regular_pred_map 等所有
-    # self.edges 读者，规划被污染、死锁（review round 1-4 反复出现的根因）。
-    # 编译后从 self 移除全部 reporter，失效 _structure_cache，下次 compile 从
-    # 干净图起步——reader 不必逐个过滤 reporter（根治而非打地鼠）。
-    if dyn_plans:
+        # Step 4: Swap the standard BarrierChannel of each planned join for the
+        # condition-aware dynamic channel (same key → message routing unchanged).
+        if dyn_plans:
+            for idx, ch in enumerate(compiled.channels):
+                join_id = getattr(ch, "node_name", None)
+                if join_id not in dyn_plans or not isinstance(ch, BarrierChannel):
+                    continue
+                spec = dyn_plans[join_id]
+                compiled.channels[idx] = _ConditionAwareBarrierChannel(
+                    node_name=join_id,
+                    key=ch.key,
+                    preds=spec["preds"],
+                    standalone_preds=spec["standalone_preds"],
+                    cond_targets=spec["cond_targets"],
+                    reporter_to_cond=spec["reporter_to_cond"],
+                    relevant_bns=spec["relevant_bns"],
+                    regular_adj=spec["regular_adj"],
+                )
+                _bug_fix_log("dyn-barrier applied: join_target=%s channel swapped",
+                             join_id)
+
+        # Step 5: Augment branch selectors so taking a condition also triggers
+        # its reporter nodes. Applied after Step 3's filtered selectors so both
+        # wrappers compose (filter first, then append reporters).
+        for bn, cond_reporters in reporter_augmentation.items():
+            node = compiled.nodes.get(bn)
+            if node is None:
+                continue
+            bn_cond_targets = dyn_cond_targets.get(bn, {})
+            for router in node.routers:
+                selector = getattr(router, "selector", None)
+                if selector is None:
+                    continue
+                router.selector = _make_reporter_augmented_selector(
+                    selector, bn_cond_targets, dict(cond_reporters)
+                )
+    finally:
+        # Step 6: Clean up injected reporter nodes/edges from the reusable
+        # graph. reporters 是 per-compile 产物：compiled Pregel 已持其 fresh
+        # vertex + 通道 + 选择器增强（步骤 4/5），图实例 self 不须保留。放
+        # finally 保证异常路径也还原——否则 Step 2-5 抛异常时 reporter 残留
+        # 在 self 上，下次 compile（loop body 图每轮 compile）漏进 wait_sources
+        # / source_list / regular_pred_map 等 reader → 污染、死锁（review
+        # round 1-4 反复出现的根因）。reader 不必逐个过滤 reporter（根治）。
         reporter_ids = {rid for rid in self.nodes
-                        if rid.startswith(_COND_REPORTER_PREFIX)}
+                         if rid.startswith(_COND_REPORTER_PREFIX)}
         for rid in reporter_ids:
             self.nodes.pop(rid, None)
         self.edges = [
@@ -1748,8 +1749,10 @@ def _compile_with_reporter_init(self, session, **kwargs):
     """
     compiled = _original_compile_entry(self, session, **kwargs)
     pregel = getattr(compiled, "_pregel", None)
-    # compile() 可能返回不含 _pregel 的对象（缓存/降级/不同 core 线）；
-    # 无 _pregel 则无 reporter 须 init，直接返回，不抛 AttributeError。
+    # compile() 可能返回不含 _pregel 的对象（缓存/降级/不同 core 线）。reporter
+    # 节点仅由 _compile_nested_patched 注入到 self → 经 _compile → 进入 compiled
+    # 的 _pregel.nodes；不含 _pregel 的返回对象不持有 reporter，无 reporter 须
+    # init，也不会执行 reporter（无可执行节点），直接返回不抛 AttributeError。
     if pregel is None:
         return compiled
     for node_id, pnode in pregel.nodes.items():

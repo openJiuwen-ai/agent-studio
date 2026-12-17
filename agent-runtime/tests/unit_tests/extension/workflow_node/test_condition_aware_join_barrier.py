@@ -693,3 +693,52 @@ def test_defective_join_with_standalone_pred_keeps_cnf():
     assert _join_std_channel(compiled), (
         "JOIN must use standard BarrierChannel (not condition-aware)")
 
+
+
+def test_compile_exception_cleans_reporters_from_graph():
+    """Step 2-5 抛异常时 finally 也清理 reporter（Medium 1718）。"""
+    # 模拟 _original_compile 抛异常：Step 1.7 已注入 reporter 到 self，
+    # 若 finally 不清理，reporter 残留在 self 污染下次 compile。验证 finally 还原。
+    import jiuwen.extension.patches.nested_branch_barrier_patch as P
+    g = _build_overlapping_topology()
+    orig = P._original_compile
+
+    def _boom(self, *a, **kw):
+        raise RuntimeError("simulated compile failure")
+
+    P._original_compile = _boom
+    try:
+        raised = False
+        try:
+            g._compile()
+        except RuntimeError:
+            raised = True
+        assert raised, "simulated _original_compile failure should propagate"
+        rep_nodes = [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)]
+        rep_edges = [s for (s, _t) in g.edges
+                     if isinstance(s, str) and s.startswith(_COND_REPORTER_PREFIX)]
+        assert not rep_nodes, (
+            "finally must clean reporters from self.nodes on exception (Medium 1718)")
+        assert not rep_edges, (
+            "finally must clean reporters from self.edges on exception (Medium 1718)")
+    finally:
+        P._original_compile = orig
+
+
+def test_empty_cond_target_keeps_static_cnf():
+    """相关分支某条件目标集为空 → 回退静态 CNF（Low 917）。"""
+    # 空 target 臂的 reporter 永不触发（_augment 无目标可交）→ defer 死锁。
+    # 在 base 拓扑上把 ctx-if 的目标改成空集构造空目标条件。
+    g = _build_overlapping_topology()
+    # ctx-if 的目标 cur 改为空集：重设 ctx 分支路由，ctx-if 目标空。
+    from openjiuwen.core.workflow.components.flow.branch_router import BranchRouter
+    r_ctx = BranchRouter()
+    r_ctx.add_branch("ctx_if()", [], branch_id="ctx-if")  # 空目标臂
+    r_ctx.add_branch("True", ["intent"], branch_id="ctx-default")
+    g.branches["ctx"] = {}  # 清原路由
+    g.add_conditional_edges("ctx", r_ctx)
+    g.register_branch_targets("ctx", set())  # 空 target
+    compiled = g._compile()
+    assert not _join_dyn_channel(compiled), (
+        "empty cond target should skip dynamic takeover (Low 917)")
+    assert _join_std_channel(compiled)
