@@ -45,6 +45,7 @@ spec §9.2 补充测试项记录（Task 17 落盘，三子项在下方标注覆�
 import asyncio
 import copy
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,7 @@ _IR_DIR = Path(__file__).resolve().parents[1] / "resource" / "ir_file"
 IR_PATH = _IR_DIR / "workflow_message.json"
 BRANCH_IR_PATH = _IR_DIR / "workflow_branch.json"
 AGGREGATION_IR_PATH = _IR_DIR / "workflow_aggregation.json"
+CODE_IR_PATH = _IR_DIR / "workflow_code.json"
 
 # workflow_branch.json 的两条消息节点（分支路由落点判别）：
 # - query 长度 > 10 → node_1781166116130（"query长度大于10"）
@@ -317,6 +319,69 @@ class TestConcurrentBranchAndAggregation:
             shapes.append(_shape(chunks))
         # 四路事件序列骨架一致（同一聚合路径，无并发污染）
         assert all(s == shapes[0] for s in shapes[1:])
+
+
+class TestConcurrentFlowCodeIsolation:
+    """共享缓存实例下代码节点并发隔离（issue #1845）。
+
+    ``workflow_code.json`` 为 start → code → end 纯代码流。共享实例命中后
+    同一 ``FlowCode`` 组件的 ``InprocessCodeRunner`` 若带共享锁会把 4 路
+    ``time.sleep(0.25)`` 串行化（≥1.0s）；无状态化后应并发完成（<0.8s），
+    且各路返回/function_log 互不串扰。
+    """
+
+    @pytest.mark.asyncio
+    async def test_shared_cached_instance_concurrent_code_node_isolated(self, monkeypatch):
+        monkeypatch.setattr(settings.code_execution, "local_exec_mode", "inprocess")
+        ir = _load_ir(CODE_IR_PATH)
+        code = (
+            "import time\n"
+            "def main(args):\n"
+            "    time.sleep(0.25)\n"
+            "    print('tok:' + str(args.get('input')))\n"
+            "    return {'out': args.get('input')}\n"
+        )
+        for comp in ir["components"]:
+            if comp.get("type") == "jiuwen.code":
+                comp["configs"]["code"] = code
+
+        # 走实例缓存命中路径（published → 共享同一 LazyWorkflow）
+        wf = await wic.aget_or_create_workflow_instance(
+            "integration/code_concurrent.json", ir, IRConverter.async_ir_to_workflow
+        )
+        wf2 = await wic.aget_or_create_workflow_instance(
+            "integration/code_concurrent.json", ir, IRConverter.async_ir_to_workflow
+        )
+        assert wf2 is wf
+
+        queries = [f"code-{i}" for i in range(4)]
+        start = time.monotonic()
+        results = await asyncio.gather(*[
+            _drive(wf, create_workflow_session(session_id=f"code-sess-{i}"), q)
+            for i, q in enumerate(queries)
+        ])
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.8, f"共享实例并发被串行化，耗时 {elapsed:.2f}s"
+
+        for i, (query, chunks) in enumerate(zip(queries, results)):
+            assert _final_payload(chunks).get("answer") == query, (
+                f"执行 {i} 终结帧 answer 未回显本路 query——并发串扰"
+            )
+            logs = [
+                entry.get("function_log")
+                for c in chunks
+                for entry in (getattr(c, "payload", None) or {}).get("onInvokeData", []) or []
+                if "function_log" in entry
+            ]
+            assert f"tok:{query}\n" in logs, (
+                f"执行 {i} function_log 未捕获本路输出: {logs}"
+            )
+            for other in queries:
+                if other == query:
+                    continue
+                assert not any(other in (log or "") for log in logs), (
+                    f"执行 {i} function_log 串入别路输出 {other}: {logs}"
+                )
 
 
 class TestCacheConcurrentAccess:

@@ -2,6 +2,11 @@
 # -*- coding: UTF-8 -*-
 """InprocessCodeRunner 单元测试"""
 
+import asyncio
+import os
+import sys
+import time
+
 import pytest
 
 from agent_runtime.extension.workflow_node.code_runner.inprocess_code_runner import (
@@ -47,25 +52,25 @@ class TestInprocessCodeRunnerConsoleLog:
     async def test_print_captured_to_function_log():
         runner = InprocessCodeRunner()
         code = "def main(args):\n    print('hello from code')\n    return {}"
-        await runner.run(user_code=code, inputs={})
-        assert "hello from code" in runner.function_log
+        _result, log = await runner.run_with_log(user_code=code, inputs={})
+        assert "hello from code" in log
 
     @staticmethod
     @pytest.mark.asyncio
     async def test_multiple_prints_captured():
         runner = InprocessCodeRunner()
         code = "def main(args):\n    print('line1')\n    print('line2')\n    return {}"
-        await runner.run(user_code=code, inputs={})
-        assert "line1" in runner.function_log
-        assert "line2" in runner.function_log
+        _result, log = await runner.run_with_log(user_code=code, inputs={})
+        assert "line1" in log
+        assert "line2" in log
 
     @staticmethod
     @pytest.mark.asyncio
     async def test_no_print_gives_empty_function_log():
         runner = InprocessCodeRunner()
         code = "def main(args): return {}"
-        await runner.run(user_code=code, inputs={})
-        assert runner.function_log == ""
+        _result, log = await runner.run_with_log(user_code=code, inputs={})
+        assert log == ""
 
 
 class TestInprocessCodeRunnerReturnValueValidation:
@@ -120,9 +125,9 @@ class TestInprocessCodeRunnerExceptionPropagation:
     async def test_exception_traceback_in_function_log():
         runner = InprocessCodeRunner()
         code = "def main(args): raise RuntimeError('oops')"
-        with pytest.raises(RuntimeError):
-            await runner.run(user_code=code, inputs={})
-        assert "oops" in runner.function_log
+        with pytest.raises(RuntimeError) as exc_info:
+            await runner.run_with_log(user_code=code, inputs={})
+        assert "oops" in getattr(exc_info.value, "function_log", "")
 
 
 class TestInprocessCodeRunnerInputsIsolation:
@@ -158,3 +163,92 @@ class TestInprocessCodeRunnerOsSystemMock:
         code = "import os\ndef main(args):\n    ret = os.system('echo test')\n    return {'ret': ret}"
         result = await runner.run(user_code=code, inputs={})
         assert result == {"ret": -1}
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_from_os_import_system_blocked():
+        runner = InprocessCodeRunner()
+        code = "from os import system\ndef main(args):\n    ret = system('echo test')\n    return {'ret': ret}"
+        result = await runner.run(user_code=code, inputs={})
+        assert result == {"ret": -1}
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_os_path_import_still_works():
+        runner = InprocessCodeRunner()
+        code = "import os.path\ndef main(args):\n    return {'p': os.path.join('a', 'b')}"
+        result = await runner.run(user_code=code, inputs={})
+        assert result == {"p": os.path.join("a", "b")}
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_concurrent_os_system_blocked_without_global_patch():
+        runner = InprocessCodeRunner()
+        original_system = os.system
+        code = (
+            "import os\n"
+            "def main(args):\n"
+            "    return {'ret': os.system('echo x'), 'v': args['v']}\n"
+        )
+        results = await asyncio.gather(*[
+            runner.run_with_log(user_code=code, inputs={"v": i}) for i in range(4)
+        ])
+        for i, (result, _log) in enumerate(results):
+            assert result == {"ret": -1, "v": i}
+        assert os.system is original_system
+
+
+class TestInprocessCodeRunnerConcurrencyIsolation:
+    """共享 runner 实例并发调用的无状态隔离（共享缓存 FlowCode 场景）。"""
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_shared_runner_concurrent_calls_not_serialized_and_logs_isolated():
+        runner = InprocessCodeRunner()
+        code = (
+            "import time\n"
+            "def main(args):\n"
+            "    time.sleep(0.25)\n"
+            "    print('token=' + args['token'])\n"
+            "    return {'token': args['token']}\n"
+        )
+        tokens = [f"t{i}" for i in range(4)]
+        start = time.monotonic()
+        results = await asyncio.gather(*[
+            runner.run_with_log(user_code=code, inputs={"token": token})
+            for token in tokens
+        ])
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.8, f"共享实例并发被串行化，耗时 {elapsed:.2f}s"
+        for token, (result, log) in zip(tokens, results):
+            assert result == {"token": token}
+            assert log.strip() == f"token={token}"
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_shared_runner_has_no_function_log_attr():
+        runner = InprocessCodeRunner()
+        _result, log = await runner.run_with_log(
+            user_code="def main(args):\n    print('x')\n    return {}", inputs={}
+        )
+        assert "x" in log
+        assert not hasattr(runner, "function_log")
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_run_returns_dict_for_backward_compat():
+        runner = InprocessCodeRunner()
+        result = await runner.run(
+            user_code="def main(args): return {'a': 1}", inputs={}
+        )
+        assert result == {"a": 1}
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_user_stdout_override_does_not_break_following_prints():
+        runner = InprocessCodeRunner()
+        code = "import sys\ndef main(args):\n    sys.stdout = None\n    return {}"
+        await runner.run_with_log(user_code=code, inputs={})
+        # 运行结束后 stdout 不应停留在用户代码覆盖的值上
+        assert sys.stdout is not None
+        print("stdout restored")

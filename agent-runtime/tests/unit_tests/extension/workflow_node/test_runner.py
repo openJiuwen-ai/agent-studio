@@ -2,7 +2,7 @@
 # -*- coding: UTF-8 -*-
 """Runner pattern unit tests — LocalRunner, SandboxRunner, CodeRunnerFactory."""
 
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, AsyncMock
 
 import pytest
 from agent_runtime.extension.workflow_node.code_runner.runner import (
@@ -130,3 +130,77 @@ class TestCodeRunnerFactory:
         result = CodeRunnerFactory.get_runner("local")
         assert result is None
         CodeRunnerFactory.init_default_runners()
+
+
+class TestCodeRunnerRunWithLogCompat:
+    """CodeRunner.run_with_log 默认实现：兼容只实现 run() 的自定义 runner。"""
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_default_run_with_log_uses_run_and_function_log():
+        from agent_runtime.extension.workflow_node.code_runner.base_code_runner import (
+            CodeRunner,
+        )
+
+        class LegacyRunner(CodeRunner):
+            function_log = "legacy-log"
+
+            async def run(self, user_code, inputs, timeout=300):
+                return {"ok": True}
+
+        result, log = await LegacyRunner().run_with_log("code", {})
+        assert result == {"ok": True}
+        assert log == "legacy-log"
+
+
+def _exec_code_result(stdout: str, stderr: str = ""):
+    from types import SimpleNamespace
+    from openjiuwen.core.common.exception.codes import StatusCode
+
+    return SimpleNamespace(
+        code=StatusCode.SUCCESS.code,
+        message="ok",
+        data=SimpleNamespace(exit_code=0, stdout=stdout, stderr=stderr),
+    )
+
+
+class TestLocalCodeRunnerRunWithLog:
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_run_with_log_returns_result_and_log_without_shared_attr():
+        code_op = MagicMock()
+        code_op.execute_code = AsyncMock(
+            return_value=_exec_code_result('{"k": 1}', "log-line")
+        )
+        runner = LocalCodeRunner(code_op)
+        result, log = await runner.run_with_log("def main(args): return {}", {})
+        assert result == {"k": 1}
+        assert log == "log-line"
+        assert not hasattr(runner, "function_log")
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_run_returns_dict_for_backward_compat():
+        code_op = MagicMock()
+        code_op.execute_code = AsyncMock(
+            return_value=_exec_code_result('{"k": 2}')
+        )
+        runner = LocalCodeRunner(code_op)
+        assert await runner.run("def main(args): return {}", {}) == {"k": 2}
+
+
+class TestSandboxCodeRunnerRunWithLog:
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_run_with_log_returns_result_and_log_without_shared_attr():
+        code_op = MagicMock()
+        code_op.execute_code = AsyncMock(
+            return_value=_exec_code_result('{"s": 1}', "sandbox-log")
+        )
+        sys_op = MagicMock()
+        sys_op.code.return_value = code_op
+        runner = SandboxCodeRunner(sys_op)
+        result, log = await runner.run_with_log("def main(args): return {}", {})
+        assert result == {"s": 1}
+        assert log == "sandbox-log"
+        assert not hasattr(runner, "function_log")
