@@ -28,8 +28,8 @@ class _Job:
     id: str = field(default_factory=lambda: uuid4().hex)
     stop: threading.Event = field(default_factory=threading.Event)
     gate: threading.Lock = field(default_factory=threading.Lock)
-    started: float = 0
-    finished: float = 0
+    started: float = 0.0
+    finished: float = 0.0
     timer: asyncio.TimerHandle | None = None
 
 

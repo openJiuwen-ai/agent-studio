@@ -87,16 +87,16 @@ def _execute(
     time_proxy = _ModuleProxy(time, {"sleep": cancellable_sleep})
     os_proxy = _ModuleProxy(os, {"system": _disabled_os_system})
 
-    def wrapped_import(name, globals=None, locals=None, fromlist=(), level=0):
+    def wrapped_import(name, globals_=None, locals_=None, fromlist=(), level=0):
         if level == 0:
             if name == "time":
                 return time_proxy
             if name == "os":
                 return os_proxy
             if name.startswith("os.") and not fromlist:
-                builtins.__import__(name, globals, locals, fromlist, level)
+                builtins.__import__(name, globals_, locals_, fromlist, level)
                 return os_proxy
-        return builtins.__import__(name, globals, locals, fromlist, level)
+        return builtins.__import__(name, globals_, locals_, fromlist, level)
 
     private_builtins = dict(vars(builtins))
     private_builtins["print"] = capture
@@ -114,7 +114,10 @@ def _execute(
     exec(compiled, namespace, namespace)  # noqa: S102 - trusted local mode aligned with inprocess
     if stop.is_set() or time.monotonic() >= deadline:
         raise TimeoutError("CODE_RUN_TIMEOUT")
-    result = namespace["main"](args)
+    main_fn = namespace.get("main")
+    if main_fn is None:
+        raise KeyError("main")
+    result = main_fn(args)
     if not isinstance(result, dict):
         raise build_error(
             StatusCode.WORKFLOW_COMPONENT_SCHEMA_INVALID,

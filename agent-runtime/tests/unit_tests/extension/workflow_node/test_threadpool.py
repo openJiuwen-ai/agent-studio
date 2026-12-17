@@ -39,8 +39,8 @@ async def test_config(monkeypatch):
         CodeThreadPoolSettings()
 
 
-@pytest_asyncio.fixture
-async def pool(monkeypatch):
+@pytest_asyncio.fixture(name="pool")
+async def _pool_fixture(monkeypatch):
     monkeypatch.setattr(settings.code_execution, "local_exec_mode", "threadpool")
     monkeypatch.setattr(settings.security_sandbox, "server", "")
     monkeypatch.setattr(settings.security_sandbox, "timeout_seconds", 5)
@@ -53,6 +53,26 @@ async def pool(monkeypatch):
 
 
 pytestmark = pytest.mark.asyncio
+
+
+class _WorkerCrash(BaseException):
+    """Non-Exception BaseException used to verify worker containment."""
+
+
+def _get_code_runner(flow_code):
+    return vars(flow_code).get("_code_runner")
+
+
+def _set_code_runner(flow_code, runner):
+    vars(flow_code).update(_code_runner=runner)
+
+
+def _call_ensure_code_runner(flow_code):
+    vars(type(flow_code)).get("_ensure_code_runner")(flow_code)
+
+
+async def _call_execute_with_log(flow_code, user_fields):
+    return await vars(type(flow_code)).get("_execute_with_log")(flow_code, user_fields)
 
 
 async def test_parallel_jobs(pool):
@@ -236,9 +256,9 @@ async def test_exec_timeout_reuses_sandbox_timeout(pool, monkeypatch):
             code="import time\ndef main(args): time.sleep(4); return {}",
         )
     )
-    node._ensure_code_runner()
+    _call_ensure_code_runner(node)
     with pytest.raises(TimeoutError, match="CODE_RUN_TIMEOUT"):
-        await node._execute_with_log({})
+        await _call_execute_with_log(node, {})
     await asyncio.wait_for(pool.drained.wait(), 1)
     assert pool.snapshot()["inflight"] == 0
 
@@ -249,14 +269,14 @@ async def test_missing_sandbox_falls_back_once(pool):
     )
     with patch("openjiuwen.core.runner.Runner.resource_mgr") as resources:
         resources.get_sys_operation.return_value = None
-        node._ensure_code_runner()
-    assert isinstance(node._code_runner, ThreadPoolCodeRunner)
+        _call_ensure_code_runner(node)
+    assert isinstance(_get_code_runner(node), ThreadPoolCodeRunner)
     with (
         patch.object(node, "_get_local_runner") as fallback,
         patch.object(pool, "submit", side_effect=RuntimeError("CODE_POOL_BUSY")),
     ):
         with pytest.raises(RuntimeError, match="BUSY"):
-            await node._execute_with_log({})
+            await _call_execute_with_log(node, {})
         fallback.assert_not_called()
 
 
@@ -267,12 +287,15 @@ async def test_remote_error_runs_local_once_with_private_log(pool):
         )
     )
     remote = MagicMock(run=AsyncMock(side_effect=RuntimeError("sandbox unavailable")))
-    node._code_runner = remote
+    _set_code_runner(node, remote)
     with patch.object(pool, "submit", wraps=pool.submit) as submit:
-        assert await node._execute_with_log({"input": 7}) == ({"input": 7}, "local\n")
+        assert await _call_execute_with_log(node, {"input": 7}) == (
+            {"input": 7},
+            "local\n",
+        )
         submit.assert_awaited_once()
     remote.run.assert_awaited_once()
-    assert node._code_runner is remote
+    assert _get_code_runner(node) is remote
 
 
 @pytest.mark.parametrize("mode", ["threadpool", "subprocess"])
@@ -281,12 +304,13 @@ async def test_remote_timeout_does_not_fallback(pool, monkeypatch, mode):
     node = FlowCode(
         FlowCodeConfig(exec_env="sandbox", code="def main(args): return {}")
     )
-    node._code_runner = MagicMock(
-        run=AsyncMock(side_effect=RuntimeError("sandbox timeout"))
+    _set_code_runner(
+        node,
+        MagicMock(run=AsyncMock(side_effect=RuntimeError("sandbox timeout"))),
     )
     with patch.object(node, "_get_local_runner") as fallback:
         with pytest.raises(RuntimeError, match="SECURITY_SANDBOX_TIMEOUT"):
-            await node._execute_with_log({})
+            await _call_execute_with_log(node, {})
         fallback.assert_not_called()
 
 
@@ -369,12 +393,12 @@ async def test_remote_is_independent_of_local_pool(pool, monkeypatch):
         FlowCodeConfig(exec_env="sandbox", code="def main(args): return args")
     )
     with patch("openjiuwen.core.runner.Runner.resource_mgr") as resources:
-        local._ensure_code_runner()
+        _call_ensure_code_runner(local)
         resources.get_sys_operation.assert_not_called()
-        remote._ensure_code_runner()
+        _call_ensure_code_runner(remote)
         resources.get_sys_operation.assert_called_once_with("flow_code_sandbox_sys_op")
-        assert isinstance(local._code_runner, ThreadPoolCodeRunner)
-        assert isinstance(remote._code_runner, SandboxCodeRunner)
+        assert isinstance(_get_code_runner(local), ThreadPoolCodeRunner)
+        assert isinstance(_get_code_runner(remote), SandboxCodeRunner)
         with (
             patch.object(
                 SandboxCodeRunner,
@@ -385,19 +409,19 @@ async def test_remote_is_independent_of_local_pool(pool, monkeypatch):
                 pool, "submit", side_effect=AssertionError("sandbox used local pool")
             ),
         ):
-            outputs, _ = await remote._execute_with_log({})
+            outputs, _ = await _call_execute_with_log(remote, {})
             assert outputs == {"source": "remote"}
         resources.get_sys_operation.return_value = None
         missing = FlowCode(
             FlowCodeConfig(exec_env="sandbox", code="def main(args): return args")
         )
-        missing._ensure_code_runner()
-        assert isinstance(missing._code_runner, ThreadPoolCodeRunner)
+        _call_ensure_code_runner(missing)
+        assert isinstance(_get_code_runner(missing), ThreadPoolCodeRunner)
 
 
 async def test_worker_exception_does_not_leak_capacity(pool):
     def fail(*args):
-        raise StopIteration()
+        raise _WorkerCrash()
 
     with pytest.raises(RuntimeError, match="CODE_EXECUTION_FAILED"):
         await asyncio.wait_for(pool.submit(fail, 1), 2)
@@ -480,18 +504,16 @@ async def test_thread_reuse_has_no_global_state_leak(monkeypatch):
 
 
 async def test_system_exit_is_contained_as_task_failure(pool):
-    def exit_task(*args):
-        raise SystemExit(1)
-
+    runner = ThreadPoolCodeRunner()
     with pytest.raises(RuntimeError, match="CODE_EXECUTION_FAILED"):
-        await asyncio.wait_for(pool.submit(exit_task, 1), 2)
+        await asyncio.wait_for(runner.run("raise SystemExit(1)", {}), 2)
     assert pool.snapshot()["inflight"] == 0
 
 
 async def test_unknown_exec_env_denied_in_threadpool(pool):
     node = FlowCode(FlowCodeConfig(exec_env="docker", code="def main(args): return {}"))
     with pytest.raises(ValueError, match="CODE_POLICY_DENIED"):
-        node._ensure_code_runner()
+        _call_ensure_code_runner(node)
 
 
 async def test_sleep_edge_cases(pool):
