@@ -747,7 +747,6 @@ def test_cyclic_topology_branch_keeps_static_cnf():
     """环上相关分支 → 回退静态 CNF（Medium 901，SCC 级判环）。"""
     # bn → (if:C,F)/(default:D)；C,F,D → JOIN；JOIN→E→A→bn 构成环。
     # bn 在环上 → 条件可达性被污染 → SCC 级判环回退静态 CNF。
-    from openjiuwen.core.graph.graph import PregelGraph
     g = PregelGraph()
     for nid in ["A", "bn", "C", "D", "F", "JOIN", "E"]:
         g.add_node(nid, _FakeExec(), wait_for_all=(nid == "JOIN"))
