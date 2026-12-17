@@ -731,7 +731,6 @@ def test_empty_cond_target_keeps_static_cnf():
     # 在 base 拓扑上把 ctx-if 的目标改成空集构造空目标条件。
     g = _build_overlapping_topology()
     # ctx-if 的目标 cur 改为空集：重设 ctx 分支路由，ctx-if 目标空。
-    from openjiuwen.core.workflow.components.flow.branch_router import BranchRouter
     r_ctx = BranchRouter()
     r_ctx.add_branch("ctx_if()", [], branch_id="ctx-if")  # 空目标臂
     r_ctx.add_branch("True", ["intent"], branch_id="ctx-default")
