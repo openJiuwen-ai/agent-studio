@@ -1717,15 +1717,23 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
         # 在 self 上，下次 compile（loop body 图每轮 compile）漏进 wait_sources
         # / source_list / regular_pred_map 等 reader → 污染、死锁（review
         # round 1-4 反复出现的根因）。reader 不必逐个过滤 reporter（根治）。
-        reporter_ids = {rid for rid in self.nodes
-                         if rid.startswith(_COND_REPORTER_PREFIX)}
-        for rid in reporter_ids:
-            self.nodes.pop(rid, None)
-        self.edges = [
-            (src, tgt) for (src, tgt) in self.edges
-            if not (isinstance(src, str) and src.startswith(_COND_REPORTER_PREFIX))
-        ]
-        self._structure_cache = None  # type: ignore[attr-defined]
+        # getattr 防御：self 可能是测试用的最小替身（SimpleNamespace，无 nodes
+        # 属性）或未注入 reporter 的图，此时清理是 no-op，不抛 AttributeError。
+        self_nodes = getattr(self, "nodes", None)
+        if isinstance(self_nodes, dict):
+            reporter_ids = {rid for rid in self_nodes
+                             if isinstance(rid, str)
+                             and rid.startswith(_COND_REPORTER_PREFIX)}
+            for rid in reporter_ids:
+                self_nodes.pop(rid, None)
+        self_edges = getattr(self, "edges", None)
+        if isinstance(self_edges, list):
+            self.edges = [
+                (src, tgt) for (src, tgt) in self_edges
+                if not (isinstance(src, str) and src.startswith(_COND_REPORTER_PREFIX))
+            ]
+        if hasattr(self, "_structure_cache"):
+            self._structure_cache = None  # type: ignore[attr-defined]
 
     return compiled
 
