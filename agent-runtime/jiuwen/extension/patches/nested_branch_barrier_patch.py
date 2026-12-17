@@ -1274,6 +1274,12 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
     original_waits: set[str] = set(self.waits)
 
     # Step 1: Detect targets with both conditional and regular incoming edges.
+    # self.edges 在每次 _compile 起始时不含 reporter：reporter 是 per-compile 临时
+    # 产物（Step 1.7 注入、Step 6 清理），下次 compile 起始 self 已干净。故
+    # regular_pred_map / regular_targets / source_list 等本步 self.edges 读者
+    # 不会见到 reporter，无须逐个过滤（reader 逐个过滤是 round1-3 的打地鼠法，
+    # round4 改根治：消除 reporter 持久化本身）。详见 Step 6 清理 + 记忆
+    # fixreview-many-rounds-root-cause。
     regular_pred_map: dict[str, set[str]] = defaultdict(set)
     for (src, tgt) in self.edges:
         if isinstance(tgt, str):
