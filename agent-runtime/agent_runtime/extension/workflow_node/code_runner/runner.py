@@ -49,6 +49,7 @@ class LocalRunner(Runner):
     """Runner for local code execution.
 
     根据 LOCAL_CODE_EXEC_MODE 环境变量选择执行方式：
+    - threadpool: ThreadPoolCodeRunner
     - inprocess（默认）: InprocessCodeRunner，进程内 exec() 执行
     - subprocess: LocalCodeRunner，子进程执行
     """
@@ -66,6 +67,9 @@ class LocalRunner(Runner):
 
         mode = settings.code_execution.local_exec_mode
 
+        if mode == "threadpool":
+            from .threadpool_code_runner import ThreadPoolCodeRunner
+            return ThreadPoolCodeRunner()
         if mode == "inprocess":
             from .inprocess_code_runner import InprocessCodeRunner
             return InprocessCodeRunner()

@@ -16,6 +16,8 @@ Applied at import time from jiuwen SubWorkflow until agent-core develop merges t
 from __future__ import annotations
 
 import asyncio
+import time
+from contextvars import ContextVar
 from typing import Any, AsyncIterator, Optional
 
 from openjiuwen.core.common.logging import workflow_logger
@@ -137,6 +139,11 @@ def _sub_workflow_scope_id(sub_workflow_session) -> str:
     )
 
 
+# Child graphs inherit the parent's absolute deadline; consumers may reserve
+# a small part of the remaining budget for returning a node error.
+workflow_deadline = ContextVar("workflow_deadline", default=float("inf"))
+
+
 async def _patched_compiled_invoke(self, inputs, session, config=None):
     """CompiledGraph._invoke that returns pregel.run() result (upstream omits return)."""
     is_main = False
@@ -171,6 +178,11 @@ async def _patched_compiled_invoke(self, inputs, session, config=None):
 
         # This replacement can run without the static-graph wrapper. Dispatch
         # needs this session when an invoke timeout moves the node into a child task.
+        budget = session.get_env(WORKFLOW_EXECUTE_TIMEOUT) if hasattr(session, "get_env") else None
+        deadline = workflow_deadline.get()
+        if isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0:
+            deadline = min(deadline, time.monotonic() + budget - min(10, budget * 0.1))
+        deadline_token = workflow_deadline.set(deadline)
         token = execution_session_ctx.set_workflow_session(session)
         try:
             result = await self._pregel.run(config=config)
@@ -179,6 +191,7 @@ async def _patched_compiled_invoke(self, inputs, session, config=None):
         except Exception as e:
             exception = e
         finally:
+            workflow_deadline.reset(deadline_token)
             execution_session_ctx.reset_workflow_session(token)
 
         if is_main:
