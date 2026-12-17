@@ -1,5 +1,7 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# 白盒测试：模板每次实例化全新组件实例的断言需直接检查引擎内部图结构。
+# pylint: disable=protected-access
 """静态图模板并发隔离集成测试（真实引擎 + 缓存壳命中路径）。"""
 import asyncio
 import json

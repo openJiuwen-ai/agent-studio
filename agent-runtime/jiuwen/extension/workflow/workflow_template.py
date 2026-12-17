@@ -200,23 +200,26 @@ def _restore_branch_specs(component: Any, snapshot: Optional[dict]) -> None:
 
 
 def _extract_extra_attrs(component: Any) -> dict:
-    """提取构建期挂载、实例化后需恢复的属性。"""
+    """提取构建期挂载、实例化后需恢复的属性。
+
+    引擎未提供这些内部属性的公开访问入口，只能直接读取组件内部属性。
+    """
     extra: dict[str, Any] = {}
     if hasattr(component, "_node_def"):
         try:
-            extra["_node_def"] = copy.deepcopy(component._node_def)
+            extra["_node_def"] = copy.deepcopy(component._node_def)  # pylint: disable=protected-access
         except Exception:  # noqa: BLE001
-            extra["_node_def"] = component._node_def
+            extra["_node_def"] = component._node_def  # pylint: disable=protected-access
     if hasattr(component, "_workflow_node_ids"):
         # 所有组件共享同一只读 node_id 集合；模板层共享引用，不再逐节点深拷贝
-        extra["_workflow_node_ids"] = component._workflow_node_ids
+        extra["_workflow_node_ids"] = component._workflow_node_ids  # pylint: disable=protected-access
     if hasattr(component, "_expect_mix"):
-        extra["_expect_mix"] = component._expect_mix
+        extra["_expect_mix"] = component._expect_mix  # pylint: disable=protected-access
     if hasattr(component, "_batch_input_refs"):
         try:
-            extra["_batch_input_refs"] = copy.deepcopy(component._batch_input_refs)
+            extra["_batch_input_refs"] = copy.deepcopy(component._batch_input_refs)  # pylint: disable=protected-access
         except Exception:  # noqa: BLE001
-            extra["_batch_input_refs"] = dict(component._batch_input_refs or {})
+            extra["_batch_input_refs"] = dict(component._batch_input_refs or {})  # pylint: disable=protected-access
     return extra
 
 
@@ -251,22 +254,22 @@ def _freeze_component_recipe(component: Any) -> Optional[Any]:
 
 def _freeze_node_recipe(component: Any) -> Optional[Any]:
     try:
-        from openjiuwen.core.workflow.components.flow.loop.loop_comp import (
-            LoopComponent,
-        )
+        from openjiuwen.core.workflow.components.flow.loop import loop_comp
+        loop_component_cls = loop_comp.LoopComponent
     except Exception:  # noqa: BLE001
-        LoopComponent = ()  # type: ignore[assignment]
-    if LoopComponent and isinstance(component, LoopComponent):
+        loop_component_cls = None
+    if loop_component_cls and isinstance(component, loop_component_cls):
         loop_group = getattr(component, "_loop_group", None)
         if loop_group is None:
             return None
         loop_template = _try_build_base_template(loop_group, is_loop=True)
         if loop_template is None:
             return None
+        # LoopComponent 未提供公开的 output_schema 读取入口，只能访问内部属性
         try:
-            output_schema = copy.deepcopy(component._output_schema)
+            output_schema = copy.deepcopy(component._output_schema)  # pylint: disable=protected-access
         except Exception:  # noqa: BLE001
-            output_schema = component._output_schema
+            output_schema = component._output_schema  # pylint: disable=protected-access
         return _LoopComponentRecipe(loop_template, output_schema)
     return _freeze_component_recipe(component)
 
@@ -373,7 +376,8 @@ def _extract_nodes(base: Any, is_loop: bool) -> Optional[list]:
     entries = []
     for comp_id in ordered_ids:
         vertex = graph.nodes[comp_id]
-        component = vertex._executable
+        # Pregel 顶点未提供公开的可执行组件访问入口，只能读取内部属性
+        component = vertex._executable  # pylint: disable=protected-access
         recipe = _freeze_node_recipe(component)
         if recipe is None:
             return None

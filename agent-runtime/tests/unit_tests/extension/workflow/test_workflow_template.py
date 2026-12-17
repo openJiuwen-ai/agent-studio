@@ -1,5 +1,7 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# 白盒单测：模板提取/重放断言需直接检查引擎内部图结构与组件私有属性（无公开观测入口）。
+# pylint: disable=protected-access
 """WorkflowTemplate：从已构建 Workflow 提取静态模板，每请求实例化全新 Workflow。
 
 核心断言：
