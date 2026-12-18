@@ -154,8 +154,8 @@ def _join_std_channel(compiled):
 
 
 def _reporter_id(g, join, bn, cond):
-    # 与生产 reporter id 构造一致：bn/cond 经 _sanitize_barrier_id（不可逆，
-    # - → _2d，_ → _5f），故 cond 参数须用生产 branch_id 原值（连字符 ctx-if）。
+    # 与生产 reporter id 构造一致：bn/cond 经 _sanitize_barrier_id（带终止符转义，
+    # - → _2d_，_ → _5f_），故 cond 参数须用生产 branch_id 原值（连字符 ctx-if）。
     # reporter id 是确定性的（join/bn/cond 拼接），无须扫 g.nodes（编译后
     # reporter 已从图实例清理，只在 compiled Pregel 里）。
     return (
@@ -659,6 +659,22 @@ def test_sanitized_reporter_ids_do_not_collide():
     # 下划线转义不与字段分隔符 __ 冲突（分隔符不出现在转义字段内）
     assert "__" not in _sanitize_barrier_id("join-a")
     assert "__" not in _sanitize_barrier_id("join_a")
+
+
+def test_sanitized_reporter_ids_no_termination_ambiguity():
+    """带终止符转义消除多字节字符定长歧义（Low 58）。"""
+    # 旧 :04x 对 ord>0xFFFF 非定长（emoji 0x1F600 → _1f600 5 位），可能与
+    # 多字符序列歧义。带终止符转义 _{hex}_ 有明确边界，任何多字符序列不歧义。
+    # 转义字段内不出现 __（字段分隔符），分隔符与转义不冲突。
+    emoji = _sanitize_barrier_id("\U0001f600")     # 0x1F600 → _1f600_
+    assert emoji == "_1f600_"
+    assert "__" not in emoji
+    # 不同码位清洗后不同（无碰撞）
+    assert _sanitize_barrier_id("a-b") != _sanitize_barrier_id("a_b")
+    assert _sanitize_barrier_id("a-b") != _sanitize_barrier_id("a.b")
+    # 转义字段内不含 __（分隔符不混淆）
+    for sample in ["join-a", "join_a", "a-b_c.d", "\U0001f600", "，"]:
+        assert "__" not in _sanitize_barrier_id(sample)
 
 
 def test_empty_or_filtered_cond_target_keeps_static_cnf():

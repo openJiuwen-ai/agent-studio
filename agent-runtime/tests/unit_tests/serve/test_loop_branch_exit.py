@@ -975,9 +975,10 @@ class TestLoopNestedBranchDynamicBarrier:
         self, loop_ir, _stub_code, caplog,
     ):
         """loop body 嵌套分支 + 条件汇聚:动态 barrier 接管,正常完成不死锁。"""
-        # _bug_fix_log 走 INFO 级;显式 set_level(INFO) 确保 caplog 捕获
-        # INFO 记录（logger="workflow" 与 workflow_logger 对齐，不依赖
-        # 日志后端运行时配置的默认级别）。
+        # _bug_fix_log 走 INFO 级（workflow_logger 是 LazyLogger 经 LogManager 代理，
+        # DEBUG 级不经标准 logging.propagate 传播，caplog 捕获不到）；显式
+        # set_level(INFO) 确保 caplog 捕获 INFO 记录。生产可经日志后端调到 WARNING
+        # 过滤本诊断日志（消息带 [bug-fix] 前缀，便于精确过滤）。
         caplog.set_level(logging.INFO, logger="workflow")
         # 复刻生产故障拓扑(智能调阅「合并相同事件ids」):loop body 内嵌套分支,
         # round_end(wait_for_all) 的前驱归属重叠但不相同的条件集合,静态 CNF 会

@@ -33,7 +33,13 @@ _MAX_DIAMOND_CNF_GROUPS = 256
 
 
 def _bug_fix_log(msg: str, *args) -> None:
-    """诊断日志（grep '[bug-fix]'）：定位条件感知动态 barrier 的构建情况。"""
+    """诊断日志（grep '[bug-fix]'）：定位条件感知动态 barrier 的构建情况。
+
+    用 INFO 级（workflow_logger 是 LazyLogger，经 LogManager 代理，DEBUG 级不经
+    标准 logging.propagate 传播，caplog 捕获不到；INFO 级可被 caplog 捕获用于
+    端到端回归断言）。生产可经日志后端配置将 workflow logger 调到 WARNING 过滤
+    本诊断日志（消息带 [bug-fix] 前缀，便于精确过滤）。
+    """
     try:
         logger.info("[bug-fix] " + msg, *args)
     except Exception:
@@ -42,20 +48,19 @@ def _bug_fix_log(msg: str, *args) -> None:
 
 
 def _sanitize_barrier_id(value: str) -> str:
-    # 无碰撞清洗：每个非 [0-9a-zA-Z] 字符（含下划线）映射为 "_" + 定长 4 位 hex
-    # （_ + 4 hex digits）。定长 4 位消除多字节字符的歧义（如全角"，" 0xFF0C 与
-    # ࿰+"c" 不再碰撞；emoji 0x1F600 定长 _1f60 也不碰撞）。转义序列是
-    # "_"+4 hex，hex 不含 "_"，故转义字段内不会出现 "__"（字段分隔符），分隔符
-    # 与转义不冲突 → join-a 与 join_a 清洗后不同，不碰撞（碰撞时第二个 reporter
-    # 不 add_node/add_edge 但 reporter_to_cond 已建映射 → 该条件播报永不达 join
-    # → 死锁）。
+    # 无碰撞清洗：每个非 [0-9a-zA-Z] 字符（含下划线）映射为 "_" + hex + "_"
+    # （带终止符的转义，如下划线→ _5f_，全角"，"→ _ff0c_，emoji→ _1f600_）。
+    # 终止符 "_" 使转义序列有明确边界，任何多字符序列不会歧义（_5f_0 vs _5f0_ 可区分）；
+    # 且转义序列首尾是 "_"，字段分隔符 "__" 不会出现在单个转义序列内部（hex 不含
+    # "_"），故 join-a 与 join_a 清洗后不同，不碰撞（碰撞时第二个 reporter 不
+    # add_node/add_edge 但 reporter_to_cond 已建映射 → 该条件播报永不达 join → 死锁）。
     s = value or ""
     out = []
     for ch in s:
         if ch.isalnum():
             out.append(ch)
         else:
-            out.append(f"_{ord(ch):04x}")
+            out.append(f"_{ord(ch):x}_")
     result = "".join(out)
     return result or "unknown"
 
@@ -906,19 +911,25 @@ def _plan_single_dynamic_barrier(
                          join_id, bn)
             return None
 
-    # 不可播报条件保护（Medium#2 + Low 917）：某相关分支的某条件若其目标集为
-    # 空，或全部目标被 Step 3 过滤掉（skip_targets），选中该条件时 selector 返回
-    # 空，_augment 不会追加该 reporter → 该分支条件永不播报 → 若该分支在闭包中
-    # is_ready defer 永久阻塞（死锁）。保守回退 CNF（reporter 不可达则不接管）。
-    for bn in relevant_bns:
+    # 不可播报条件保护（Medium#2 + Low 917）：本次 join 前驱所归属的某 (bn, cond)
+    # 若其目标集为空，或全部目标被 Step 3 过滤掉（skip_targets），选中该条件时
+    # selector 返回空，_augment 不会追加该 reporter → 该分支条件永不播报 → 若该
+    # 分支在闭包中 is_ready defer 永久阻塞（死锁）。保守回退 CNF。
+    # 仅检查**前驱实际归属的** (bn, cond)（cond_owned 的并集），不检查无关条件——
+    # 无关条件目标空/被过滤不影响本次 join 的播报，不应因它放弃接管（旧版遍历
+    # cond_targets[bn] 全部条件过宽，会让有缺陷的 join 误回退静态 CNF）。
+    relevant_conds: set[tuple[str, str]] = set()
+    for p in owned_preds:
+        relevant_conds |= cond_owned[p]
+    for (bn, _c) in relevant_conds:
+        cond_tset = cond_targets.get(bn, {}).get(_c, set())
         targets_to_skip = skip_targets.get(bn, set()) if skip_targets else set()
-        for _cond_id, cond_tset in cond_targets[bn].items():
-            # 空目标集（Low 917）或全部被 Step3 过滤（Medium#2）均不可播报。
-            if not cond_tset or cond_tset <= targets_to_skip:
-                _bug_fix_log(
-                    "dyn-barrier skip: join_target=%s branch=%s "
-                    "cond targets empty/filtered → keep CNF", join_id, bn)
-                return None
+        # 空目标集（Low 917）或全部被 Step3 过滤（Medium#2）均不可播报。
+        if not cond_tset or cond_tset <= targets_to_skip:
+            _bug_fix_log(
+                "dyn-barrier skip: join_target=%s branch=%s cond=%s "
+                "targets empty/filtered → keep CNF", join_id, bn, _c)
+            return None
 
     resolved = self._resolve_barrier_groups(join_id, [{p} for p in preds])
     defective = False
@@ -1306,9 +1317,8 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
         # self.edges 在每次 _compile 起始时不含 reporter：reporter 是 per-compile 临时
         # 产物（Step 1.7 注入、Step 6 清理），下次 compile 起始 self 已干净。故
         # regular_pred_map / regular_targets / source_list 等本步 self.edges 读者
-        # 不会见到 reporter，无须逐个过滤（reader 逐个过滤是 round1-3 的打地鼠法，
-        # round4 改根治：消除 reporter 持久化本身）。详见 Step 6 清理 + 记忆
-        # fixreview-many-rounds-root-cause。
+        # 不会见到 reporter，无须逐个过滤。设计原则：reporter 不持久化到图实例，
+        # 从根因上避免读者逐个过滤的脆弱性（详见 Step 6 清理）。
         regular_pred_map: dict[str, set[str]] = defaultdict(set)
         for (src, tgt) in self.edges:
             if isinstance(tgt, str):
@@ -1746,8 +1756,8 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
             # vertex + 通道 + 选择器增强（步骤 4/5），图实例 self 不须保留。放
             # finally 保证异常路径也还原——否则 Step 2-5 抛异常时 reporter 残留
             # 在 self 上，下次 compile（loop body 图每轮 compile）漏进 wait_sources
-            # / source_list / regular_pred_map 等 reader → 污染、死锁（review
-            # round 1-4 反复出现的根因）。reader 不必逐个过滤 reporter（根治）。
+            # / source_list / regular_pred_map 等 reader → 污染、死锁。从根因上
+            # 消除 reporter 持久化，读者不必逐个过滤 reporter。
             # getattr 防御：self 可能是测试用的最小替身（SimpleNamespace，无 nodes
             # 属性）或未注入 reporter 的图，此时清理是 no-op，不抛 AttributeError。
             self_nodes = getattr(self, "nodes", None)
