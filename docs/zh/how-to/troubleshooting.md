@@ -362,3 +362,9 @@ env:
 2. [第三步] Service日志 → 搜 "JiuWen request param" 查看转发给 Runtime 的请求体
 3. [第四步] 设置 WORKFLOW_LOG_LEVEL=DEBUG → Runtime日志搜 "IR Execute Request - Body" 查看 Runtime 实际收到的请求体
 ```
+
+## 反例优化的分析反馈中单词被合并
+
+反例分析的总结会作为反馈传给提示词改写模型。总结内部的空格对英文句子、"New York" 等带空格的标签以及代码缩进都有实际含义。
+
+分析器现在保留这些内部空格。此前会删除全部 ASCII 空格，导致 "not found" 在改写阶段变成 "notfound"。提取总结标签时仍会去除总结两端的空白。
