@@ -831,3 +831,58 @@ def test_concurrent_compile_no_reporter_leak():
         f"concurrent compile must not leak reporters (lock serializes): leaks={leaks}")
     assert not [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)], (
         "graph instance must be clean after concurrent compiles")
+
+
+def test_non_owned_empty_cond_target_in_relevant_bn_keeps_static_cnf():
+    """relevant_bns 中非前驱归属条件的空目标 → 回退静态 CNF（High 928）。
+
+    is_ready defer 检查 relevant_bns 全部分支；若分支选了非前驱归属且空/全过滤
+    的条件，reporter 永不触发 → defer 死锁。guard 须检查 relevant_bns 全部条件
+    （不只 relevant_conds）。counter-if→L4→JOIN 使 counter 进 relevant_bns，
+    counter-default 直连 JOIN（wait 节点）被 Step3 过滤 → 不可播报 → 回退 CNF。
+    """
+    g = _make_graph(
+        ["start", "counter", "L4", "JOIN", "END"],
+        wait_for_all_ids={"JOIN"},
+    )
+    r = BranchRouter()
+    r.add_branch("cnt()", ["L4"], branch_id="counter-if")
+    r.add_branch("True", ["JOIN"], branch_id="counter-default")
+    g.add_conditional_edges("counter", r)
+    g.register_branch_targets("counter", {"L4", "JOIN"})
+    g.add_edge("start", "counter")
+    g.add_edge("L4", "JOIN")
+    g.add_edge("JOIN", "END")
+    compiled = g._compile()
+    assert not _join_dyn_channel(compiled), (
+        "non-owned empty/filtered cond in relevant_bns should skip (High 928)")
+    assert _join_std_channel(compiled)
+
+
+def test_co_fire_on_dominating_branch_is_defective():
+    """共同分支支配（同条件必共触发）+ 另一分支互斥 → 仍 defective（Medium 957）。
+
+    p1,p2 共同分支 A（a1→p1,p2 同条件=共触发）+ B（b1→p1,b2→p2 互斥）。
+    旧 any() 判互斥→defective=False 漏判；改 all() 后 A 共触发→defective=True。
+    """
+    g = _make_graph(
+        ["A", "B", "p1", "p2", "JOIN", "END"],
+        wait_for_all_ids={"JOIN"},
+    )
+    r_a = BranchRouter()
+    r_a.add_branch("a1()", ["p1", "p2"], branch_id="A-a1")
+    r_a.add_branch("True", ["END"], branch_id="A-default")
+    g.add_conditional_edges("A", r_a)
+    g.register_branch_targets("A", {"p1", "p2", "END"})
+    r_b = BranchRouter()
+    r_b.add_branch("b1()", ["p1"], branch_id="B-b1")
+    r_b.add_branch("True", ["p2"], branch_id="B-b2")
+    g.add_conditional_edges("B", r_b)
+    g.register_branch_targets("B", {"p1", "p2"})
+    g.add_edge("A", "B")
+    g.add_edge("p1", "JOIN")
+    g.add_edge("p2", "JOIN")
+    g.add_edge("JOIN", "END")
+    compiled = g._compile()
+    assert _join_dyn_channel(compiled), (
+        "dominating co-fire branch → defective → dynamic takeover (Medium 957)")

@@ -911,25 +911,24 @@ def _plan_single_dynamic_barrier(
                          join_id, bn)
             return None
 
-    # 不可播报条件保护（Medium#2 + Low 917）：本次 join 前驱所归属的某 (bn, cond)
-    # 若其目标集为空，或全部目标被 Step 3 过滤掉（skip_targets），选中该条件时
-    # selector 返回空，_augment 不会追加该 reporter → 该分支条件永不播报 → 若该
-    # 分支在闭包中 is_ready defer 永久阻塞（死锁）。保守回退 CNF。
-    # 仅检查**前驱实际归属的** (bn, cond)（cond_owned 的并集），不检查无关条件——
-    # 无关条件目标空/被过滤不影响本次 join 的播报，不应因它放弃接管（旧版遍历
-    # cond_targets[bn] 全部条件过宽，会让有缺陷的 join 误回退静态 CNF）。
-    relevant_conds: set[tuple[str, str]] = set()
-    for p in owned_preds:
-        relevant_conds |= cond_owned[p]
-    for (bn, _c) in relevant_conds:
-        cond_tset = cond_targets.get(bn, {}).get(_c, set())
+    # 不可播报条件保护（Medium#2 + Low 917 + High 928）：本次 join 的相关分支
+    # （relevant_bns）中任一条件若其目标集为空，或全部目标被 Step 3 过滤掉
+    # （skip_targets），选中该条件时 selector 返回空，_augment 不会追加该
+    # reporter → 该分支条件永不播报 → 若该分支在闭包中 is_ready defer 永久阻塞
+    # （死锁）。保守回退 CNF。
+    # 检查范围是 relevant_bns 的**全部条件**（不只是前驱归属的相关条件 relevant_conds）：
+    # is_ready 的 defer 检查 relevant_bns 中所有"在闭包内但未播报"的分支——若分支
+    # 选中了不归属任何前驱的条件且该条件不可播报（空/全过滤），defer 会等该分支播报
+    # 但 reporter 永不触发 → 死锁。故须对 relevant_bns 全部条件检查可播报性。
+    for bn in relevant_bns:
         targets_to_skip = skip_targets.get(bn, set()) if skip_targets else set()
-        # 空目标集（Low 917）或全部被 Step3 过滤（Medium#2）均不可播报。
-        if not cond_tset or cond_tset <= targets_to_skip:
-            _bug_fix_log(
-                "dyn-barrier skip: join_target=%s branch=%s cond=%s "
-                "targets empty/filtered → keep CNF", join_id, bn, _c)
-            return None
+        for _cond_id, cond_tset in cond_targets.get(bn, {}).items():
+            # 空目标集（Low 917）或全部被 Step3 过滤（Medium#2）均不可播报。
+            if not cond_tset or cond_tset <= targets_to_skip:
+                _bug_fix_log(
+                    "dyn-barrier skip: join_target=%s branch=%s cond=%s "
+                    "targets empty/filtered → keep CNF", join_id, bn, _cond_id)
+                return None
 
     resolved = self._resolve_barrier_groups(join_id, [{p} for p in preds])
     defective = False
@@ -945,19 +944,21 @@ def _plan_single_dynamic_barrier(
                     defective = True
                 elif shared:
                     # 两人共触发的充要条件：每个共同所属分支上条件集都相交；
-                    # 任一共同分支上条件集不相交 → 该分支上互斥(各走一臂) →
-                    # 全图不可能同时触发 → 静态 OR 语义正确，不 defective
-                    # （ir13 同臂内层 if/else 的 D1/D2 共享外层 B-default
-                    # 但在内层 I 上 I-if/I-else 不相交 → 互斥，不规划）。
+                    # 任一共同分支上条件集相交 → 该分支上必然同时选中 → 共触发；
+                    # 仅当**所有**共同分支上都互斥（各走一臂）→ 全图不可能同时触发
+                    # → 静态 OR 语义正确，不 defective。旧版 any()（任一分支互斥即判
+                    # 互斥）漏判：p1,p2 共同分支 A（相交=共触发）+ B（互斥）时 any()=True
+                    # 误判互斥、defective=False，join 仍用静态 OR（本 PR 要修的缺陷
+                    # 静默失效）。改 all()：所有共同分支互斥才判互斥。
                     bns1 = {bn for (bn, _) in cond_owned[p1]}
                     bns2 = {bn for (bn, _) in cond_owned[p2]}
                     common_bns = bns1 & bns2
-                    mutex_on_some = any(
+                    mutex_on_all = all(
                         not ({c for (b, c) in cond_owned[p1] if b == bn}
                              & {c for (b, c) in cond_owned[p2] if b == bn})
                         for bn in common_bns
                     )
-                    if not mutex_on_some:
+                    if not mutex_on_all:
                         defective = True
                         break
             if defective:
