@@ -67,11 +67,14 @@ def _validate_a2a_auth(request: Request) -> bool:
     """Validate A2A auth token. Fail closed when token not configured."""
     if not _A2A_AUTH_TOKEN:
         return False  # fail closed — A2A_AUTH_TOKEN must be set when A2A is enabled
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        token = auth_header[7:]
-        # 常量时间比较，避免普通字符串比较的时序侧信道
-        return hmac.compare_digest(token.encode("utf-8"), _A2A_AUTH_TOKEN.encode("utf-8"))
+    # 网关转发时不透传 Authorization，而是改名为 x-origin-authorization（FEAT-100 L2 §2.6）；
+    # 两个头任一携带合法 Bearer token 即通过，避免中间层注入的非 A2A Authorization 遮蔽改名头
+    for name in ("Authorization", "x-origin-authorization"):
+        auth_header = request.headers.get(name, "")
+        if auth_header.startswith("Bearer "):
+            # 常量时间比较，避免普通字符串比较的时序侧信道
+            if hmac.compare_digest(auth_header[7:].encode("utf-8"), _A2A_AUTH_TOKEN.encode("utf-8")):
+                return True
     return False
 
 
