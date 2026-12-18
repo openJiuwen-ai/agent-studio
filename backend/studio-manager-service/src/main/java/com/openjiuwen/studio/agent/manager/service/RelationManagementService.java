@@ -770,6 +770,9 @@ public class RelationManagementService implements IRelationManagementService {
      * @return List<Map<String, Object>>
      */
     public List<Map<String, Object>> parseNestedProperties(Map<String, SchemaConfig> properties) {
+        if (properties == null) {
+            return new ArrayList<>();
+        }
         List<Map<String, Object>> result = new ArrayList<>();
         // properties 为 JSON Schema 可选节点：null 时返回空列表，避免 entrySet() NPE（issue #1758）
         if (properties == null) {
