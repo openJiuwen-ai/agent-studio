@@ -231,11 +231,13 @@ def _pinned_request(url: str, ip: str):
 
 
 async def _validated_download_target(url: str):
-    """校验 URL 并返回 (是否允许, 固定连接的 IP)。
+    """校验 URL 并返回 (是否允许, 固定连接的 IP, 是否安全拒绝)。
 
     白名单 origin 或字面量公网 IP 无需固定（IP 为 None）；域名通过
-    公网校验后返回解析出的 IP 供下载直连。解析失败或结果含私网地址
-    一律拒绝（fail-closed）。白名单按 scheme+host+port 精确匹配：本地
+    公网校验后返回解析出的 IP 供下载直连。解析结果含私网地址属于安全
+    拒绝（blocked=True），调用方应丢弃该附件；DNS 解析超时/失败属于瞬时
+    网络故障，allowed 与 blocked 均为 False，调用方按普通下载失败回退
+    原始地址而不是静默丢弃。白名单按 scheme+host+port 精确匹配：本地
     部署对象存储监听 127.0.0.1:9000 时，同主机其它端口不得绕过拦截。
     """
     try:
@@ -244,34 +246,40 @@ async def _validated_download_target(url: str):
         host = (parts.hostname or "").lower()
         port = parts.port
     except ValueError:
-        return False, None
+        return False, None, True
     if scheme not in _ALLOWED_SCHEMES or not host:
-        return False, None
+        return False, None, True
     port = port or _default_port(scheme)
     if _is_allowlisted_origin(scheme, host, port):
-        return True, None
+        return True, None, False
     if _is_blocked_literal_host(host):
-        return False, None
+        return False, None, True
     try:
         ipaddress.ip_address(host.strip("[]"))
     except ValueError:
         pass
     else:
         # 公网字面量 IP 不存在再次解析的问题
-        return True, None
+        return True, None, False
     try:
         ips = await asyncio.wait_for(
             _resolve_host_ips(host), timeout=_DNS_RESOLVE_TIMEOUT
         )
     except Exception:
         logger.warning(
-            "Refuse to fetch image URL because host resolution failed: %s",
+            "Host resolution failed for image URL (fallback to original URL): %s",
             host,
         )
-        return False, None
-    if not ips or any(_is_blocked_ip(ip) for ip in ips):
-        return False, None
-    return True, ips[0]
+        return False, None, False
+    if not ips:
+        logger.warning(
+            "Host resolution returned no address for image URL: %s",
+            host,
+        )
+        return False, None, False
+    if any(_is_blocked_ip(ip) for ip in ips):
+        return False, None, True
+    return True, ips[0], False
 
 
 def _is_tls_verify_error(exc: BaseException) -> bool:
@@ -347,13 +355,14 @@ async def _resolve_image(url: str, timeout: float = 30) -> Tuple[str, bool]:
     if not url or url.startswith("data:"):
         return url, False
 
-    allowed, pinned_ip = await _validated_download_target(url)
+    allowed, pinned_ip, blocked = await _validated_download_target(url)
     if not allowed:
-        logger.warning(
-            "Refuse to fetch image URL outside allowed network: %s",
-            _safe_url(url),
-        )
-        return url, True
+        if blocked:
+            logger.warning(
+                "Refuse to fetch image URL outside allowed network: %s",
+                _safe_url(url),
+            )
+        return url, blocked
 
     request_url, headers, extensions = url, None, None
     if pinned_ip:
@@ -424,21 +433,32 @@ async def build_multimodal_content(prompt_item: dict) -> List[dict]:
             continue
         file_type = file.get("type")
         if file_type == "image_url":
-            image_url = dict(file.get("image_url") or {})
-            url = image_url.get("url")
-            if isinstance(url, str) and url:
-                url, blocked = await _resolve_image(url)
-                if blocked:
-                    # 被安全策略拒绝的地址不转发给模型供应商，直接丢弃该片段
-                    continue
-                image_url["url"] = url
+            raw_image_url = file.get("image_url")
+            url = (
+                raw_image_url.get("url")
+                if isinstance(raw_image_url, dict)
+                else None
+            )
+            if not isinstance(url, str) or not url:
+                # 缺少 image_url 字段或 url 无效的片段直接跳过，避免生成
+                # 无有效 url 的 image_url content 导致模型服务拒绝整轮请求
+                logger.warning(
+                    "Drop image file without valid image_url url"
+                )
+                continue
+            image_url = dict(raw_image_url)
+            url, blocked = await _resolve_image(url)
+            if blocked:
+                # 被安全策略拒绝的地址不转发给模型供应商，直接丢弃该片段
+                continue
+            image_url["url"] = url
             mix_content.append({**file, "image_url": image_url})
         elif file_type == "video_url":
             video_url = file.get("video_url")
             url = video_url.get("url") if isinstance(video_url, dict) else ""
             if isinstance(url, str) and url:
                 if not url.startswith("data:"):
-                    allowed, _ = await _validated_download_target(url)
+                    allowed, _, _ = await _validated_download_target(url)
                     if not allowed:
                         logger.warning(
                             "Drop video URL outside allowed network: %s",

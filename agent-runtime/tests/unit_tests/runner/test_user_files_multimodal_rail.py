@@ -160,3 +160,34 @@ class TestUserFilesMultimodalRail:
         assert captured[0]["files"] == [_image_file()]
         assert len(ctx.context.messages) == 1
         assert ctx.context.messages[0].content[1]["type"] == "image_url"
+
+    @pytest.mark.asyncio
+    async def test_build_failure_retries_on_next_model_call(self, monkeypatch):
+        """构造异常被捕获且不置位注入标记，后续模型调用仍可补齐图片。"""
+        calls = []
+
+        async def flaky_build(prompt_item):
+            calls.append(prompt_item)
+            if len(calls) == 1:
+                raise RuntimeError("transient failure")
+            return [
+                {"type": "text", "text": prompt_item.get("content") or ""},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AAAA"},
+                },
+            ]
+
+        from agent_runtime.runner import user_files_multimodal_rail as rail_module
+
+        monkeypatch.setattr(rail_module, "build_multimodal_content", flaky_build)
+        rail = UserFilesMultimodalRail([_image_file()], vl_enable=True)
+        ctx = _make_ctx()
+
+        await rail.before_model_call(ctx)
+        assert ctx.context.messages == []
+        await rail.before_model_call(ctx)
+
+        assert len(calls) == 2
+        assert len(ctx.context.messages) == 1
+        assert ctx.context.messages[0].content[1]["type"] == "image_url"

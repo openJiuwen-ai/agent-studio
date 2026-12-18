@@ -410,3 +410,18 @@ async def test_svg_is_recognized_by_content(monkeypatch):
 async def test_resolve_image_url_returns_none_when_blocked():
     url = "http://127.0.0.1:9000/internal.png"
     assert await vision_utils.resolve_image_url(url) is None
+
+
+@pytest.mark.asyncio
+async def test_dns_failure_is_not_marked_blocked(monkeypatch):
+    """DNS 瞬时失败不是安全拒绝：回退原始 URL，调用方不得丢弃图片。"""
+
+    async def _fail_resolve(host):
+        raise OSError("temporary failure in name resolution")
+
+    monkeypatch.setattr(vision_utils, "_resolve_host_ips", _fail_resolve)
+    url = "http://minio.example/file/a.png"
+    value, blocked = await _resolve_image(url)
+    assert value == url
+    assert blocked is False
+    assert await vision_utils.resolve_image_url(url) == url

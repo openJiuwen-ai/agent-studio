@@ -104,3 +104,28 @@ async def test_build_multimodal_content_keeps_data_uri_video():
     )
 
     assert content[-1] == video_file
+
+
+@pytest.mark.asyncio
+async def test_build_multimodal_content_drops_invalid_image_fragments(
+    monkeypatch,
+):
+    """缺少 image_url 字段或 url 无效的图片片段不得原样发给模型。"""
+
+    async def fail_resolve(url, timeout=30):
+        raise AssertionError("invalid image fragment must not be resolved")
+
+    monkeypatch.setattr(vision_utils, "_resolve_image", fail_resolve)
+    files = [
+        {"type": "image_url"},
+        {"type": "image_url", "image_url": {}},
+        {"type": "image_url", "image_url": {"url": ""}},
+        {"type": "image_url", "image_url": {"url": 123}},
+        {"type": "image_url", "image_url": "not-a-dict"},
+    ]
+
+    content = await vision_utils.build_multimodal_content(
+        {"content": "看图", "files": files}
+    )
+
+    assert content == [{"type": "text", "text": "看图"}]

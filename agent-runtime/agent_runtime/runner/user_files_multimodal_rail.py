@@ -44,11 +44,15 @@ class UserFilesMultimodalRail(AgentRail):
             return
         if not self._files or ctx.extra.get(_INJECTED_KEY):
             return
-        # 只注入一次：ReAct 循环后续的模型调用复用同一份上下文。
-        ctx.extra[_INJECTED_KEY] = True
-        content = await build_multimodal_content(
-            {"content": _TEXT, "files": self._files}
-        )
+        try:
+            content = await build_multimodal_content(
+                {"content": _TEXT, "files": self._files}
+            )
+        except Exception as e:
+            workflow_logger.warning(
+                "UserFilesMultimodalRail: build multimodal content failed: %s", e
+            )
+            return
         if len(content) <= 1:
             # 没有可用的图片片段，保持原对话不变。
             return
@@ -61,3 +65,5 @@ class UserFilesMultimodalRail(AgentRail):
         # ModelContext.add_messages 接受 BaseMessage | List[BaseMessage]；
         # 统一传列表，与仓库内其它 add_messages 调用点保持一致。
         await context.add_messages([UserMessage(content=content)])
+        # 只注入一次：成功写入上下文后再置位，构造/注入失败时后续模型调用可重试。
+        ctx.extra[_INJECTED_KEY] = True
