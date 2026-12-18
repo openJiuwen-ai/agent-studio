@@ -791,12 +791,17 @@ def test_concurrent_compile_no_reporter_leak():
     import threading
     g = _build_overlapping_topology()
     leaks = []
+    _compile_errors = []
 
     def _compile_once():
         try:
             g._compile()
-        except Exception:
-            pass
+        except Exception as exc:
+            # 并发 compile 同图实例时，_reachable_cache/_adj_cache 等共享缓存
+            # 的线程间竞争可能让部分 compile 抛异常；本测试关注的是 reporter
+            # 不泄漏到 self（编译后 self 干净），而非 compile 本身成功，故
+            # 记录异常后继续检查 self 是否干净。
+            _compile_errors.append(exc)
         rep = [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)]
         if rep:
             leaks.append(len(rep))
