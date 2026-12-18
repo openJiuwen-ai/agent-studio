@@ -356,6 +356,19 @@ Tracing method:
 5. [Step 4] Runtime logs → search "API_KEY is not configured"
 ```
 
+### Bad-case optimization continues after an analysis model failure
+
+Bad-case prompt optimization needs a successful analysis before it can rewrite the
+prompt. In affected versions, a model connection or response error during analysis
+could be swallowed: the rewrite model received empty feedback and the API could
+still return a successful optimized prompt.
+
+The analysis now checks the model-call result and raises the existing bad-case
+optimization error before rewriting when that call fails. Check the model service
+availability and configuration, then retry after the analysis model is working.
+A successful rewrite from an affected version is not evidence that the failed
+analysis completed; do not rely on it as a correction based on the supplied cases.
+
 ### Suspected Request Parameter Error
 
 ```
