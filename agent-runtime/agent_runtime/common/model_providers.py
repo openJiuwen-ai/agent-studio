@@ -107,6 +107,8 @@ class EnvVarModelConfigProvider(ModelConfigProvider):
             api_key=base.api_key,
             api_base=base.api_base,
             timeout=base.timeout,
+            stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+            stream_idle_timeout=base.stream_idle_timeout,
             verify_ssl=base.ssl_verify,
         )
 
@@ -175,6 +177,8 @@ class Nl2ModelConfigProvider:
             api_key=base.api_key,
             api_base=base.api_base,
             timeout=base.timeout,
+            stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+            stream_idle_timeout=base.stream_idle_timeout,
             verify_ssl=base.ssl_verify,
             custom_headers=custom_headers,
         )
@@ -269,6 +273,8 @@ class PromptOptimizeModelProvider:
             api_key=api_key,
             api_base=api_base,
             timeout=timeout,
+            stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+            stream_idle_timeout=base.stream_idle_timeout,
             verify_ssl=verify_ssl,
             custom_headers=custom_headers if custom_headers else None,
         )
@@ -364,6 +370,8 @@ class OBSModelConfigProvider(ModelConfigProvider):
             api_key="sk-placeholder",
             api_base="https://studio-placeholder",
             timeout=base.timeout,
+            stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+            stream_idle_timeout=base.stream_idle_timeout,
             verify_ssl=base.ssl_verify,
             model_service_id=model_service_id,   # extra 字段，供 StudioModelClient 解析
             auth_id=auth_id,
@@ -476,6 +484,8 @@ class IRModelConfigProvider(ModelConfigProvider):
             api_key=base.api_key,
             api_base=base.api_base,
             timeout=base.timeout,
+            stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+            stream_idle_timeout=base.stream_idle_timeout,
             verify_ssl=base.ssl_verify,
             custom_headers=custom_headers,
             request_scoped_auth=True,

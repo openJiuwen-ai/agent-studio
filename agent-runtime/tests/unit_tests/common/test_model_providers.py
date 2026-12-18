@@ -43,6 +43,8 @@ def _call_provider(ir_node):
     mock_settings.llm.temperature = 0.5
     mock_settings.llm.top_p = 0.5
     mock_settings.llm.timeout = 900.0
+    mock_settings.llm.stream_first_chunk_timeout = 300.0
+    mock_settings.llm.stream_idle_timeout = 300.0
     mock_settings.llm.ssl_verify = False
     with patch("agent_runtime.common.model_providers._request_ctx") as mock_ctx, \
          patch("agent_runtime.common.model_providers.settings", mock_settings):
