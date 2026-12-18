@@ -492,34 +492,31 @@ def test_compile_path_reporters_registered_and_initialized(monkeypatch):
         exec_vertex = pregel.nodes[rid].func
         assert exec_vertex in inited_vertices, (
             f"reporter {rid}'s exec vertex (PregelNode.func) must be init")
-    # 1750 钉住签名/kwargs 对等：原 compile(self, session, **kwargs) 调
-    # fresh.init(session, **kwargs)（graph.py:274）对所有节点透传同一 kwargs；
-    # 本补丁 _compile_with_reporter_init 对 reporter 调 pnode.func.init(session,
-    # **kwargs) 须透传同一 kwargs。断言所有被 init 的 Vertex 收到的 kwargs 与
-    # compile() 收到的 kwargs 一致（原 compile 对普通节点也如此，无收窄/差异）。
-    # FakeExec 非 WorkflowComponent，init lambda 记 (vertex, kwargs) 验证一致性。
 
 
 def test_compile_init_kwargs_forwarded_uniformly(monkeypatch):
     """reporter 的 Vertex.init 收到的 kwargs 须与其他节点一致（1750）。"""
+    # 传入真实 kwargs（context）——空 kwargs 时 key_sets={frozenset()} 恒真，
+    # 无法发现实现把 kwargs 丢掉（如 pnode.func.init(session) 不传 kwargs）。
+    # 传 context 并断言所有 init（含 reporter）收到的 kw 含同一 context。
     from openjiuwen.core.graph.vertex import Vertex
-    seen_kwargs = []
+    seen = []
 
     def _record_init(self, session, **kw):
-        seen_kwargs.append(kw)
+        seen.append(kw)
         return True
 
     monkeypatch.setattr(Vertex, "init", _record_init)
     g = _build_overlapping_topology()
-    compiled = g.compile(_MockSession())
+    marker = object()
+    compiled = g.compile(_MockSession(), context=marker)
     pregel = compiled._pregel  # pylint: disable=protected-access
     reporters = [n for n in pregel.nodes if n.startswith(_COND_REPORTER_PREFIX)]
     assert reporters, "reporters must be in compiled"
-    # 所有 init 调用（含 reporter + 普通节点）的 kwargs 须同构（同 key 集）
-    # —— 与原 compile 对所有节点透传同一 kwargs 一致，无收窄。
-    key_sets = {frozenset(kw.keys()) for kw in seen_kwargs}
-    assert len(key_sets) == 1, (
-        f"all Vertex.init calls must receive uniform kwargs, got {key_sets}")
+    # 所有 init 调用（含 reporter + 普通节点）的 kwargs 须含同一 context（marker）
+    # —— 与原 compile 对所有节点透传同一 kwargs 一致，无收窄/丢弃。
+    assert all(kw.get("context") is marker for kw in seen), (
+        f"all Vertex.init calls must receive uniform context kwargs: {seen}")
 
 
 def test_loop_multi_round_ready_consume_reready():
@@ -886,3 +883,14 @@ def test_co_fire_on_dominating_branch_is_defective():
     compiled = g._compile()
     assert _join_dyn_channel(compiled), (
         "dominating co-fire branch → defective → dynamic takeover (Medium 957)")
+
+
+def test_sanitized_id_escapes_non_ascii_alnum():
+    """非 ASCII 字母数字（中文/全角）转义为 _{hex}_，不原样保留（Low 62）。"""
+    # ch.isalnum() 对中文/全角返回 True 会原样保留（节点 id 用于 checkpoint
+    # 键/路径/追踪可能出问题）；用 ch.isascii() and ch.isalnum() 真正仅保留 ASCII。
+    assert _sanitize_barrier_id("路") == "_8def_"
+    assert _sanitize_barrier_id("join路") == "join_8def_"
+    # ASCII 字母数字仍原样保留
+    assert _sanitize_barrier_id("join123") == "join123"
+    assert _sanitize_barrier_id("JOIN") == "JOIN"

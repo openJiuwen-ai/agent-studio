@@ -48,16 +48,20 @@ def _bug_fix_log(msg: str, *args) -> None:
 
 
 def _sanitize_barrier_id(value: str) -> str:
-    # 无碰撞清洗：每个非 [0-9a-zA-Z] 字符（含下划线）映射为 "_" + hex + "_"
-    # （带终止符的转义，如下划线→ _5f_，全角"，"→ _ff0c_，emoji→ _1f600_）。
-    # 终止符 "_" 使转义序列有明确边界，任何多字符序列不会歧义（_5f_0 vs _5f0_ 可区分）；
-    # 且转义序列首尾是 "_"，字段分隔符 "__" 不会出现在单个转义序列内部（hex 不含
-    # "_"），故 join-a 与 join_a 清洗后不同，不碰撞（碰撞时第二个 reporter 不
-    # add_node/add_edge 但 reporter_to_cond 已建映射 → 该条件播报永不达 join → 死锁）。
+    # 无碰撞 ASCII 清洗：仅保留 ASCII 字母数字 [0-9a-zA-Z]，其余字符（含
+    # 下划线、中文、全角、emoji）映射为 "_" + hex + "_"（带终止符转义，如
+    # 下划线→ _5f_，全角"，"→ _ff0c_，emoji→ _1f600_，中文"路"→ _8def_）。
+    # ch.isalnum() 对中文/全角也返回 True，会原样携带非 ASCII（节点 id 若用于
+    # checkpoint 键/路径/追踪可能出问题），故用 ch.isascii() and ch.isalnum()
+    # 真正落实"仅 ASCII 字母数字保留"。
+    # 终止符 "_" 使转义序列有明确边界，任何多字符序列不歧义；转义序列首尾是
+    # "_"，字段分隔符 "__" 不会出现在单个转义序列内部（hex 不含 "_"），故
+    # join-a 与 join_a 清洗后不同，不碰撞（碰撞时第二个 reporter 不 add_node/
+    # add_edge 但 reporter_to_cond 已建映射 → 该条件播报永不达 join → 死锁）。
     s = value or ""
     out = []
     for ch in s:
-        if ch.isalnum():
+        if ch.isascii() and ch.isalnum():
             out.append(ch)
         else:
             out.append(f"_{ord(ch):x}_")
@@ -1019,6 +1023,7 @@ def _plan_single_dynamic_barrier(
         "reporter_to_cond": reporter_to_cond,
         "relevant_bns": relevant_bns,
         "regular_adj": regular_adj,
+        "wait_nodes": set(self.waits),
     }
 
 
@@ -1079,6 +1084,7 @@ class _ConditionAwareBarrierChannel:
         reporter_to_cond: dict[str, tuple[str, str]],
         relevant_bns: set[str],
         regular_adj: dict[str, set[str]],
+        wait_nodes: set[str],
     ):
         self.name = node_name
         self._preds = set(preds)
@@ -1087,6 +1093,7 @@ class _ConditionAwareBarrierChannel:
         self._reporter_to_cond = dict(reporter_to_cond)
         self._relevant_bns = set(relevant_bns)
         self._regular_adj = {k: set(v) for k, v in regular_adj.items()}
+        self._wait_nodes = set(wait_nodes)  # 图中所有 wait/barrier 节点
         self._router_key = key
         self.received: set[str] = set()
 
@@ -1108,11 +1115,13 @@ class _ConditionAwareBarrierChannel:
 
     def _activated_closure(self, taken: dict[str, set[str]]) -> set[str]:
         # 闭包从已播报条件的目标出发，沿普通边扩展（分支节点只沿已播报条件的
-        # 条件边），得到本次运行真正激活的节点集合。在到达 join（self.name）时
-        # 停止扩展：join 是本 barrier 的归属节点，其出边（如 JOIN→R→A 回边）
-        # 指向 join 执行后才可能触发的节点，越过 join 会把"join 执行后才可达"
-        # 的前驱（如 A 经 JOIN→R→A）误纳入闭包 → required 含 A 但 A 永不可达
-        # → 死锁（与 _pred_covers 在 join 处截断同判据）。
+        # 条件边），得到本次运行真正激活的节点集合。在到达**任意 wait/barrier 节点**
+        # （self._wait_nodes，含本 join self.name）时停止扩展其出边：wait 节点的
+        # 出边指向其执行后才可达的下游，越过 wait 会把"wait 执行后才可达"的节点
+        # 误纳入闭包 → (1) 若下游含本 join 前驱，required 含它但永不可达 → 挂死；
+        # (2) 若下游含 relevant 分支，defer 永久等待 → 死锁（原静态 OR 至少会因
+        # 其它前驱触发而结束）。旧版只特判 self.name，漏掉路径上的其它 wait 节点
+        # （如 loop 内 round_end → 下游 → 本 join 前驱）。
         closure: set[str] = set()
         queue: deque[str] = deque()
         for bn, conds in taken.items():
@@ -1125,8 +1134,9 @@ class _ConditionAwareBarrierChannel:
             if node in closure:
                 continue
             closure.add(node)
-            # 到达 join 不再扩展其出边（join 出边指向 join 后才可达的节点）
-            if node == self.name:
+            # 到达任意 wait/barrier 节点不再扩展其出边（其下游仅在该 wait 满足
+            # barrier 后才可达，越过会误纳入"wait 后才可达"的节点）。
+            if node in self._wait_nodes:
                 continue
             for nxt in self._regular_adj.get(node, ()):
                 if nxt not in closure:
@@ -1664,6 +1674,9 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
             lambda: defaultdict(list)
         )
         dyn_cond_targets: dict[str, dict[str, set[str]]] = {}
+        # injected_reporters 记录本次 compile 真正注入 self 的 reporter id（Step 6
+        # 精确清理用——只删本次注入的，不删用户图里同名前缀的既有节点；兼容 tuple/list 边）。
+        injected_reporters: set[str] = set()
         # Step 2-5 任一环节抛异常（如 _original_compile 编译失败）都须清理 Step 1.7
         # 注入的 reporter，否则 reporter 残留在可复用 self 上污染下次 compile 规划
         # （loop body 图每轮 compile）。故清理放 finally，异常路径也还原图实例。
@@ -1673,6 +1686,7 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
                     for reporter, (bn, cond) in spec["reporter_to_cond"].items():
                         if reporter not in self.nodes:
                             self.add_node(reporter, _ConditionReporterComponent())
+                            injected_reporters.add(reporter)
                             # Reporter → join regular edge: the join is a wait node,
                             # so the reporter becomes a barrier sender. The compiled
                             # BarrierChannel is swapped for the condition-aware one
@@ -1740,6 +1754,7 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
                         reporter_to_cond=spec["reporter_to_cond"],
                         relevant_bns=spec["relevant_bns"],
                         regular_adj=spec["regular_adj"],
+                        wait_nodes=spec["wait_nodes"],
                     )
                     _bug_fix_log("dyn-barrier applied: join_target=%s channel swapped",
                                  join_id)
@@ -1765,25 +1780,26 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
             # vertex + 通道 + 选择器增强（步骤 4/5），图实例 self 不须保留。放
             # finally 保证异常路径也还原——否则 Step 2-5 抛异常时 reporter 残留
             # 在 self 上，下次 compile（loop body 图每轮 compile）漏进 wait_sources
-            # / source_list / regular_pred_map 等 reader → 污染、死锁。从根因上
-            # 消除 reporter 持久化，读者不必逐个过滤 reporter。
-            # getattr 防御：self 可能是测试用的最小替身（SimpleNamespace，无 nodes
-            # 属性）或未注入 reporter 的图，此时清理是 no-op，不抛 AttributeError。
+            # / source_list / regular_pred_map 等 reader → 污染、死锁。
+            # 精确清理（Medium 1772）：只删本次注入的 injected_reporters，不删用户图
+            # 里同名前缀的既有节点（旧版按前缀批量删会误删用户节点、Step1.7 的
+            # if reporter not in self.nodes 也会误判已注入而跳过 add_edge）。兼容
+            # tuple/list 两种边形态（self.edges 条目 src 可能是 str 或 list[str]）。
             self_nodes = getattr(self, "nodes", None)
             if isinstance(self_nodes, dict):
-                reporter_ids = set()
-                for rid in self_nodes:
-                    if isinstance(rid, str) and rid.startswith(_COND_REPORTER_PREFIX):
-                        reporter_ids.add(rid)
-                for rid in reporter_ids:
+                for rid in injected_reporters:
                     self_nodes.pop(rid, None)
             self_edges = getattr(self, "edges", None)
-            if isinstance(self_edges, list):
+            if isinstance(self_edges, list) and injected_reporters:
                 kept_edges = []
                 for _edge in self_edges:
                     src = _edge[0] if isinstance(_edge, tuple) else _edge
-                    if isinstance(src, str) and src.startswith(_COND_REPORTER_PREFIX):
-                        continue
+                    if isinstance(src, str):
+                        if src in injected_reporters:
+                            continue
+                    elif isinstance(src, list):
+                        if any(s in injected_reporters for s in src):
+                            continue
                     kept_edges.append(_edge)
                 self.edges = kept_edges
             if hasattr(self, "_structure_cache"):
