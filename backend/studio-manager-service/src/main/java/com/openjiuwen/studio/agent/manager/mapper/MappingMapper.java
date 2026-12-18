@@ -35,6 +35,8 @@ public interface MappingMapper {
      */
     int insertBatch(@Param("records") List<MappingEntity> records);
 
+    List<String> selectAppIdsWithMappings(@Param("appIds") List<String> appIds);
+
     /**
      * 根据资源ID列表批量删除记录
      *

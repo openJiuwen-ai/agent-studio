@@ -169,6 +169,10 @@ class NodeExecuteRequest(BaseModel):
         description="节点输入参数",
         examples=[{"query": "测试数据"}],
     )
+    globals: dict = Field(
+        default_factory=dict,
+        description="全局变量（服务端注入，优先级高于 inputs）",
+    )
     plugin_configs: Optional[list[PluginConfig]] = Field(
         alias="plugin_configs", default=None,
         description="插件配置列表",

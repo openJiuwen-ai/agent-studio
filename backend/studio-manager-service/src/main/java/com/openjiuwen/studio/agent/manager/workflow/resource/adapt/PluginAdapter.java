@@ -23,6 +23,7 @@ import com.openjiuwen.studio.agent.manager.service.ShareResourceManagerService;
 import com.openjiuwen.studio.agent.manager.service.adapter.AgentPluginAdapter;
 import com.openjiuwen.studio.agent.manager.service.plugin.IPlugin;
 import com.openjiuwen.studio.agent.manager.service.plugin.IPluginBase;
+import com.openjiuwen.studio.agent.manager.service.plugin.ImportPluginLookupCache;
 import com.openjiuwen.studio.agent.manager.utils.JsonUtils;
 import com.openjiuwen.studio.agent.manager.workflow.resource.model.ExportInfo;
 import com.openjiuwen.studio.agent.manager.workflow.resource.model.ExportResourceUnit;
@@ -283,9 +284,11 @@ public class PluginAdapter extends ResourceAdapter {
                 pluginEntity.setAuthInfo(new AuthInfo());
                 result.setConfigDisplay(true);
             }
+            ImportPluginLookupCache.invalidate(pluginEntity.getPluginId());
             pluginMapper.insert(pluginEntity);
         } else {
             pluginEntity.setPluginId(existPlugin.getPluginId());
+            ImportPluginLookupCache.invalidate(pluginEntity.getPluginId());
             pluginMapper.updateByPrimaryKeySelective(pluginEntity);
             result.setNewId(existPlugin.getPluginId());
         }
@@ -325,6 +328,7 @@ public class PluginAdapter extends ResourceAdapter {
 
         // 新版本insert t_release_version
         toolEntity.setPublished(1);
+        ImportPluginLookupCache.invalidate(toolId);
         pluginMapper.updateByPrimaryKeySelective(toolEntity);
         releaseVersion.setId(UUID.randomUUID().toString());
         releaseVersion.setReleasedOn(new Date());

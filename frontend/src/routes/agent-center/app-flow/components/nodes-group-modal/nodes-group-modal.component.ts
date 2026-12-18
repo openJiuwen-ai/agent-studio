@@ -122,6 +122,7 @@ export class NodesGroupModalComponent implements OnChanges, OnInit {
         },
         { data: this.appFlowServ.getInitMcpServiceData() },
         { data: this.appFlowServ.getInitHttpNodeData() },
+        { data: this.appFlowServ.getInitRemoteAgentNodeData() },
       ],
     },
     {

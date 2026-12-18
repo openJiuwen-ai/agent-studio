@@ -79,6 +79,7 @@ import {
   IQANode,
   IQuesRewriteChain,
   IQuestionerNode,
+  IRemoteAgentNode,
   ISetVariableNode,
   ISqlNode,
   IStartNode,
@@ -313,6 +314,7 @@ export class AppFlowService {
     ],
     ['Loop', i18next.t(`${I18nNamespace.AGENT_CENTER}:Loop`)],
     ['Http', i18next.t(`${I18nNamespace.AGENT_CENTER}:http`)],
+    ['RemoteAgent', i18next.t(`${I18nNamespace.AGENT_CENTER}:remote_agent`)],
     ['Card', i18next.t(`${I18nNamespace.AGENT_CENTER}:Card`)],
     ['Message', i18next.t(`${I18nNamespace.AGENT_CENTER}:message`)],
     ['Questioner', i18next.t(`${I18nNamespace.AGENT_CENTER}:questioner`)],
@@ -1163,6 +1165,26 @@ export class AppFlowService {
       isAction: true,
       inputs: [getInitInputParamConfig()],
       outputs: [getInitOutputParamConfig()],
+    };
+  }
+
+  public getInitRemoteAgentNodeData(): IRemoteAgentNode {
+    const id = `node_${Date.now()}`;
+    return {
+      id,
+      name: this.nodeDefaultNameMap.get('RemoteAgent'),
+      type: 'RemoteAgent',
+      inputs: [getInitInputParamConfig()],
+      // 运行时按名称 'result'（或第一个输出参数）填充远端响应文本
+      outputs: [{ ...getInitOutputParamConfig(), name: 'result' }],
+      configs: {
+        addressing_mode: 'direct',
+        direct: { endpoint: '', auth: { type: 'none' } },
+        timeout: 60,
+        session_strategy: 'follow_lowcode',
+        isDefaultName: true,
+      },
+
     };
   }
 

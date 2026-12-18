@@ -83,20 +83,7 @@ def resolve_memory_variable_refs(schema, inputs, session_state) -> None:
     (None, None)，随后 ``delete_by_key`` 抛
     ``TypeError: argument of type 'NoneType' is not iterable``。
     """
-    # 延迟导入：openjiuwen session utils 在模块加载早期可能尚未就绪
-    from openjiuwen.core.session.utils import extract_origin_key, is_ref_path
-
-    if not isinstance(schema, dict) or not isinstance(inputs, dict):
-        return
-    for key, schema_value in schema.items():
-        if isinstance(schema_value, str) and is_ref_path(schema_value):
-            origin_key = extract_origin_key(schema_value)
-            if origin_key.startswith(GLOBAL_REF_PREFIX):
-                inputs[key] = session_state.get_global(origin_key)
-        elif isinstance(schema_value, dict):
-            if key not in inputs or not isinstance(inputs[key], dict):
-                inputs[key] = {}
-            resolve_memory_variable_refs(schema_value, inputs[key], session_state)
+    resolve_global_refs(schema, inputs, session_state, {})
 
 
 def _extract_ref_source_id(value: Any) -> str | None:
@@ -211,7 +198,12 @@ def _fill_unexecuted_end_branch_inputs(
 
 
 def _fill_missing_ref_outputs(result: dict, ctx: dict) -> dict:
-    """Fill missing array/object ref outputs with schema defaults before validation."""
+    """Fill missing ref outputs with schema/type defaults before validation.
+
+    End/子工作流的 ref 输出值为空时按类型声明补默认值：array/object 维持既有
+    schema 兜底；string/integer/number/boolean 按 TYPE_DEFAULT_VALUE_DICT 补
+    （与记忆变量引用未填的补值语义一致，避免 None 被输出过滤丢弃）。
+    """
     if not isinstance(result, dict) or not isinstance(ctx, dict):
         return result
     node_type = ctx.get("node_type")
@@ -222,18 +214,26 @@ def _fill_missing_ref_outputs(result: dict, ctx: dict) -> dict:
     if not isinstance(user_fields, dict):
         return result
 
+    from jiuwen.orchestration.flow.constant import TYPE_DEFAULT_VALUE_DICT, get_type_default_value
+
     for definition in ctx.get("uf_outputs_defs", []):
         if not isinstance(definition, dict) or definition.get("sourceType") != "ref":
             continue
         field_type = str(definition.get("type", "")).lower()
-        if field_type not in {"array", "object"}:
-            continue
         field_id = definition.get("id")
         if not field_id:
             continue
         output_key = f"{END_OUTPUT_PREFIX}{field_id}" if node_type in END_COMPONENT_TYPES else field_id
-        if user_fields.get(output_key) in (None, ""):
-            user_fields[output_key] = _schema_value_by_definition(definition)
+        current = user_fields.get(output_key)
+        if current in (None, ""):
+            if field_type in {"array", "object"}:
+                user_fields[output_key] = _schema_value_by_definition(definition)
+                continue
+            # string/integer/number/boolean：按类型默认值补齐（定制配置生效）
+            type_key = field_type if field_type in TYPE_DEFAULT_VALUE_DICT else "string"
+            default_value = get_type_default_value(type_key)
+            if default_value is not None:
+                user_fields[output_key] = default_value
     return result
 
 
@@ -283,6 +283,141 @@ def _filter_empty_end_ref_inputs(
             if not isinstance(item, dict) or item.get("id") not in dropped["systemFields"]
         ]
     return uf_inputs_defs, sf_inputs_defs
+
+
+def _stringify_debug_number_value(value: Any, definition: Any) -> Any:
+    """按 inputs 定义把标量类型值转成字符串（调试回显副本）。
+
+    前端 JSON 阅读器统一以 String(value) 渲染数字，float 0.0 会显示成
+    "0"，无法体现声明类型。调试面板的输入回显把 number/integer/boolean
+    声明下的标量值转成字符串（"0.0"/"0"/"False"），与旧架构的字符串
+    形态一致；仅作用于 trace 展示数据，组件实际消费的入参不受影响。
+    object/array 按 schema 递归转换声明子字段，结构本身保持可展开。
+    未发生变化时返回原对象，避免多余拷贝。
+    """
+    if not isinstance(definition, dict):
+        return value
+    expected_type = str(definition.get("type", "")).lower()
+    if expected_type == "number":
+        # 前端未填的 number 输入框会以 int 0 上报（JSON 不区分 0 与 0.0），
+        # 按声明类型补足小数位，回显 "0.0"；其余浮点直接字符串化
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return str(float(value))
+        return str(value) if isinstance(value, float) else value
+    if expected_type == "integer":
+        if isinstance(value, bool) or not isinstance(value, int):
+            return value
+        return str(value)
+    if expected_type == "boolean":
+        return str(value) if isinstance(value, bool) else value
+    if expected_type == "object":
+        schema = definition.get("schema")
+        if not isinstance(value, dict) or not isinstance(schema, list):
+            return value
+        field_defs = {
+            item.get("id"): item for item in schema if isinstance(item, dict)
+        }
+        converted: dict = {}
+        changed = False
+        for key, item_value in value.items():
+            new_value = _stringify_debug_number_value(item_value, field_defs.get(key))
+            converted[key] = new_value
+            changed = changed or new_value is not item_value
+        return converted if changed else value
+    if expected_type == "array":
+        schema = definition.get("schema")
+        if not isinstance(value, list) or not isinstance(schema, dict):
+            return value
+        converted_items = [
+            _stringify_debug_number_value(item_value, schema) for item_value in value
+        ]
+        changed = any(
+            new_value is not old_value
+            for new_value, old_value in zip(converted_items, value)
+        )
+        return converted_items if changed else value
+    return value
+
+
+def _memory_field_definitions(configs: dict) -> Any:
+    """取节点记忆变量（id == "memory"）的声明 schema。
+
+    Start 节点的 global_variables 内容由 preDefinedFields 中 id 为
+    "memory" 的对象声明，节点定义的 userFields 不包含这些变量。
+    """
+    pdf_inputs = (configs.get("preDefinedFields") or {}).get("inputs")
+    if not isinstance(pdf_inputs, list):
+        return None
+    for item in pdf_inputs:
+        if isinstance(item, dict) and item.get("id") == "memory":
+            schema = item.get("schema")
+            return schema if isinstance(schema, list) else None
+    return None
+
+
+def _stringify_debug_display_inputs(inputs: Any, node_def: Any) -> Any:
+    """为调试面板生成 inputs 展示副本：number 输入回显为字符串。
+
+    node_def 为 IR 提取的节点定义（configs 仅保留 userFields/systemFields
+    的 inputs/outputs，Start 节点额外保留裁剪后的 preDefinedFields）。
+    输入按 userFields/systemFields 分组时逐组按定义转换；扁平结构（旧 trace
+    形态）按 userFields 定义直接匹配顶层 key。
+    """
+    if not isinstance(inputs, dict) or not isinstance(node_def, dict):
+        return inputs
+    configs = node_def.get("configs")
+    if not isinstance(configs, dict):
+        return inputs
+
+    def _convert_group(group_values: dict, group_defs: Any) -> tuple[dict, bool]:
+        if not isinstance(group_defs, list):
+            return group_values, False
+        field_defs = {
+            item.get("id"): item for item in group_defs if isinstance(item, dict)
+        }
+        converted: dict = {}
+        changed = False
+        for key, value in group_values.items():
+            new_value = _stringify_debug_number_value(value, field_defs.get(key))
+            converted[key] = new_value
+            changed = changed or new_value is not value
+        return converted, changed
+
+    display = dict(inputs)
+    changed = False
+    grouped = False
+    for group in ("userFields", "systemFields"):
+        group_values = inputs.get(group)
+        if not isinstance(group_values, dict):
+            continue
+        grouped = True
+        group_defs = (configs.get(group) or {}).get("inputs")
+        converted, group_changed = _convert_group(group_values, group_defs)
+        if group_changed:
+            display[group] = converted
+            changed = True
+    if not grouped:
+        converted, flat_changed = _convert_group(
+            inputs, (configs.get("userFields") or {}).get("inputs")
+        )
+        if flat_changed:
+            display = dict(converted)
+            changed = True
+    # Start 节点的记忆变量挂在 global_variables 下（扁平 trace 形态），
+    # 按 preDefinedFields 中 memory 的声明转换，保证调试面板回显与
+    # 其它节点一致；无声明时回退到 userFields 定义
+    global_vars = inputs.get("global_variables")
+    if isinstance(global_vars, dict):
+        memory_defs = _memory_field_definitions(configs)
+        if memory_defs is None:
+            memory_defs = (configs.get("userFields") or {}).get("inputs")
+        converted_gv, gv_changed = _convert_group(global_vars, memory_defs)
+        if gv_changed:
+            display["global_variables"] = converted_gv
+            changed = True
+    return display if changed else inputs
 
 
 class WorkflowStreamDataWrapper:
@@ -949,12 +1084,17 @@ class WorkflowStreamDataWrapper:
 
         # 名字转换
         name = payload.get("componentName", "")
+        node_def: dict = {}
         if payload.get("componentId", "") and self._node_id_to_name:
             node_def = self._node_id_to_name.get(payload.get("workflowId"), {}).get(payload.get("componentId", ""), {})
             if not node_def:
-                for workflow_id, nodes in self._node_id_to_name.items():
-                    if payload.get("componentId", "") in nodes:
-                        name = nodes[payload.get("componentId", "")].get("node_name", name)
+                # workflowId 未命中(如子工作流/透传帧)时按 componentId 跨工作流
+                # 回退:同时取回 node_def,否则下游 display_inputs/metaData
+                # 因缺字段定义退化为未字符串化的原始 inputs
+                for nodes in self._node_id_to_name.values():
+                    matched_def = nodes.get(payload.get("componentId", ""), {})
+                    if matched_def:
+                        node_def = matched_def
                         break
             name = node_def.get("node_name", name)
 
@@ -1035,6 +1175,8 @@ class WorkflowStreamDataWrapper:
         parent_node_id = parent_node_id.rsplit(".", 1)[-1]
 
         _node_sf = self._node_secret_fields.get(payload.get("componentId", ""), {})
+        trace_inputs = mask_debug_data(payload.get("inputs"), _node_sf)
+        display_inputs = _stringify_debug_display_inputs(trace_inputs, node_def)
 
         data = {
             "executionId": self._execution_id,
@@ -1051,10 +1193,10 @@ class WorkflowStreamDataWrapper:
                 payload.get("componentType", ""),
             ),
             "agentParentInvokeId": "",
-            "inputs": mask_debug_data(payload.get("inputs"), _node_sf),
+            "inputs": trace_inputs,
             "outputs": mask_debug_data(effective_outputs, _node_sf),
             "error": payload.get("error"),
-            "metaData": None,
+            "metaData": {"display_inputs": display_inputs} if display_inputs is not trace_inputs else None,
             "invokeId": payload.get("invokeId"),
             "parentInvokeId": payload.get("parentInvokeId"),
             "traceId": payload.get("traceId", ""),
@@ -1128,9 +1270,114 @@ _current_output_convert_ctx: contextvars.ContextVar = contextvars.ContextVar(
     '_current_output_convert_ctx', default=None
 )
 
+# 记忆变量引用未填时按类型补默认值：存当前节点 userFields.inputs 定义
+# （resolve_global_vars_transform priority=10 写入，供引用解析同 Task 读取）
+_current_node_input_defs: contextvars.ContextVar = contextvars.ContextVar(
+    '_current_node_input_defs', default=None
+)
+
 _node_start_time_ctx: contextvars.ContextVar = contextvars.ContextVar(
     '_node_start_time_ctx', default=None
 )
+
+
+def _find_input_definition(field_defs: Any, field_key: str) -> dict | None:
+    """在节点 inputs 定义中递归查找指定字段。
+
+    ``userFields.inputs`` 只列出顶层字段，object 子字段在各自的 ``schema``
+    中；记忆变量引用可能位于任意嵌套层级，不能只匹配顶层。
+    """
+    if isinstance(field_defs, dict):
+        field_defs = [field_defs]
+    if not isinstance(field_defs, list):
+        return None
+    for field_def in field_defs:
+        if not isinstance(field_def, dict):
+            continue
+        if field_def.get("id") == field_key:
+            return field_def
+        schema = field_def.get("schema")
+        if isinstance(schema, list):
+            found = _find_input_definition(schema, field_key)
+        elif isinstance(schema, dict) and schema:
+            found = _find_input_definition([schema], field_key)
+        else:
+            found = None
+        if found is not None:
+            return found
+    return None
+
+
+def memory_var_type_default(inputs: dict, field_key: str):
+    """记忆变量引用未填时按节点 userFields.inputs 类型声明补默认值。
+
+    与代码节点 _coerce_inputs 语义一致：从节点定义里找该输入字段的
+    type 声明，经 force_convert 按 schema 物化默认值（string→""，
+    integer/number/boolean→0/0.0/False 或定制配置；object 传 {} 使
+    子 schema 物化，与代码节点 _coerce_empty_object_input 对齐）；
+    字段无类型声明时返回 None（保持既有行为）。
+
+    模块级公开：测试直接 import 此函数注入 fake session state 驱动，
+    而非复现一份本地副本（避免测试与实现同源复制导致回归漏检）。
+    """
+    field_def = _find_input_definition(_current_node_input_defs.get(), field_key)
+    if field_def is None or not field_def.get("type"):
+        return None
+    from jiuwen.orchestration.flow.utils import force_convert
+    try:
+        # 按类型分支传种子值：object 传 {} 使子 schema 物化
+        # （与代码节点空结构体修复同语义，子字段有默认值）；
+        # 其余类型传 None 走类型默认值（string→""，
+        # integer/number/boolean→0/0.0/False 或定制配置）
+        field_type = str(field_def.get("type", "")).lower()
+        seed = {} if field_type == "object" else None
+        converted, errors = force_convert(
+            {field_key: seed}, [field_def]
+        )
+    except Exception as convert_err:  # noqa: BLE001
+        _logger.warning(
+            "memory var default conversion failed for %r: %s",
+            field_key, convert_err,
+        )
+        return None
+    if errors:
+        return None
+    _logger.info(
+        "memory var default applied: field=%r, default=%r",
+        field_key, converted.get(field_key),
+    )
+    return converted.get(field_key)
+
+
+def resolve_global_refs(schema, inputs, session_state, global_updates):
+    """Recursively resolve ${global.xxx} references in nested input_schema.
+
+    模块级公开：测试直接 import 此函数注入 fake session state 驱动，
+    而非复现一份本地副本（避免测试与实现同源复制导致回归漏检）。
+    """
+    if not isinstance(schema, dict) or not isinstance(inputs, dict):
+        return
+    from openjiuwen.core.session.utils import is_ref_path, extract_origin_key
+    for key, schema_value in schema.items():
+        if isinstance(schema_value, str) and is_ref_path(schema_value):
+            origin_key = extract_origin_key(schema_value)
+            if origin_key.startswith(GLOBAL_REF_PREFIX):
+                var_value = session_state.get_global(origin_key)
+                # None 或空串都视为"未填"：Start 会把空 default_value("")
+                # 原样写入 MEMORY_VARIABLE，空串不触发补值会让
+                # integer/number/boolean 字段拿到 "" 而非类型默认值
+                if var_value is None or var_value == "":
+                    var_value = memory_var_type_default(inputs, key)
+                    # Only persist defaults for top-level variables. A missing indexed
+                    # path may point into an empty array and cannot be written safely.
+                    variable = origin_key[len(GLOBAL_REF_PREFIX):]
+                    if var_value is not None and "." not in variable and "[" not in variable:
+                        global_updates[origin_key] = var_value
+                inputs[key] = var_value
+        elif isinstance(schema_value, dict):
+            if key not in inputs or not isinstance(inputs[key], dict):
+                inputs[key] = {}
+            resolve_global_refs(schema_value, inputs[key], session_state, global_updates)
 
 
 def _register_jiuwen_callbacks() -> None:
@@ -1187,7 +1434,31 @@ def _register_jiuwen_callbacks() -> None:
             if not isinstance(input_schema, dict):
                 return (args, kwargs)
 
-            resolve_memory_variable_refs(input_schema, inputs, session.state())
+            # 记忆变量引用未填时按类型补默认值：取当前节点 userFields.inputs
+            # 定义存入 ContextVar（优先组件实例 _node_def，回退 session 读取）
+            node_def = getattr(args[0], "_node_def", None) if args else None
+            if not isinstance(node_def, dict):
+                node_def = get_state_info(
+                    session,
+                    f"global_state.{NODE_DEFS_KEY}.{session.workflow_id()}.{session.node_id()}",
+                ) or {}
+            if isinstance(node_def, dict):
+                uf_inputs_defs = (node_def.get("configs", {}) or {}).get(
+                    "userFields", {}
+                ).get("inputs", [])
+
+            else:
+                uf_inputs_defs = None
+
+            global_updates = {}
+            token = _current_node_input_defs.set(uf_inputs_defs or None)
+            try:
+                resolve_global_refs(input_schema, inputs, session.state(), global_updates)
+            finally:
+                _current_node_input_defs.reset(token)
+
+            if global_updates:
+                session.state().update_global(global_updates)
 
             return (args, kwargs)
 
@@ -1354,6 +1625,7 @@ def _register_jiuwen_callbacks() -> None:
                 },
                 node_info=node_info,
                 structure_pos=STRUCTURE_POSITION_OUTPUTS,
+                parse_boolean_strings=ctx["node_type"] == "jiuwen.code",
             )
 
         # ---------- 节点执行耗时性能日志 ----------

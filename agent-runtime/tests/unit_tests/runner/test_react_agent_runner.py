@@ -1,5 +1,6 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# pylint: disable=protected-access
 """
 ReActAgentRunner 单元测试
 
@@ -34,7 +35,8 @@ class TestRunBlocking:
     """
 
     @pytest.mark.asyncio
-    async def test_run_blocking_extracts_message_events(self):
+    @staticmethod
+    async def test_run_blocking_extracts_message_events():
         """
         run_streaming yield dict 格式的 message 事件，
         run_blocking 应能提取 answer 字段并返回。
@@ -54,7 +56,8 @@ class TestRunBlocking:
         assert "你好" in result
 
     @pytest.mark.asyncio
-    async def test_run_blocking_handles_none_chunks(self):
+    @staticmethod
+    async def test_run_blocking_handles_none_chunks():
         runner = ReActAgentRunner(api_key="test")
 
         async def mock_stream(*args, **kwargs):
@@ -69,7 +72,8 @@ class TestRunBlocking:
         assert "内容" in result or result == ""
 
     @pytest.mark.asyncio
-    async def test_run_blocking_concatenates_multiple_messages(self):
+    @staticmethod
+    async def test_run_blocking_concatenates_multiple_messages():
         runner = ReActAgentRunner(api_key="test")
 
         async def mock_stream(*args, **kwargs):
@@ -89,7 +93,8 @@ class TestRegisterMcpServers:
     """单智能体 MCP 注册使用当前运行环境。"""
 
     @pytest.mark.asyncio
-    async def test_environment_variables_are_passed_to_mcp_config(self):
+    @staticmethod
+    async def test_environment_variables_are_passed_to_mcp_config():
         runner = ReActAgentRunner(api_key="test")
         agent = MagicMock()
         mcp_conf = {
@@ -292,17 +297,20 @@ class TestRegisterSkillTools:
 class TestResolveUserQuery:
     """恢复请求可以只提供 resumeInput。"""
 
-    def test_resume_input_takes_precedence(self):
+    @staticmethod
+    def test_resume_input_takes_precedence():
         req = SimpleNamespace(query="旧 query", resume_input="APPROVE")
 
         assert ReActAgentRunner._resolve_user_query(req) == "APPROVE"
 
-    def test_query_is_used_for_normal_invocation(self):
+    @staticmethod
+    def test_query_is_used_for_normal_invocation():
         req = SimpleNamespace(query="普通问题", resume_input=None)
 
         assert ReActAgentRunner._resolve_user_query(req) == "普通问题"
 
-    def test_default_is_used_only_when_both_inputs_are_empty(self):
+    @staticmethod
+    def test_default_is_used_only_when_both_inputs_are_empty():
         req = SimpleNamespace(query="", resume_input=None)
 
         assert ReActAgentRunner._resolve_user_query(req) == "Hello"
@@ -372,6 +380,7 @@ class TestConversationHistory:
         context_engine.create_context.assert_awaited_once_with(
             session=session,
             history_messages=converted_history,
+            processors=None,
         )
         context_engine.save_contexts.assert_awaited_once_with(session)
 
@@ -424,6 +433,7 @@ class TestConversationHistory:
         context_engine.create_context.assert_awaited_once_with(
             session=session,
             history_messages=[],
+            processors=None,
         )
         context_engine.save_contexts.assert_awaited_once_with(session)
 
@@ -438,8 +448,9 @@ class TestConversationHistory:
             ({"historySize": "2"}, 2),
         ],
     )
+    @staticmethod
     def test_invalid_history_size_falls_back_to_agent_default(
-        self, model_config, expected
+        model_config, expected
     ):
         assert getattr(ReActAgentRunner, "_parse_history_size")(
             {"configs": {"modelConfig": model_config}}
@@ -450,7 +461,8 @@ class TestRegisterWorkflows:
     """ReAct Workflow 必须走框架原生 ability 协议。"""
 
     @pytest.mark.asyncio
-    async def test_registers_native_workflow_with_per_call_provider(self):
+    @staticmethod
+    async def test_registers_native_workflow_with_per_call_provider():
         from openjiuwen.core.runner import Runner
         from openjiuwen.core.workflow import WorkflowCard
 
@@ -544,7 +556,8 @@ class TestRunBlockingExitJoin:
     """run_blocking 出口 join：后台化 post_run 完成前 blocking 响应不得返回。"""
 
     @pytest.mark.asyncio
-    async def test_run_blocking_waits_inflight_background_task(self):
+    @staticmethod
+    async def test_run_blocking_waits_inflight_background_task():
         runner = ReActAgentRunner(api_key="test")
         conv_id = "conv-exit-join-react"
         release = asyncio.Event()

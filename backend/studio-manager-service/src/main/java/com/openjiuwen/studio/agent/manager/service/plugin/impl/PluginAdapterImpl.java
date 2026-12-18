@@ -47,6 +47,7 @@ import com.openjiuwen.studio.agent.manager.mapper.plugin.PluginMapper;
 import com.openjiuwen.studio.agent.manager.obs.MgObsService;
 import com.openjiuwen.studio.agent.manager.service.plugin.IPlugin;
 import com.openjiuwen.studio.agent.manager.service.plugin.IPluginBase;
+import com.openjiuwen.studio.agent.manager.service.plugin.ImportPluginLookupCache;
 import com.openjiuwen.studio.agent.manager.service.share.ShareInnerService;
 import com.openjiuwen.studio.agent.manager.utils.JsonUtils;
 import com.openjiuwen.studio.agent.manager.utils.OkHttpUtils;
@@ -458,6 +459,7 @@ public class PluginAdapterImpl implements IPlugin {
         String oldVersionId = oldTool.getLastVersionId();
         if (StringUtils.isEmpty(oldVersionId) || Long.parseLong(versionId) > Long.parseLong(oldVersionId)) {
             oldTool.setLastVersionId(versionId);
+            ImportPluginLookupCache.invalidate(toolId);
             pluginMapper.updateByPrimaryKeySelective(oldTool);
         }
     }
@@ -465,12 +467,14 @@ public class PluginAdapterImpl implements IPlugin {
     @Override
     public void insertByTool(ToolEntity tool) {
         handleAdapterToolId(tool);
+        ImportPluginLookupCache.invalidate(tool.getToolId());
         pluginMapper.insert(pluginBase.transformTool2Plugin(tool));
     }
 
     @Override
     public void updateByOldTool(ToolEntity tool) {
         handleAdapterToolId(tool);
+        ImportPluginLookupCache.invalidate(tool.getToolId());
         pluginMapper.updateByPrimaryKeySelective(pluginBase.transformTool2Plugin(tool));
     }
 
@@ -525,7 +529,7 @@ public class PluginAdapterImpl implements IPlugin {
             NodeType nodeType = NodeType.fromType(node.getType());
             if (nodeType == null) {
                 log.error("unsupported node type {}", node.getType());
-                throw new AgentStudioException(StudioError.WORKFLOW_EXPORT_FILE);
+                throw new AgentStudioException(StudioError.WORKFLOW_IMPORT_FILE);
             }
             if (nodeType.equals(PLUGIN)) {
                 Map<String, Object> configs = node.getConfigs();
@@ -746,6 +750,7 @@ public class PluginAdapterImpl implements IPlugin {
 
     @Override
     public void updateName(ToolEntity tool) {
+        ImportPluginLookupCache.invalidate(tool.getToolId());
         pluginMapper.updateNameByPrimaryKey(tool.getToolId(), tool.getToolChineseName(), tool.getToolDisplayName());
     }
 
@@ -765,7 +770,7 @@ public class PluginAdapterImpl implements IPlugin {
             NodeType nodeType = NodeType.fromType(node.getType());
             if (nodeType == null) {
                 log.error("unsupported node type {}", node.getType());
-                throw new AgentStudioException(StudioError.WORKFLOW_EXPORT_FILE);
+                throw new AgentStudioException(StudioError.WORKFLOW_IMPORT_FILE);
             }
             if (nodeType.equals(PLUGIN)) {
                 Map<String, Object> configs = node.getConfigs();

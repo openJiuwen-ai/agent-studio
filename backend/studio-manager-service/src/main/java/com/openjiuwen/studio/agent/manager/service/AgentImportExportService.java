@@ -101,6 +101,7 @@ import com.openjiuwen.studio.agent.manager.service.md.ProviderAuthService;
 import com.openjiuwen.studio.agent.manager.service.md.ProviderMgmtService;
 import com.openjiuwen.studio.agent.manager.service.md.RouterStrategyMgmtService;
 import com.openjiuwen.studio.agent.manager.service.plugin.IPlugin;
+import com.openjiuwen.studio.agent.manager.service.plugin.ImportPluginLookupCache;
 import com.openjiuwen.studio.agent.manager.service.plugin.impl.PluginBaseImpl;
 import com.openjiuwen.studio.agent.manager.service.share.ShareInnerService;
 import com.openjiuwen.studio.agent.common.utils.CryptoUtils;
@@ -291,6 +292,9 @@ public class AgentImportExportService {
     @Value("${import.model.enable:true}")
     private boolean importModelEnable;
 
+    @Value("${import.plugin-lookup-cache.enabled:true}")
+    private boolean importPluginLookupCacheEnabled;
+
     @Value("${front-page.block-nodes}")
     private String blockNodes;
 
@@ -334,14 +338,14 @@ public class AgentImportExportService {
 
         skuManageService.validateImportAppCountExceededLimitOrNot(null, importWorkflowList, targetWorkspaceId);
 
-        try (BufferedReader bufferedReader =
-            new BufferedReader(new InputStreamReader(file.getInputStream(), StandardCharsets.UTF_8))) {
+        try (ImportPluginLookupCache cache = ImportPluginLookupCache.open(importPluginLookupCacheEnabled);
+             ImportWorkflowReferences references = ImportWorkflowReferences.open();
+             ImportJsonLines input = new ImportJsonLines(file, jacksonObjectMapper, "legacy-workflow")) {
             String line;
 
             // 逐行读取导入文件中的jsonl
-            while ((line = bufferedReader.readLine()) != null) {
-                WorkflowExportEntity workflowExportEntity =
-                    jacksonObjectMapper.readValue(line, new TypeReference<>() {});
+            while ((line = input.readLine()) != null) {
+                WorkflowExportEntity workflowExportEntity = input.parse(line, WorkflowExportEntity.class);
                 String id = workflowExportEntity.getMetadata().getId();
 
                 // 如果环境中是否已存在该工作流配置，且用户不选择覆盖，则continue
@@ -352,7 +356,7 @@ public class AgentImportExportService {
                 // 签名验证
                 String signature = workflowExportEntity.getSignature();
                 workflowExportEntity.setSignature(null);
-                signatureUtils.verifySignature(jacksonObjectMapper.writeValueAsString(workflowExportEntity), signature);
+                input.verifySignature(signatureUtils, workflowExportEntity, signature);
 
                 // 导入工作流及关联资源
                 importWorkflow(projectId, targetWorkspaceId, id, workflowExportEntity, wfImportDataWrapper);
@@ -932,20 +936,12 @@ public class AgentImportExportService {
     private void importWorkflow(String projectId, String targetWorkspaceId, String id,
         WorkflowExportEntity workflowExportEntity, WfImportDataWrapper importDataWrapper) {
 
-        // 如果在环境中不存在，则不需要替换ID。如果是自己空间下已经有的，则把元数据中的ID替换成已经存在的
-        String existingWorkflowId =
-            getExistingWorkflowId(projectId, targetWorkspaceId, workflowExportEntity.getMetadata());
-        if (workflowMapper.countWorkflowIdInDb(id) <= 0 || StringUtils.isNotEmpty(existingWorkflowId)) {
-            if (StringUtils.isNotEmpty(existingWorkflowId)) {
-                importDataWrapper.getIdToUuid().put(id, existingWorkflowId);
-            } else {
-                importDataWrapper.getIdToUuid().put(id, id);
-            }
-        }
+        resolveImportWorkflowId(projectId, targetWorkspaceId, id, workflowExportEntity.getMetadata(), importDataWrapper);
 
         // 处理id替换（工作流、插件、mcp）
         workflowExportEntity =
             replaceWorkflowExportId(workflowExportEntity, targetWorkspaceId, id, projectId, importDataWrapper);
+        ImportWorkflowReferences.checkNewWorkflowMappings(mappingMapper);
 
         // 导入工作流逻辑
         if (importWorkflowsHandler(projectId, targetWorkspaceId, workflowExportEntity, importDataWrapper)) {
@@ -1054,16 +1050,15 @@ public class AgentImportExportService {
         importDataWrapper.setImportResList(importResList);
         log.debug("WfImportDataWrapper initialized: {}", importDataWrapper);
 
-        try (BufferedReader bufferedReader =
-            new BufferedReader(new InputStreamReader(file.getInputStream(), StandardCharsets.UTF_8))) {
+        try (ImportPluginLookupCache cache = ImportPluginLookupCache.open(importPluginLookupCacheEnabled);
+             ImportWorkflowReferences references = ImportWorkflowReferences.open();
+             ImportJsonLines input = new ImportJsonLines(file, jacksonObjectMapper, "legacy-agent")) {
             log.debug("Opened file for reading: {}", file.getOriginalFilename());
             String line;
 
             // 逐行读取导入文件中的jsonl
-            while ((line = bufferedReader.readLine()) != null) {
-                log.debug("Reading line: {}", line);
-                AgentExportEntity agentExport = jacksonObjectMapper.readValue(line, new TypeReference<>() {});
-                log.debug("Parsed AgentExportEntity: {}", agentExport);
+            while ((line = input.readLine()) != null) {
+                AgentExportEntity agentExport = input.parse(line, AgentExportEntity.class);
                 String id = agentExport.getMetadata().getAgentId();
                 log.debug("Processing Agent with ID: {}", id);
 
@@ -1075,7 +1070,7 @@ public class AgentImportExportService {
                 // 签名验证
                 String signature = agentExport.getSignature();
                 agentExport.setSignature(null);
-                signatureUtils.verifySignature(jacksonObjectMapper.writeValueAsString(agentExport), signature);
+                input.verifySignature(signatureUtils, agentExport, signature);
 
                 // 如果在环境中不存在，则不需要替换ID。如果是自己空间下已经有的，则把元数据中的ID替换成已经存在的
                 String existingAgentId = getExistingAgentId(projectId, RequestContextUtils.getRequestWorkspaceId(),
@@ -1089,6 +1084,7 @@ public class AgentImportExportService {
                 }
                 agentExport = replaceAgentExportId(agentExport, RequestContextUtils.getRequestWorkspaceId(), projectId,
                     importDataWrapper);
+                ImportWorkflowReferences.checkNewWorkflowMappings(mappingMapper);
 
                 // 导入Agent逻辑
                 if (importAgentHandler(projectId, RequestContextUtils.getRequestWorkspaceId(), agentExport,
@@ -2694,16 +2690,8 @@ public class AgentImportExportService {
                     continue;
                 }
 
-                // 如果在环境中不存在，则不需要替换ID。如果是自己空间下已经有的，则把元数据中的ID替换成已经存在的
-                String existingWorkflowId =
-                    getExistingWorkflowId(projectId, targetWorkspaceId, workflowExportEntity.getMetadata());
-                if (workflowMapper.countWorkflowIdInDb(workflowId) <= 0 || StringUtils.isNotEmpty(existingWorkflowId)) {
-                    if (StringUtils.isNotEmpty(existingWorkflowId)) {
-                        wfImportDataWrapper.getIdToUuid().put(workflowId, existingWorkflowId);
-                    } else {
-                        wfImportDataWrapper.getIdToUuid().put(workflowId, workflowId);
-                    }
-                }
+                resolveImportWorkflowId(projectId, targetWorkspaceId, workflowId,
+                    workflowExportEntity.getMetadata(), wfImportDataWrapper);
 
                 WorkflowExportEntity newWorkflow = replaceWorkflowExportId(workflowExportEntity, targetWorkspaceId,
                     workflowId, projectId, wfImportDataWrapper);
@@ -2711,6 +2699,17 @@ public class AgentImportExportService {
             }
         }
         return workflows;
+    }
+
+    private void resolveImportWorkflowId(String projectId, String workspaceId, String workflowId,
+        WorkflowEntity metadata, WfImportDataWrapper importData) {
+        String existingId = getExistingWorkflowId(projectId, workspaceId, metadata);
+        if (StringUtils.isNotEmpty(existingId)) {
+            importData.getIdToUuid().put(workflowId, existingId);
+        } else if (workflowMapper.countWorkflowIdInDb(workflowId) <= 0) {
+            importData.getIdToUuid().put(workflowId, workflowId);
+            ImportWorkflowReferences.markNewWorkflow(workflowId);
+        }
     }
 
     /**
@@ -3672,6 +3671,9 @@ public class AgentImportExportService {
         mappingEntity.setAppName(metadata.getName());
         mappingEntity.setAppType(CommonConstant.WORKFLOW_TYPE);
         List<McpServerInfo> mcpServers = workflowExportEntity.getMcpServers();
+        if (!CollectionUtils.isEmpty(mcpServers)) {
+            ImportWorkflowReferences.requireDraftCleanup(metadata.getId());
+        }
         if (!importMcpServers(projectId, targetWorkspaceId, mcpServers, mappingEntity, wfImportDataWrapper)) {
             return false;
         }
@@ -4213,9 +4215,8 @@ public class AgentImportExportService {
             workflowManagementService.updateRefResources(dsl, null);
 
             // 只要存在已发布版本，均为发布状态
-            List<ReleaseVersion> versionList = releaseVersionMapper.selectByAppId(metadata.getId());
             boolean isPublished =
-                workflowExportEntity.getReleaseVersion() != null || CollectionUtils.isNotEmpty(versionList);
+                workflowExportEntity.getReleaseVersion() != null || releaseVersionMapper.existsByAppId(metadata.getId());
             metadata.setStatus(isPublished ? CommonConstant.WORKFLOW_PUBLISHED : CommonConstant.WORKFLOW_DEVELOP);
 
             importWorkflowMetadata(projectId, targetWorkspaceId, relativePath, irPath, metadata);

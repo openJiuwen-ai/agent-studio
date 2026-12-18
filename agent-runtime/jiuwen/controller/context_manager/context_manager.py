@@ -252,6 +252,9 @@ class ContextManager:
         enable_history: Optional[bool] = True,
     ) -> None:
         """添加用户消息"""
+        # 用户轮次开始：暂停后台历史压缩（压缩只发生在轮次边界，Issue #1475）
+        if self.engine is not None:
+            self.engine.pause_compression()
         self.engine.add_user_message(
             content=content,
             intent=intent,
@@ -426,6 +429,9 @@ class ContextManager:
 
     def clear_all(self):
         """清理所有上下文内容和状态，包括完全清空工作流上下文"""
+        # 先停止后台历史压缩任务，避免清理期间回写已清空的引擎（Issue #1475）
+        if self.engine is not None:
+            self.engine.end_compression()
         # 清理上下文引擎，包含消息上下文和内存上下文
         self.engine = None
         # 完全清空工作流上下文
@@ -437,6 +443,8 @@ class ContextManager:
     def set_result_message(self, content: str):
         """设置结果消息"""
         self.engine.history.set_result_msg(content)
+        # 用户轮次结束：恢复后台历史压缩（Issue #1475）
+        self.engine.resume_compression()
 
     def get_result_message(self):
         """获取结果消息"""
@@ -471,7 +479,11 @@ class ContextManager:
 
     def is_first_user_message(self) -> bool:
         """获取判断是否对话里面只包含当前一次用户query"""
-        return sum(1 for msg in self.engine.get_messages() if msg.role == "user") == 1
+        user_count = 0
+        for msg in self.engine.get_messages():
+            if msg.role == "user":
+                user_count += 1
+        return user_count == 1
 
     def get_latest_assistant_content(self) -> Optional[str]:
         """获取最新的assistant消息的content"""
@@ -795,9 +807,7 @@ class ContextManager:
                 long_term_memory_variables += f"name: {name}, value: {var_value}\n"
             elif default_value:
                 long_term_memory_variables += f"name: {name}, value: {default_value}\n"
-                logger.warning(
-                    f"No value found for variable '{name}', using default value."
-                )
+                logger.warning("No value found for variable '%s', using default value.", name)
             else:
                 continue
         if long_term_memory_variables:

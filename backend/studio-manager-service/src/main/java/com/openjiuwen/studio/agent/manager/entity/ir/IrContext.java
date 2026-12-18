@@ -3,6 +3,8 @@
  */
 package com.openjiuwen.studio.agent.manager.entity.ir;
 
+import com.openjiuwen.studio.agent.manager.dto.ContextCompressionConfig;
+
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -35,4 +37,9 @@ public class IrContext {
      * 会话变量列表
      */
     private List<ConversationVariable> conversationVariables;
+
+    /**
+     * 超长上下文压缩配置（Issue #1475）
+     */
+    private ContextCompressionConfig compression;
 }

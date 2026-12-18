@@ -167,6 +167,30 @@ spec:
             # 系统用户 ID（逗号分隔），SSO 返回的 userId 匹配后跳过空间成员校验和权限校验
             - name: auth_system_user_ids
               value: ''
+            # ===== FEAT-130: RemoteAgent 节点（低码调用高码 Agent）— RDC 选卡模式接入 =====
+            # RDC 接入开关：false（默认）时选卡模式不可用（目录接口返回未配置提示），直连模式不受影响；
+            # 启用选卡模式时需同时配置下方 endpoint / tenant-id / gateway endpoint
+            - name: studio_remote_agent_rdc_enabled
+              value: 'false'
+            # RDC V2 API 地址（D1~D4 接口），启用选卡模式时必填
+            - name: studio_remote_agent_rdc_endpoint
+              value: ''
+            # 统一租户 ID，须与高码 Agent 注册所在租户一致，否则目录为空；默认 default
+            - name: studio_remote_agent_rdc_tenant_id
+              value: 'default'
+            # 网关统一鉴权凭证引用（凭证中心 ID），不得填写明文
+            - name: studio_remote_agent_rdc_credential_ref
+              value: ''
+            # RDC 查询超时（毫秒），默认 5000
+            - name: studio_remote_agent_rdc_timeout_ms
+              value: '5000'
+            # RDC 健康检查超时（毫秒），默认 5000
+            - name: studio_remote_agent_rdc_health_check_timeout_ms
+              value: '5000'
+            # A2A 治理网关地址，启用选卡模式时必填。必须包含 /a2a 路径（runtime 原样作为 POST 地址，
+            # 不会自动拼接），缺少时请求打到网关根路径返回 404，节点报 102001
+            - name: studio_remote_agent_gateway_endpoint
+              value: ''
             # ======== [选填] 知识库模式（CUSTOM 模式对接外部 LakeSearch）========
             # 知识库来源模式：LakeSearch（默认，内置 LakeSearch 服务）/ CUSTOM（对接外部 LakeSearch）
             - name: knowledge_source
@@ -225,6 +249,27 @@ spec:
             # 单个数据源最大连接数（HikariCP maximumPoolSize）
             - name: datasource_max_connections_per_host
               value: '5'
+            # ======== [选填] RDC (A2A Registration Center)（FEAT-131）========
+            # 低码发布注册到 RDC，使高码可调用（默认关闭）
+            - name: RDC_ENABLED
+              value: 'false'
+            - name: RDC_BASE_URL
+              value: 'http://rdc:8092'
+            - name: RDC_TENANT_ID
+              value: ''
+            - name: RDC_TOKEN
+              value: ''
+            - name: RDC_RUNTIME_BASE_URL
+              value: 'http://studio-runtime:31016'
+            - name: RDC_RUNTIME_PORT
+              value: '31016'
+            - name: RDC_TIMEOUT_MS
+              value: '10000'
+            # 心跳请求超时（毫秒），需 ≤ 5000：外层 5s orTimeout 不会取消底层 HTTP 请求
+            - name: RDC_HEARTBEAT_TIMEOUT_MS
+              value: '5000'
+            - name: RDC_ENDPOINT_PATH
+              value: '/a2a'
           resources:
             limits:
               cpu: '2'

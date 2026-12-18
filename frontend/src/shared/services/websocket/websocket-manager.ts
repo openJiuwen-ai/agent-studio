@@ -7,8 +7,6 @@ export class WebSocketManager {
   private connections: Map<string, WebSocketConnection> = new Map();
 
   public shutdown(): void {
-    console.log('[WebSocketManager] Shutting down');
-
     for (const [sessionId] of this.connections.entries()) {
       this.closeConnection(sessionId);
     }

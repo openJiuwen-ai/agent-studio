@@ -63,6 +63,7 @@ _DEBUG_EVENT_RETURN_TO_SERVICE: dict[str, str] = {
     "EI.ComplexIntentDetection": "EI.ComplexIntentDetection",
     "jiuwen.paramExtraction": "jiuwen.paramExtraction",
     "FlowMcp": "jiuwen.mcp",
+    "FlowRemoteAgent": "jiuwen.remoteAgent",
     "FlowSql": "jiuwen.sql",
 }
 
@@ -527,6 +528,10 @@ class WorkflowWrapper:
                 if k not in excluded_keys
             }
             result["global_variables"] = params["global_variables"]
+            # RemoteAgent: extract gateway URL and tenant ID from global_variables
+            for rk in ("remote_agent_gateway_url", "rdc_tenant_id"):
+                if rk in params["global_variables"]:
+                    result[rk] = params["global_variables"][rk]
 
         runtime_keys = [
             "memory_variables",

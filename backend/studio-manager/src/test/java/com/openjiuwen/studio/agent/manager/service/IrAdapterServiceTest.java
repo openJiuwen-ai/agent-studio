@@ -23,16 +23,20 @@ import com.openjiuwen.studio.agent.common.utils.CryptoUtils;
 import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
 import com.openjiuwen.studio.agent.common.dto.auth.AuthInfo;
 import com.openjiuwen.studio.agent.common.dto.auth.AuthKeyInfo;
+import com.openjiuwen.studio.agent.manager.constant.CommonConstant;
 import com.openjiuwen.studio.agent.manager.constant.Constants;
 import com.openjiuwen.studio.agent.manager.dto.AgentInfo;
+import com.openjiuwen.studio.agent.manager.dto.ContextCompressionConfig;
 import com.openjiuwen.studio.agent.manager.dto.KnowledgeRepoReference;
 import com.openjiuwen.studio.agent.manager.dto.ModelConfig;
 import com.openjiuwen.studio.agent.manager.dto.ToolReference;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowEdgeVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowValidationVOErrors;
+import com.openjiuwen.studio.agent.manager.entity.Agent;
 import com.openjiuwen.studio.agent.manager.entity.McpServiceEntity;
 import com.openjiuwen.studio.agent.manager.entity.ToolEntity;
+import com.openjiuwen.studio.agent.manager.entity.ir.IrContext;
 import com.openjiuwen.studio.agent.manager.enums.PluginCallModeEnum;
 import com.openjiuwen.studio.agent.manager.mapper.ToolCredentialMapper;
 import com.openjiuwen.studio.agent.manager.obs.MgObsService;
@@ -880,6 +884,32 @@ class IrAdapterServiceTest extends BaseTest {
     }
 
     @Test
+    @DisplayName("#1806 动态鉴权头与 server_config 固定头同名：同名固定头参数被动态参数替换（运行期绑定值覆盖固定值）")
+    public void test_parseAgentMcpParams_dynamic_auth_same_name_replaces_fixed_header() throws Exception {
+        McpServiceEntity mcpEntity = mockDynamicMcpEntity(buildDynamicAuthInfo());
+        when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
+
+        try (MockedStatic<CommonUtil> commonUtilMock = mockStatic(CommonUtil.class)) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Authorization", "Bearer fixed-token");
+            headers.put("X-Keep", "keep");
+            commonUtilMock.when(() -> CommonUtil.parseMcpConfigHeaderInfo("decryptedServerConfig")).thenReturn(headers);
+
+            List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
+
+            // 同名 Authorization 只剩动态参数条目（固定值条目被替换），X-Keep 不受影响
+            List<Map<String, Object>> authParams = result.stream()
+                    .filter(p -> "Authorization".equals(p.get("name"))).toList();
+            assertEquals(1, authParams.size(), "same-name header must yield exactly one param entry");
+            assertEquals(IrAdapterService.DYNAMIC_AUTH_PARAM_DESC, authParams.get(0).get("description"));
+            assertNull(authParams.get(0).get("default_value"), "fixed credential value must not leak to runtime binding");
+            assertEquals(1, result.stream().filter(p -> "X-Keep".equals(p.get("name"))).count());
+            assertEquals("keep", result.stream()
+                    .filter(p -> "X-Keep".equals(p.get("name"))).findFirst().orElseThrow().get("default_value"));
+        }
+    }
+
+    @Test
     public void test_parseAgentMcpParams_with_validation() throws Exception {
         McpServiceEntity mcpEntity = mock(McpServiceEntity.class);
         when(mcpEntity.getServerConfig()).thenReturn("encryptedServerConfig");
@@ -937,8 +967,8 @@ class IrAdapterServiceTest extends BaseTest {
     }
 
     @Test
-    @DisplayName("FEAT-093 动态鉴权：与 server_config headers 同名参数去重（server_config 优先）")
-    public void test_parseAgentMcpParams_dynamic_auth_dedup_with_server_headers() throws Exception {
+    @DisplayName("#1806 动态鉴权：与 server_config headers 同名时动态参数替换固定头参数（运行期绑定值覆盖语义）")
+    public void test_parseAgentMcpParams_dynamic_auth_same_name_replaces_server_header() throws Exception {
         McpServiceEntity mcpEntity = mockDynamicMcpEntity(buildDynamicAuthInfo());
         when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
 
@@ -951,13 +981,15 @@ class IrAdapterServiceTest extends BaseTest {
             List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
 
             assertEquals(1, result.size());
-            assertEquals("static-value", result.get(0).get("default_value"));
+            assertEquals("Authorization", result.get(0).get("name"));
+            assertEquals(IrAdapterService.DYNAMIC_AUTH_PARAM_DESC, result.get(0).get("description"));
+            assertNull(result.get(0).get("default_value"));
         }
     }
 
     @Test
-    @DisplayName("FEAT-093 动态鉴权：与 server_config headers 仅大小写不同视为同名去重（HTTP 头名大小写不敏感）")
-    public void test_parseAgentMcpParams_dynamic_auth_dedup_case_insensitive() throws Exception {
+    @DisplayName("#1806 动态鉴权：与 server_config headers 仅大小写不同同名时同样替换（HTTP 头名大小写不敏感）")
+    public void test_parseAgentMcpParams_dynamic_auth_same_name_case_insensitive_replaces() throws Exception {
         McpServiceEntity mcpEntity = mockDynamicMcpEntity(buildDynamicAuthInfo());
         when(encryptionAdapter.decrypt("encryptedServerConfig")).thenReturn("decryptedServerConfig");
 
@@ -969,9 +1001,11 @@ class IrAdapterServiceTest extends BaseTest {
 
             List<Map<String, Object>> result = irAdapterService.parseAgentMcpParams(mcpEntity, false);
 
+            // 固定头条目（authorization/static-value）被动态条目（Authorization）替换
             assertEquals(1, result.size());
-            assertEquals("authorization", result.get(0).get("name"));
-            assertEquals("static-value", result.get(0).get("default_value"));
+            assertEquals("Authorization", result.get(0).get("name"));
+            assertEquals(IrAdapterService.DYNAMIC_AUTH_PARAM_DESC, result.get(0).get("description"));
+            assertNull(result.get(0).get("default_value"));
         }
     }
 
@@ -1166,6 +1200,190 @@ class IrAdapterServiceTest extends BaseTest {
         assertNotNull(result);
         assertNull(result.get("url"));
         assertNull(result.get("method"));
+    }
+
+    // ========== adaptAgent 上下文压缩配置（Issue #1475）测试用例 ==========
+
+    /**
+     * Agent 配置了上下文压缩时，IR configs.context 应携带 compression 配置段，
+     * 且字段名与运行时 IR 解析（camelCase）一致。
+     */
+    @Test
+    void test_adaptAgent_should_write_compression_to_context_when_configured() {
+        Agent agent = new Agent();
+        agent.setAgentId("test-compression-agent");
+        agent.setProjectId("test-project");
+        agent.setWorkspaceId("default");
+        agent.setName("Compression Agent");
+        agent.setSchedulingMode("ReAct");
+        agent.setModelConfig(createTestModelConfig());
+        ContextCompressionConfig compression = new ContextCompressionConfig();
+        compression.setEnable(true);
+        compression.setTokensThreshold(5000);
+        compression.setMessagesThreshold(100);
+        compression.setMessagesToKeep(10);
+        compression.setKeepLastRound(false);
+        compression.setCompressionTargetTokens(900);
+        compression.setToolResultTokensThreshold(4000);
+        compression.setEnableRecall(true);
+        compression.setSummaryPrompt("请总结：{history}，不超过 {target_tokens} tokens");
+        agent.setContextCompression(compression);
+
+        Map<String, Object> result = irAdapterService.adaptAgent(agent, new HashMap<>());
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> configs = (Map<String, Object>) result.get("configs");
+        assertNotNull(configs);
+        Object contextObj = configs.get("context");
+        assertNotNull(contextObj, "IR 应包含 configs.context");
+        assertTrue(contextObj instanceof IrContext, "context 应为 IrContext 结构");
+        IrContext irContext = (IrContext) contextObj;
+        assertNotNull(irContext.getCompression(), "压缩配置应透传进 IR");
+        assertEquals(true, irContext.getCompression().getEnable());
+        assertEquals(5000, irContext.getCompression().getTokensThreshold());
+        assertEquals(100, irContext.getCompression().getMessagesThreshold());
+        assertEquals(10, irContext.getCompression().getMessagesToKeep());
+        assertEquals(false, irContext.getCompression().getKeepLastRound());
+        assertEquals(900, irContext.getCompression().getCompressionTargetTokens());
+        assertEquals(4000, irContext.getCompression().getToolResultTokensThreshold());
+        assertEquals(true, irContext.getCompression().getEnableRecall());
+        assertEquals("请总结：{history}，不超过 {target_tokens} tokens",
+            irContext.getCompression().getSummaryPrompt());
+    }
+
+    /**
+     * Agent 未配置上下文压缩时，IR compression 为 null（运行时按关闭处理），不影响其余字段。
+     */
+    @Test
+    void test_adaptAgent_should_keep_compression_null_when_not_configured() {
+        Agent agent = new Agent();
+        agent.setAgentId("test-no-compression-agent");
+        agent.setProjectId("test-project");
+        agent.setWorkspaceId("default");
+        agent.setName("No Compression Agent");
+        agent.setSchedulingMode("ReAct");
+        agent.setModelConfig(createTestModelConfig());
+
+        Map<String, Object> result = irAdapterService.adaptAgent(agent, new HashMap<>());
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> configs = (Map<String, Object>) result.get("configs");
+        assertNotNull(configs);
+        Object contextObj = configs.get("context");
+        assertNotNull(contextObj);
+        assertTrue(contextObj instanceof IrContext);
+        assertNull(((IrContext) contextObj).getCompression(), "未配置时 compression 应为 null");
+    }
+
+    // ========== adaptAgentDeepResearch 上下文压缩透传（PR !2809 评审意见，Issue #1475） ==========
+
+    /**
+     * 深度研究 Agent 配置了上下文压缩时，IR configs.context 同样携带 compression 配置段，
+     * 不再被静默丢弃，与普通链路口径一致（配置保存与 IR 生效一致）。
+     */
+    @Test
+    void test_adaptAgentDeepResearch_should_write_compression_to_context_when_configured() {
+        AgentInfo agentInfo = createTestAgentInfo();
+        ContextCompressionConfig compression = new ContextCompressionConfig();
+        compression.setEnable(true);
+        compression.setTokensThreshold(5000);
+        compression.setMessagesThreshold(100);
+        compression.setMessagesToKeep(10);
+        compression.setKeepLastRound(true);
+        compression.setCompressionTargetTokens(900);
+        compression.setToolResultTokensThreshold(4000);
+        compression.setEnableRecall(false);
+        compression.setSummaryPrompt("深度研究摘要：{history}");
+        agentInfo.setContextCompression(compression);
+
+        Map<String, Object> result = irAdapterService.adaptAgentDeepResearch(agentInfo, new HashMap<>());
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> configs = (Map<String, Object>) result.get("configs");
+        assertNotNull(configs);
+        Object contextObj = configs.get("context");
+        assertNotNull(contextObj, "配置压缩时深度研究 IR 应包含 configs.context");
+        assertTrue(contextObj instanceof IrContext, "context 应为 IrContext 结构");
+        IrContext irContext = (IrContext) contextObj;
+        assertNotNull(irContext.getCompression(), "压缩配置应透传进深度研究 IR");
+        assertEquals(true, irContext.getCompression().getEnable());
+        assertEquals(5000, irContext.getCompression().getTokensThreshold());
+        assertEquals(100, irContext.getCompression().getMessagesThreshold());
+        assertEquals(10, irContext.getCompression().getMessagesToKeep());
+        assertEquals(true, irContext.getCompression().getKeepLastRound());
+        assertEquals(900, irContext.getCompression().getCompressionTargetTokens());
+        assertEquals(4000, irContext.getCompression().getToolResultTokensThreshold());
+        assertEquals(false, irContext.getCompression().getEnableRecall());
+        assertEquals("深度研究摘要：{history}", irContext.getCompression().getSummaryPrompt());
+    }
+
+    /**
+     * 深度研究 Agent 未配置上下文压缩时不写 context 键，保持既有深度研究 IR 结构不变。
+     */
+    @Test
+    void test_adaptAgentDeepResearch_should_not_write_context_when_compression_absent() {
+        AgentInfo agentInfo = createTestAgentInfo();
+
+        Map<String, Object> result = irAdapterService.adaptAgentDeepResearch(agentInfo, new HashMap<>());
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> configs = (Map<String, Object>) result.get("configs");
+        assertNotNull(configs);
+        assertFalse(configs.containsKey("context"), "未配置压缩时不应写 context 键");
+    }
+
+    @Test
+    @DisplayName("#1805 object 参数之后的同级引用键不得带对象名前缀（动态鉴权 inputParameters 键须与参数名一致）")
+    public void test_setUserConfig_ref_key_after_object_param_has_no_prefix() {
+        Map<String, Object> accountArg = new HashMap<>();
+        accountArg.put("name", "account_id");
+        accountArg.put("description", "account id");
+        Map<String, Object> argumentsArg = new HashMap<>();
+        argumentsArg.put("name", "arguments");
+        argumentsArg.put("type", "object");
+        argumentsArg.put("schema", new ArrayList<>(List.of(accountArg)));
+        Map<String, Object> nameArg = new HashMap<>();
+        nameArg.put("name", "name");
+        Map<String, Object> paramsArg = new HashMap<>();
+        paramsArg.put("name", "params");
+        paramsArg.put("type", "object");
+        paramsArg.put("schema", new ArrayList<>(List.of(nameArg, argumentsArg)));
+        Map<String, Object> authArg = new HashMap<>();
+        authArg.put("name", "Authorization");
+        Map<String, Object> sessionArg = new HashMap<>();
+        sessionArg.put("name", "mcp-session-id");
+        List<Map<String, Object>> arguments =
+            new ArrayList<>(List.of(paramsArg, authArg, sessionArg));
+        Map<String, Object> resourceConfig = new HashMap<>();
+        resourceConfig.put("arguments", arguments);
+        resourceConfig.put("inputParameters", new HashMap<String, String>());
+
+        // 用户配置：object 参数按字面量配置其子级；其后两个同级参数引用入参变量
+        String extendInfo = "[{\"name\":\"params\",\"type\":\"object\",\"value\":{\"type\":\"literal\",\"content\":\"\"},"
+            + "\"schema\":[{\"name\":\"name\",\"type\":\"string\",\"value\":{\"type\":\"literal\",\"content\":\"get_account_balance\"}}]},"
+            + "{\"name\":\"Authorization\",\"type\":\"string\",\"value\":{\"type\":\"input_ref\","
+            + "\"content\":[{\"variable_key\":\"Authorization\",\"default_value\":\"\"}]}},"
+            + "{\"name\":\"mcp-session-id\",\"type\":\"string\",\"value\":{\"type\":\"input_ref\","
+            + "\"content\":[{\"variable_key\":\"mcp-session-id\",\"default_value\":\"\"}]}}]";
+
+        Map<String, Object> result = ReflectionTestUtils.invokeMethod(irAdapterService, "setUserConfig",
+            resourceConfig, extendInfo, CommonConstant.TOOL);
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        Map<String, String> inputParameters = (Map<String, String>) result.get("inputParameters");
+        assertEquals(Map.of("Authorization", "{{inputs.Authorization}}", "mcp-session-id", "{{inputs.mcp-session-id}}"),
+            inputParameters);
+        // object 子级的默认值仍正常下发
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> argumentsAfter = (List<Map<String, Object>>) result.get("arguments");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> paramsSchema = (List<Map<String, Object>>) argumentsAfter.get(0).get("schema");
+        assertEquals("get_account_balance", paramsSchema.get(0).get("default_value"));
     }
 
 }

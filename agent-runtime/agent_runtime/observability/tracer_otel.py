@@ -92,6 +92,70 @@ def setup_otel_tracer() -> None:
 
     otel_tracer = init_otel_tracer(config)
 
+    # #1789：用 RequestDerivedIdGenerator 替换 SDK 默认随机 id_generator——
+    # 无上游 traceparent 时，真实根 Span 的 trace_id 由 X-Request-Id 派生（可按
+    # 业务请求 ID 检索），根 Span 无悬空父（不再注入 NonRecordingSpan 虚拟父）。
+    # EntrySpanCaptureProcessor 捕获本服务首个 Span 上下文（无上游=真实根，有上游
+    # =入口子 Span，父在上游非悬空），经可变 holder 回传父任务，供响应头
+    # traceresponse + X-OTel-Trace-Id 回写（与实际 trace_id 一致，可检索）。
+    # 挂载后置 derived-id-generator-active flag——middleware 据此判断 X-OTel-Trace-Id
+    # 是否可信（挂载失败则根 Span 用随机 trace_id，header 会误导，须抑制，#1789）。
+    try:
+        from agent_runtime.observability.otel_id_generator import (
+            RequestDerivedIdGenerator,
+        )
+        from agent_runtime.observability.otel_trace_context import (
+            _request_derived_trace_id,
+            set_derived_id_generator_active,
+        )
+
+        otel_tracer.id_generator = RequestDerivedIdGenerator()
+        # 验证挂载确实生效（#1789 review）：isinstance 仅能确认赋值被接受，无法
+        # 证明派生 trace_id 真生效（otel_tracer.id_generator 若为 read-only property
+        # 静默忽略赋值，isinstance 会读到原 RandomIdGenerator → False）。改为实际
+        # 调 generate_trace_id 验证：先设 ContextVar 派生值，调 generate_trace_id，
+        # 返回派生值才算真生效（防 property 静默忽略 + id_generator 接口变更）。
+        _probe_token = _request_derived_trace_id.set(0xABCD)
+        try:
+            _probe_ok = (
+                otel_tracer.id_generator.generate_trace_id() == 0xABCD
+            )
+        finally:
+            _request_derived_trace_id.reset(_probe_token)
+        if _probe_ok:
+            set_derived_id_generator_active(True)
+        else:
+            logger.error(
+                "otel request-derived id generator mount verification failed: "
+                "generate_trace_id did not return derived value (type=%s); "
+                "X-OTel-Trace-Id headers suppressed",
+                type(otel_tracer.id_generator).__name__,
+            )
+    except Exception as idgen_exc:  # noqa: BLE001 — 不阻断 OTel 启动
+        logger.warning("otel request-derived id generator install failed: %s", idgen_exc)
+
+    # 入口 Span 捕获处理器只补 traceresponse / 实际 trace_id 回写，挂载失败不得
+    # 连带抑制已生效的 derived 派生（否则 X-OTel-Trace-Id 被无谓关闭）。
+    try:
+        from agent_runtime.observability.otel_id_generator import (
+            EntrySpanCaptureProcessor,
+        )
+
+        # hasattr 防御（#1789 review）：otel_tracer.span_processor 在上游 SDK 变更
+        # （改名/返回非 SynchronousMultiSpanProcessor）时可能无 add_span_processor，
+        # 直接调会 AttributeError 被吞致捕获静默失效。hasattr 检查后调,失败显式告警。
+        _span_processor = getattr(otel_tracer, "span_processor", None)
+        if _span_processor is not None and hasattr(_span_processor, "add_span_processor"):
+            _span_processor.add_span_processor(EntrySpanCaptureProcessor())
+        else:
+            logger.warning(
+                "otel entry span capture processor skipped: "
+                "tracer.span_processor lacks add_span_processor (type=%s)",
+                type(_span_processor).__name__ if _span_processor else "None",
+            )
+    except Exception as proc_exc:  # noqa: BLE001 — 捕获处理器失败不阻断 OTel 启动
+        logger.warning("otel entry span capture processor install failed: %s", proc_exc)
+
     TracerHandlerRegistry.register_handler(
         "otel_agent", OtelAgentHandler(otel_tracer, config)
     )

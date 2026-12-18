@@ -360,6 +360,9 @@ def build_req_json_from_workflow(
     global_vars = {**body.inputs}
     if body.memory_inputs:
         global_vars.update(body.memory_inputs)
+    # globals 为服务端注入的全局参数（如 RemoteAgent 网关地址），优先级高于 inputs/memory_inputs
+    if body.globals:
+        global_vars.update(body.globals)
     global_vars.pop(_USER_MSG_FIELD, None)
 
     # 环境变量：env_vars（从 Redis 按 environment_id 加载）优先，否则用 body.environment
@@ -919,7 +922,8 @@ async def _execute_node_run(
     params = {
         "conversationHistory": conversation_history,
         "pluginConfigs": [pc.model_dump(by_alias=True) for pc in (body.plugin_configs or [])],
-        "globalVariables": body.inputs,
+        # globals 为服务端注入的全局参数（如 RemoteAgent 网关地址），优先级高于 inputs
+        "globalVariables": {**body.inputs, **(body.globals or {})},
     }
 
     req_json = {

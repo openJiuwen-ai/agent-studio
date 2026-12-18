@@ -14,6 +14,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -216,7 +217,7 @@ public class McpTransferSanitizer {
         }
     }
 
-    private String sanitizeUrlForExport(String url, List<String> redacted, List<String> pending) {
+    private String sanitizeUrlForExport(String url, Set<String> redacted, Set<String> pending) {
         if (StringUtils.isBlank(url)) {
             return url;
         }
@@ -235,7 +236,7 @@ public class McpTransferSanitizer {
         }
     }
 
-    private String rebuildUri(URI uri, List<String> redacted, List<String> pending) {
+    private String rebuildUri(URI uri, Set<String> redacted, Set<String> pending) {
         try {
             String query = null;
             String rawQuery = uri.getRawQuery();
@@ -245,6 +246,8 @@ public class McpTransferSanitizer {
                     int eq = pair.indexOf('=');
                     String name = eq >= 0 ? pair.substring(0, eq) : pair;
                     keptParams.add(name + "=");
+                    // #1785：query 值被清空，既属安全审计（redacted）也属待补配（pending）
+                    redacted.add("/url/query/" + name);
                     pending.add("/url/query/" + name);
                 }
                 query = String.join("&", keptParams);
@@ -264,8 +267,8 @@ public class McpTransferSanitizer {
         }
     }
 
-    private Map<String, Object> sanitizeServerConfig(Map<String, Object> serverConfig, List<String> redacted,
-        List<String> pending) {
+    private Map<String, Object> sanitizeServerConfig(Map<String, Object> serverConfig, Set<String> redacted,
+        Set<String> pending) {
         Map<String, Object> output = new LinkedHashMap<>();
         output.put("mcpServers", new LinkedHashMap<String, Object>());
         Object mcpServers = serverConfig.get("mcpServers");
@@ -282,8 +285,8 @@ public class McpTransferSanitizer {
         return output;
     }
 
-    private Map<String, Object> sanitizeNode(Map<String, Object> node, String basePath, List<String> redacted,
-        List<String> pending) {
+    private Map<String, Object> sanitizeNode(Map<String, Object> node, String basePath, Set<String> redacted,
+        Set<String> pending) {
         Map<String, Object> out = new LinkedHashMap<>();
         for (Map.Entry<String, Object> entry : node.entrySet()) {
             String key = entry.getKey();
@@ -293,10 +296,10 @@ public class McpTransferSanitizer {
                 for (Map.Entry<?, ?> h : ((Map<?, ?>) value).entrySet()) {
                     String headerName = String.valueOf(h.getKey());
                     if (h.getValue() != null && !"".equals(h.getValue())) {
+                        // #1785：清理策略是「全部头值剔除」，任何非空头值被清空后
+                        // 目标环境都需要重填，均记待补配（不限于已知敏感头）
                         redacted.add(basePath + "/headers/" + headerName);
-                        if (KNOWN_SENSITIVE_HEADERS.contains(StringUtils.lowerCase(headerName))) {
-                            pending.add(basePath + "/headers/" + headerName);
-                        }
+                        pending.add(basePath + "/headers/" + headerName);
                     }
                     emptyHeaders.put(headerName, "");
                 }
@@ -305,7 +308,9 @@ public class McpTransferSanitizer {
                 Map<String, Object> envOut = new LinkedHashMap<>();
                 for (Map.Entry<?, ?> e : ((Map<?, ?>) value).entrySet()) {
                     if (e.getValue() != null && !"".equals(e.getValue())) {
+                        // #1785：env 值导出时置空，目标环境必须重新填写
                         redacted.add(basePath + "/env/" + e.getKey());
+                        pending.add(basePath + "/env/" + e.getKey());
                     }
                     envOut.put(String.valueOf(e.getKey()), null);
                 }
@@ -325,8 +330,8 @@ public class McpTransferSanitizer {
         return out;
     }
 
-    private List<Object> sanitizeArgs(List<?> args, String basePath, List<String> redacted,
-        List<String> pending) {
+    private List<Object> sanitizeArgs(List<?> args, String basePath, Set<String> redacted,
+        Set<String> pending) {
         List<Object> out = new ArrayList<>();
         boolean packageSeen = false;
         for (Object arg : args) {
@@ -351,28 +356,31 @@ public class McpTransferSanitizer {
         return "-y".equals(s) || "--yes".equals(s);
     }
 
-    private List<Map<String, Object>> sanitizeToolsSnapshot(List<Map<String, Object>> tools, List<String> redacted) {
+    private List<Map<String, Object>> sanitizeToolsSnapshot(List<Map<String, Object>> tools, Set<String> redacted) {
         if (tools == null) {
             return List.of();
         }
         List<Map<String, Object>> out = new ArrayList<>();
-        for (Map<String, Object> tool : tools) {
-            out.add(sanitizeTool(tool, redacted));
+        for (int i = 0; i < tools.size(); i++) {
+            out.add(sanitizeTool(tools.get(i), "/tools/" + i, redacted));
         }
         return out;
     }
 
-    private Map<String, Object> sanitizeTool(Map<String, Object> tool, List<String> redacted) {
+    private Map<String, Object> sanitizeTool(Map<String, Object> tool, String path, Set<String> redacted) {
         Map<String, Object> out = new LinkedHashMap<>();
         for (Map.Entry<String, Object> entry : tool.entrySet()) {
             if (TOOL_SCHEMA_REMOVED_KEYS.contains(entry.getKey())) {
-                redacted.add("/tools/" + entry.getKey());
+                // #1785：工具 schema 样例清理只记安全审计（带索引/路径上下文，可定位），
+                // 不属于目标环境待补配路径——default/example 本就不是用户需补齐的连接参数
+                redacted.add(path + "/" + entry.getKey());
                 continue;
             }
             if (entry.getValue() instanceof Map<?, ?> child) {
-                out.put(entry.getKey(), sanitizeTool((Map<String, Object>) child, redacted));
+                out.put(entry.getKey(), sanitizeTool((Map<String, Object>) child,
+                    path + "/" + entry.getKey(), redacted));
             } else if (entry.getValue() instanceof List<?> list) {
-                out.put(entry.getKey(), sanitizeToolList(list, redacted));
+                out.put(entry.getKey(), sanitizeToolList(list, path + "/" + entry.getKey(), redacted));
             } else {
                 out.put(entry.getKey(), entry.getValue());
             }
@@ -380,13 +388,13 @@ public class McpTransferSanitizer {
         return out;
     }
 
-    private List<Object> sanitizeToolList(List<?> list, List<String> redacted) {
+    private List<Object> sanitizeToolList(List<?> list, String path, Set<String> redacted) {
         List<Object> out = new ArrayList<>();
-        for (Object item : list) {
-            if (item instanceof Map<?, ?>) {
-                out.add(sanitizeTool((Map<String, Object>) item, redacted));
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) instanceof Map<?, ?>) {
+                out.add(sanitizeTool((Map<String, Object>) list.get(i), path + "/" + i, redacted));
             } else {
-                out.add(item);
+                out.add(list.get(i));
             }
         }
         return out;
@@ -436,13 +444,17 @@ public class McpTransferSanitizer {
 
     /**
      * 清理结果（导出侧）：安全投影 + 清理路径 + 待补配路径 + 是否需要鉴权提示。
+     *
+     * #1785：两类路径语义严格分离——redactedPaths 是「安全审计」清单（所有被清理
+     * 的路径，含工具 schema 样例清理）；pendingPaths 是「目标环境待补配」清单
+     * （值被清空后必须由用户重新填写的连接参数）。两者均用 LinkedHashSet 保序去重。
      */
     public static class SanitizeResult {
         public String url;
         public Map<String, Object> serverConfig;
         public List<Map<String, Object>> toolsSnapshot;
-        public final List<String> redactedPaths = new ArrayList<>();
-        public final List<String> pendingPaths = new ArrayList<>();
+        public final Set<String> redactedPaths = new LinkedHashSet<>();
+        public final Set<String> pendingPaths = new LinkedHashSet<>();
         public boolean requiresAuth;
     }
 }

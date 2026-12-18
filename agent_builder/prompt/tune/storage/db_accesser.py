@@ -12,6 +12,7 @@ from agent_builder.common.logging.base import logger
 from agent_builder.common.store.db import DBUtil, DBTable
 from agent_builder.prompt.mmapo.utils import ApoParams, JNT_MODE
 from agent_builder.prompt.tune.base.case import Case
+from agent_builder.prompt.tune.base.constant import TuneConstant
 from agent_builder.prompt.tune.base.context import History
 from agent_builder.prompt.tune.base.utils import (
     OptimizeInfo,
@@ -90,6 +91,10 @@ class DBConstant:
         DBTable.Field(name="task_description", type="TEXT"),
         DBTable.Field(name="opt_placeholder", type="TEXT"),
         DBTable.Field(name="sampled_error_case", type="TEXT"),
+        DBTable.Field(name="skipped_rounds", type="INT"),
+        # TEXT 跨三方言(MySQL/GaussDB/PostgreSQL)都支持;MEDIUMTEXT 是 MySQL 专属
+        # 不跨方言。大小由落库前裁剪 DEDUP_MEMORY_MAX_SIZE 控制(< 64KB)
+        DBTable.Field(name="dedup_memory", type="TEXT"),
     ]
 
     HISTORY_COLUMNS: List[DBTable.Field] = [
@@ -192,7 +197,16 @@ class DbContextAccesser(BaseContextStoreAccesser):
             optimize_algo=context["optimize_info"].optimize_algo,
             external_knowledge=context["optimize_info"].external_knowledge,
             user_compare_rules=context["optimize_info"].user_compare_rules,
+            eval_execute_num=context["optimize_info"].eval_execute_num,
         )
+        # 持久化 model_info 的 temperature/top_p（仅用户首跑显式设过时存）：
+        # _build_opt_gen_model 用 model_fields_set 判定是否覆盖，续跑 _load_job_info
+        # 重建 model_info 缺这两个字段会被强制覆盖 0.7/0.9，致首跑续跑采样分布不一致
+        model_info = context["model_info"]
+        if "temperature" in model_info.model_fields_set:
+            extra_data["model_temperature"] = model_info.temperature
+        if "top_p" in model_info.model_fields_set:
+            extra_data["model_top_p"] = model_info.top_p
 
         optimize_info = dict(
             id=ctx_id,
@@ -242,6 +256,14 @@ class DbContextAccesser(BaseContextStoreAccesser):
                 sampled_error_case=json.dumps(
                     context["sampled_incorrect_data"], ensure_ascii=False
                 ),
+                skipped_rounds=context.get("skipped_rounds", 0),
+                dedup_memory=self.truncate_dedup_memory_bytes(
+                    {
+                        "seen_example_parts": context.get("seen_example_parts", []),
+                        "seen_prompts": context.get("seen_prompts", []),
+                        "seen_instructions": context.get("seen_instructions", []),
+                    }
+                ),
             )
             iteration_round = context.get("iter_num")
             history = context.get("history")
@@ -285,6 +307,8 @@ class DbContextAccesser(BaseContextStoreAccesser):
                 task_description="",
                 opt_placeholder="",
                 sampled_error_case=json.dumps([], ensure_ascii=False),
+                skipped_rounds=context.get("skipped_rounds", 0),
+                dedup_memory=json.dumps({}, ensure_ascii=False),
             )
         self._progress_table.insert(progress)
 
@@ -298,14 +322,14 @@ class DbContextAccesser(BaseContextStoreAccesser):
             self._load_job_info(context, result)
 
             result = self._optimize_info_table.query(id=ctx_id)
-            self._load_optimize_info(context, result)
+            self.load_optimize_info(context, result)
 
             if load_all:
                 result = self._cases_table.query(id=ctx_id)
                 self._load_cases(context, result)
 
             result = self._progress_table.query(id=ctx_id)
-            self._load_progress(context, result, mode)
+            self.load_progress(context, result, mode)
 
             results = self._history_table.batch_query(id=ctx_id)
             self._load_history_table(context, results)
@@ -345,7 +369,81 @@ class DbContextAccesser(BaseContextStoreAccesser):
         self._cases_table.create()
         self._progress_table.create()
         self._history_table.create()
+        # 存量兼容：progress 表若缺 skipped_rounds/dedup_memory 列（旧库无该列），ALTER ADD
+        self.ensure_column_exists(
+            DBConstant.PROGRESS_TABLE, "skipped_rounds", "INT"
+        )
+        self.ensure_column_exists(
+            DBConstant.PROGRESS_TABLE, "dedup_memory", "TEXT"
+        )
         logger.info("init db success")
+
+    @staticmethod
+    def truncate_dedup_memory_bytes(memory: Dict[str, List], max_bytes: int = 60000) -> str:
+        """序列化 dedup_memory 并按 UTF-8 字节数裁剪到 < max_bytes。
+
+        MySQL TEXT 上限 65535 字节，ensure_ascii=False 下中文按 UTF-8 占 3 字节，
+        固定条数裁剪（如 20 条 × 2000 字 × 3 = 120KB）仍可能超限。按字节裁剪：
+        序列化后超限时从各 list 头部（最旧的）丢弃，直到 UTF-8 字节数 < max_bytes。
+        """
+        serialized = json.dumps(memory, ensure_ascii=False)
+        while len(serialized.encode("utf-8")) > max_bytes:
+            trimmed = False
+            for key in ("seen_example_parts", "seen_prompts", "seen_instructions"):
+                lst = memory.get(key, [])
+                if len(lst) > 1:
+                    memory[key] = lst[1:]  # 丢弃最旧的一条
+                    trimmed = True
+            if not trimmed:
+                # 各 list 都只剩 1 条仍超限：清空最长的（seen_example_parts 通常最长）
+                memory["seen_example_parts"] = []
+                memory["seen_prompts"] = []
+                memory["seen_instructions"] = []
+                serialized = json.dumps(memory, ensure_ascii=False)
+                break
+            serialized = json.dumps(memory, ensure_ascii=False)
+        return serialized
+
+    def ensure_column_exists(
+        self, table_name: str, column_name: str, column_type: str
+    ) -> None:
+        """存量兼容：检查列是否存在，不存在则 ALTER ADD COLUMN。
+
+        查询列是否存在失败、ADD COLUMN 执行失败均重抛：旧库缺列时若任一静默失败，
+        后续 store/load 会以 Unknown column 报错，问题被推迟到任务运行期才暴露且
+        更难定位（巡检 #7）。存量兼容不靠静默吞异常，让缺列/权限问题即时可见。
+        唯一容忍：多副本/多 worker 并发启动时 check 与 ALTER 间的 TOCTOU 窗口——
+        对端已补列致本端 ALTER 报 duplicate column，重检列已存在则降级为 warning
+        （列已在即可），其余 ALTER 异常照旧重抛（巡检 #7 重提：修复过正）。
+        """
+        if not table_name or not column_name:
+            return
+        d = self._progress_table.dialect
+        check_sql = d.column_exists_sql(table_name, column_name)
+        result = DBUtil.execute(check_sql)
+        # information_schema COUNT(*) 返回 0 表示列不存在；
+        # GaussDB 文本模式可能返回字符串 '1'/'0'，int() 归一化避免 TypeError
+        exists = bool(result and int(result[0][0]) > 0) if result else False
+        if not exists:
+            add_sql = d.add_column_sql(table_name, column_name, column_type)
+            try:
+                DBUtil.execute(add_sql)
+                logger.info(
+                    f"Added missing column {column_name} ({column_type}) to {table_name}."
+                )
+            except Exception as add_err:
+                # 并发对端可能已补列（TOCTOU）：重检列是否已存在，已存在则降级 warning
+                recheck = DBUtil.execute(check_sql)
+                recheck_exists = (
+                    bool(recheck and int(recheck[0][0]) > 0) if recheck else False
+                )
+                if recheck_exists:
+                    logger.warning(
+                        f"Column {column_name} in {table_name} added concurrently "
+                        f"(original ALTER failed: {add_err}); treating as present."
+                    )
+                    return
+                raise
 
     def fix_stale_tasks(self):
         """Fix stale running/stopping tasks left from previous process crash/restart"""
@@ -446,7 +544,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
 
         context["history"] = history_list
 
-    def _load_progress(
+    def load_progress(
         self, context: Dict[str, Any], result: Dict[str, Any], mode: str = JNT_MODE
     ) -> None:
         """load progress from store"""
@@ -488,6 +586,13 @@ class DbContextAccesser(BaseContextStoreAccesser):
         context["status"] = result.get("status")
         context["iter_num"] = result.get("iteration_round")
         context["sampled_incorrect_data"] = json.loads(result.get("sampled_error_case"))
+        # or 0 兼容 NULL/None（旧库存量行 ALTER ADD 后该列为 NULL），避免 None 透传给 Progress int 字段
+        context["skipped_rounds"] = result.get("skipped_rounds") or 0
+        # 去重记忆持久化回填：跨进程续跑恢复，避免去重防作弊在续跑场景静默失效
+        dedup_memory = json.loads(result.get("dedup_memory") or "{}")
+        context["seen_example_parts"] = dedup_memory.get("seen_example_parts", [])
+        context["seen_prompts"] = dedup_memory.get("seen_prompts", [])
+        context["seen_instructions"] = dedup_memory.get("seen_instructions", [])
 
     def _load_cases(self, context: Dict[str, Any], result: Dict[str, Any]) -> None:
         """load cases from store"""
@@ -505,7 +610,7 @@ class DbContextAccesser(BaseContextStoreAccesser):
         ]
         opt_info.cases = cases
 
-    def _load_optimize_info(
+    def load_optimize_info(
         self, context: Dict[str, Any], result: Dict[str, Any]
     ) -> None:
         """load optimize info from store"""
@@ -534,6 +639,46 @@ class DbContextAccesser(BaseContextStoreAccesser):
         opt_info.early_stop_score = extra_data.get("early_stop_score")
         opt_info.optimize_algo = extra_data.get("optimize_algo")
         opt_info.external_knowledge = extra_data.get("external_knowledge")
+        # eval_execute_num 续跑回填：旧库 extra_data 无该键（None）时保持 OptimizeInfo 默认值，
+        # 避免续跑后 execute_num 静默回落为 1（用户传 5 续跑变 1，前后轮评估口径不一致）
+        # 属性赋值不经 OptimizeInfo 的 ge/le 校验，clamp 到 [MIN, MAX] 防越界值（如 999）
+        # 致 evaluate 对每样本提交远超预期的并发/串行调用（放大模型调用成本与任务耗时）
+        raw_eval_execute_num = (
+            extra_data.get("eval_execute_num") or opt_info.eval_execute_num
+        )
+        opt_info.eval_execute_num = max(
+            TuneConstant.MIN_EVAL_EXECUTE_NUM,
+            min(TuneConstant.MAX_EVAL_EXECUTE_NUM, raw_eval_execute_num),
+        )
+        # 续跑恢复 model_info 的 temperature/top_p（首跑用户显式设过的值）：
+        # _build_opt_gen_model 用 model_fields_set 判定是否覆盖，_load_job_info 重建
+        # model_info 不带这两个字段会被强制覆盖 0.7/0.9，致首跑续跑采样分布不一致。
+        # 旧库 extra_data 无该键时不动（保持默认 0.1，行为同旧版）
+        # 用构造参数恢复（显式传 temperature/top_p 进 model_fields_set）而非改
+        # pydantic 私有属性 __pydantic_fields_set__，避免依赖私有实现跨版本失效
+        model_info = context.get("model_info")
+        if model_info is not None:
+            model_temp = extra_data.get("model_temperature")
+            model_top_p = extra_data.get("model_top_p")
+            if model_temp is not None or model_top_p is not None:
+                # 重建 model_info，显式传 temperature/top_p 进 model_fields_set
+                init_kwargs = {
+                    "headers": model_info.headers,
+                    "url": model_info.url,
+                    "token": model_info.token,
+                    "model": model_info.model,
+                    "type": model_info.type,
+                    "timeout": model_info.timeout,
+                    "model_source": model_info.model_source,
+                    "api_key": model_info.api_key,
+                }
+                # 仅当首跑用户显式设过时传 temperature/top_p，否则不传（保持默认，
+                # 不进 model_fields_set，行为同旧版）
+                if model_temp is not None:
+                    init_kwargs["temperature"] = model_temp
+                if model_top_p is not None:
+                    init_kwargs["top_p"] = model_top_p
+                context["model_info"] = LLMModelInfo(**init_kwargs)
         context["raw_templates"] = [result.get("base_prompt")]
 
     def _load_job_info(self, context: Dict[str, Any], result: Dict[str, Any]) -> None:
