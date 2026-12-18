@@ -379,7 +379,54 @@ export class SenderComponent implements OnDestroy {
     const input = e.target as HTMLInputElement;
     const files = Array.from(input.files ?? []);
     input.value = '';
-    const len = files?.length;
+    this.handleFiles(files);
+  }
+
+  /** Ctrl+V 粘贴剪贴板中的图片，复用附件上传流程 */
+  public onPaste(event: ClipboardEvent): void {
+    if (!this.canUploadFile()) {
+      return;
+    }
+    const files = this.extractClipboardImages(event);
+    if (!files.length) {
+      return;
+    }
+    event.preventDefault();
+    this.handleFiles(files);
+  }
+
+  public onDragOver(event: DragEvent): void {
+    if (!this.canUploadFile() || !event.dataTransfer?.types?.includes('Files')) {
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  }
+
+  public onDrop(event: DragEvent): void {
+    if (!this.canUploadFile()) {
+      return;
+    }
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (!files.length) {
+      return;
+    }
+    event.preventDefault();
+    this.handleFiles(files);
+  }
+
+  /** 校验并上传一批文件：文件选择、粘贴、拖拽共用 */
+  private handleFiles(files: File[]) {
+    // 上一批未传完时不再开新批次：多批次并行会提前把 uploading 置回 false，
+    // 导致 onSend 在附件 URL 尚未就绪时放行发送。
+    if (this.uploading) {
+      return;
+    }
+    const acceptedFiles = (files || []).filter((file) => this.isAcceptedFile(file));
+    if (acceptedFiles.length !== (files || []).length) {
+      MessageComponent.showWarn(this.i18n.transform('file_type_error'));
+    }
+    const len = acceptedFiles.length;
     if (len <= 0) {
       return;
     }
@@ -391,7 +438,7 @@ export class SenderComponent implements OnDestroy {
     }
     // 同名文件整批拒绝（完整文件名含后缀，忽略大小写）
     if (
-      Array.from(files).some((f) =>
+      acceptedFiles.some((f) =>
         this.uploadData.some(
           (u) => u.name.toLowerCase() === f.name.toLowerCase(),
         ),
@@ -403,8 +450,7 @@ export class SenderComponent implements OnDestroy {
       return;
     }
     this.uploading = true;
-    const fileArray = Array.from(files);
-    const validFiles: FileItem[] = fileArray.flatMap((file) => {
+    const validFiles: FileItem[] = acceptedFiles.flatMap((file) => {
       const ext = file.name.split('.').pop()?.toLowerCase() || '';
       const isImage = ['png', 'jpeg', 'gif', 'webp', 'jpg'].includes(ext);
       const limit = isImage ? 5 * 1024 * 1024 : this.configServ.getFileMaxSizeKb() * 1024;
@@ -463,11 +509,69 @@ export class SenderComponent implements OnDestroy {
           }),
           finalize(() => {
             this.uploading = false;
-            input.value = '';
             this.checkContentWidth();
           }),
         )
         .subscribe();
+    });
+  }
+
+  /** 是否允许通过粘贴/拖拽添加附件 */
+  private canUploadFile(): boolean {
+    return (
+      this.isShowFileUpload &&
+      !this.disabled &&
+      !this.isDisableSender &&
+      !this.recording &&
+      !this.uploading
+    );
+  }
+
+  private isAcceptedFile(file: File): boolean {
+    const ext = `.${file.name.split('.').pop()?.toLowerCase() || ''}`;
+    return this.fileAccept
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .includes(ext);
+  }
+
+  private extractClipboardImages(event: ClipboardEvent): File[] {
+    const clipboardData = event.clipboardData;
+    if (!clipboardData) {
+      return [];
+    }
+    const files: File[] = [];
+    Array.from(clipboardData.items ?? []).forEach((item, index) => {
+      if (item.kind !== 'file' || !item.type.startsWith('image/')) {
+        return;
+      }
+      const file = item.getAsFile();
+      if (file) {
+        files.push(this.renamePastedImage(file, index));
+      }
+    });
+    if (!files.length && clipboardData.files?.length) {
+      Array.from(clipboardData.files).forEach((file, index) => {
+        if (file.type.startsWith('image/')) {
+          files.push(this.renamePastedImage(file, index));
+        }
+      });
+    }
+    return files;
+  }
+
+  /** 剪贴板图片常名为 image.png/空，重命名避免同名去重误拦截 */
+  private renamePastedImage(file: File, index: number): File {
+    const extMap: Record<string, string> = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/gif': 'gif',
+      'image/webp': 'webp',
+    };
+    const nameExt = file.name.split('.').pop()?.toLowerCase() || '';
+    const ext = extMap[file.type] || nameExt || 'png';
+    return new File([file], `pasted-image-${Date.now()}-${index}.${ext}`, {
+      type: file.type,
     });
   }
 

@@ -17,7 +17,6 @@ LLMChain 组件 - 完整迁移自商用版本
 """
 
 import asyncio
-import base64
 import ast
 import json
 import os
@@ -29,6 +28,7 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error, ExecutionError
 from jiuwen.common.exception.status_code import StatusCode as JiuWenStatusCode
 from jiuwen.common.exception.base import JiuWenBaseException
+from jiuwen.common.vision_utils import resolve_image_url
 from jiuwen.extension.workflow.execution_session_ctx import (
     get_stream_final_output,
     set_stream_final_output,
@@ -881,10 +881,12 @@ class LLMChain(WorkflowComponent):
                 urls = [urls]
             resolved = []
             for url in urls:
-                if isinstance(url, str) and url:
-                    resolved.append(await self._resolve_image_url(url))
-                else:
-                    resolved.append(url)
+                if not isinstance(url, str) or not url:
+                    continue
+                resolved_url = await self._resolve_image_url(url)
+                # 被安全策略拒绝的图片返回 None，跳过以免原 URL 外发给模型
+                if resolved_url is not None:
+                    resolved.append(resolved_url)
             inputs[key] = resolved
 
     def _get_vision(self, messages: list[dict], inputs: dict) -> list[dict]:
@@ -923,27 +925,9 @@ class LLMChain(WorkflowComponent):
         return messages
 
     @staticmethod
-    async def _resolve_image_url(url: str) -> str:
-        """将图片 URL 转为 base64 data URI，确保模型服务端可直接使用
-
-        如果 URL 已经是 data URI 则直接返回；否则尝试下载并转为 base64。
-        下载失败时返回原始 URL 作为兜底。
-        """
-        if url.startswith("data:"):
-            return url
-        try:
-            import httpx
-            async with httpx.AsyncClient(verify=False, timeout=30) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                content_type = resp.headers.get("content-type", "image/jpeg")
-                if ";" in content_type:
-                    content_type = content_type.split(";")[0].strip()
-                b64 = base64.b64encode(resp.content).decode("utf-8")
-                return f"data:{content_type};base64,{b64}"
-        except Exception as e:
-            workflow_logger.warning(f"Failed to resolve image URL to base64, using original URL: {url}, error: {e}")
-            return url
+    async def _resolve_image_url(url: str) -> Optional[str]:
+        """将图片 URL 转为 base64 data URI；被安全策略拒绝时返回 None。"""
+        return await resolve_image_url(url)
 
     def _insert_memory_message(self, messages: list[dict], inputs: dict) -> None:
         """Inject retrieved long-term memory before the current user prompt."""
