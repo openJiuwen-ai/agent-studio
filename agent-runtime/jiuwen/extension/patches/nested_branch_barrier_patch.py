@@ -17,6 +17,8 @@ import threading
 from collections import defaultdict, deque
 from typing import Any
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import workflow_logger as logger
 from openjiuwen.core.graph.pregel.base import BarrierMessage
 from openjiuwen.core.graph.pregel.channels import BarrierChannel
@@ -908,25 +910,21 @@ def _plan_single_dynamic_barrier(
     # 归类失真 → 错误接管 join → 动态 barrier 依据错误前驱集合触发或 defer 死锁）。
     # 用 SCC 级 _get_cyclic_nodes（同 _always_executes）判环，覆盖经普通出边参与
     # 回环但自身条件目标不沿回边回到自身的分支（旧 `bn in nodes` 单点检查漏判）。
-    # join 自身在环上（如 loop body 的 round_end join）不在此回退——loop body join 在
-    # 环上是本 PR 要修的生产场景，分支每轮重新执行/重新播报，consume 清空后下一轮
-    # 分支重新播报、taken 重建，不依赖跨 consume 保留 reporter。
-    # 已知局限（Medium 916）：join 在环上、其归属分支在环外（分支不随环每轮重新执行）
-    # 时，第二轮分支不重新播报 → taken 空 → closure 空 → self.name not in closure →
-    # 永久挂起。该拓扑需 consume 按 (bn,cond) 粒度保留本轮条件（本版未实现，记录局限）。
     cyclic_nodes = _get_cyclic_nodes(self)
     for bn in relevant_bns:
         if bn in cyclic_nodes:
             _bug_fix_log("dyn-barrier skip: join_target=%s branch=%s on cycle → keep CNF",
                          join_id, bn)
             return None
-    # join 自身在环上但其判定分支在环外（Medium 917）：分支不随环每轮重新执行，
-    # consume 清空 received 后第二轮分支不重新播报 → taken 空 → closure 空 →
-    # self.name not in closure 恒成立 → 永久挂起（比原缺陷更严重）。一行判定回退 CNF。
-    if join_id in cyclic_nodes and any(bn not in cyclic_nodes for bn in relevant_bns):
+    # join 自身在环上（Medium 917）：consume 清空 received 后第二轮若分支不随环每轮
+    # 重新执行（环外分支）→ taken 空 → closure 空 → self.name not in closure → 永久
+    # 挂起（比原缺陷更严重）。回退 CNF。
+    # loop body 的 round_end join 不受此判断影响：loop body 是独立子图（独立
+    # PregelGraph），其 _get_cyclic_nodes 只看子图内部拓扑，loop 回边在外层图不在
+    # 子图内 → round_end 在子图内不在环上 → join_id not in cyclic_nodes → 不回退。
+    if join_id in cyclic_nodes:
         _bug_fix_log(
-            "dyn-barrier skip: join_target=%s on cycle but branches off-cycle → keep CNF",
-            join_id)
+            "dyn-barrier skip: join_target=%s on cycle → keep CNF", join_id)
         return None
 
     # 不可播报条件保护（Medium#2 + Low 917 + High 928）：本次 join 的相关分支
@@ -1796,10 +1794,13 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
                                  join_id)
                 unplanned = set(dyn_plans) - swapped_joins
                 if unplanned:
-                    logger.error(
-                        "[bug-fix] dyn-barrier FAILED to swap channels for planned "
-                        "joins %s — reporter→join edges left in compiled, static CNF "
-                        "may deadlock (Low 1772)", sorted(unplanned))
+                    # fail-fast：编译期已确知 reporter 链路不完整（通道没换成条件感知
+                    # 通道），返回必然挂死的编译产物比编译失败更难定位（Warning）。
+                    raise build_error(
+                        StatusCode.WORKFLOW_COMPILE_ERROR,
+                        reason="dyn-barrier planned joins not swapped: "
+                               f"{sorted(unplanned)} — reporter→join edges left, "
+                               "static CNF would deadlock")
 
             # Step 5: Augment branch selectors so taking a condition also triggers
             # its reporter nodes. Applied after Step 3's filtered selectors so both
@@ -1807,15 +1808,13 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
             for bn, cond_reporters in reporter_augmentation.items():
                 node = compiled.nodes.get(bn)
                 if node is None:
-                    # 分支节点取不到（另一 core 线 compiled.nodes 键名/裁剪策略不同）：
-                    # Step1.7 已为该分支创建 reporter 并注入 reporter→join 边，但 Step5
-                    # 无法增强该分支 selector → reporter 永不触发 → defer 永久阻塞。
-                    # 记录 error（与 Step4 替换失败同等级），不静默 continue（Low 1801）。
-                    logger.error(
-                        "[bug-fix] dyn-barrier FAILED to augment branch %s — node not "
-                        "in compiled.nodes, reporters will never fire → defer deadlock",
-                        bn)
-                    continue
+                    # fail-fast：分支节点取不到（另一 core 线 compiled.nodes 键名/裁剪
+                    # 策略不同）→ reporter 永不触发 → defer 永久阻塞。编译失败比运行期
+                    # 挂死更易定位（Warning）。
+                    raise build_error(
+                        StatusCode.WORKFLOW_COMPILE_ERROR,
+                        reason=f"dyn-barrier branch {bn} not in compiled.nodes — "
+                               "reporters will never fire, defer would deadlock")
                 bn_cond_targets = dyn_cond_targets.get(bn, {})
                 for router in node.routers:
                     selector = getattr(router, "selector", None)

@@ -513,6 +513,10 @@ def test_compile_init_kwargs_forwarded_uniformly(monkeypatch):
     pregel = compiled._pregel  # pylint: disable=protected-access
     reporters = [n for n in pregel.nodes if n.startswith(_COND_REPORTER_PREFIX)]
     assert reporters, "reporters must be in compiled"
+    # seen 非空（防 compile 不调 Vertex.init 时测试空转通过）+ 条数 >= reporter 数
+    assert seen, "Vertex.init must be called (seen empty = compile skipped init)"
+    assert len(seen) >= len(reporters), (
+        f"init calls ({len(seen)}) must cover all reporters ({len(reporters)})")
     # 所有 init 调用（含 reporter + 普通节点）的 kwargs 须含同一 context（marker）
     # —— 与原 compile 对所有节点透传同一 kwargs 一致，无收窄/丢弃。
     assert all(kw.get("context") is marker for kw in seen), (
