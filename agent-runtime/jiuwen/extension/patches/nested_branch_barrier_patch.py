@@ -908,11 +908,12 @@ def _plan_single_dynamic_barrier(
     # 归类失真 → 错误接管 join → 动态 barrier 依据错误前驱集合触发或 defer 死锁）。
     # 用 SCC 级 _get_cyclic_nodes（同 _always_executes）判环，覆盖经普通出边参与
     # 回环但自身条件目标不沿回边回到自身的分支（旧 `bn in nodes` 单点检查漏判）。
-    # 注：join 自身在环上（如 loop body 的 round_end join）**不回退**——loop body join
-    # 在环上是本 PR 要修的生产场景，分支每轮重新执行/重新播报，consume 后下一轮
-    # taken 能重建（reporter sender 跨 consume 由 _consume_keeps_reporters 保留）。
-    # 仅当 join 在环上但其分支不随环每轮重新执行时（分支在环外、join 在环上）才死锁；
-    # 该情形由 consume 保留 reporter + 分支重新执行覆盖，不在此回退。
+    # join 自身在环上（如 loop body 的 round_end join）不在此回退——loop body join 在
+    # 环上是本 PR 要修的生产场景，分支每轮重新执行/重新播报，consume 清空后下一轮
+    # 分支重新播报、taken 重建，不依赖跨 consume 保留 reporter。
+    # 已知局限（Medium 916）：join 在环上、其归属分支在环外（分支不随环每轮重新执行）
+    # 时，第二轮分支不重新播报 → taken 空 → closure 空 → self.name not in closure →
+    # 永久挂起。该拓扑需 consume 按 (bn,cond) 粒度保留本轮条件（本版未实现，记录局限）。
     cyclic_nodes = _get_cyclic_nodes(self)
     for bn in relevant_bns:
         if bn in cyclic_nodes:
@@ -952,24 +953,16 @@ def _plan_single_dynamic_barrier(
                 if always_fires:
                     defective = True
                 elif shared:
-                    # 两人共触发的充要条件：每个共同所属分支上条件集都相交；
-                    # 任一共同分支上条件集相交 → 该分支上必然同时选中 → 共触发；
-                    # 仅当**所有**共同分支上都互斥（各走一臂）→ 全图不可能同时触发
-                    # → 静态 OR 语义正确，不 defective。旧版 any()（任一分支互斥即判
-                    # 互斥）漏判：p1,p2 共同分支 A（相交=共触发）+ B（互斥）时 any()=True
-                    # 误判互斥、defective=False，join 仍用静态 OR（本 PR 要修的缺陷
-                    # 静默失效）。改 all()：所有共同分支互斥才判互斥。
-                    bns1 = {bn for (bn, _) in cond_owned[p1]}
-                    bns2 = {bn for (bn, _) in cond_owned[p2]}
-                    common_bns = bns1 & bns2
-                    mutex_on_all = all(
-                        not ({c for (b, c) in cond_owned[p1] if b == bn}
-                             & {c for (b, c) in cond_owned[p2] if b == bn})
-                        for bn in common_bns
-                    )
-                    if not mutex_on_all:
-                        defective = True
-                        break
+                    # 两前驱共触发判定：shared = cond_owned[p1] & cond_owned[p2] 非空，
+                    # 即存在 (bn, c) 同时归属两前驱 → 该 (bn,c) 被选中时两前驱必然同时
+                    # 触发 → 共触发 → 静态 OR 语义错误 → defective。
+                    # 共触发只需**任一**共同分支上有共同条件（shared 非空即满足）；全部分支
+                    # 互斥（shared 空）才不共触发。旧 mutex_on_all（round17）是恒真冗余：
+                    # shared 非空保证 common_bns 中至少一个 bn 的条件集相交 → mutex_on_all
+                    # 必 False → not mutex_on_all 恒 True → defective 恒 True，any()/all() 无
+                    # 差异（Low 965）。简化为 shared 非空即 defective。
+                    defective = True
+                    break
             if defective:
                 break
         if defective:
@@ -1768,7 +1761,12 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
 
             # Step 4: Swap the standard BarrierChannel of each planned join for the
             # condition-aware dynamic channel (same key → message routing unchanged).
+            # 检测替换失败（Low 1772）：若 planned join 在 compiled.channels 中未找到
+            # （另一 core 线 node_name 不存在/通道类型变化），Step1.7 注入的 reporter→join
+            # 边仍留在编译产物 → 静态 CNF 把 reporter 归 standalone 单例 AND 组（永不触发）
+            # → join 永久不就绪。检测到未替换则记录错误日志（无静默降级）。
             if dyn_plans:
+                swapped_joins: set[str] = set()
                 for idx, ch in enumerate(compiled.channels):
                     join_id = getattr(ch, "node_name", None)
                     if join_id not in dyn_plans or not isinstance(ch, BarrierChannel):
@@ -1785,8 +1783,15 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
                         regular_adj=spec["regular_adj"],
                         wait_nodes=spec["wait_nodes"],
                     )
+                    swapped_joins.add(join_id)
                     _bug_fix_log("dyn-barrier applied: join_target=%s channel swapped",
                                  join_id)
+                unplanned = set(dyn_plans) - swapped_joins
+                if unplanned:
+                    logger.error(
+                        "[bug-fix] dyn-barrier FAILED to swap channels for planned "
+                        "joins %s — reporter→join edges left in compiled, static CNF "
+                        "may deadlock (Low 1772)", sorted(unplanned))
 
             # Step 5: Augment branch selectors so taking a condition also triggers
             # its reporter nodes. Applied after Step 3's filtered selectors so both
