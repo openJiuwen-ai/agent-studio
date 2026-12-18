@@ -1115,13 +1115,18 @@ class _ConditionAwareBarrierChannel:
 
     def _activated_closure(self, taken: dict[str, set[str]]) -> set[str]:
         # 闭包从已播报条件的目标出发，沿普通边扩展（分支节点只沿已播报条件的
-        # 条件边），得到本次运行真正激活的节点集合。在到达**任意 wait/barrier 节点**
-        # （self._wait_nodes，含本 join self.name）时停止扩展其出边：wait 节点的
-        # 出边指向其执行后才可达的下游，越过 wait 会把"wait 执行后才可达"的节点
-        # 误纳入闭包 → (1) 若下游含本 join 前驱，required 含它但永不可达 → 挂死；
-        # (2) 若下游含 relevant 分支，defer 永久等待 → 死锁（原静态 OR 至少会因
-        # 其它前驱触发而结束）。旧版只特判 self.name，漏掉路径上的其它 wait 节点
-        # （如 loop 内 round_end → 下游 → 本 join 前驱）。
+        # 条件边），得到本次运行真正激活的节点集合。
+        # 只在到达本 join（self.name）时停止扩展其出边：join 的出边指向 join
+        # 执行后才可达的下游（如 JOIN→R→A 回边），越过 join 会把"join 执行后才
+        # 可达"的前驱（如 A 经 JOIN→R→A）误纳入闭包 → required 含 A 但 A 永不可
+        # 达 → 挂死（1097）。其余 wait/barrier 节点**穿过**：join 可能位于另一
+        # wait 节点下游（串行汇聚），若在上游 wait 处停止，join 永不进闭包 →
+        # self.name not in closure 恒真 → 永久挂起（1139）。
+        # 已知局限（Medium 1131）：穿过另一 wait 节点 W2 可能纳入"仅 W2 barrier
+        # 满足后才可达"的下游前驱；若 W2 barrier 未满足而闭包误纳其下游前驱，
+        # required 可能含永不可达前驱。该情形需 W2 的 barrier 规格单独递归判定
+        # 可满足性（本版未实现，记录为已知局限）；当前 join-after-wait（1139
+        # 永久挂起）比该局限更严重，故选穿过 wait 节点。
         closure: set[str] = set()
         queue: deque[str] = deque()
         for bn, conds in taken.items():
@@ -1134,9 +1139,8 @@ class _ConditionAwareBarrierChannel:
             if node in closure:
                 continue
             closure.add(node)
-            # 到达任意 wait/barrier 节点不再扩展其出边（其下游仅在该 wait 满足
-            # barrier 后才可达，越过会误纳入"wait 后才可达"的节点）。
-            if node in self._wait_nodes:
+            # 到达本 join 不再扩展其出边（join 出边指向 join 后才可达的节点）。
+            if node == self.name:
                 continue
             for nxt in self._regular_adj.get(node, ()):
                 if nxt not in closure:
@@ -1188,7 +1192,9 @@ class _ConditionAwareBarrierChannel:
         return None
 
     def snapshot(self):
-        return list(self.received)
+        # sorted 保证 checkpoint 序列化可复现（set 迭代受 PYTHONHASHSEED 影响，
+        # 同一逻辑状态不同进程/次会序列化出不同顺序；restore 还原为 set 不影响功能）。
+        return sorted(self.received)
 
     def restore(self, snapshot) -> None:
         self.received = set(snapshot or [])
