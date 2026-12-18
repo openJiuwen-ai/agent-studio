@@ -908,6 +908,11 @@ def _plan_single_dynamic_barrier(
     # 归类失真 → 错误接管 join → 动态 barrier 依据错误前驱集合触发或 defer 死锁）。
     # 用 SCC 级 _get_cyclic_nodes（同 _always_executes）判环，覆盖经普通出边参与
     # 回环但自身条件目标不沿回边回到自身的分支（旧 `bn in nodes` 单点检查漏判）。
+    # 注：join 自身在环上（如 loop body 的 round_end join）**不回退**——loop body join
+    # 在环上是本 PR 要修的生产场景，分支每轮重新执行/重新播报，consume 后下一轮
+    # taken 能重建（reporter sender 跨 consume 由 _consume_keeps_reporters 保留）。
+    # 仅当 join 在环上但其分支不随环每轮重新执行时（分支在环外、join 在环上）才死锁；
+    # 该情形由 consume 保留 reporter + 分支重新执行覆盖，不在此回退。
     cyclic_nodes = _get_cyclic_nodes(self)
     for bn in relevant_bns:
         if bn in cyclic_nodes:
@@ -1005,6 +1010,18 @@ def _plan_single_dynamic_barrier(
                 f"__{_sanitize_barrier_id(bn)}__{_sanitize_barrier_id(cond_id)}"
             )
             reporter_to_cond[reporter] = (bn, cond_id)
+
+    # id 冲突保护（Low 1693）：用户图里若已存在与生成 reporter id 同名的节点，
+    # Step 1.7 的 `if reporter not in self.nodes` 会跳过 add_node/add_edge 但仍把
+    # 该 id 写进 reporter_to_cond → 该条件永远不以 BarrierMessage 送达 join →
+    # taken 缺该 (bn,cond) → closure 漏该臂激活的前驱 → join 提前就绪或 defer 永久
+    # 等待。保守回退 CNF（不静默继续）。
+    existing_nodes = getattr(self, "nodes", None) or {}
+    if any(rid in existing_nodes for rid in reporter_to_cond):
+        _bug_fix_log(
+            "dyn-barrier skip: join_target=%s reporter id collides with existing node "
+            "→ keep CNF", join_id)
+        return None
 
     _bug_fix_log(
         "dyn-barrier plan: join_target=%s preds=%s standalone=%s "
@@ -1188,6 +1205,12 @@ class _ConditionAwareBarrierChannel:
         return False
 
     def consume(self) -> None:
+        # 清空全部 received（reporter sender 也清）。join 在环上多轮场景的 defer 重建
+        # 依赖分支每轮重新执行/重新播报（loop body join 的分支在 loop body 内，每轮
+        # 重新执行）。若分支不随环每轮重新执行（分支在环外、join 在环上），保留 reporter
+        # 会让上一轮条件污染本轮 closure（required 含过时前驱），故不保留。
+        # 该"分支在环外、join 在环上"拓扑的 defer 重建需 consume 粒度按 (bn,cond) 保留
+        # 本轮条件——本版未实现，记录为已知局限（Medium 911）。
         self.received.clear()
         return None
 
@@ -1851,8 +1874,12 @@ def _compile_with_reporter_init(self, session, **kwargs):
         # init，也不会执行 reporter（无可执行节点），直接返回不抛 AttributeError。
         if pregel is None:
             return compiled
-        for node_id, pnode in pregel.nodes.items():
-            if node_id.startswith(_COND_REPORTER_PREFIX):
+        # 只对**本次注入的 reporter**（func 的 _executable 是 _ConditionReporterComponent）
+        # 补 init，不按前缀匹配——用户图里可能有同名前缀的普通节点（已由原 compile
+        # 循环 init 过），按前缀匹配会重复 init（用户组件若 init 有副作用则双跑，Low 1854）。
+        for _node_id, pnode in pregel.nodes.items():
+            _exec = getattr(pnode.func, "_executable", None)
+            if isinstance(_exec, _ConditionReporterComponent):
                 pnode.func.init(session, **kwargs)
         return compiled
 

@@ -886,3 +886,18 @@ def test_snapshot_is_sorted_for_reproducible_checkpoint():
     ch.consume()
     ch.restore(snap)
     assert ch.received == set(snap)
+
+
+def test_reporter_id_collision_with_user_node_keeps_static_cnf():
+    """reporter id 与用户图既有节点同名 → 回退静态 CNF（Low 1693）。"""
+    # 用户图里已有节点恰好与生成的 reporter id 同名 → Step1.7 跳过 add_node/add_edge
+    # 但 reporter_to_cond 仍建映射 → 该条件永远不以 BarrierMessage 送达 → 死锁。
+    # 修复：id 冲突时保守回退 CNF。构造同名用户节点验证回退。
+    g = _build_overlapping_topology()
+    # 预置一个与某 reporter id 同名的用户节点
+    colliding = _reporter_id(g, "JOIN", "ctx", "ctx-if")
+    g.add_node(colliding, _FakeExec())
+    compiled = g._compile()
+    assert not _join_dyn_channel(compiled), (
+        "reporter id colliding with user node should skip (Low 1693)")
+    assert _join_std_channel(compiled)
