@@ -901,3 +901,20 @@ def test_reporter_id_collision_with_user_node_keeps_static_cnf():
     assert not _join_dyn_channel(compiled), (
         "reporter id colliding with user node should skip (Low 1693)")
     assert _join_std_channel(compiled)
+
+
+def test_list_source_edge_cleanup_no_typeerror():
+    """list-source 扇出边清理不抛 TypeError（Medium 1829）。
+
+    self.edges 含 [[a,b], tgt] 形态（list-source 扇出边）；旧版
+    `_edge[0] if isinstance(tuple) else _edge` 把整条边当 src →
+    any(s in injected_reporters for s in [a,b] 的 s=[a,b]) → TypeError。
+    """
+    g = _build_overlapping_topology()
+    # 临时插入一条 list-source 扇出边，模拟该边形态
+    g.edges.append([["cur", "intent"], "JOIN"])
+    # compile 须不抛 TypeError（finally 清理 list-source 边安全）
+    compiled = g._compile()
+    assert _join_dyn_channel(compiled), "dynamic takeover should still work"
+    # 图实例干净（reporter 清理，list-source 边保留或被 reporter 过滤不炸）
+    assert not [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)]

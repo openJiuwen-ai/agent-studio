@@ -920,6 +920,14 @@ def _plan_single_dynamic_barrier(
             _bug_fix_log("dyn-barrier skip: join_target=%s branch=%s on cycle → keep CNF",
                          join_id, bn)
             return None
+    # join 自身在环上但其判定分支在环外（Medium 917）：分支不随环每轮重新执行，
+    # consume 清空 received 后第二轮分支不重新播报 → taken 空 → closure 空 →
+    # self.name not in closure 恒成立 → 永久挂起（比原缺陷更严重）。一行判定回退 CNF。
+    if join_id in cyclic_nodes and any(bn not in cyclic_nodes for bn in relevant_bns):
+        _bug_fix_log(
+            "dyn-barrier skip: join_target=%s on cycle but branches off-cycle → keep CNF",
+            join_id)
+        return None
 
     # 不可播报条件保护（Medium#2 + Low 917 + High 928）：本次 join 的相关分支
     # （relevant_bns）中任一条件若其目标集为空，或全部目标被 Step 3 过滤掉
@@ -1799,6 +1807,14 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
             for bn, cond_reporters in reporter_augmentation.items():
                 node = compiled.nodes.get(bn)
                 if node is None:
+                    # 分支节点取不到（另一 core 线 compiled.nodes 键名/裁剪策略不同）：
+                    # Step1.7 已为该分支创建 reporter 并注入 reporter→join 边，但 Step5
+                    # 无法增强该分支 selector → reporter 永不触发 → defer 永久阻塞。
+                    # 记录 error（与 Step4 替换失败同等级），不静默 continue（Low 1801）。
+                    logger.error(
+                        "[bug-fix] dyn-barrier FAILED to augment branch %s — node not "
+                        "in compiled.nodes, reporters will never fire → defer deadlock",
+                        bn)
                     continue
                 bn_cond_targets = dyn_cond_targets.get(bn, {})
                 for router in node.routers:
@@ -1827,12 +1843,22 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
             if isinstance(self_edges, list) and injected_reporters:
                 kept_edges = []
                 for _edge in self_edges:
-                    src = _edge[0] if isinstance(_edge, tuple) else _edge
+                    # 统一按 _edge[0] 取 src（tuple/list 都支持索引），避免 list-source
+                    # 扇出边 [[a,b], tgt] 时 `_edge[0] if isinstance(tuple) else _edge`
+                    # 把整条边当 src → any(s in injected_reporters for s in [a,b] 的 s)
+                    # → s 是 str 正常，但 src 是 list[[a,b],tgt] 时 s=[a,b] → in set 抛
+                    # TypeError: unhashable type 'list'（Medium 1829）。
+                    try:
+                        src = _edge[0]
+                    except (TypeError, IndexError):
+                        kept_edges.append(_edge)
+                        continue
                     if isinstance(src, str):
                         if src in injected_reporters:
                             continue
                     elif isinstance(src, list):
-                        if any(s in injected_reporters for s in src):
+                        if any(isinstance(s, str) and s in injected_reporters
+                               for s in src):
                             continue
                     kept_edges.append(_edge)
                 self.edges = kept_edges
