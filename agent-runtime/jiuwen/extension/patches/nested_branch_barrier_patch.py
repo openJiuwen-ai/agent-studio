@@ -1257,19 +1257,27 @@ def _make_filtered_selector(original_selector, skip_targets: set[str]):
     return _filtered
 
 
-def _get_dyn_barrier_lock(self) -> threading.Lock:
+_dyn_barrier_lock_creation = threading.Lock()
+
+
+def _get_dyn_barrier_lock(self) -> threading.RLock:
     """获取/创建 PregelGraph 实例级的动态 barrier 编译锁（per-instance）。
 
     workflow_instance_cache 跨请求共享同一 PregelGraph 实例（LazyWorkflow 缓存），
-    并发 compile 同一图时，A 注入的 reporter 会泄漏到 B 的 Step 1/1.5 读取的
-    self.edges/self.nodes（reporter 是 per-compile 临时写回 self 的产物）。
-    per-instance 锁串行化同图的 compile（不同图不互斥），消除并发 race。
-    锁存实例属性 _dyn_barrier_lock（双检锁，apply 期不保证图已构造）。
+    并发 compile 同一图时，A 注入的 reporter 会泄漏到 B 的 self.nodes/self.edges
+    读取（reporter 是 per-compile 临时写回 self 的产物）。per-instance 锁串行化
+    同图的整个 compile()（含 fresh_nodes 快照与 _compile 注入/清理），消除并发 race。
+    用 RLock（可重入）：compile()→_compile 两层都持锁不死锁；直接 _compile() 调用
+    也受保护。创建用模块级锁 _dyn_barrier_lock_creation 保护双检锁——裸
+    getattr-then-set 两线程首次并发会各自建不同 Lock，串行化失效。
     """
     lock = getattr(self, "_dyn_barrier_lock", None)
     if lock is None:
-        lock = threading.Lock()
-        self._dyn_barrier_lock = lock  # type: ignore[attr-defined]
+        with _dyn_barrier_lock_creation:
+            lock = getattr(self, "_dyn_barrier_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                self._dyn_barrier_lock = lock  # type: ignore[attr-defined]
     return lock
 
 
@@ -1799,24 +1807,31 @@ def _compile_with_reporter_init(self, session, **kwargs):
     init 它不影响执行；须对 compiled Pregel 里每个 reporter 的 fresh vertex
     补 init（与 builder / StreamActor 引用的同一对象），kwargs 随 compile()
     透传，否则 Vertex.call 报未初始化。
+
+    并发安全（High 1630）：锁覆盖整个 compile()（含原 compile 的 fresh_nodes
+    快照 self.nodes.items() 与 _compile 的 reporter 注入/清理）。原 compile
+    (graph.py:270-275) 遍历 self.nodes 建 fresh_nodes——若另一线程的 _compile
+    正在注入/清理 reporter 到 self.nodes，会 Runtime 并发修改或快照进 reporter。
+    锁放最外层（本函数），串行化同图 compile 的整个生命周期。
     """
-    compiled = _original_compile_entry(self, session, **kwargs)
-    pregel = getattr(compiled, "_pregel", None)
-    # 签名对等：原 compile(self, session, **kwargs)（graph.py:258，无 *args），
-    # 原 compile 对每个 fresh vertex 调 fresh.init(session, **kwargs)（graph.py:274）。
-    # 本函数签名 (self, session, **kwargs) 与原 compile 一致（未收窄），透传
-    # **kwargs 给 Vertex.init 与原 compile 对普通节点的做法一致（Vertex.init
-    # 接 session + **kwargs，graph.py:274 / vertex.py:90）。
-    # compile() 可能返回不含 _pregel 的对象（缓存/降级/不同 core 线）。reporter
-    # 节点仅由 _compile_nested_patched 注入到 self → 经 _compile → 进入 compiled
-    # 的 _pregel.nodes；不含 _pregel 的返回对象不持有 reporter，无 reporter 须
-    # init，也不会执行 reporter（无可执行节点），直接返回不抛 AttributeError。
-    if pregel is None:
+    with _get_dyn_barrier_lock(self):
+        compiled = _original_compile_entry(self, session, **kwargs)
+        pregel = getattr(compiled, "_pregel", None)
+        # 签名对等：原 compile(self, session, **kwargs)（graph.py:258，无 *args），
+        # 原 compile 对每个 fresh vertex 调 fresh.init(session, **kwargs)（graph.py:274）。
+        # 本函数签名 (self, session, **kwargs) 与原 compile 一致（未收窄），透传
+        # **kwargs 给 Vertex.init 与原 compile 对普通节点的做法一致（Vertex.init
+        # 接 session + **kwargs，graph.py:274 / vertex.py:90）。
+        # compile() 可能返回不含 _pregel 的对象（缓存/降级/不同 core 线）。reporter
+        # 节点仅由 _compile_nested_patched 注入到 self → 经 _compile → 进入 compiled
+        # 的 _pregel.nodes；不含 _pregel 的返回对象不持有 reporter，无 reporter 须
+        # init，也不会执行 reporter（无可执行节点），直接返回不抛 AttributeError。
+        if pregel is None:
+            return compiled
+        for node_id, pnode in pregel.nodes.items():
+            if node_id.startswith(_COND_REPORTER_PREFIX):
+                pnode.func.init(session, **kwargs)
         return compiled
-    for node_id, pnode in pregel.nodes.items():
-        if node_id.startswith(_COND_REPORTER_PREFIX):
-            pnode.func.init(session, **kwargs)
-    return compiled
 
 
 _original_forward_reachable: Any = None

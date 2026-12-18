@@ -787,22 +787,36 @@ def test_cyclic_topology_branch_keeps_static_cnf():
 def test_concurrent_compile_no_reporter_leak():
     """并发 compile 同图实例 → per-instance 锁串行化，无 reporter 跨 compile 泄漏（High 1630）。"""
     # workflow_instance_cache 跨请求共享同 PregelGraph；并发 compile 时 A 注入的
-    # reporter 须不泄漏到 B 的 self 读取。per-instance 锁串行化同图 compile。
+    # reporter 须不泄漏到 B 的 self 读取。per-instance RLock（_compile_with_reporter_init
+    # 与 _compile_nested_patched 两层均持锁，可重入不死锁）串行化同图 compile。
+    # 走 g._compile()（直调 _compile_nested_patched，不经 compile() 的 event loop 依赖），
+    # 锁保护直调路径；8 线程并发应全部成功（_compile_errors 空）且 self 干净。
     import threading
     g = _build_overlapping_topology()
     leaks = []
     _compile_errors = []
 
     def _compile_once():
+        # worker 线程须有自己的 event loop：_original_compile → builder.build() 创建
+        # asyncio.Future（Pregel），无 event loop 会 RuntimeError；主线程的 loop 不
+        # 跨线程。每线程建 loop，finally close 防泄漏。
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
         try:
-            g._compile()
+            # 编译 + 泄漏检查须在**同一把锁内**：编译结束到检查之间若另一线程
+            # 拿到锁注入 reporter，本线程的 rep 检查会误判泄漏。同锁内编译后立即
+            # 检查 self 干净，才真正验证"编译后 self 干净"的不变量。
+            from jiuwen.extension.patches.nested_branch_barrier_patch import (
+                _get_dyn_barrier_lock)
+            with _get_dyn_barrier_lock(g):
+                g._compile()
+                rep = [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)]
         except Exception as exc:
-            # 并发 compile 同图实例时，_reachable_cache/_adj_cache 等共享缓存
-            # 的线程间竞争可能让部分 compile 抛异常；本测试关注的是 reporter
-            # 不泄漏到 self（编译后 self 干净），而非 compile 本身成功，故
-            # 记录异常后继续检查 self 是否干净。
+            # RLock 串行化后不应有并发竞争异常；记录以断言全部成功。
             _compile_errors.append(exc)
-        rep = [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)]
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
         if rep:
             leaks.append(len(rep))
 
@@ -811,6 +825,8 @@ def test_concurrent_compile_no_reporter_leak():
         t.start()
     for t in threads:
         t.join()
+    assert not _compile_errors, (
+        f"concurrent _compile must all succeed (RLock serializes): errors={_compile_errors}")
     assert not leaks, (
         f"concurrent compile must not leak reporters (lock serializes): leaks={leaks}")
     assert not [n for n in g.nodes if n.startswith(_COND_REPORTER_PREFIX)], (
