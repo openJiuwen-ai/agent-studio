@@ -8,6 +8,8 @@ import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import { NzSpinModule } from 'ng-zorro-antd/spin';
 import { CustomTreeNode, SkillEditorTab } from '@agentcore/constants/skill.model';
 import { I18nService } from '@agentcore/core/i18n.service';
+import { findSkillFileByJump } from '@agentcore/library/skill/utils/skill-file-jump.utils';
+import { findSkillMdNode, hasValidSkillMdFrontmatter } from '@agentcore/library/skill/utils/skill-md-locator.utils';
 import { CustomFileTreeComponent } from '@agentcore/shared/components/custom-editor/custom-file-tree/custom-file-tree.component';
 import { I18nPipe } from '@agentcore/shared/pipes/i18n.pipe';
 import { CustomEditorService } from '@agentcore/shared/services/custom-editor.service';
@@ -260,21 +262,34 @@ export class SkillSingleEditorComponent {
   }
 
   onFileJump(path: string) {
-    const pathNode = this.findNodeByContext(this.innerData[0], this.selectedFileData.path, path);
+    if (!this.selectedFileData?.path) {
+      return;
+    }
+    // 相对链接从当前文件目录起算，允许 ../ 跨过当前根跳到兄弟根（如 assets/ → my-skill/）；
+    // 绝对路径先按制品包根查找，找不到时再按所属根回退（单文件夹包 /SKILL.md 仍可用）
+    const pathNode = findSkillFileByJump(this.innerData, this.selectedFileData.path, path);
     if (pathNode) {
       this.onNodeSelect(pathNode);
     }
   }
 
   openSkillMd() {
-    if (!this.innerData[0]) {
+    if (!this.innerData?.length) {
       // 文件树为空（如下载失败或 zip 解压异常），避免后续访问 .path 抛 TypeError
       return;
     }
-    const skillMd = this.findNodeByContext(this.innerData[0], this.selectedFileData?.path ?? '', `${this.innerData[0].path}/SKILL.md`);
-    if (skillMd) {
-      this.onNodeSelect(skillMd);
+    // 与导入预校验 locateSkillMdEntry / 后端 validateDirectoryStructure 同一套定位规则：根级优先并按 frontmatter 消歧，
+    // 否则取路径最浅的唯一一份；macOS 打包元数据（如 sortTree 后排在前面的 __MACOSX/SKILL.md 诱饵）不参与，
+    // 存在歧义时不自动打开任何文件。不再假定唯一子目录或 innerData[0] 就是 skill 目录（如 assets/ + my-skill/、a/b/SKILL.md）。
+    // frontmatter 判据与导入弹窗一致（name/description 均非空）；节点 content 为下载解压后的字节，需先用 TextDecoder 解码。
+    const decoder = new TextDecoder('utf-8');
+    const skillMd = findSkillMdNode(this.innerData, loc => hasValidSkillMdFrontmatter(decoder.decode(loc.node.content)));
+    if (!skillMd) {
+      return;
     }
+    // 展开祖先目录，确保 SKILL.md 在文件树中可见
+    skillMd.ancestors.forEach(dir => (dir.expanded = true));
+    this.onNodeSelect(skillMd.node);
   }
 
   changeTree(tree: CustomTreeNode[], node: CustomTreeNode, isSelect, isExpand) {
