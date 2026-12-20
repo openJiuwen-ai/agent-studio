@@ -325,29 +325,31 @@ class NativeWorkflowConverter(WorkflowConverter):
             nodes: List of canvas nodes
             id_mapping: Mapping of old IDs to new IDs
         """
+        def rewrite_refs(value):
+            # BaseValue refs occur outside inputParameters too (IF conditions,
+            # HTTP URLs, loop configuration). Only rewrite typed references;
+            # constants, literal strings and external references must stay intact.
+            if isinstance(value, dict):
+                if value.get("type") == "constant":
+                    return  # JSON literals may themselves contain ref-shaped data.
+                content = value.get("content")
+                if value.get("type") == "ref" and isinstance(content, list) and content:
+                    old_ref_id = content[0]
+                    if isinstance(old_ref_id, str) and old_ref_id in id_mapping:
+                        content[0] = id_mapping[old_ref_id]
+                for child in value.values():
+                    rewrite_refs(child)
+            elif isinstance(value, list):
+                for child in value:
+                    rewrite_refs(child)
+
         for node in nodes:
-            data = node.get("data", {})
-            inputs = data.get("inputs", {})
-            input_params = inputs.get("inputParameters", {})
-
-            # Update ref-type parameters
-            for param_name, param_value in input_params.items():
-                if not isinstance(param_value, dict):
-                    continue
-
-                if param_value.get("type") == "ref":
-                    content = param_value.get("content", [])
-                    if isinstance(content, list) and len(content) > 0:
-                        # First element is source node ID
-                        old_ref_id = content[0]
-                        if old_ref_id in id_mapping:
-                            content[0] = id_mapping[old_ref_id]
+            rewrite_refs(node.get("data", {}))
 
             # Handle nested structures (loops, branches, sub-workflows)
             self._update_nested_references(node, id_mapping)
 
-    @staticmethod
-    def _update_nested_references(node: Dict, id_mapping: Dict[str, str]) -> None:
+    def _update_nested_references(self, node: Dict, id_mapping: Dict[str, str]) -> None:
         """
         Update node references in nested structures like loops.
 
@@ -365,18 +367,7 @@ class NativeWorkflowConverter(WorkflowConverter):
                     if old_id and old_id in id_mapping:
                         block["id"] = id_mapping[old_id]
 
-                    # Update nested references
-                    block_data = block.get("data", {})
-                    if block_data:
-                        block_inputs = block_data.get("inputs", {})
-                        block_input_params = block_inputs.get("inputParameters", {})
-                        for param_value in block_input_params.values():
-                            if isinstance(param_value, dict) and param_value.get("type") == "ref":
-                                content = param_value.get("content", [])
-                                if isinstance(content, list) and len(content) > 0:
-                                    old_ref_id = content[0]
-                                    if old_ref_id in id_mapping:
-                                        content[0] = id_mapping[old_ref_id]
+                    self._update_node_references([block], id_mapping)
 
         # Handle edges in loops
         edges = node.get("edges", [])
