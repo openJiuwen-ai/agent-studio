@@ -349,8 +349,7 @@ class NativeWorkflowConverter(WorkflowConverter):
             # Handle nested structures (loops, branches, sub-workflows)
             self._update_nested_references(node, id_mapping)
 
-    @staticmethod
-    def _update_nested_references(node: Dict, id_mapping: Dict[str, str]) -> None:
+    def _update_nested_references(self, node: Dict, id_mapping: Dict[str, str]) -> None:
         """
         Update node references in nested structures like loops.
 
@@ -368,18 +367,7 @@ class NativeWorkflowConverter(WorkflowConverter):
                     if old_id and old_id in id_mapping:
                         block["id"] = id_mapping[old_id]
 
-                    # Update nested references
-                    block_data = block.get("data", {})
-                    if block_data:
-                        block_inputs = block_data.get("inputs", {})
-                        block_input_params = block_inputs.get("inputParameters", {})
-                        for param_value in block_input_params.values():
-                            if isinstance(param_value, dict) and param_value.get("type") == "ref":
-                                content = param_value.get("content", [])
-                                if isinstance(content, list) and len(content) > 0:
-                                    old_ref_id = content[0]
-                                    if old_ref_id in id_mapping:
-                                        content[0] = id_mapping[old_ref_id]
+                    self._update_node_references([block], id_mapping)
 
         # Handle edges in loops
         edges = node.get("edges", [])

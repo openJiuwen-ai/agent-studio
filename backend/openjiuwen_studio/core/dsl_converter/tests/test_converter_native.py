@@ -143,6 +143,20 @@ class TestNativeWorkflowConverter:
         assert input_param["content"][0] in node_ids
 
     @staticmethod
+    def test_rewrites_conditions_inside_nested_loop_blocks(converter):
+        ref = {"type": "ref", "content": ["start_1", "mode"]}
+        literal = {"type": "constant", "content": {"type": "ref", "content": ["start_1"]}}
+        condition = {"left": ref, "right": literal}
+        branch = {"id": "if_1", "data": {"branches": [{"conditions": [condition]}]}}
+        loop = {"id": "loop_1", "blocks": [{"id": "inner", "blocks": [branch]}]}
+        schema = {"nodes": [{"id": "start_1"}, loop], "edges": []}
+
+        _, ids = converter.regenerate_canvas_ids(schema)
+
+        assert ref["content"] == [ids["start_1"], "mode"]
+        assert literal["content"]["content"] == ["start_1"]
+
+    @staticmethod
     def test_regenerate_canvas_ids_rewrites_nested_branch_references(converter):
         """Branch expressions use the regenerated ID and preserve literal values."""
         condition = {
