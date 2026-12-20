@@ -37,6 +37,7 @@ def _time_millis(value: Any) -> float | None:
     except (TypeError, ValueError, OverflowError, OSError):
         return None
 
+
 def iter_completed_workflow_payloads(execution_trace: Dict[str, Any]) -> Iterator[Any]:
     """Read completed component spans in SDK and Studio response formats."""
     for chunk in execution_trace.get("chunks", []):
