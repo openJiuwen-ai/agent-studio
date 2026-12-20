@@ -69,7 +69,10 @@ def evaluation_create(request: EvaluationCreate, current_user: Dict[str, Any]) -
         "create_time": milliseconds(),
         "update_time": milliseconds(),
     }
-    return evaluation_repository.create(data)
+    created = evaluation_repository.create(data)
+    if created["code"] == status.HTTP_200_OK and created.get("data") is None:
+        return {**created, "data": {"evaluation_id": data["evaluation_id"]}}
+    return created
 
 
 @_handle
