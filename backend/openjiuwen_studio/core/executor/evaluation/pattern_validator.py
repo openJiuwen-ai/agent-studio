@@ -7,6 +7,7 @@ Pattern-aware workflow execution validator.
 Inspects execution traces and verifies that the expected workflow pattern
 (routing, chaining, parallelization, etc.) was actually exercised.
 """
+from datetime import datetime
 from typing import Any, Dict, Iterator, List
 
 from openjiuwen.core.common.logging import logger
@@ -25,14 +26,27 @@ def _trace_field(value: Any, field: str) -> Any:
     return value.get(field) if isinstance(value, dict) else getattr(value, field, None)
 
 
+def _time_millis(value: Any) -> float | None:
+    """Normalize Studio datetime and ISO timestamps alongside native milliseconds."""
+    try:
+        if isinstance(value, str) and not value.isdecimal():
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if isinstance(value, datetime):
+            return value.timestamp() * 1000
+        return float(value)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
 def iter_completed_workflow_payloads(execution_trace: Dict[str, Any]) -> Iterator[Any]:
     """Read completed component spans in SDK and Studio response formats."""
     for chunk in execution_trace.get("chunks", []):
         chunk_type = _trace_field(chunk, "type")
         payload = _trace_field(chunk, "payload")
-        if chunk_type == "tracer_workflow":
+        status = _trace_field(payload, "status")
+        if chunk_type == "tracer_workflow" and payload is not None and status is None:
+            # Legacy SDK spans do not carry an explicit status.
             yield payload
-        elif chunk_type == "trace" and _trace_field(payload, "status") == "finish":
+        elif chunk_type in ("trace", "tracer_workflow") and status == "finish":
             yield payload
 
 
@@ -122,10 +136,10 @@ class PatternValidator:
         """
         time_windows: List[tuple] = []
         for payload in iter_completed_workflow_payloads(execution_trace):
-            start = _trace_field(payload, "start_time")
-            end = _trace_field(payload, "end_time")
-            if start and end:
-                time_windows.append((int(start), int(end)))
+            start = _time_millis(_trace_field(payload, "start_time"))
+            end = _time_millis(_trace_field(payload, "end_time"))
+            if start is not None and end is not None and start < end:
+                time_windows.append((start, end))
 
         # Check for overlapping windows
         for i, (s1, e1) in enumerate(time_windows):

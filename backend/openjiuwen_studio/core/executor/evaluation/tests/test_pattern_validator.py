@@ -6,6 +6,8 @@ Tests for PatternValidator.
 
 Validates that execution traces are correctly classified by workflow pattern type.
 """
+from datetime import datetime, timezone
+
 import pytest
 
 from openjiuwen_studio.core.executor.evaluation.pattern_validator import (
@@ -83,6 +85,23 @@ class TestRoutingPattern:
         )
         assert await validator.validate_pattern(PatternType.ROUTING, trace) is False
 
+
+    @pytest.mark.parametrize("kind", ["tracer_workflow", "trace"])
+    @pytest.mark.parametrize("status", ["start", "interrupted", "finish"])
+    def test_only_finished_branches_count(self, validator, kind, status):
+        payload = {"componentType": "BranchComponent", "status": status}
+        trace = _trace({"type": kind, "payload": payload})
+        assert validator._validate_routing(trace) is (status == "finish")
+        assert validator._span_count(trace) == int(status == "finish")
+
+    def test_parallel_windows_accept_datetime_and_iso(self, validator):
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        first = {"status": "finish", "start_time": start, "end_time": start.replace(second=3)}
+        second = {"status": "finish", "start_time": "2026-01-01T00:00:01Z", "end_time": "2026-01-01T00:00:04Z"}
+        trace = _trace({"type": "trace", "payload": first}, {"type": "trace", "payload": second})
+        assert validator._validate_parallelization(trace) is True
+        second["start_time"] = "invalid"
+        assert validator._validate_parallelization(trace) is False
 
     @pytest.mark.asyncio
     async def test_no_if_returns_false(self, validator):
