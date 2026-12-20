@@ -6,10 +6,13 @@ Tests for PatternValidator.
 
 Validates that execution traces are correctly classified by workflow pattern type.
 """
+from datetime import datetime, timezone
+
 import pytest
 
 from openjiuwen_studio.core.executor.evaluation.pattern_validator import (
     PatternValidator,
+    iter_completed_workflow_payloads,
     _COMPONENT_TYPE_IF,
     _COMPONENT_TYPE_LOOP,
     _COMPONENT_TYPE_SET_VARIABLE,
@@ -36,6 +39,19 @@ def _trace(*chunks) -> dict:
     return {"chunks": list(chunks), "final_output": "result"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pattern", [PatternType.CHAINING, PatternType.PARALLELIZATION])
+async def test_only_completed_converted_workflow_spans_are_counted(pattern):
+    first = {"type": "trace", "payload": {"status": "finish", "start_time": 100, "end_time": 300}}
+    second = {"type": "trace", "payload": {"status": "finish", "start_time": 200, "end_time": 400}}
+    started = {"type": "trace", "payload": dict(second["payload"], status="start")}
+    agent = {"type": "trace", "payload": dict(second["payload"], status="agent")}
+    validator = PatternValidator()
+
+    assert await validator.validate_pattern(pattern, _trace(first, second, started, agent))
+    assert not await validator.validate_pattern(pattern, _trace(first, started, agent))
+
+
 @pytest.fixture
 def validator():
     return PatternValidator()
@@ -50,6 +66,47 @@ class TestRoutingPattern:
     async def test_detects_if_component(self, validator):
         trace = _trace(_tracer_chunk(_COMPONENT_TYPE_IF))
         assert await validator.validate_pattern(PatternType.ROUTING, trace) is True
+
+    @pytest.mark.asyncio
+    async def test_recognizes_branch_after_studio_trace_conversion(self, validator):
+        trace = _trace({"type": "trace", "payload": {"status": "finish", "component_type": "BranchComponent"}})
+        assert await validator.validate_pattern(PatternType.ROUTING, trace) is True
+
+
+    @pytest.mark.asyncio
+    async def test_recognizes_native_branch_type(self, validator):
+        trace = _trace({"type": "tracer_workflow", "payload": {"componentType": "BranchComponent"}})
+        assert await validator.validate_pattern(PatternType.ROUTING, trace) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["start", "interrupted", "agent"])
+    async def test_ignores_unfinished_workflow_and_agent_trace(self, validator, status):
+        trace = _trace(
+            {"type": "trace", "payload": {"status": status, "component_type": "BranchComponent"}}
+        )
+        assert await validator.validate_pattern(PatternType.ROUTING, trace) is False
+
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["tracer_workflow", "trace"])
+    @pytest.mark.parametrize("status", ["start", "interrupted", "finish"])
+    async def test_only_finished_branches_count(validator, kind, status):
+        payload = {"componentType": "BranchComponent", "status": status}
+        trace = _trace({"type": kind, "payload": payload})
+        assert await validator.validate_pattern(PatternType.ROUTING, trace) is (status == "finish")
+        assert len(list(iter_completed_workflow_payloads(trace))) == int(status == "finish")
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_parallel_windows_accept_datetime_and_iso(validator):
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        first = {"status": "finish", "start_time": start, "end_time": start.replace(second=3)}
+        second = {"status": "finish", "start_time": "2026-01-01T00:00:01Z", "end_time": "2026-01-01T00:00:04Z"}
+        trace = _trace({"type": "trace", "payload": first}, {"type": "trace", "payload": second})
+        assert await validator.validate_pattern(PatternType.PARALLELIZATION, trace) is True
+        second["start_time"] = "invalid"
+        assert await validator.validate_pattern(PatternType.PARALLELIZATION, trace) is False
 
     @pytest.mark.asyncio
     async def test_no_if_returns_false(self, validator):

@@ -275,6 +275,14 @@ class TestTranscriptCheck:
         result = engine._run_deterministic(grader, _trace(chunks=chunks), None)
         assert result["passed"] is True
 
+    @staticmethod
+    def test_component_count_includes_only_completed_converted_spans(engine):
+        grader = _det_grader("transcript_check", metric="component_count", condition="eq", expected_value=2)
+        chunks = [_tracer_chunk(1)]
+        chunks.extend({"type": "trace", "payload": {"status": status}} for status in ("start", "finish", "agent"))
+        result = engine._run_deterministic(grader, _trace(chunks=chunks), None)
+        assert result["passed"] is True
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Code-based graders
