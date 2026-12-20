@@ -26,9 +26,12 @@ def client(tmp_path, monkeypatch):
     EvaluationDB.__table__.create(engine)
     monkeypatch.setattr(repository_module, "get_db_jw", sessionmaker(bind=engine))
 
+    def override_current_user():
+        return {"user_id": "test-user"}
+
     app = FastAPI()
     app.include_router(evaluation_router, prefix="/evaluation")
-    app.dependency_overrides[get_current_user] = lambda: {"user_id": "test-user"}
+    app.dependency_overrides[get_current_user] = override_current_user
     try:
         with TestClient(app) as test_client:
             yield test_client
