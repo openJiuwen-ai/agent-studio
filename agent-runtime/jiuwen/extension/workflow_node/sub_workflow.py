@@ -1431,6 +1431,16 @@ class SubWorkflow(WorkflowComponent):
                 if processed is None:
                     continue
 
+                # End sends the complete answer twice (message_end / workflow_end).
+                # Keep the last snapshot for the parent instead of yielding it as a delta.
+                if processed.get("node_type") == "jiuwen.end" and "answer" in processed:
+                    if not processed.get("__sub_end_delta"):
+                        final_val = processed.get(USER_FIELDS, processed.get("user_fields")) or {}
+                        final_res = processed["answer"]
+                        last_processed = processed
+                        continue
+                    processed = processed.copy()
+                    processed.pop("__sub_end_delta")
                 last_processed = processed
 
                 # 局部镜像本次执行的中断子节点 ID / 待交互 prompt
@@ -1473,7 +1483,11 @@ class SubWorkflow(WorkflowComponent):
                     return
 
                 if "answer" in processed:
-                    final_res = processed["answer"]
+                    answer = processed["answer"]
+                    if isinstance(answer, str) and isinstance(final_res, str):
+                        final_res += answer
+                    elif answer is not None:
+                        final_res = answer
 
                 yield processed
 
@@ -1497,7 +1511,8 @@ class SubWorkflow(WorkflowComponent):
             self._exit_sub_request_scope(session, parent_request_snapshot)
             scope_active = False
 
-            final_res = messages[-1] if messages else final_res
+            if messages and not (last_processed and last_processed.get("node_type") == "jiuwen.end"):
+                final_res = messages[-1]
             # 获取更新后的全局变量值。必须在还原 memory 作用域之前采集：
             # 还原会恢复父值并删除子工作流写入的键
             updated_memory = self._collect_updated_memory(session, global_var_names)
@@ -1519,7 +1534,17 @@ class SubWorkflow(WorkflowComponent):
                 "responseContent": final_res,
                 USER_FIELDS: final_val,
             })
-            end_payload = dict(last_processed or {})
+            # A child End must not be reported as the parent workflow's End:
+            # the App handler would treat it as the parent final output.
+            if last_processed and last_processed.get("node_type") == "jiuwen.end":
+                end_payload = {
+                    "node_id": session.get_component_id(),
+                    "node_type": "jiuwen.workflowComposite",
+                    "node_name": self._conf.get("name", ""),
+                }
+            else:
+                end_payload = dict(last_processed or {})
+            end_payload["answer"] = final_res
             end_payload["is_sub"] = True
             end_payload["parentNodeId"] = session.get_component_id()
             end_payload["sub_workflow_query"] = current_query

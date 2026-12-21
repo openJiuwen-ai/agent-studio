@@ -309,6 +309,7 @@ def get_output_data_with_metadata(
     outputs: dict = None,
     output_mode: Optional[str] = None,
     struct_answer: str = "",
+    delta_session: Optional[Session] = None,
 ) -> dict:
     """
     封装流式输出的结果，包括原始输出、节点ID、节点类型
@@ -350,6 +351,12 @@ def get_output_data_with_metadata(
         node_type=node_type,
         should_interrupt=should_interrupt,
     )
+    # Subgraph transport strips OutputSchema.type. Mark only internal delta
+    # payloads so the parent can forward them without replaying the final answer.
+    if delta_session is not None:
+        parent_id = getattr(getattr(delta_session, "_inner", None), "parent_id", None)
+        if callable(parent_id) and parent_id():
+            base["__sub_end_delta"] = True
     if struct_answer:
         base[ORIGIN_ANSWER] = struct_answer
     if final_think:
@@ -1181,7 +1188,7 @@ class End(BaseEnd):
                     should_interrupt=self.end_interrupt,
                     outputs=user_fields,
                     output_mode=self.output_mode.value if self.output_mode else None,
-                    struct_answer="",
+                    delta_session=session,
                 )
                 if first_end_node_stream:
                     # 当模板以 {{...}} 开头时，旧框架 split 首元素为空字符串，
@@ -1197,7 +1204,7 @@ class End(BaseEnd):
                             output_mode=self.output_mode.value
                             if self.output_mode
                             else None,
-                            struct_answer="",
+                            delta_session=session,
                         )
                         yield OutputSchema(
                             type="end node stream", index=0, payload=empty_result
@@ -1236,7 +1243,7 @@ class End(BaseEnd):
                 should_interrupt=self.end_interrupt,
                 outputs=user_fields,
                 output_mode=self.output_mode.value if self.output_mode else None,
-                struct_answer="",
+                delta_session=session,
             )
             yield OutputSchema(
                 type="end node stream",
@@ -1768,7 +1775,7 @@ class End(BaseEnd):
                     should_interrupt=self.end_interrupt,
                     outputs=user_fields,
                     output_mode=self.output_mode.value if self.output_mode else None,
-                    struct_answer="",
+                    delta_session=session,
                 )
                 if first_end_node_stream:
                     first_end_node_stream = False
@@ -1785,7 +1792,7 @@ class End(BaseEnd):
                             output_mode=self.output_mode.value
                             if self.output_mode
                             else None,
-                            struct_answer="",
+                            delta_session=session,
                         )
                         yield OutputSchema(
                             type="end node stream", index=0, payload=empty_result
@@ -1868,7 +1875,7 @@ class End(BaseEnd):
                 should_interrupt=self.end_interrupt,
                 outputs=user_fields,
                 output_mode=self.output_mode.value if self.output_mode else None,
-                struct_answer="",
+                delta_session=session,
             )
             yield OutputSchema(
                 type="end node stream",
