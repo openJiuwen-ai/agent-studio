@@ -78,7 +78,7 @@ from openjiuwen.core.sys_operation.config import (
 from openjiuwen.extensions.sys_operation.sandbox import providers as _  # noqa: F401
 
 # 导入 redis checkpointer 模块以触发 @CheckpointerFactory.register("redis") 装饰器
-from openjiuwen.extensions.checkpointer.redis import checkpointer as _  # noqa: F401
+from openjiuwen.extensions.checkpointer.redis import checkpointer as _redis_checkpointer  # noqa: F401
 from agent_runtime.runner.fast_redis_checkpointer import FastRedisCheckpointer
 
 prompt_dir = os.path.join(
@@ -269,8 +269,8 @@ async def lifespan(_app: FastAPI):
         logger.warning(f"Memory instance credential resolver init failed (non-critical): {exc}")
 
     # 注册 flow_code 专用的 SysOperation（local mode）
-    # 注意：当 LOCAL_CODE_EXEC_MODE=inprocess（默认）时，代码节点使用进程内 exec() 执行，
-    # 不依赖此 sys_operation。仅 LOCAL_CODE_EXEC_MODE=subprocess 时才会使用。
+    # 注意：默认 LOCAL_CODE_EXEC_MODE=threadpool 时，代码节点使用专用线程池执行，
+    # 不依赖此 sys_operation。仅 LOCAL_CODE_EXEC_MODE=subprocess 及 sandbox 本地回退时才会使用。
     sys_op_id = "flow_code_sys_op"
     if Runner.resource_mgr.get_sys_operation(sys_op_id) is None:
         card = SysOperationCard(id=sys_op_id, mode=OperationMode.LOCAL)
@@ -337,9 +337,25 @@ async def lifespan(_app: FastAPI):
         from agent_runtime.serve.openapi_archiver import archive_openapi_docs
         archive_openapi_docs(_app)
 
+    pool = None
     try:
+        if settings.code_execution.local_exec_mode == "threadpool":
+            from agent_runtime.common.config import CodeThreadPoolSettings
+            from agent_runtime.extension.workflow_node.code_runner.threadpool_manager import start_pool
+
+            pool = start_pool(CodeThreadPoolSettings())
+            _app.state.code_threadpool = pool
+            logger.info(
+                "Code threadpool workers=%s queue_size=%s queue_timeout=%s",
+                pool.config.workers, pool.config.queue_size, pool.queue_timeout,
+            )
         yield
     finally:
+        if pool is not None:
+            from agent_runtime.extension.workflow_node.code_runner.threadpool_manager import stop_pool
+
+            await stop_pool()
+            _app.state.code_threadpool = None
         # 停止终止广播订阅（先于 Redis 关闭）
         cancel_subscriber_task.cancel()
         try:

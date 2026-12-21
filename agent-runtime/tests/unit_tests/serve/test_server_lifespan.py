@@ -650,3 +650,117 @@ class TestServerLifespanLogLevels:
         """env 里写小写也应归一，避免 openjiuwen 级别解析失败回退默认值。"""
         config = TestServerLifespanLogLevels._run_lifespan_capturing_log_config("info")
         assert config["loggers"]["performance"]["level"] == "INFO"
+
+
+class TestServerLifespanCodeThreadPool:
+    @staticmethod
+    def _build_mocks(local_exec_mode: str):
+        from fastapi import FastAPI
+
+        app = FastAPI()
+
+        mock_resource_mgr = MagicMock()
+        mock_resource_mgr.get_sys_operation.return_value = MagicMock()
+
+        mock_settings = MagicMock()
+        mock_settings.server.docs_enabled = False
+        mock_settings.security_sandbox.server = ""
+        mock_settings.workflow_log.level = "INFO"
+        mock_settings.workflow_log.graph_level = "INFO"
+        mock_settings.workflow_log.llm_level = "INFO"
+        mock_settings.workflow_log.performance_level = "WARNING"
+        mock_settings.checkpointer.fast_checkpointer_enabled = False
+        mock_settings.code_execution.local_exec_mode = local_exec_mode
+
+        mock_redis_mgr = MagicMock()
+        mock_redis_mgr.close = AsyncMock()
+        mock_redis_mgr.is_initialized = True
+        mock_redis_client = AsyncMock()
+        mock_redis_client.ping = AsyncMock(return_value=True)
+        mock_redis_mgr.get_client.return_value = mock_redis_client
+
+        mock_s3_provider = MagicMock()
+        mock_s3_provider.initialize = AsyncMock()
+        mock_s3_provider.close = AsyncMock()
+
+        return app, mock_resource_mgr, mock_settings, mock_redis_mgr, mock_s3_provider
+
+    @staticmethod
+    def test_starts_and_stops_pool_when_threadpool_mode(monkeypatch):
+        import asyncio
+
+        from agent_runtime.extension.workflow_node.code_runner.threadpool_manager import (
+            CodeThreadPool,
+            get_pool,
+        )
+        from agent_runtime.serve.server import lifespan
+
+        monkeypatch.setenv("CODE_THREADPOOL_WORKERS", "2")
+        monkeypatch.setenv("CODE_THREADPOOL_QUEUE_SIZE", "4")
+        app, mock_resource_mgr, mock_settings, mock_redis_mgr, mock_s3_provider = (
+            TestServerLifespanCodeThreadPool._build_mocks("threadpool")
+        )
+        mock_checkpointer = AsyncMock()
+
+        with patch("agent_runtime.serve.server.settings", mock_settings), \
+             patch("agent_runtime.serve.server.Runner.resource_mgr", mock_resource_mgr), \
+             patch("agent_runtime.serve.server.RedisClientManager.get_instance", return_value=mock_redis_mgr), \
+             patch("agent_runtime.serve.server.init_redis_provider", AsyncMock(return_value=mock_redis_mgr.get_client.return_value)), \
+             patch("agent_runtime.serve.server.configure_log_config"), \
+             patch("agent_runtime.serve.server.CheckpointerFactory.create", return_value=mock_checkpointer), \
+             patch("agent_runtime.serve.server.CheckpointerFactory.set_default_checkpointer"), \
+             patch("agent_runtime.serve.server.build_redis_checkpointer_config"), \
+             patch("agent_runtime.serve.server.S3StorageProvider") as mock_s3_cls:
+            mock_s3_cls.instance.return_value = mock_s3_provider
+
+            async def run_lifespan():
+                async with lifespan(app):
+                    pool = app.state.code_threadpool
+                    assert isinstance(pool, CodeThreadPool)
+                    assert get_pool() is pool
+                    assert pool.config.workers == 2
+                    assert pool.config.queue_size == 4
+                    assert not pool.closed
+                assert app.state.code_threadpool is None
+                with pytest.raises(RuntimeError, match="CODE_POOL_UNAVAILABLE"):
+                    get_pool()
+
+            asyncio.run(run_lifespan())
+
+    @staticmethod
+    @pytest.mark.parametrize("mode", ["inprocess", "subprocess"])
+    def test_does_not_start_pool_for_legacy_modes(mode):
+        import asyncio
+
+        from agent_runtime.extension.workflow_node.code_runner.threadpool_manager import (
+            get_pool,
+        )
+        from agent_runtime.serve.server import lifespan
+
+        app, mock_resource_mgr, mock_settings, mock_redis_mgr, mock_s3_provider = (
+            TestServerLifespanCodeThreadPool._build_mocks(mode)
+        )
+        mock_checkpointer = AsyncMock()
+
+        with patch("agent_runtime.serve.server.settings", mock_settings), \
+             patch("agent_runtime.serve.server.Runner.resource_mgr", mock_resource_mgr), \
+             patch("agent_runtime.serve.server.RedisClientManager.get_instance", return_value=mock_redis_mgr), \
+             patch("agent_runtime.serve.server.init_redis_provider", AsyncMock(return_value=mock_redis_mgr.get_client.return_value)), \
+             patch("agent_runtime.serve.server.configure_log_config"), \
+             patch("agent_runtime.serve.server.CheckpointerFactory.create", return_value=mock_checkpointer), \
+             patch("agent_runtime.serve.server.CheckpointerFactory.set_default_checkpointer"), \
+             patch("agent_runtime.serve.server.build_redis_checkpointer_config"), \
+             patch("agent_runtime.serve.server.S3StorageProvider") as mock_s3_cls, \
+             patch(
+                 "agent_runtime.extension.workflow_node.code_runner.threadpool_manager.start_pool"
+             ) as mock_start_pool:
+            mock_s3_cls.instance.return_value = mock_s3_provider
+
+            async def run_lifespan():
+                async with lifespan(app):
+                    mock_start_pool.assert_not_called()
+                    assert not hasattr(app.state, "code_threadpool")
+                    with pytest.raises(RuntimeError, match="CODE_POOL_UNAVAILABLE"):
+                        get_pool()
+
+            asyncio.run(run_lifespan())

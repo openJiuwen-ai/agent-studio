@@ -310,6 +310,10 @@ services:
       SECURITY_SANDBOX_SSL_VERIFY: ${SECURITY_SANDBOX_SSL_VERIFY:-false}
       SECURITY_SANDBOX_IDLE_TTL: ${SECURITY_SANDBOX_IDLE_TTL:-600}
       SECURITY_SANDBOX_TIMEOUT: ${SECURITY_SANDBOX_TIMEOUT:-900}
+      LOCAL_CODE_EXEC_MODE: ${LOCAL_CODE_EXEC_MODE:-threadpool}
+      CODE_THREADPOOL_WORKERS: ${CODE_THREADPOOL_WORKERS:-8}
+      CODE_THREADPOOL_QUEUE_SIZE: ${CODE_THREADPOOL_QUEUE_SIZE:-16}
+      CODE_THREADPOOL_QUEUE_TIMEOUT: ${CODE_THREADPOOL_QUEUE_TIMEOUT:-5}
       SECURITY_SANDBOX_SCOPE: ${SECURITY_SANDBOX_SCOPE:-system}
       # 代码黑名单关键字（JSON 数组，由 flow_code._check_blacklist 的 json.loads 解析）
       CODE_BLACK_LIST: ${CODE_BLACK_LIST:-["subprocess","os.system","os.popen","os.exec","os.spawn","os.fork","os.kill","os.remove","os.unlink","os.rmdir","os.rename","os.chmod","os.chown","__import__","importlib","ctypes","socket","shutil","multiprocessing"]}
