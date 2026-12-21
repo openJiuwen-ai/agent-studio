@@ -108,7 +108,7 @@ spec:
             - name: SECURITY_SANDBOX_IDLE_TTL
               value: '600'
             - name: LOCAL_CODE_EXEC_MODE
-              value: 'inprocess'
+              value: 'threadpool'
             - name: CODE_THREADPOOL_WORKERS
               value: '8'
             - name: CODE_THREADPOOL_QUEUE_SIZE

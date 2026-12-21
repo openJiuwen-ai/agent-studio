@@ -1,8 +1,8 @@
 ﻿# 代码节点专用线程池
 
-**升级后需要手动开启。** 默认的 `inprocess` 仍可能因共享实例锁而串行执行。仅升级版本不能消除 #1845 中指定发布版本并发执行时的 504。要使用专用池，请设置 `LOCAL_CODE_EXEC_MODE=threadpool` 并重启所有 Runtime worker。
+**默认启用。** `LOCAL_CODE_EXEC_MODE` 默认值为 `threadpool`，Runtime 启动时自动创建专用线程池，指定发布版本并发执行时不再因共享实例锁串行而出现 #1845 的 504。未显式配置该变量即生效，滚动重启所有 Runtime worker 后完成切换。需要回退时可显式设置 `LOCAL_CODE_EXEC_MODE=inprocess` 或 `subprocess`。
 
-Runtime 的 LOCAL_CODE_EXEC_MODE 支持 inprocess（默认）、subprocess 和 threadpool。仅对可信本地工作流启用 threadpool。所有执行线程都与 Runtime 共享同一进程的权限和资源，不能借此隔离不可信代码。
+Runtime 的 LOCAL_CODE_EXEC_MODE 支持 threadpool（默认）、inprocess 和 subprocess。仅对可信本地代码使用 threadpool。所有执行线程都与 Runtime 共享同一进程的权限和资源，不能借此隔离不可信代码。
 
 ## 路由
 
@@ -21,7 +21,7 @@ Runtime 的 LOCAL_CODE_EXEC_MODE 支持 inprocess（默认）、subprocess 和 t
 
 ## 部署
 
-在 Runtime 进程环境中设置以下参数，滚动重启所有 worker。无需重新发布工作流。以下数值为双 worker 的 48 并发测试示例，生产值需根据 CPU、内存、线程配额和请求分布调整。
+默认已启用 threadpool。以下为双 worker 的 48 并发测试示例，可按需在 Runtime 进程环境中调整参数，滚动重启所有 worker 后生效。无需重新发布工作流。生产值需根据 CPU、内存、线程配额和请求分布调整。
 
 ~~~dotenv
 LOCAL_CODE_EXEC_MODE=threadpool
@@ -47,6 +47,7 @@ SECURITY_SANDBOX_TIMEOUT=360
 | 错误码 | 发生条件 | 排查方向 |
 | --- | --- | --- |
 | CODE_POOL_BUSY | 执行名额和等待队列均满 | 降低并发，检查请求分布和线程占用 |
+| CODE_POOL_UNAVAILABLE | 线程池未随 Runtime 生命周期启动或已停止 | 检查启动方式是否执行 lifespan，以及 LOCAL_CODE_EXEC_MODE 配置 |
 | CODE_QUEUE_TIMEOUT | 排队上限或工作流截止时间已到 | 检查排队耗时与剩余预算 |
 | CODE_RUN_TIMEOUT | 执行超过软时限或工作流剩余预算 | 检查节点耗时、外部依赖和执行时限 |
 
@@ -58,4 +59,4 @@ SECURITY_SANDBOX_TIMEOUT=360
 - 沿用 `CODE_BLACK_LIST` 检查。节点中普通导入得到的 `os.system` 返回 -1，宿主模块不变。通过 `importlib`、原生 `builtins.__import__`、`sys.modules` 或已导入的库获取的真实模块不受任务代理限制。该模式只适用于可信代码，需要隔离时不要启用。
 - 排队取消会删除等待项。代理提供的 `time.sleep` 支持协作式取消，包括星号导入。运行中的复制、任意阻塞或死循环无法强制中断，执行名额在执行线程实际结束后才释放。
 - 停机排空等待上限默认 15 秒，仅限制服务等待排空的时间。超时后仍有活跃线程时需由外部进程管理器处理。不能保证解释器立即退出。
-- 通过启动日志 Code threadpool workers=... queue_size=... queue_timeout=... 核实容量。回滚时停止新流量、确认在途任务排空、恢复之前的 LOCAL_CODE_EXEC_MODE 并重启。回退到 inprocess 后发布版节点仍有锁竞争。
+- 通过启动日志 Code threadpool workers=... queue_size=... queue_timeout=... 核实容量。回滚时停止新流量、确认在途任务排空，设置 `LOCAL_CODE_EXEC_MODE=inprocess` 或 `subprocess` 并重新滚动重启。回退到 inprocess 后发布版节点仍有锁竞争。

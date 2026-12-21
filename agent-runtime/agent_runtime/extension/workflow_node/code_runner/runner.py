@@ -49,8 +49,8 @@ class LocalRunner(Runner):
     """Runner for local code execution.
 
     根据 LOCAL_CODE_EXEC_MODE 环境变量选择执行方式：
-    - threadpool: ThreadPoolCodeRunner
-    - inprocess（默认）: InprocessCodeRunner，进程内 exec() 执行
+    - threadpool（默认）: ThreadPoolCodeRunner
+    - inprocess: InprocessCodeRunner，进程内 exec() 执行
     - subprocess: LocalCodeRunner，子进程执行
     """
 

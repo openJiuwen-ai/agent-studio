@@ -217,7 +217,7 @@ class FlowCode(WorkflowComponent):
         """Lazy-load CodeRunner instance using Runner pattern.
 
         Selects the appropriate CodeRunner based on exec_env configuration and LOCAL_CODE_EXEC_MODE:
-        - 'local' + threadpool: ThreadPoolCodeRunner (trusted code only)
+        - 'local' + threadpool（默认）: ThreadPoolCodeRunner (trusted code only)
         - 'local' + inprocess: InprocessCodeRunner（进程内 exec，不依赖 sys_operation）
         - 'local' + subprocess: LocalCodeRunner（子进程执行，依赖 sys_operation）
         - 'sandbox': SandboxCodeRunner (with fallback to local if not configured)
@@ -276,6 +276,7 @@ class FlowCode(WorkflowComponent):
             except (RuntimeError, TimeoutError) as exc:
                 messages = {
                     "CODE_POOL_BUSY": "代码线程池和等待队列已满，请降低并发或稍后重试",
+                    "CODE_POOL_UNAVAILABLE": "代码线程池未启动，请检查 Runtime 生命周期和 LOCAL_CODE_EXEC_MODE 配置",
                     "CODE_QUEUE_TIMEOUT": "代码节点排队超时，请检查工作流时限和 CODE_THREADPOOL_QUEUE_TIMEOUT",
                     "CODE_RUN_TIMEOUT": "代码执行超时，请检查工作流时限和 SECURITY_SANDBOX_TIMEOUT",
                 }

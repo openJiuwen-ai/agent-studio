@@ -31,6 +31,10 @@ from agent_runtime.extension.workflow_node.flow_code import (
 
 
 async def test_config(monkeypatch):
+    monkeypatch.delenv("LOCAL_CODE_EXEC_MODE", raising=False)
+    assert CodeExecutionSettings().local_exec_mode == "threadpool"
+    monkeypatch.setenv("LOCAL_CODE_EXEC_MODE", "inprocess")
+    assert CodeExecutionSettings().local_exec_mode == "inprocess"
     monkeypatch.setenv("LOCAL_CODE_EXEC_MODE", "threadpool")
     assert CodeExecutionSettings().local_exec_mode == "threadpool"
     monkeypatch.setenv("CODE_THREADPOOL_QUEUE_TIMEOUT", "0.25")
@@ -339,6 +343,7 @@ async def test_sandbox_does_not_require_local_operation(monkeypatch, mode):
 
 @pytest.mark.parametrize("error, hint", [
     (RuntimeError("CODE_POOL_BUSY"), "队列已满"),
+    (RuntimeError("CODE_POOL_UNAVAILABLE"), "线程池未启动"),
     (TimeoutError("CODE_QUEUE_TIMEOUT"), "排队超时"),
     (TimeoutError("CODE_RUN_TIMEOUT"), "执行超时"),
 ])
@@ -645,6 +650,9 @@ async def test_builder_config_bridge_accepts_threadpool_and_rejects_invalid(monk
     spec = importlib.util.spec_from_file_location("_test_config_bridge", bridge_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+
+    monkeypatch.delenv("LOCAL_CODE_EXEC_MODE", raising=False)
+    assert module.CodeExecutionSettings().local_exec_mode == "threadpool"
 
     for mode in ("inprocess", "subprocess", "threadpool"):
         monkeypatch.setenv("LOCAL_CODE_EXEC_MODE", mode)
