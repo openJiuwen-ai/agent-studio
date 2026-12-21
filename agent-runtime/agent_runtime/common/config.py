@@ -397,16 +397,29 @@ class CheckpointerSettings(BaseSettings):
     )
 
 
+class CodeThreadPoolSettings(BaseSettings):
+    """Loaded only for trusted local threadpool execution, per Runtime worker."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="CODE_THREADPOOL_", env_file=".env", env_file_encoding="utf-8",
+        extra="ignore", allow_inf_nan=False,
+    )
+    workers: int = Field(default=8, ge=1, le=128)
+    queue_size: int = Field(default=16, ge=0, le=1024)
+    queue_timeout: float = Field(default=5.0, gt=0)
+
+
 class CodeExecutionSettings(BaseSettings):
     """代码节点本地执行模式配置。
 
     LOCAL_CODE_EXEC_MODE 环境变量控制代码节点的本地执行方式：
-    - inprocess: 进程内 exec() 执行（默认，高性能，无隔离）
+    - threadpool: 可信代码专用线程池（默认，软超时）
+    - inprocess: 进程内 exec() 执行（高性能，无隔离）
     - subprocess: 子进程执行（有进程级隔离，但启动开销约 50-200ms）
     """
 
-    local_exec_mode: Literal["inprocess", "subprocess"] = Field(
-        default="inprocess",
+    local_exec_mode: Literal["inprocess", "subprocess", "threadpool"] = Field(
+        default="threadpool",
         validation_alias="LOCAL_CODE_EXEC_MODE",
     )
 

@@ -14,6 +14,7 @@ from typing import AsyncIterator, Optional, Union
 
 from agent_runtime.extension.workflow_node.code_runner import (
     CodeRunner,
+    ThreadPoolCodeRunner,
 )
 from jiuwen.common.exception.base import JiuWenBaseException
 from jiuwen.orchestration.flow.utils import force_convert
@@ -187,6 +188,9 @@ class FlowCode(WorkflowComponent):
             CodeRunnerFactory,
         )
 
+        if settings.code_execution.local_exec_mode == "threadpool":
+            return ThreadPoolCodeRunner()
+
         # inprocess 模式不需要 sys_operation
         if settings.code_execution.local_exec_mode == "inprocess":
             from agent_runtime.extension.workflow_node.code_runner.inprocess_code_runner import InprocessCodeRunner
@@ -213,6 +217,7 @@ class FlowCode(WorkflowComponent):
         """Lazy-load CodeRunner instance using Runner pattern.
 
         Selects the appropriate CodeRunner based on exec_env configuration and LOCAL_CODE_EXEC_MODE:
+        - 'local' + threadpool（默认）: ThreadPoolCodeRunner (trusted code only)
         - 'local' + inprocess: InprocessCodeRunner（进程内 exec，不依赖 sys_operation）
         - 'local' + subprocess: LocalCodeRunner（子进程执行，依赖 sys_operation）
         - 'sandbox': SandboxCodeRunner (with fallback to local if not configured)
@@ -227,38 +232,89 @@ class FlowCode(WorkflowComponent):
 
         exec_env = self._conf.exec_env or "local"
 
-        # inprocess 模式直接创建，不依赖 sys_operation
-        if exec_env == "local" and settings.code_execution.local_exec_mode == "inprocess":
-            from agent_runtime.extension.workflow_node.code_runner.inprocess_code_runner import InprocessCodeRunner
-            self._code_runner = InprocessCodeRunner()
+        if exec_env == "local":
+            self._code_runner = self._get_local_runner()
             return
 
-        # 原有逻辑：subprocess/sandbox 需要依赖 sys_operation
-        from openjiuwen.core.runner import Runner
-        from agent_runtime.extension.workflow_node.code_runner.runner import (
-            CodeRunnerFactory,
-        )
+        from agent_runtime.extension.workflow_node.code_runner.runner import CodeRunnerFactory
 
-        sys_op_id = "flow_code_sys_op"
-        sys_op = Runner.resource_mgr.get_sys_operation(sys_op_id)
-        if sys_op is None:
-            raise build_error(
-                StatusCode.WORKFLOW_COMPONENT_EXECUTION_ERROR,
-                comp_id="flow_code",
-                reason=f"SysOperation '{sys_op_id}' not found. Must be registered at startup.",
-                workflow="n/a",
-            )
+        strategy = CodeRunnerFactory.get_runner(exec_env)
+        if settings.code_execution.local_exec_mode == "threadpool" and (
+            strategy is None or strategy.name() != exec_env
+        ):
+            raise ValueError("CODE_POLICY_DENIED: unknown execution environment")
 
-        code_op = sys_op.code()
+        # SandboxRunner resolves its own SysOperation. Only local subprocess
+        # fallback and custom runners need the local code operation.
+        code_op = None
+        if exec_env != "sandbox":
+            from openjiuwen.core.runner import Runner
 
+            sys_op = Runner.resource_mgr.get_sys_operation("flow_code_sys_op")
+            if sys_op is None:
+                raise build_error(
+                    StatusCode.WORKFLOW_COMPONENT_EXECUTION_ERROR,
+                    comp_id="flow_code",
+                    reason="SysOperation 'flow_code_sys_op' not found. Must be registered at startup.",
+                    workflow="n/a",
+                )
+            code_op = sys_op.code()
         try:
-            runner_strategy = CodeRunnerFactory.get_runner(exec_env)
-            self._code_runner = runner_strategy.create(code_op)
+            self._code_runner = strategy.create(code_op)
         except Exception as e:
             workflow_logger.debug(
                 f"Failed to create runner for '{exec_env}': {e}, fallback to local"
             )
             self._code_runner = self._get_local_runner()
+
+    async def _run_once(self, runner, user_fields, exec_timeout):
+        if isinstance(runner, ThreadPoolCodeRunner):
+            try:
+                result = await runner.run_with_result(
+                    self._conf.code, user_fields, timeout=exec_timeout
+                )
+            except (RuntimeError, TimeoutError) as exc:
+                messages = {
+                    "CODE_POOL_BUSY": "代码线程池和等待队列已满，请降低并发或稍后重试",
+                    "CODE_POOL_UNAVAILABLE": "代码线程池未启动，请检查 Runtime 生命周期和 LOCAL_CODE_EXEC_MODE 配置",
+                    "CODE_QUEUE_TIMEOUT": "代码节点排队超时，请检查工作流时限和 CODE_THREADPOOL_QUEUE_TIMEOUT",
+                    "CODE_RUN_TIMEOUT": "代码执行超时，请检查工作流时限和 SECURITY_SANDBOX_TIMEOUT",
+                }
+                message = messages.get(str(exc))
+                if message is None:
+                    raise
+                error = TimeoutError if isinstance(exc, TimeoutError) else RuntimeError
+                raise error(f"{exc}: {message}") from exc
+            if result.log_truncated:
+                workflow_logger.warning("Code node output log truncated")
+            return result.outputs, result.function_log
+
+        workflow_logger.info(
+            "[FlowCode] exec_timeout=%s (from SECURITY_SANDBOX_TIMEOUT)",
+            exec_timeout,
+        )
+        outputs = await runner.run(
+            user_code=self._conf.code, inputs=user_fields, timeout=exec_timeout,
+        )
+        return outputs, getattr(runner, "function_log", "")
+
+    async def _execute_with_log(self, user_fields):
+        """Use the same sandbox fallback policy for every local execution mode."""
+        from agent_runtime.common.config import settings
+
+        exec_timeout = settings.security_sandbox.timeout_seconds
+        try:
+            return await self._run_once(self._code_runner, user_fields, exec_timeout)
+        except Exception as e:
+            if self._conf.exec_env != "sandbox" or isinstance(self._code_runner, ThreadPoolCodeRunner):
+                raise
+            if "timeout" in str(e).lower():
+                raise RuntimeError(
+                    f"代码执行超时（已超过 {exec_timeout} 秒限制），"
+                    "请优化代码或调整 SECURITY_SANDBOX_TIMEOUT 配置"
+                ) from e
+            workflow_logger.warning(f"Sandbox execution failed: {e}, fallback to local")
+            return await self._run_once(self._get_local_runner(), user_fields, exec_timeout)
 
     async def invoke(
         self, inputs: Input, session: Session, context: ModelContext
@@ -297,45 +353,7 @@ class FlowCode(WorkflowComponent):
             input_definitions = (self._conf.user_fields or {}).get("inputs") or []
             user_fields = _fill_null_inputs(user_fields, input_definitions)
 
-            # 4. 执行代码（带 sandbox 失败 fallback 到 local）
-            from agent_runtime.common.config import settings
-
-            exec_timeout = settings.security_sandbox.timeout_seconds
-            workflow_logger.info(
-                "[FlowCode] exec_timeout=%s (from SECURITY_SANDBOX_TIMEOUT)",
-                exec_timeout,
-            )
-            active_runner = self._code_runner
-            try:
-                result_dict = await self._code_runner.run(
-                    user_code=self._conf.code,
-                    inputs=user_fields,
-                    timeout=exec_timeout,
-                )
-            except Exception as e:
-                # Sandbox execution failed, fallback to local
-                exec_env = self._conf.exec_env or "local"
-                if exec_env == "sandbox":
-                    if "timeout" in str(e).lower():
-                        # 超时不应 fallback 到本地，否则同样的代码会再次超时
-                        raise RuntimeError(
-                            f"代码执行超时（已超过 {exec_timeout} 秒限制），"
-                            f"请优化代码或调整 SECURITY_SANDBOX_TIMEOUT 配置"
-                        ) from e
-                    workflow_logger.warning(
-                        f"Sandbox execution failed: {e}, fallback to local"
-                    )
-                    active_runner = self._get_local_runner()
-                    result_dict = await active_runner.run(
-                        user_code=self._conf.code,
-                        inputs=user_fields,
-                        timeout=exec_timeout,
-                    )
-                else:
-                    raise  # Re-raise for non-sandbox environments
-
-            # 4.5 将 function_log（用户 print 输出）通过 tracer 发送到 onInvokeData
-            function_log = getattr(active_runner, "function_log", "")
+            result_dict, function_log = await self._execute_with_log(user_fields)
             if function_log:
                 try:
                     await session.trace(data={"function_log": function_log})
