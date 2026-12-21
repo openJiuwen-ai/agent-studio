@@ -33,6 +33,18 @@ class CodeRunner(ABC):
         """
         pass
 
+    async def run_with_log(
+        self, user_code: str, inputs: dict, timeout: int = 300
+    ) -> tuple[dict, str]:
+        """执行用户代码并返回 (结果, function_log)。
+
+        默认实现兼容仅实现 run() 的自定义执行器：从实例属性 function_log 取日志。
+        内置执行器覆写本方法，把日志作为单次调用的返回值带回，避免共享实例下
+        function_log 串扰。
+        """
+        result = await self.run(user_code, inputs, timeout)
+        return result, getattr(self, "function_log", "")
+
 
 def build_wrapped_code(user_code: str, inputs: dict) -> str:
     """将用户代码包装为可执行的 Python 脚本
