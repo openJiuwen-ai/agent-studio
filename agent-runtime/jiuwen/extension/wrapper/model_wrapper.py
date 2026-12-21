@@ -33,6 +33,22 @@ from agent_runtime.common.trace_compat import (
 )
 
 BJ_TZ = datetime.timezone(datetime.timedelta(hours=8), name="Asia/Beijing")
+AGENT_CORE_MODEL_CACHE_SEP = "::cfg_"
+_AGENT_CORE_MODEL_CACHE_DIGEST_LEN = 12
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def strip_model_cache_suffix(model_id: str) -> str:
+    """仅当末尾匹配 ::cfg_<12位十六进制摘要> 时剥离缓存后缀，避免误截断自带分隔符的原始 ID。"""
+    if not isinstance(model_id, str) or AGENT_CORE_MODEL_CACHE_SEP not in model_id:
+        return model_id
+    prefix, suffix = model_id.rsplit(AGENT_CORE_MODEL_CACHE_SEP, 1)
+    if (
+        len(suffix) == _AGENT_CORE_MODEL_CACHE_DIGEST_LEN
+        and set(suffix).issubset(_HEX_CHARS)
+    ):
+        return prefix
+    return model_id
 
 
 class ModelWrapper:
@@ -376,9 +392,20 @@ class ModelWrapper:
         if parent_span_id and parent_trace_id:
             identity["parent_span_id"] = str(parent_span_id)
             identity["parent_trace_id"] = str(parent_trace_id)
+            # 始终携带 parent_trace_flags，避免上游 _explicit_parent_context
+            # 在缺省时强制 SAMPLED（#1713）。kwargs 未给时按 OTEL_SAMPLE_RATE 决策。
             parent_trace_flags = kwargs.get("parent_trace_flags")
-            if parent_trace_flags is not None:
-                identity["parent_trace_flags"] = str(parent_trace_flags)
+            if parent_trace_flags is None:
+                try:
+                    from agent_runtime.observability.otel_parent_flags import (
+                        resolve_injected_trace_flags,
+                    )
+
+                    tid = int(str(parent_trace_id), 16)
+                    parent_trace_flags = f"{int(resolve_injected_trace_flags(tid)):02x}"
+                except (ValueError, ImportError, TypeError):
+                    parent_trace_flags = "00"
+            identity["parent_trace_flags"] = str(parent_trace_flags)
         request_params = ModelWrapper._llm_request_params(kwargs)
         if request_params:
             identity["request_params"] = request_params
@@ -416,7 +443,7 @@ class ModelWrapper:
         try:
             from model_service import query_model_display_name
 
-            return await query_model_display_name(model_id)
+            return await query_model_display_name(strip_model_cache_suffix(model_id))
         except Exception:  # noqa: BLE001 - 显示名缺失不影响模型调用
             return ""
 

@@ -15,6 +15,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 import com.openjiuwen.studio.agent.common.enums.NodeType;
+import com.openjiuwen.studio.agent.common.enums.StudioError;
 import com.openjiuwen.studio.agent.common.exception.AgentStudioException;
 import com.openjiuwen.studio.agent.common.redis.RedisClient;
 import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
@@ -385,7 +386,9 @@ class PluginAdapterImplTest {
         try (MockedStatic<NodeType> mockedNodeType = mockStatic(NodeType.class)) {
             mockedNodeType.when(() -> NodeType.fromType("unsupported_type")).thenReturn(null);
             // Then
-            assertThrows(AgentStudioException.class, () -> pluginAdapterImpl.handleToolWithoutToolId(workflowExportEntity));
+            AgentStudioException ex = assertThrows(AgentStudioException.class,
+                () -> pluginAdapterImpl.handleToolWithoutToolId(workflowExportEntity));
+            assertEquals(StudioError.WORKFLOW_IMPORT_FILE, ex.getErrorCode());
         }
     }
 

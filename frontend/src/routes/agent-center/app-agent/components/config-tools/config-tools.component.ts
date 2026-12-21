@@ -53,6 +53,7 @@ import { SkillListComponent } from "@shared/components/skill-list/skill-list.com
 import { AddWorkflowsComponent } from "../add-workflows/add-workflows.component";
 import { NzTooltipDirective } from "ng-zorro-antd/tooltip";
 import { type IKbParam, KbConfComponent } from "./kb-conf.component";
+import { resolveToolVersionForSave } from "./config-tools.utils";
 import { AssetIntelligentAddComponent } from "@shared/components/assets/asset-intelligent-add/asset-intelligent-add.component";
 import { ContextService } from "@services/context.service";
 import { KB_DEFAULT_ICON_BASE64_STR } from "@routes/agent-center/app-knowledge/create-knowledge/default-icon-base64";
@@ -1961,7 +1962,8 @@ export class ConfigToolsComponent implements OnInit, AfterViewInit, OnDestroy {
       tool_details: tools.map((item: any) => {
         return {
           tool_id: item.id || item.tool_id,
-          tool_version: item.resource_version,
+          // 语义见 config-tools.utils.resolveToolVersionForSave（#1735）
+          tool_version: resolveToolVersionForSave(item),
           tool_param: item.tool_parameter
         };
       })

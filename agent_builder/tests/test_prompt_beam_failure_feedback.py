@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
 """Beam-search regression tests for an incumbent outside the candidate pool."""
 
+import hashlib
 import threading
 
 import pytest
@@ -31,7 +32,8 @@ def test_pruned_incumbent_keeps_failure_feedback(with_placeholder):
         if sequence % 2:
             critiques.append(text)
             return {"content": "Use the supplied failure to correct the instruction."}
-        return {"content": f"<PROMPT_OPTIMIZED>Candidate {sequence}</PROMPT_OPTIMIZED>"}
+        candidate = hashlib.sha256(str(sequence).encode()).hexdigest()
+        return {"content": f"<PROMPT_OPTIMIZED>{candidate}</PROMPT_OPTIMIZED>"}
 
     model.chat = chat
     evaluator = object.__new__(JointEvaluatorWithRef)

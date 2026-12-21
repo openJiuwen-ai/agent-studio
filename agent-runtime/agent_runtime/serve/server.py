@@ -30,24 +30,6 @@ from agent_runtime.common.logging_context import (
 install_request_id_log_record_factory()
 install_log_formatter_patch()
 
-# 在任何 jiuwen OBS 操作之前，补丁 Crypt 类使用明文解密
-# agent_runtime 本地调试环境 SK 为明文存储，而 jiuwen Crypt 默认实现抛异常
-from jiuwen.common.security.cryptor import Crypt as JiuWenCrypt
-
-
-def _plain_encrypt(origin: str):
-    """明文加密 — 直接返回原始字符串（agent_runtime 本地环境不加密）"""
-    return origin
-
-
-def _plain_decrypt(encrypt_str: str):
-    """明文解密 — 直接返回原始字符串（agent_runtime 本地环境 SK 为明文存储）"""
-    return encrypt_str
-
-
-JiuWenCrypt.encrypt = staticmethod(_plain_encrypt)
-JiuWenCrypt.decrypt = staticmethod(_plain_decrypt)
-
 from storage import S3StorageProvider
 
 from agent_runtime.common import settings
@@ -66,6 +48,7 @@ from agent_runtime.memory.adapter.ltm_manager import init_ltm
 from agent_runtime.memory.internal_routes import memory_internal_router
 from agent_runtime.serve.apis.orchestration import execution_app
 from agent_runtime.serve.apis.app_run import app_run_app
+from agent_runtime.serve.apis.a2a import a2a_app
 from agent_runtime.serve.apis.web_run import web_run_app
 from agent_runtime.serve.apis.user_variable_api import user_variable_router
 from agent_runtime.serve.apis.conversation_variable_api import conversation_variable_router
@@ -137,6 +120,16 @@ apps_map = [
     conversation_variable_router, memory_internal_router, inner_tools_router,
     release_api_router, openjiuwen_kb_router,
 ]
+# A2A 服务面仅在显式启用时挂载（默认不暴露执行入口到 31014）
+if os.getenv("A2A_ENABLED", "false").lower() == "true":
+    # 启动时校验开关一致性：启用 A2A 必须配置 token，否则所有请求都会 401（fail-closed）
+    if not os.getenv("A2A_AUTH_TOKEN", "").strip():
+        raise RuntimeError(
+            "A2A_ENABLED=true requires A2A_AUTH_TOKEN to be set; "
+            "refusing to start with an unauthenticated A2A endpoint."
+        )
+    apps_map.append(a2a_app)
+    logger.info("A2A service face enabled on runtime port")
 
 
 def _load_customer_header_profile() -> None:
@@ -148,7 +141,7 @@ def _load_customer_header_profile() -> None:
 
 
 def _register_customer_header_provider() -> None:
-    """注册 customer Header provider 到 model_service ports"""
+    """注册 customer Header / 试运行用户与 invoke-mode 到 model_service ports。"""
     from model_service import ports
     from agent_runtime.context.request_context import _request_ctx
 
@@ -156,7 +149,20 @@ def _register_customer_header_provider() -> None:
         ctx = _request_ctx.get()
         return ctx.customer_headers if ctx else {}
 
+    def _get_request_user_id():
+        ctx = _request_ctx.get()
+        return (ctx.user_id if ctx else "") or ""
+
+    def _get_invoke_mode():
+        ctx = _request_ctx.get()
+        if not ctx:
+            return ""
+        platform = getattr(ctx, "platform_headers", None) or {}
+        return platform.get("X-Invoke-Mode") or platform.get("x-invoke-mode") or ""
+
     ports.set_request_customer_headers(_get_customer_headers)
+    ports.set_request_user_id(_get_request_user_id)
+    ports.set_invoke_mode(_get_invoke_mode)
 
 
 def _build_log_config(

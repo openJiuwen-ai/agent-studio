@@ -22,6 +22,14 @@ openJiuwen AgentStudio 包含 4 个应用服务，支持两种部署方式。请
 
 > Docker Compose 编排内置 MySQL/Redis/MinIO，开箱即用；K8s 部署需自备。
 
+## 工作流常量配置
+
+`studio-runtime` 启动时从 `jiuwen/resource/workflow_constant.yaml` 读取工作流超时与类型默认值。通过 `WORKFLOW_CONSTANT_YAML` 指定同目录下的自定义文件名，例如 `workflow_constant_custom.yaml`，然后重启运行时。
+
+- Docker Compose 和 Kubernetes 部署可将自定义文件只读挂载到 `/opt/cloud/agent-runtime/app/jiuwen/resource/workflow_constant_custom.yaml`。同时为 `studio-runtime` 设置 `WORKFLOW_CONSTANT_YAML=workflow_constant_custom.yaml`。
+- wheel 安装仅自带 `workflow_constant.yaml`。将自定义文件放入或挂载到当前 Python 环境的 `site-packages/jiuwen/resource/` 目录。
+- 自定义文件缺少键、无法读取或内容无效时，相关键使用内置默认值。随包配置和内置默认值均将 `integer`、`number`、`boolean`、`array` 设为 `null`。随包配置的 `object` 默认值为 `{}`，内置值为 `null`。如需保持随包配置的行为，从 `workflow_constant.yaml` 复制完整配置再修改。
+
 ## 选择部署方式
 
 ### → [Docker Compose 部署](./deploy-docker-compose.md)

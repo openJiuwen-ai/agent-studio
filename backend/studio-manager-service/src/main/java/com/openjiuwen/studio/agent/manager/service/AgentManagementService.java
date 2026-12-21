@@ -146,6 +146,7 @@ import com.openjiuwen.studio.agent.manager.obs.MgObsService;
 import com.openjiuwen.studio.agent.manager.rce.client.AgentRuntimeClient;
 import com.openjiuwen.studio.agent.manager.rce.client.MaasModelClient;
 import com.openjiuwen.studio.agent.manager.rce.service.JiuWenService;
+import com.openjiuwen.studio.agent.manager.a2a.A2aRegistrationService;
 import com.openjiuwen.studio.agent.manager.service.adapter.AgentPluginAdapter;
 import com.openjiuwen.studio.agent.manager.service.asset.AssetFreeTrialMgmtService;
 import com.openjiuwen.studio.agent.manager.service.md.ModelServiceManager;
@@ -338,6 +339,9 @@ public class AgentManagementService implements IAgentManagementService {
 
     @Autowired
     private AgentSpaceService agentSpaceService;
+
+    @Autowired
+    private A2aRegistrationService a2aRegistrationService;
 
     @Autowired
     private ShareResourceManagerService shareResourceManagerService;
@@ -670,6 +674,7 @@ public class AgentManagementService implements IAgentManagementService {
         newAgent.setSchedulingMode(oldAgent.getSchedulingMode());
         newAgent.setDslPath(oldAgent.getDslPath());
         newAgent.setMemoryConfig(oldAgent.getMemoryConfig());
+        newAgent.setContextCompression(oldAgent.getContextCompression());
         newAgent.setDeleted(false);
         AgentType agentType = AgentType.naValueOf(oldAgent.getType());
 
@@ -1062,6 +1067,22 @@ public class AgentManagementService implements IAgentManagementService {
     public CommonDeleteRsp deleteAgent(String projectId, String agentId, String workspaceId) {
         // 校验Agent是否能够删除
         checkAgentShouldBeDeletedOrNot(projectId, workspaceId, agentId);
+
+        // FEAT-131: 删除前触发 A3 注销（失败不阻断删除，标记可重试）
+        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                // 异步执行，避免 RDC 不可用时阻塞删除请求直至 HTTP 超时
+                a2aRegistrationService.runHookAsync(() -> {
+                    try {
+                        a2aRegistrationService.deregisterOnOffline(agentId);
+                    } catch (Exception e) {
+                        log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
+                    }
+                });
+            }
+        });
 
         // agent-builder空间取消发布
         if (publishAgentBuilderEnable) {
@@ -1825,7 +1846,7 @@ public class AgentManagementService implements IAgentManagementService {
         if (body.getSkills() != null) {
             // 0. 还原版本场景，根据传入的skills，构造List<AgentSkillDetail>
             List<String> skillIds = body.getSkills().stream().map(SkillReference::getSkillId).toList();
-            List<SkillDetails> skillDetails = skillMapper.searchBySkillIds(skillIds);
+            List<SkillDetails> skillDetails = skillMapper.searchBySkillIds(skillIds, RequestContextUtils.getRequestUserDomainId());
             List<AgentSkillDetail> agentSkillDetails = new ArrayList<>();
             skillDetails.forEach(skill -> {
                 AgentSkillDetail agentSkillDetail = new AgentSkillDetail().setSkillId(skill.getSkillId())
@@ -2021,7 +2042,7 @@ public class AgentManagementService implements IAgentManagementService {
             .map(AgentSkillDetail::getSkillId)
             .filter(Objects::nonNull)
             .collect(Collectors.toList());
-        List<SkillDetails> skillDetailsList = skillMapper.searchBySkillIds(skillIds);
+        List<SkillDetails> skillDetailsList = skillMapper.searchBySkillIds(skillIds, RequestContextUtils.getRequestUserDomainId());
         if (CollectionUtils.isEmpty(skillDetailsList)) {
             return new HashMap<>();
         }
@@ -2156,9 +2177,20 @@ public class AgentManagementService implements IAgentManagementService {
                 (existingValue, newValue) -> existingValue));
 
         List<MappingEntity> toolReferences = new ArrayList<>();
+        // 请求内缓存（单次保存调用范围）：同一插件的多个工具复用版本解析结果，
+        // 避免 getToolVersion 内插件主键查询与广场锚定版本校验在多插件保存时产生 N+1。
+        // 键含入参版本号，锚定未命中时不同入参版本的语义不受影响。
+        Map<String, String> toolVersionCache = new HashMap<>();
         for (AgentToolDetail toolDetail : toolDetails) {
             String toolId = toolDetail.getToolId();
-            String toolVersion = agentPluginAdapter.getToolVersion(getPluginId(toolId), toolDetail.getToolVersion());
+            String cacheKey = getPluginId(toolId) + "#" + toolDetail.getToolVersion();
+            String toolVersion;
+            if (toolVersionCache.containsKey(cacheKey)) {
+                toolVersion = toolVersionCache.get(cacheKey);
+            } else {
+                toolVersion = agentPluginAdapter.getToolVersion(getPluginId(toolId), toolDetail.getToolVersion());
+                toolVersionCache.put(cacheKey, toolVersion);
+            }
             MappingEntity mappingEntity = new MappingEntity();
             mappingEntity.setAppId(agentId);
             mappingEntity.setAppType(CommonConstant.AGENT_TYPE);
@@ -2373,6 +2405,8 @@ public class AgentManagementService implements IAgentManagementService {
 
         // 记忆配置
         newAgent.setMemoryConfig(body.getMemoryConfig());
+        // 超长上下文压缩配置（Issue #1475）
+        newAgent.setContextCompression(body.getContextCompression());
         newAgent.setWorkflowSwitchEnabled(body.isWorkflowSwitchEnabled());
         newAgent.setSchedulingMode(
             Optional.ofNullable(body.getSchedulingMode())
@@ -2554,6 +2588,9 @@ public class AgentManagementService implements IAgentManagementService {
             app.setCreator(CommonConstant.DEFAULT_USERNAME);
         }
         appMapper.insert(app);
+
+        // FEAT-131: 旧版 publishAgent 无生产调用方，不接入 A2A 注册钩子（生产发布路径 createAgentVersion 已接入）
+
         return agent.convertToDto();
     }
 
@@ -2869,6 +2906,25 @@ public class AgentManagementService implements IAgentManagementService {
         agent.setStatus(AgentStatus.PUBLISHED.toString());
         agent.setPublishedOn(new Date(System.currentTimeMillis()));
         agentMapper.updateByPrimaryKeySelective(agent);
+
+        // FEAT-131: V1 发布后自动产卡 + A1 注册到 RDC（失败不阻断发布）
+        // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册
+        final String agentDescription = agent.getDescription();
+        final String appType = agent.getType();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                // 异步执行，避免 RDC 不可用时阻塞发布请求直至 HTTP 超时
+                a2aRegistrationService.runHookAsync(() -> {
+                    try {
+                        a2aRegistrationService.registerOnPublish(agentId, agentDescription,
+                            versionId, appType);
+                    } catch (Exception e) {
+                        log.warn("A2A registration hook error (non-blocking), agentId={}", agentId, e);
+                    }
+                });
+            }
+        });
         return null;
     }
 
@@ -3046,6 +3102,21 @@ public class AgentManagementService implements IAgentManagementService {
             // 将应用状态更新为草稿状态
             agent.setStatus(AgentStatus.DRAFT.toString());
             agentMapper.updateByPrimaryKeySelective(agent);
+            // FEAT-131: 所有版本删除后触发 A3 注销（失败不阻断，标记可重试）
+            // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注销
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    // 异步执行，避免 RDC 不可用时阻塞删除请求直至 HTTP 超时
+                    a2aRegistrationService.runHookAsync(() -> {
+                        try {
+                            a2aRegistrationService.deregisterOnOffline(agentId);
+                        } catch (Exception e) {
+                            log.warn("A2A deregistration hook error (non-blocking), agentId={}", agentId, e);
+                        }
+                    });
+                }
+            });
         } else {
             // 取现存最新的版本，作为最新发布版本保存
             ReleaseVersion latestReleaseVersion = versionList.stream()
@@ -3071,6 +3142,26 @@ public class AgentManagementService implements IAgentManagementService {
                 .isContentReviewEnable(isReviewEnabled)
                 .safetyBarrier(isSafetyBarrierEnabled)
                 .build(), Constants.LATEST_PUBLISH_VERSION, mgObsService);
+
+            // FEAT-131: 回退到其他版本时重新注册最新版本 Card
+            // 延迟到事务提交后执行，避免回滚时 RDC/Redis 侧产生幽灵注册
+            final String agentDescription = agent.getDescription();
+            final String agentType = agent.getType();
+            final String latestVersionId = latestReleaseVersion.getVersionId();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    // 异步执行，避免 RDC 不可用时阻塞请求直至 HTTP 超时
+                    a2aRegistrationService.runHookAsync(() -> {
+                        try {
+                            a2aRegistrationService.registerOnPublish(agentId, agentDescription,
+                                latestVersionId, agentType);
+                        } catch (Exception e) {
+                            log.warn("A2A re-registration hook error (non-blocking), agentId={}", agentId, e);
+                        }
+                    });
+                }
+            });
         }
 
         return new CommonDeleteRsp().setId(versionId);

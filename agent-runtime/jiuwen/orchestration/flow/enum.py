@@ -76,6 +76,9 @@ class NodeType(Enum):
     MCP = "jiuwen.mcp"
     """表示MCP节点类型。"""
 
+    REMOTE_AGENT = "jiuwen.remoteAgent"
+    """表示Remote Agent节点类型。"""
+
     QA = "EI.qa"
     """表示问答节点类型。"""
 

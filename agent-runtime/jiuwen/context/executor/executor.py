@@ -43,3 +43,12 @@ class ContextExecutor:
     def end_async_task(self):
         """end async task"""
         self._async_executor.end_run()
+
+    def pause_async_task(self):
+        """pause async processing (active conversation round in flight)"""
+        self._async_executor.pause()
+
+    def resume_async_task(self):
+        """resume async processing and retry loop start if needed"""
+        self._async_executor.resume()
+        self._async_executor.ensure_running()

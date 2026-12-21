@@ -603,7 +603,7 @@ public class WorkflowValidationService {
                 if (NodeType.STREAM_TRANSFORM.getType().equals(node.getType())) {
                     validateStreamTransformNodeConfig(nodeMap, node, errors);
                 }
-                for (IRConfig irConfig : irConfigs.get(node.getType())) {
+                for (IRConfig irConfig : irConfigs.getOrDefault(node.getType(), List.of())) {
                     String id = irConfig.getId();
                     Map<String, Object> configs =
                         node.getNodeInfo().getConfigs() == null ? new HashMap<>() : node.getNodeInfo().getConfigs();
@@ -754,8 +754,59 @@ public class WorkflowValidationService {
                 }
             }
             case AGENT -> validateAgentTools(node, errors);
+            case REMOTE_AGENT -> validateRemoteAgentConfig(node, errors);
             default -> {
             }
+        }
+    }
+
+    private void validateRemoteAgentConfig(Node node, List<WorkflowValidationVOErrors> errors) {
+        Map<String, Object> configs = node.getNodeInfo().getConfigs();
+        if (configs == null) {
+            return;
+        }
+
+        Object modeValue = configs.get("addressing_mode");
+        String addressingMode = modeValue == null ? null : modeValue.toString();
+        if (addressingMode == null || addressingMode.trim().isEmpty()) {
+            errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                .setType(node.getType())
+                .setReason(i18nUtil.getMessage("workflow.validate.remote_agent.missing_addressing_mode")));
+            return;
+        }
+
+        if ("direct".equals(addressingMode)) {
+            // 直连模式：校验endpoint非空
+            Object directConfig = configs.get("direct");
+            Object endpoint = directConfig instanceof Map ? ((Map<?, ?>) directConfig).get("endpoint") : null;
+            if (endpoint == null || endpoint.toString().isEmpty()) {
+                errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                    .setType(node.getType())
+                    .setReason(i18nUtil.getMessage("workflow.validate.remote_agent.missing_endpoint")));
+            }
+        } else if ("rdc_card".equals(addressingMode)) {
+            // 选卡模式：校验agent_id非空
+            Object rdcCardConfig = configs.get("rdc_card");
+            Object agentId = rdcCardConfig instanceof Map ? ((Map<?, ?>) rdcCardConfig).get("agent_id") : null;
+            if (agentId == null || agentId.toString().isEmpty()) {
+                errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                    .setType(node.getType())
+                    .setReason(i18nUtil.getMessage("workflow.validate.remote_agent.missing_agent_id")));
+                return;
+            }
+
+            // 版本标签定向警告（不阻断，仅记录）
+            Object versionStrategy = ((Map<?, ?>) rdcCardConfig).get("version_strategy");
+            if ("fixed_label".equals(versionStrategy)) {
+                // 固定版本标签存在易碎性风险，记录警告但不阻断发布
+                log.warn("RemoteAgent node {} uses fixed_label version strategy, "
+                    + "this is fragile and may break if the label is removed.", node.getId());
+            }
+        } else {
+            // 未知寻址模式运行时无法解析目标，直接阻断发布
+            errors.add(new WorkflowValidationVOErrors().setId(node.getId())
+                .setType(node.getType())
+                .setReason(i18nUtil.getMessage("workflow.validate.remote_agent.unsupported_addressing_mode")));
         }
     }
 
@@ -1577,30 +1628,54 @@ public class WorkflowValidationService {
     }
 
     /**
-     * 期望类型与引用类型是否兼容（与前端 input-tree-select 兼容表对齐）。
+     * 期望类型与引用类型是否兼容。
+     * 支持 MCP oneOf/anyOf 联合类型（`|` 分隔）、目标为 string 的运行时隐式强转、裸 array 兼容 array<*> 以及 integer -> number 拓宽。
+     * 注：含 string 的联合类型（如 string | null、string | object）沿用 string 放宽以兼容可选参数；
+     * 若 MCP schema 为 object | string 且运行时传入标量，_convert_one_of_type 按声明顺序尝试可能会报错，已在运行时跟进 issue 记录。
      */
     private boolean isRefTypeCompatible(String expectedType, String actualType) {
         if (StringUtils.isAnyBlank(expectedType, actualType)) {
             return true;
         }
-        String expected = expectedType.toLowerCase(Locale.ROOT);
-        String actual = actualType.toLowerCase(Locale.ROOT);
+        String expected = expectedType.toLowerCase(Locale.ROOT).trim();
+        String actual = actualType.toLowerCase(Locale.ROOT).trim();
+        if (expected.contains("|")) {
+            for (String part : expected.split("\\|")) {
+                String candidate = part.trim();
+                if (StringUtils.isNotEmpty(candidate) && isSingleExpectedTypeCompatible(candidate, actual)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return isSingleExpectedTypeCompatible(expected, actual);
+    }
+
+    private boolean isSingleExpectedTypeCompatible(String expected, String actual) {
+        // runtime 对期望 string 的入参统一执行 str() 隐式强转，放行任意非空类型避免存量不兼容
+        if (Strings.CS.equals(expected, TypeEnum.STRING.toString())) {
+            return true;
+        }
+        // 未声明元素类型的裸 array 兼容任意数组类型（array / array<*>）
+        if (Strings.CS.equals(expected, TypeEnum.ARRAY.toString())) {
+            return Strings.CS.equals(actual, TypeEnum.ARRAY.toString()) || actual.startsWith("array<");
+        }
         return getCompatibleRefTypes(expected).contains(actual);
     }
 
     private List<String> getCompatibleRefTypes(String type) {
         List<String> fileSubTypes = List.of("default", "doc", "txt", "excel", "ppt", "image", "audio", "video");
-        if (Strings.CS.equals(type, TypeEnum.STRING.toString())) {
-            List<String> result = new ArrayList<>();
-            result.add("string");
-            fileSubTypes.forEach(s -> result.add("file/" + s));
-            return result;
-        }
         if (Strings.CS.equals(type, "array<string>")) {
             List<String> result = new ArrayList<>();
             result.add("array<string>");
             fileSubTypes.forEach(s -> result.add("array<file/" + s + ">"));
             return result;
+        }
+        if (Strings.CS.equals(type, TypeEnum.NUMBER.toString())) {
+            return List.of("number", "integer");
+        }
+        if (Strings.CS.equals(type, "array<number>")) {
+            return List.of("array<number>", "array<integer>");
         }
         if (Strings.CS.equals(type, "file/default")) {
             return fileSubTypes.stream().map(s -> "file/" + s).toList();

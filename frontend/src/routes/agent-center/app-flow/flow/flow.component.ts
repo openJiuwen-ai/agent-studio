@@ -110,6 +110,7 @@ import { RunModalComponent } from '../components/run-modal/run-modal.component';
 import { SetVariableModalComponent } from '../components/set-variable-modal/set-variable-modal.component';
 import { SqlModalComponent } from '../components/sql-modal/sql-modal.component';
 import { HttpModalComponent } from '../components/http-modal/http-modal.component';
+import { RemoteAgentModalComponent } from '../components/remote-agent-modal/remote-agent-modal.component';
 import { StartModalComponent } from '../components/start-modal/start-modal.component';
 import { UpdateNodeNameModalComponent } from '../components/update-node-name-modal/update-node-name-modal.component';
 import { IRefIndex, NodeUtils } from '../components/utils';
@@ -255,6 +256,7 @@ const NodeMap = {
   ParamExtraction: ParamExtractionModalComponent,
   StreamTransform: StreamTransformModalComponent,
   Http: HttpModalComponent,
+  RemoteAgent: RemoteAgentModalComponent,
 };
 
 export interface ICreateNodeConfig {
@@ -6335,6 +6337,7 @@ export class FlowComponent implements OnInit, OnDestroy, AfterViewInit {
           workflow_name: item.resource_name,
           valid: item.valid,
           resource_version: item.resource_version,
+          resource_version_name: item.resource_version_name,
           app_type: item.app_type,
           latest_version_app_sub_type: item.latest_version_app_sub_type,
         }));

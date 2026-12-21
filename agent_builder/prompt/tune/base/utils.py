@@ -57,6 +57,11 @@ class OptimizeInfo(BaseModel):
     early_stop_score: Optional[float] = Field(default=1.0)
     optimize_algo: Optional[str] = Field(default="greedy", alias="optimize_algorithm")
     external_knowledge: Optional[str] = Field(default="None")
+    eval_execute_num: Optional[int] = Field(
+        default=TuneConstant.DEFAULT_EVAL_EXECUTE_NUM,
+        ge=TuneConstant.MIN_EVAL_EXECUTE_NUM,
+        le=TuneConstant.MAX_EVAL_EXECUTE_NUM,
+    )
 
     @field_validator("num_iter")
     @classmethod

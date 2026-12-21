@@ -81,7 +81,7 @@ docker load -i studio-console_*.tar
 
 **方式二：在线拉取**
 
-1. 将各 YAML 中 `spec.template.spec.containers.image` 改为镜像仓库地址（如 `ghcr.io/<owner>/openjiuwen_agent_studio/studio-manager:latest`）
+1. 将各 YAML 中 `spec.template.spec.containers.image` 改为镜像仓库地址（如 `ghcr.io/openjiuwen-ai/agent-studio/studio-manager:latest`）
 2. 将 `imagePullPolicy` 从默认的 `Never` 改为 `Always`
 3. 私有仓库需创建 YAML 中已引用的 `default-secret`：
 

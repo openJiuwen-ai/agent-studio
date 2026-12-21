@@ -27,7 +27,7 @@
     </div>
     @if(isLibrary) {
       <nz-tabset class="h-[30px]" [(nzSelectedIndex)]="selectedTabIndex" (nzSelectedIndexChange)="changeAppTab(appPromptTabs[selectedTabIndex])">
-        <nz-tab *ngFor="let tab of appPromptTabs; let i = index" [nzTitle]="tab.name"></nz-tab>
+        <nz-tab *ngFor="let tab of appPromptTabs; let i = index" [nzTitle]="getTabTitle(tab)"></nz-tab>
       </nz-tabset>
       <div class="com-center-title mt-[24px] mb-6">{{ pageTitle() }}<ng-container *ngIf="totalCount">{{totalCount}}</ng-container></div>
     }
@@ -36,7 +36,7 @@
       <!--        组件问题，百分比，最大值都会导致tabs自动缩小-->
         <div *ngIf="!isLibrary" style="width: 650px">
           <nz-tabset id="tab-sub" class="h-[30px]" [(nzSelectedIndex)]="selectedTabIndex" (nzSelectedIndexChange)="changeAppTab(appPromptTabs[selectedTabIndex])">
-            <nz-tab *ngFor="let tab of appPromptTabs; let i = index" [nzTitle]="tab.name"></nz-tab>
+            <nz-tab *ngFor="let tab of appPromptTabs; let i = index" [nzTitle]="getTabTitle(tab)"></nz-tab>
           </nz-tabset>
         </div>
         <nz-input-group style="flex: 1; height: 28px" [nzSuffix]="suffixIconSearch">
