@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import os
+import ssl
 import threading
 from dataclasses import dataclass
 from typing import Optional, Dict, Any
@@ -62,6 +64,34 @@ class IamTokenCacheConfig:
 
 SESSION: Optional[aiohttp.ClientSession] = None
 
+IAM_SSL_VERIFY_ENV = "IAM_SSL_VERIFY"
+IAM_CA_CERT_ENV = "IAM_CA_CERT"
+
+
+def _build_iam_tls_setting():
+    """Build the TLS setting used when calling IAM.
+
+    Certificate and hostname verification stay enabled by default. A private CA
+    can be supplied with ``IAM_CA_CERT``; disabling verification requires an
+    explicit ``IAM_SSL_VERIFY=false``.
+    """
+    verify = os.getenv(IAM_SSL_VERIFY_ENV, "true").strip().lower()
+    if verify in ("false", "0", "no", "off"):
+        logger.warning(
+            "IAM TLS certificate verification is disabled via %s; this is insecure",
+            IAM_SSL_VERIFY_ENV,
+        )
+        return False
+    ca_cert = os.getenv(IAM_CA_CERT_ENV, "").strip() or None
+    try:
+        context = ssl.create_default_context(cafile=ca_cert)
+    except OSError as exc:
+        raise RuntimeError(f"failed to load IAM CA certificate: {exc}") from exc
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    return context
+
 
 async def get_session():
     global SESSION
@@ -110,7 +140,7 @@ class IamService:
             "X-Auth-Token": x_auth_token,
             "Content-Type": "application/json;charset=UTF-8",
         }
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = aiohttp.TCPConnector(ssl=_build_iam_tls_setting())
 
         try:
             async with aiohttp.ClientSession(connector=connector) as session:
