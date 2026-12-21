@@ -15,6 +15,16 @@ from datetime import datetime, timezone, timedelta
 from enum import Enum
 from typing import List, Optional, Tuple, Literal
 
+from flask import (
+    request,
+    Blueprint,
+    Response,
+    stream_with_context,
+    jsonify,
+    g,
+)
+from pydantic import AliasChoices, BaseModel, Field, field_validator, FieldValidationInfo, StrictStr
+
 from agent_builder.common.exception.status_code import StatusCode
 from agent_builder.serve.common.concurrency import submit_with_log_context
 from agent_builder.common.security.auth import Auth
@@ -49,19 +59,10 @@ from agent_builder.serve.common.exception.exceptions import ResourceNotFoundExce
 from agent_builder.serve.common.logger.request_logger import (
     log_request_prompt_builder_stats,
 )
-from flask import (
-    request,
-    Blueprint,
-    Response,
-    stream_with_context,
-    jsonify,
-    g,
-)
 from agent_builder.adapter.exception_bridge import JiuWenBaseException
 from agent_builder.adapter.check_info import CheckInfo
 from agent_builder.adapter.placeholder_editor import PlaceholderEditor
 from agent_builder.adapter.task_info import TaskInfo
-from pydantic import AliasChoices, BaseModel, Field, field_validator, FieldValidationInfo, StrictStr
 
 MIN_CONVERSATION_ID_LENGTH = 1
 USER_INSTRUCTION_LENGTH_LIMIT = min(
