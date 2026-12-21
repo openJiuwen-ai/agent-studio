@@ -78,11 +78,11 @@ export class PublishChannelPageComponent {
     },
     {
       title: this.i18n.transform('status'),
-      width: '11%',
+      width: '10%',
     },
     {
       title: this.i18n.transform('version'),
-      width: '11%',
+      width: '10%',
     },
     {
       title: this.i18n.transform('is_update_version'),
@@ -90,11 +90,11 @@ export class PublishChannelPageComponent {
     },
     {
       title: this.i18n.transform('link_address'),
-      width: '17%',
+      width: '22%',
     },
     {
       title: this.i18n.transform('operation'),
-      width: '12%',
+      width: '20%',
     },
   ];
   public tableData: any = [];
@@ -692,7 +692,9 @@ export class PublishChannelPageComponent {
     this.runtime_api_endpoint_prefix =
       this.configServ.getConfigs()?.runtime_api_endpoint_prefix ?? '';
     let projectId = this.ctxServ.projectId;
-    let host = `https://${this.runtime_api_endpoint_prefix}`;
+    let host = this.runtime_api_endpoint_prefix
+      ? `https://${this.runtime_api_endpoint_prefix}`
+      : window.location.origin;
     let path = `/v1/${projectId}/${this.pageType}/${
       this.id
     }/conversations/{conversation_id}?${

@@ -97,10 +97,12 @@ export class AppPluginRepoService {
 
   /**
    * 将插件从资产广场下架（FRS-091）
+   * cancelGlobalError: 下架失败时不弹框架默认全局 toast（由调用方弹自定义提示，避免双重提示）
    */
-  public unpublishPlugin(pluginId: string): Promise<any> {
+  public unpublishPlugin(pluginId: string, cancelGlobalError = false): Promise<any> {
     return this.http.postAsync({
       url: `${this.prefix}/${pluginId}/off-shelf`,
+      cancelGlobalError,
     });
   }
 

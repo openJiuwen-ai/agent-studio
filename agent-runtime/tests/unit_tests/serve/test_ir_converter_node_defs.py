@@ -5,6 +5,8 @@
 结果展平为扁平 {component_id: {name, type}} 映射，包含子工作流内部节点。
 """
 
+import asyncio
+
 from jiuwen.serve.controllers.execution.ir_converter import IRConverter
 
 
@@ -59,6 +61,80 @@ def test_missing_fields_default_to_empty_string():
     assert result["node_x"] == {"name": "", "type": "jiuwen.message"}
     assert result["node_y"] == {"name": "测试", "type": ""}
     assert result["node_z"] == {"name": "", "type": ""}
+
+
+def test_extract_node_defs_keeps_trimmed_predefined_fields():
+    """Start 节点保留裁剪后的 preDefinedFields.inputs（调试回显需要声明类型）。"""
+    ir_data = {
+        "workflowId": "wf-1",
+        "components": [
+            {
+                "id": "node_start",
+                "name": "开始",
+                "type": "jiuwen.start",
+                "configs": {
+                    "userFields": {
+                        "inputs": [{"id": "query", "type": "string"}],
+                        "outputs": [],
+                    },
+                    "preDefinedFields": {
+                        "inputs": [
+                            {
+                                "id": "memory",
+                                "type": "object",
+                                "storage_method": "assignment",
+                                "aging_level": "session",
+                                "schema": [
+                                    {"id": "c", "type": "number", "default_value": "0.0"},
+                                    {
+                                        "id": "e",
+                                        "type": "object",
+                                        "default_value": "",
+                                        "schema": [{"id": "a", "type": "string"}],
+                                    },
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+        ],
+    }
+
+    node_defs = asyncio.run(IRConverter.extract_node_defs(ir_data))
+
+    configs = node_defs["wf-1"]["node_start"]["configs"]
+    memory = configs["preDefinedFields"]["inputs"][0]
+    # 声明结构保留，与回显无关的字段被裁掉
+    assert memory["id"] == "memory"
+    assert memory["type"] == "object"
+    assert "storage_method" not in memory
+    assert "default_value" not in memory
+    assert memory["schema"] == [
+        {"id": "c", "type": "number"},
+        {"id": "e", "type": "object", "schema": [{"id": "a", "type": "string"}]},
+    ]
+    # userFields/systemFields 仍按原口径裁剪
+    assert configs["userFields"]["inputs"] == [{"id": "query", "type": "string"}]
+
+
+def test_extract_node_defs_without_predefined_fields_omits_key():
+    """无预定义字段的节点不产生空的 preDefinedFields，避免放大 checkpoint。"""
+    ir_data = {
+        "workflowId": "wf-1",
+        "components": [
+            {
+                "id": "node_llm",
+                "name": "大模型",
+                "type": "jiuwen.llm",
+                "configs": {"userFields": {"inputs": [], "outputs": []}},
+            }
+        ],
+    }
+
+    node_defs = asyncio.run(IRConverter.extract_node_defs(ir_data))
+
+    assert "preDefinedFields" not in node_defs["wf-1"]["node_llm"]["configs"]
 
 
 def test_collision_parent_wins():

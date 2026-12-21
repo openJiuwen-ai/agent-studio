@@ -44,8 +44,12 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "fakeredis==2.41.0",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
+    # fakeredis 2.41.0 已移除构造自省崩溃代码（_get_args_to_warn），
+    # 与任何 redis-py 版本组合均无 __closure__/FakeWriter 崩溃
+    "fakeredis==2.41.0",
 ]
 tracer-otel = [
     "opentelemetry-api>=1.20.0",
@@ -65,6 +69,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["agent_runtime*", "jiuwen*", "agent_builder*"]
+
+[tool.setuptools.package-data]
+jiuwen = ["resource/workflow_constant.yaml"]
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "session"

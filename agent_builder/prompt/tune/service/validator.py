@@ -99,12 +99,13 @@ class OptimizeInfoValidator:
             raise TaskParamsValidationException("'optimizeInfo' must be json-type")
         cls._validate_cases(optimize_info)
         cls._validate_iteration_num(optimize_info)
-        cls._validate_early_stop_score(optimize_info)
+        cls.validate_early_stop_score(optimize_info)
         cls._validate_llm_parallel(optimize_info)
         cls._validate_optimize_method(optimize_info)
         cls._validate_example_num(optimize_info)
         cls._validate_cot_example_num(optimize_info)
         cls._validate_evaluation_method(optimize_info)
+        cls._validate_eval_execute_num(optimize_info)
         cls._validate_placeholder(optimize_info, params.get("rawTemplates", ""))
 
     @classmethod
@@ -127,16 +128,37 @@ class OptimizeInfoValidator:
             )
 
     @classmethod
-    def _validate_early_stop_score(cls, optimize_info: Dict[str, Any]) -> None:
-        """validate iteration num"""
-        early_stop_score = validate_parameter(
-            optimize_info, "early_stop_score", float, required=False
-        )
+    def validate_early_stop_score(cls, optimize_info: Dict[str, Any]) -> None:
+        """validate early_stop_score"""
+        # JSON 整数（0/1）解码为 int，isinstance(int, float) 为 False，
+        # 共享的 validate_parameter(float) 会误拒合法整数值；此处手写取值
+        # 与类型检查：int/float 均接受（bool 是 int 子类，显式排除），统一
+        # 归一化为 float 后做范围校验
+        early_stop_score = optimize_info.get("early_stop_score")
         if early_stop_score is None:
             return
-        if (
-            early_stop_score < TuneConstant.MIN_EARLY_STOPPING_SCORE
-            or early_stop_score > TuneConstant.MAX_EARLY_STOPPING_SCORE
+        if isinstance(early_stop_score, bool) or not isinstance(
+            early_stop_score, (int, float)
+        ):
+            raise TaskParamsValidationException(
+                "'early_stop_score' must be float-type"
+            )
+        # 超出 float 表示范围的超大 int 会让 float() 抛 OverflowError，
+        # 使非法参数以 500 而非参数校验错误暴露——捕获后归一到越界分支
+        try:
+            early_stop_score = float(early_stop_score)
+        except OverflowError as exc:
+            raise TaskParamsValidationException(
+                f"early_stop_score must be in range "
+                f"[{TuneConstant.MIN_EARLY_STOPPING_SCORE},"
+                f"{TuneConstant.MAX_EARLY_STOPPING_SCORE}]"
+            ) from exc
+        # NaN 与任何值比较均为 False，"或"式越界判断会放行 NaN——改用
+        # 区间包含判断的否定式，NaN 同样落入拒绝分支
+        if not (
+            TuneConstant.MIN_EARLY_STOPPING_SCORE
+            <= early_stop_score
+            <= TuneConstant.MAX_EARLY_STOPPING_SCORE
         ):
             raise TaskParamsValidationException(
                 f"early_stop_score must be in range "
@@ -160,6 +182,30 @@ class OptimizeInfoValidator:
                 f"llm_parallel must be in range "
                 f"[{TuneConstant.MIN_LLM_PARALLEL_DEGREE}, "
                 f"{TuneConstant.MAX_LLM_PARALLEL_DEGREE}]"
+            )
+
+    @classmethod
+    def _validate_eval_execute_num(cls, optimize_info: Dict[str, Any]) -> None:
+        """validate eval_execute_num"""
+        # 手写校验：validate_parameter(int) 不排除 bool（bool 是 int 子类），
+        # 与 _validate_early_stop_score 口径一致，显式拒绝 bool
+        eval_execute_num = optimize_info.get("eval_execute_num")
+        if eval_execute_num is None:
+            return
+        if isinstance(eval_execute_num, bool) or not isinstance(
+            eval_execute_num, (int,)
+        ):
+            raise TaskParamsValidationException(
+                "'eval_execute_num' must be int-type"
+            )
+        if (
+            eval_execute_num < TuneConstant.MIN_EVAL_EXECUTE_NUM
+            or eval_execute_num > TuneConstant.MAX_EVAL_EXECUTE_NUM
+        ):
+            raise TaskParamsValidationException(
+                f"eval_execute_num must be in range "
+                f"[{TuneConstant.MIN_EVAL_EXECUTE_NUM}, "
+                f"{TuneConstant.MAX_EVAL_EXECUTE_NUM}]"
             )
 
     @classmethod

@@ -266,6 +266,7 @@ export interface ISingleAgentPutBody {
   knowledge_retrieve_policy: IKnowledgeRetrievePolicy;
   agent_variables: Array<AgentVarInfo>;
   memory_config: { long_term_memory: boolean };
+  context_compression: IContextCompressionConfig | null;
   status: number;
   creator: string;
   scheduling_mode: string;
@@ -284,6 +285,18 @@ export interface IModelConfig {
   history_size: number;
   max_tokens: number;
   output_format: string;
+}
+
+export interface IContextCompressionConfig {
+  enable: boolean;
+  tokensThreshold?: number;
+  messagesThreshold?: number;
+  messagesToKeep?: number;
+  keepLastRound?: boolean;
+  compressionTargetTokens?: number;
+  toolResultTokensThreshold?: number;
+  enableRecall?: boolean;
+  summaryPrompt?: string;
 }
 
 export interface AgentVarInfo {

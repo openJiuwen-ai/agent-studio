@@ -63,6 +63,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -668,7 +669,7 @@ class AgentServiceProxyServiceTest {
      */
     @Test
     void testResolveEnvironmentId_NonBlankPassthrough() {
-        assertEquals("env-explicit", proxyService.resolveEnvironmentId("proj-1", "env-explicit"));
+        assertEquals("env-explicit", proxyService.resolveEnvironmentId("proj-1", "ws-1", "env-explicit"));
 
         verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
     }
@@ -682,7 +683,7 @@ class AgentServiceProxyServiceTest {
         env.setId("env-default");
         when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-1")).thenReturn(List.of(env));
 
-        assertEquals("env-default", proxyService.resolveEnvironmentId("proj-1", null));
+        assertEquals("env-default", proxyService.resolveEnvironmentId("proj-1", "ws-1", null));
     }
 
     /**
@@ -692,7 +693,7 @@ class AgentServiceProxyServiceTest {
     void testResolveEnvironmentId_BlankNoDefaultEnv() {
         when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-1")).thenReturn(Collections.emptyList());
 
-        assertNull(proxyService.resolveEnvironmentId("proj-1", " "));
+        assertNull(proxyService.resolveEnvironmentId("proj-1", "ws-1", " "));
     }
 
     /**
@@ -703,7 +704,45 @@ class AgentServiceProxyServiceTest {
         when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-1"))
             .thenThrow(new RuntimeException("db down"));
 
-        assertNull(proxyService.resolveEnvironmentId("proj-1", null));
+        assertNull(proxyService.resolveEnvironmentId("proj-1", "ws-1", null));
+    }
+
+    /**
+     * resolveEnvironmentId — 入参非空：显式环境的缓存同样需要回源（缓存按 env 维度过期），
+     * 回源按 (envId, 转发 workspace) 维度收口
+     */
+    @Test
+    void testResolveEnvironmentId_ExplicitEnvEnsuresCache() {
+        assertEquals("env-explicit", proxyService.resolveEnvironmentId("proj-1", "ws-1", "env-explicit"));
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "ws-1", "env-explicit");
+    }
+
+    /**
+     * resolveEnvironmentId — 回填默认环境后按该环境回源缓存：runtime 只读 Redis，
+     * 缓存缺失时插件 URL 占位符会静默解析失败
+     */
+    @Test
+    void testResolveEnvironmentId_DefaultEnvEnsuresCache() {
+        EnvironmentManagerEntity env = new EnvironmentManagerEntity();
+        env.setId("env-default");
+        when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-1")).thenReturn(List.of(env));
+
+        assertEquals("env-default", proxyService.resolveEnvironmentId("proj-1", "ws-1", null));
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "ws-1", "env-default");
+    }
+
+    /**
+     * resolveEnvironmentId — 无默认环境：environment_id 为 null，回源交由工具类按空值 no-op
+     */
+    @Test
+    void testResolveEnvironmentId_NoDefaultEnvDelegatesNullSafe() {
+        when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-1")).thenReturn(Collections.emptyList());
+
+        assertNull(proxyService.resolveEnvironmentId("proj-1", "ws-1", null));
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "ws-1", null);
     }
 
     /**
@@ -711,10 +750,90 @@ class AgentServiceProxyServiceTest {
      */
     @Test
     void testResolveEnvironmentIdForSingleAgent_NonBlankPassthrough() {
-        assertEquals("env-explicit", proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "agent-1", "env-explicit"));
+        assertEquals("env-explicit",
+            proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "ws-1", "agent-1", "env-explicit"));
 
         verify(agentMapper, never()).selectById(anyString());
         verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
+    }
+
+    /**
+     * resolveEnvironmentIdForSingleAgent — 入参非空：显式环境的缓存同样回源
+     * （单智能体运行转发 runtime 前收口，与 resolveEnvironmentId 显式分支一致；
+     * 回源严格按调用方项目维度，跨项目 fail-closed）
+     */
+    @Test
+    void testResolveEnvironmentIdForSingleAgent_ExplicitEnvEnsuresCache() {
+        assertEquals("env-explicit",
+            proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "ws-1", "agent-1", "env-explicit"));
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "ws-1", "env-explicit");
+        verify(agentMapper, never()).selectById(anyString());
+        verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
+    }
+
+    /**
+     * ensureEnvironmentCache 委托 — 转发链路显式 environment_id 回源入口：
+     * 只做读时回源，不解析默认环境（百宝箱试用等跨项目资产链路使用），
+     * 按 (envId, 转发 workspace) 维度收口
+     */
+    @Test
+    void testEnsureEnvironmentCache_DelegatesToUtil() {
+        proxyService.ensureEnvironmentCache("proj-1", "ws-1", "env-explicit");
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "ws-1", "env-explicit");
+        verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
+    }
+
+    /**
+     * runWorkflowNodeExecute — 请求携带的 environment_id 转发前读时回源：
+     * runtime 只读 Redis 无 DB 回退，单节点试运行路径缓存缺失（TTL 过期 /
+     * 运行期清空）时占位符会静默解析失败
+     */
+    @Test
+    void testRunWorkflowNodeExecute_ExplicitEnvEnsuresCache() {
+        WorkflowEntity wf = new WorkflowEntity();
+        wf.setProjectId("proj-1");
+        wf.setWorkspaceId("ws-1");
+        when(workflowMapper.getWorkflowById("wf-1")).thenReturn(wf);
+
+        AgentServiceProxyService spied = spy(proxyService);
+        doReturn(new Object()).when(spied).streamWithExecutionContext(anyString(), any(HttpHeaders.class),
+            anyString());
+
+        spied.runWorkflowNodeExecute("proj-1", "ws-1", "env-explicit", "wf-1", "c-1", "n-1", new WorkflowRunReq(),
+            new HttpHeaders());
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "ws-1", "env-explicit");
+        // 转发 URL 仍显式携带 environment_id
+        ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+        verify(spied).streamWithExecutionContext(urlCaptor.capture(), any(HttpHeaders.class), anyString());
+        assertTrue(urlCaptor.getValue().endsWith("&environment_id=env-explicit"));
+    }
+
+    /**
+     * runWorkflowNodeExecute — environment_id 缺省：不兜底项目默认环境（单节点
+     * 试运行环境由画布显式选择），空值交由工具类 no-op，转发 URL 不带参
+     */
+    @Test
+    void testRunWorkflowNodeExecute_BlankEnvNoDefaultFallback() {
+        WorkflowEntity wf = new WorkflowEntity();
+        wf.setProjectId("proj-1");
+        wf.setWorkspaceId("ws-1");
+        when(workflowMapper.getWorkflowById("wf-1")).thenReturn(wf);
+
+        AgentServiceProxyService spied = spy(proxyService);
+        doReturn(new Object()).when(spied).streamWithExecutionContext(anyString(), any(HttpHeaders.class),
+            anyString());
+
+        spied.runWorkflowNodeExecute("proj-1", "ws-1", null, "wf-1", "c-1", "n-1", new WorkflowRunReq(),
+            new HttpHeaders());
+
+        verify(environmentCacheUtil).ensureEnvironmentCache("proj-1", "ws-1", null);
+        verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
+        ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+        verify(spied).streamWithExecutionContext(urlCaptor.capture(), any(HttpHeaders.class), anyString());
+        assertFalse(urlCaptor.getValue().contains("environment_id"));
     }
 
     /**
@@ -730,7 +849,7 @@ class AgentServiceProxyServiceTest {
         env.setId("env-default");
         when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-1")).thenReturn(List.of(env));
 
-        assertEquals("env-default", proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "agent-1", null));
+        assertEquals("env-default", proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "ws-1", "agent-1", null));
     }
 
     /**
@@ -746,7 +865,7 @@ class AgentServiceProxyServiceTest {
         agent.setProjectId("op-svc-project");
         when(agentMapper.selectById("agent-1")).thenReturn(agent);
 
-        assertNull(proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "agent-1", null));
+        assertNull(proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "ws-1", "agent-1", null));
 
         verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
     }
@@ -761,7 +880,7 @@ class AgentServiceProxyServiceTest {
         agent.setType("controller");
         when(agentMapper.selectById("agent-1")).thenReturn(agent);
 
-        assertNull(proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "agent-1", null));
+        assertNull(proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "ws-1", "agent-1", null));
 
         verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
     }
@@ -773,7 +892,7 @@ class AgentServiceProxyServiceTest {
     void testResolveEnvironmentIdForSingleAgent_AgentNotFound_NoFallback() {
         when(agentMapper.selectById("agent-x")).thenReturn(null);
 
-        assertNull(proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "agent-x", null));
+        assertNull(proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "ws-1", "agent-x", null));
 
         verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
     }
@@ -785,7 +904,7 @@ class AgentServiceProxyServiceTest {
     void testResolveEnvironmentIdForSingleAgent_AgentMapperThrows() {
         when(agentMapper.selectById("agent-1")).thenThrow(new RuntimeException("db down"));
 
-        assertNull(proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "agent-1", null));
+        assertNull(proxyService.resolveEnvironmentIdForSingleAgent("proj-1", "ws-1", "agent-1", null));
     }
 
     /** 构造网页发布通道 stub：short_code=code-1，所属项目可指定；appType 默认单智能体 */
@@ -857,6 +976,7 @@ class AgentServiceProxyServiceTest {
     void testRunWebAgent_NonStreamWithDefaultEnv() {
         try (MockedStatic<RequestContextUtils> mockedStatic = mockStatic(RequestContextUtils.class)) {
             mockedStatic.when(RequestContextUtils::getRequestAuthToken).thenReturn("token");
+            mockedStatic.when(RequestContextUtils::getRequestIamCtxOptional).thenReturn(Optional.empty());
             when(releaseChannelMapper.selectByChannelIdOrShortCode(isNull(), isNull(), eq("code-1"),
                 eq(CommonConstant.WEB_PAGE_CHANNEL))).thenReturn(webChannel("proj-owner"));
             EnvironmentManagerEntity env = new EnvironmentManagerEntity();
@@ -865,7 +985,8 @@ class AgentServiceProxyServiceTest {
 
             AgentRunReq body = new AgentRunReq().setQuery("hello");
             ResponseEntity<Object> expected = ResponseEntity.ok("ok");
-            when(runtimeClient.runWebAgent("token", "code-1", "ws-owner", false, "env-default", body))
+            when(runtimeClient.runWebAgent(eq("token"), any(), eq("code-1"), eq("ws-owner"), eq(false),
+                eq("env-default"), eq(body)))
                 .thenReturn(expected);
 
             Object result = proxyService.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", false, body);
@@ -881,13 +1002,15 @@ class AgentServiceProxyServiceTest {
     void testRunWebAgent_NonStreamNoDefaultEnv() {
         try (MockedStatic<RequestContextUtils> mockedStatic = mockStatic(RequestContextUtils.class)) {
             mockedStatic.when(RequestContextUtils::getRequestAuthToken).thenReturn("token");
+            mockedStatic.when(RequestContextUtils::getRequestIamCtxOptional).thenReturn(Optional.empty());
             when(releaseChannelMapper.selectByChannelIdOrShortCode(isNull(), isNull(), eq("code-1"),
                 eq(CommonConstant.WEB_PAGE_CHANNEL))).thenReturn(webChannel("proj-owner"));
             when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-owner")).thenReturn(Collections.emptyList());
 
             AgentRunReq body = new AgentRunReq().setQuery("hello");
             ResponseEntity<Object> expected = ResponseEntity.ok("ok");
-            when(runtimeClient.runWebAgent("token", "code-1", "ws-1", false, null, body))
+            when(runtimeClient.runWebAgent(eq("token"), any(), eq("code-1"), eq("ws-1"), eq(false), isNull(),
+                eq(body)))
                 .thenReturn(expected);
 
             Object result = proxyService.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", false, body);
@@ -1080,6 +1203,7 @@ class AgentServiceProxyServiceTest {
     void testRunWebWorkflow_NonStreamWithDefaultEnv() {
         try (MockedStatic<RequestContextUtils> mockedStatic = mockStatic(RequestContextUtils.class)) {
             mockedStatic.when(RequestContextUtils::getRequestAuthToken).thenReturn("token");
+            mockedStatic.when(RequestContextUtils::getRequestIamCtxOptional).thenReturn(Optional.empty());
             when(releaseChannelMapper.selectByChannelIdOrShortCode(isNull(), isNull(), eq("code-1"),
                 eq(CommonConstant.WEB_PAGE_CHANNEL))).thenReturn(webChannel("proj-owner", CommonConstant.WORKFLOW_TYPE));
             EnvironmentManagerEntity env = new EnvironmentManagerEntity();
@@ -1088,7 +1212,8 @@ class AgentServiceProxyServiceTest {
 
             WorkflowRunReq body = new WorkflowRunReq();
             ResponseEntity<Object> expected = ResponseEntity.ok("ok");
-            when(runtimeClient.runWebWorkflow("token", "code-1", "conv-1", "ws-owner", "env-default", body, false))
+            when(runtimeClient.runWebWorkflow(eq("token"), any(), eq("code-1"), eq("conv-1"), eq("ws-owner"),
+                eq("env-default"), eq(body), eq(false)))
                 .thenReturn(expected);
 
             Object result = proxyService.runWebWorkflow("code-1", "proj-1", new HttpHeaders(), "ws-1", "conv-1", false,

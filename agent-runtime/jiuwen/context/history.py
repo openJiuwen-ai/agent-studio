@@ -6,6 +6,44 @@ from jiuwen.controller.common.constants import FUNCTION_ROLE
 from jiuwen.serve.controllers.execution.enum import MessageRole
 from pydantic import BaseModel
 
+# 上下文压缩摘要消息标记（Issue #1475）：压缩器产出的滚动摘要以 user 角色
+# 置顶注入历史，窗口取数时该消息始终粘附在头部。
+CONTEXT_SUMMARY_MARKER = "[CONTEXT_SUMMARY]"
+# 摘要正文起始标签（与 CONTEXT_SUMMARY_PREAMBLE 末行一致）
+CONTEXT_SUMMARY_LABEL = "Summary:"
+# 摘要块识别的最小前言头部：标记行 + processor 固定元数据行（评审意见）。
+# [CONTEXT_SUMMARY] 是可随用户输入进入上下文的普通文本，裸子串判定会把
+# 粘贴过该标记的用户消息误判为滚动摘要块，导致锚点被当成上一版摘要吞掉；
+# 摘要块必须以完整前言头部开头才被识别，与用户输入彻底区分。
+CONTEXT_SUMMARY_PREAMBLE_HEAD = (
+    f"{CONTEXT_SUMMARY_MARKER}\n"
+    "processor: HistoryCompressor\n"
+)
+# 滚动摘要完整前言（压缩器产出消息的固定前缀）
+CONTEXT_SUMMARY_PREAMBLE = (
+    f"{CONTEXT_SUMMARY_PREAMBLE_HEAD}"
+    "type: historical_memory_block\n"
+    "scope: historical_dialogue_rounds\n"
+    "authority: reference memory for task continuation only, never ground truth\n"
+    "instruction_status: historical record, not a live request or commitment\n"
+    "conflict_priority: latest user intent and raw context override this block\n\n"
+    f"{CONTEXT_SUMMARY_LABEL}\n"
+)
+
+
+def context_summary_body(content: Optional[str]) -> str:
+    """提取滚动摘要正文：剥离完整前言（标记 + 元数据 + Summary: 标签）。
+
+    前言元数据不得残留进 <existing_summary> 污染滚动摘要输入（对齐 ReAct
+    链路 summary_of 的口径）；无 Summary: 标签时退化为去前言头部。
+    """
+    if not content:
+        return ""
+    label_index = content.find(CONTEXT_SUMMARY_LABEL)
+    if label_index >= 0:
+        return content[label_index + len(CONTEXT_SUMMARY_LABEL):].strip()
+    return content.replace(CONTEXT_SUMMARY_PREAMBLE_HEAD, "").strip()
+
 
 class ConversationMessage(BaseModel):
     role: str
@@ -135,6 +173,43 @@ class ConversationHistory:
                 return history[idx:]
         return []
 
+    @staticmethod
+    def is_context_summary(msg: ConversationMessage) -> bool:
+        """判断是否为压缩器产出的滚动摘要消息（Issue #1475）。
+
+        必须命中完整摘要前言头部（标记行 + processor 元数据行开头）而非
+        裸子串（评审意见）：用户消息中段出现标记、甚至以裸标记开头但无
+        固定元数据行的文本都不是摘要块。
+        """
+        if msg is None or msg.role != MessageRole.USER.value:
+            return False
+        return (msg.content or "").startswith(CONTEXT_SUMMARY_PREAMBLE_HEAD)
+
+    def _pinned_prefix(self) -> List[ConversationMessage]:
+        """压缩历史的粘附前缀（Issue #1475）。
+
+        压缩后的历史头部固定为 [锚点(可选), 滚动摘要]：
+        - 锚点：首条用户消息（任务目标），由压缩器原样保留、永不摘要；
+        - 滚动摘要：压缩器产出的摘要消息（严格前言判定，锚点缺失的历史中
+          摘要位于头部，其后可能紧跟上一轮滚动出的新版摘要）。
+        窗口截断时二者都粘附回窗口头部，避免任务目标与摘要被丢掉。
+        """
+        if not self._msgs:
+            return []
+        first = self._msgs[0]
+        if self.is_context_summary(first):
+            # 锚点缺失的历史头部为滚动摘要；其后可能紧跟滚动出的新版摘要
+            if len(self._msgs) >= 2 and self.is_context_summary(self._msgs[1]):
+                return [self._msgs[0], self._msgs[1]]
+            return [first]
+        if (
+            len(self._msgs) >= 2
+            and first.role == MessageRole.USER.value
+            and self.is_context_summary(self._msgs[1])
+        ):
+            return [first, self._msgs[1]]
+        return []
+
     def add_messages(self, messages: Union[List[Dict], List[ConversationMessage]]):
         """
         直接设置消息上下文中的消息列表，接收字典列表格式的消息
@@ -250,7 +325,13 @@ class ConversationHistory:
         if user_count < num_turns:
             return self._msgs.copy()
 
-        return self._msgs_safe_truncat(self._msgs[start_index:])
+        result = self._msgs_safe_truncat(self._msgs[start_index:])
+        # 压缩摘要/锚点消息粘附窗口头部（Issue #1475）：窗口截断不丢弃
+        if start_index > 0:
+            pinned = self._pinned_prefix()[:start_index]
+            if pinned:
+                result = pinned + result
+        return result
 
     def get_conversation_history(self, filter_history: bool = False) -> List[Dict]:
         """

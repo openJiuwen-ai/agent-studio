@@ -75,9 +75,11 @@ import com.openjiuwen.studio.agent.manager.rce.client.AgentRuntimeClient;
 import com.openjiuwen.studio.agent.manager.service.ShareResourceManagerService;
 import com.openjiuwen.studio.agent.manager.service.AgentRuntimeService;
 import com.openjiuwen.studio.agent.manager.service.WorkflowRuntimeService;
+import com.openjiuwen.studio.agent.manager.service.remoteagent.RemoteAgentRuntimeParams;
 import com.openjiuwen.studio.agent.manager.service.asset.AssetFreeTrialMgmtService;
 import com.openjiuwen.studio.agent.manager.observability.MdcScope;
 import com.openjiuwen.studio.agent.manager.service.proxy.AgentServiceProxyService;
+import com.openjiuwen.studio.agent.manager.service.proxy.RuntimeUserIdPropagator;
 
 import io.swagger.annotations.ApiParam;
 import io.swagger.annotations.ApiResponse;
@@ -192,6 +194,8 @@ public class AgentServiceProxyController {
     private Object runningAgent(String projectId, String workspaceId, String agentType, String agentId,
         String conversationId, String version, String type, Boolean stream, ServiceRunAgentReq body,
         HttpHeaders httpHeaders, String environmentId) {
+        // 仅画布 debug 试运行注入登录 cust-userid；百宝箱试用 / PUBLISHED 不改口径（#1728/#1761）
+        RuntimeUserIdPropagator.applyLoginUserForCanvasTrial(httpHeaders);
         // 默认环境兜底不在本共享方法做：该路由同时服务单智能体与多智能体（IR mode
         // 决定），且被百宝箱试用入口复用；environment_id 由各入口按需解析后传入
         if (stream == null || stream) {
@@ -247,8 +251,10 @@ public class AgentServiceProxyController {
             return agentServiceProxyService.stream(url, httpHeaders, JsonUtils.encode(body));
         } else {
             try (MdcScope scope = agentServiceProxyService.establishExecutionScope(httpHeaders)) {
+                // 非流式 Feign：仅 debug 试运行显式传 cust-userid
                 return runtimeClient.runAgentWithConversation(RequestContextUtils.getRequestAuthToken(), null,
-                    projectId, agentId, conversationId, workspaceId, agentType, version, type, environmentId, body)
+                    RuntimeUserIdPropagator.custUserIdHeaderValueForCanvasTrial(httpHeaders), projectId, agentId,
+                    conversationId, workspaceId, agentType, version, type, environmentId, body)
                     .getBody();
             }
         }
@@ -296,6 +302,12 @@ public class AgentServiceProxyController {
         httpHeaders.add(Constants.Header.X_ASSET_APP_INVOKE_IN_FREE_TRIAL, "true");
         httpHeaders.add(Constants.Header.X_ASSET_APP_ID, agentId);
         httpHeaders.add(Constants.Header.X_ASSET_APP_CONVERSATION_ID, conversationId);
+        // 请求携带的 environment_id 转发前读时回源（与 runAssetsWorkflow 同款收口）：
+        // runtime 只读 Redis 无 DB 回退，缓存缺失（TTL 过期 / 运行期清空）时发布方
+        // 智能体的插件/MCP URL 与模型 api_url 占位符会静默解析失败；回源严格按
+        // 调用方项目维度（跨项目 fail-closed，防变量注入），不兜底默认环境（见下），
+        // 无 environment_id 时 no-op、转发行为不变
+        agentServiceProxyService.ensureEnvironmentCache(projectId, workspaceId, environmentId);
 
         // 百宝箱试用运行第三方发布 IR：不做默认环境兜底，避免把本项目默认环境
         // 变量注入发布方智能体（发布方占位符 api_url 可能指向发布方自选端点）
@@ -336,8 +348,10 @@ public class AgentServiceProxyController {
         @RequestParam(value = "environment_id", required = false) String environmentId) {
         checkAgentPermission(projectId, workspaceId, agentId, version);
         // 单智能体无环境选择：environment_id 缺省时回填项目默认环境，模型 api_url
-        // 占位符按默认环境解析（仅单智能体；多智能体保持既有不带参行为）
-        environmentId = agentServiceProxyService.resolveEnvironmentIdForSingleAgent(projectId, agentId, environmentId);
+        // 占位符按默认环境解析（仅单智能体；多智能体保持既有不带参行为）；回源按
+        // (envId, 转发 workspace) 维度收口
+        environmentId = agentServiceProxyService.resolveEnvironmentIdForSingleAgent(projectId, workspaceId, agentId,
+            environmentId);
         return runningAgent(projectId, workspaceId, agentType, agentId, conversationId, version, type, stream, body,
             httpHeaders, environmentId);
     }
@@ -346,6 +360,11 @@ public class AgentServiceProxyController {
         String conversationId, String version, Boolean stream, ServiceWorkflowRunReq body, HttpHeaders httpHeaders) {
         // 去掉x-user-profile,以防后续接口使用pdp5鉴权
         httpHeaders.remove(X_USER_PROFILE);
+        // 仅画布 debug：动态登录用户写入 cust-userid + body.userId（#1728/#1761）
+        RuntimeUserIdPropagator.applyLoginUserForCanvasTrial(httpHeaders, body::setUserId);
+
+        // RemoteAgent: inject gateway URL and tenant ID into globals for Python runtime
+        RemoteAgentRuntimeParams.inject(body);
 
         if (stream == null || stream) {
             String url = "%s/v1/%s/workflows/%s/conversations/%s?workspace_id=%s";
@@ -392,8 +411,10 @@ public class AgentServiceProxyController {
                 executeParams);
         } else {
             try (MdcScope scope = agentServiceProxyService.establishExecutionScope(httpHeaders)) {
-                return runtimeClient.runWorkflowWithConversation(RequestContextUtils.getRequestAuthToken(), projectId,
-                    workflowId, conversationId, workspaceId, environmentId, version, body).getBody();
+                // 非流式 Feign：仅 debug 试运行显式传 cust-userid
+                return runtimeClient.runWorkflowWithConversation(RequestContextUtils.getRequestAuthToken(),
+                    RuntimeUserIdPropagator.custUserIdHeaderValueForCanvasTrial(httpHeaders), projectId, workflowId,
+                    conversationId, workspaceId, environmentId, version, body).getBody();
             }
         }
     }
@@ -435,6 +456,12 @@ public class AgentServiceProxyController {
         httpHeaders.add(Constants.Header.X_ASSET_APP_INVOKE_IN_FREE_TRIAL, "true");
         httpHeaders.add(Constants.Header.X_ASSET_APP_ID, workflowId);
         httpHeaders.add(Constants.Header.X_ASSET_APP_CONVERSATION_ID, conversationId);
+        // 请求携带的 environment_id 转发前读时回源：runtime 只读 Redis 无 DB 回退，
+        // 缓存缺失（TTL 过期 / 运行期清空）时占位符会静默解析失败；回源严格按
+        // 调用方项目维度（跨项目 fail-closed，防变量注入）；不兜底默认环境（试用
+        // 资产可能归属其它项目，不能注入调用方项目默认环境变量），无 environment_id
+        // 时 no-op、转发行为不变
+        agentServiceProxyService.ensureEnvironmentCache(projectId, workspaceId, environmentId);
 
         return runAssets(projectId, workspaceId, environmentId, workflowId, conversationId, version, stream, body,
             httpHeaders);
@@ -470,8 +497,9 @@ public class AgentServiceProxyController {
         @RequestHeader HttpHeaders httpHeaders) {
         checkWorkflowPermission(projectId, workspaceId, workflowId);
         // 工作流无环境选择：environment_id 缺省时回填项目默认环境，插件/MCP URL 与
-        // 模型 api_url 中的 ${_env.plugin_url_params.VAR} 占位符按默认环境解析
-        environmentId = agentServiceProxyService.resolveEnvironmentId(projectId, environmentId);
+        // 模型 api_url 中的 ${_env.plugin_url_params.VAR} 占位符按默认环境解析；
+        // 回源按 (envId, 转发 workspace) 维度收口
+        environmentId = agentServiceProxyService.resolveEnvironmentId(projectId, workspaceId, environmentId);
         return runAssets(projectId, workspaceId, environmentId, workflowId, conversationId, version, stream, body,
             httpHeaders);
     }

@@ -46,6 +46,8 @@ import javax.annotation.PostConstruct;
 @Component
 @Slf4j
 public class JiuwenEventProcessor {
+    static final String DISPLAY_INPUTS = "display_inputs";
+
 
     private static final String USER_FIELDS = "userFields";
 
@@ -237,7 +239,7 @@ public class JiuwenEventProcessor {
         nodeRun.setInputs(parseParams(eventData.getInputs()));
 
         nodeRun.setOutputs(parseParams(eventData.getOutputs()));
-        nodeRun.setMetadata(eventData.getMetaData());
+        nodeRun.setMetadata(parseNodeMetadata(eventData.getMetaData()));
         nodeRun.setAgentId(eventData.getAgentId());
         nodeRun.setMemory(eventData.getMemory());
 
@@ -310,6 +312,16 @@ public class JiuwenEventProcessor {
             }
         }
         return nodeRun;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> parseNodeMetadata(Map<String, Object> metadata) {
+        if (metadata == null || !(metadata.get(DISPLAY_INPUTS) instanceof Map<?, ?> displayInputs)) {
+            return metadata;
+        }
+        Map<String, Object> normalized = new HashMap<>(metadata);
+        normalized.put(DISPLAY_INPUTS, parseParams((Map<String, Object>) displayInputs));
+        return normalized;
     }
 
     @SuppressWarnings("unchecked")

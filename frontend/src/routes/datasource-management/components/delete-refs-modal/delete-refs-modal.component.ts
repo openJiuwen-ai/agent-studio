@@ -103,21 +103,23 @@ export class DeleteRefsModalComponent {
     const url = window.location.href?.split('/home');
     const prefixUrl = url[0];
     const { app_type, app_id, app_version } = row;
+    // 跨空间引用按行内 app_workspace_id 跳转，避免打开当前工作空间的错误页面或无权限页面
+    const workspaceId = row.app_workspace_id || this.workspaceId;
 
     if (app_type === 'workflow') {
       window.open(
-        `${prefixUrl}/home/agent-center/app-flow/flow?id=${app_id}${app_version ? '&versionId=' + app_version : ''}&workspace_id=${this.workspaceId}`,
+        `${prefixUrl}/home/agent-center/app-flow/flow?id=${app_id}${app_version ? '&versionId=' + app_version : ''}&workspace_id=${workspaceId}`,
         '_blank'
       );
     } else if (app_type === 'agent') {
       if (row.is_controller) {
         window.open(
-          `${prefixUrl}/home/agent-center/app-flow/flow?id=${app_id}${app_version ? '&versionId=' + app_version : ''}&type=multi&workspace_id=${this.workspaceId}`,
+          `${prefixUrl}/home/agent-center/app-flow/flow?id=${app_id}${app_version ? '&versionId=' + app_version : ''}&type=multi&workspace_id=${workspaceId}`,
           '_blank'
         );
         return;
       }
-      window.open(`${prefixUrl}/home/agent-center/app-agent/detail?agentId=${app_id}${app_version ? '&versionId=' + app_version : ''}`, '_blank');
+      window.open(`${prefixUrl}/home/agent-center/app-agent/detail?agentId=${app_id}${app_version ? '&versionId=' + app_version : ''}&workspace_id=${workspaceId}`, '_blank');
     }
   }
 }

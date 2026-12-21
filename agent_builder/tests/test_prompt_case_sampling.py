@@ -57,6 +57,7 @@ def test_real_evaluation_rows_are_not_selected_again(
     evaluator = object.__new__(JointEvaluatorWithRef)
     evaluator.eval_mode = TuneConstant.EVALUATION_METHOD_TEXT
     evaluator.llm_parallel = 1
+    evaluator.execute_num = 1
     evaluator.handle_inference_retry = Mock(
         side_effect=[
             {"content": "Wrong" if index == failed_index else case.get("label")}

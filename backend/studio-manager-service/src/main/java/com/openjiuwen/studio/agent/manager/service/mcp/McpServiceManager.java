@@ -69,6 +69,7 @@ import com.openjiuwen.studio.agent.manager.enums.McpNodeType;
 import com.openjiuwen.studio.agent.manager.mapper.EnvironmentManagerMapper;
 import com.openjiuwen.studio.agent.manager.mapper.MappingMapper;
 import com.openjiuwen.studio.agent.manager.service.AssetShelfPermissionValidator;
+import com.openjiuwen.studio.agent.manager.service.AssetCategoryValidator;
 import com.openjiuwen.studio.agent.manager.service.IMcpServiceManagerService;
 import com.openjiuwen.studio.agent.manager.service.mcp.apigservice.ApiMcpService;
 import com.openjiuwen.studio.agent.manager.service.mcp.apigservice.bean.ApigRequsetDto;
@@ -244,6 +245,9 @@ public class McpServiceManager implements IMcpServiceManagerService {
 
     @Autowired
     private AssetShelfPermissionValidator shelfPermissionValidator;
+
+    @Autowired
+    private AssetCategoryValidator assetCategoryValidator;
 
     @Resource
     private McpUtil mcpUtil;
@@ -568,8 +572,9 @@ public class McpServiceManager implements IMcpServiceManagerService {
         String tenantId = RequestContextUtils.getRequestUserDomainId();
 
 
-        McpServerEntity serverEntity = serverDao.selectById(serverId);
+        McpServerEntity serverEntity = serverDao.selectByIdAndDeletedFalse(serverId);
         if (serverEntity == null) {
+            // 不存在或已下架（deleted=true）统一返回不存在，下架条目不进入详情/不累加浏览计数（FR-10/AC-14）
             throw new AgentStudioException(StudioError.MCP_SERVICE_NOT_EXIST);
         }
         // 白名单放行：inner 全租户可见；private 仅本租户可见；其余（脏数据孤儿）404
@@ -618,6 +623,11 @@ public class McpServiceManager implements IMcpServiceManagerService {
         serviceEntity.setAuthInfo(mcpBase.anonymizeAuthInfo(serviceEntity.getAuthInfo()));
         McpServiceDetailInfoDto mcpServiceDetailInfoDto = mcpUtil.serviceEntity2McpServiceDetailInfoDto(serviceEntity);
         log.info("Converted service entity to DTO. Service ID: {}", serviceId);
+
+        // FEAT-134: 导入待补配标记透传（前端据此展示补配提示）
+        mcpServiceDetailInfoDto.setImportConfigPending(
+            Boolean.TRUE.equals(serviceEntity.getImportConfigPending()));
+        mcpServiceDetailInfoDto.setImportConfigPaths(serviceEntity.getImportConfigPaths());
 
         mcpServiceDetailInfoDto.setServerConfig(encryptionAdapter.decrypt(mcpServiceDetailInfoDto.getServerConfig()));
 
@@ -864,6 +874,9 @@ public class McpServiceManager implements IMcpServiceManagerService {
                 req.getServiceId(), service.getFcInstanceStatus(), StringUtils.isBlank(service.getTools()));
             throw new AgentStudioException(StudioError.ASSET_NOT_PUBLISHABLE);
         }
+        // FR-03：行业分类须校验存在于 t_pe_industry（library_type='mcp'），非法值 fail-closed 拒绝，不留半成品；
+        // 缺省（req.category 为空）沿用既有目录值，跳过校验
+        assetCategoryValidator.validateCategoryExists(req.getCategory(), AssetCategoryValidator.LIBRARY_TYPE_MCP);
         // 同一实例重复上架：去重并刷新快照（并发由 source_instance_id 唯一索引兜底）；
         // readme/category 未重新填写时保留既有目录值（避免二次上架把已填内容覆盖清空）
         McpServerEntity existing = serverDao.selectBySourceInstanceId(req.getServiceId());
@@ -1067,11 +1080,11 @@ public class McpServiceManager implements IMcpServiceManagerService {
             ImageBase64Utils.validateImage(serviceDeployReq.getIcon());
         }
 
+        // #1785 空鉴权对象归一化（{} → null）：无鉴权创建不再落空凭据；
+        // 显式提交 {} 视为清空鉴权（authInfoPresent 记录归一化前的提交事实）
+        boolean authInfoPresent = serviceDeployReq.getAuthInfo() != null;
+        serviceDeployReq.setAuthInfo(mcpBase.normalizeAuthInfo(serviceDeployReq.getAuthInfo()));
         mcpBase.validAuthInfo(serviceDeployReq.getAuthInfo());
-        // FEAT-093 动态鉴权头 vs serverConfig 固定请求头同名拒绝
-        // （固定头先注入、动态凭证头按绑定值注入，同名互相覆盖）
-        mcpBase.validDynamicAuthHeaderConflict(serviceDeployReq.getAuthInfo(),
-            serviceDeployReq.getServerConfig());
 
         // authInfo信息加密
         serviceDeployReq.setAuthInfo(mcpBase.encryptedAuthInfo(serviceDeployReq.getAuthInfo()));
@@ -1098,6 +1111,13 @@ public class McpServiceManager implements IMcpServiceManagerService {
                 }
                 // updateMcp 方法已修改，会将状态置为 CREATING_STACK
                 updateMcp(serviceDetail, tenantId, projectId, workspaceId);
+                // PR 2827 评审 C：显式空鉴权（{} 归一化 null）走动态 update 会跳过
+                // auth_info 列，已存在服务的旧凭据须专门置 NULL（与 modifyService
+                // 清空口径一致，防 exchangeTokenByAuth 继续读旧凭据注入出站请求）
+                if (authInfoPresent && serviceDeployReq.getAuthInfo() == null) {
+                    log.info("FEAT-1785: clearing auth_info for existing service {} on deploy", serviceId);
+                    this.serviceDao.clearAuthInfo(serviceId);
+                }
             } else {
                 log.info("Creating new service.");
 
@@ -3201,22 +3221,21 @@ public class McpServiceManager implements IMcpServiceManagerService {
             }
         }
 
+        // #1785 空鉴权归一化：未传 auth_info（null）按「保持原值」处理；
+        // 显式提交 {}（无鉴权保存）归一化为 null，按「清空鉴权」处理
+        boolean authInfoPresent = serviceReq.getAuthInfo() != null;
+        serviceReq.setAuthInfo(mcpBase.normalizeAuthInfo(serviceReq.getAuthInfo()));
         mcpBase.validAuthInfo(serviceReq.getAuthInfo());
-        // FEAT-093 动态鉴权头 vs serverConfig 固定请求头同名拒绝。生效面取
-        // 「本请求改了哪个就用哪个」：serverConfig 未传时用存量解密串，
-        // authInfo 未传时用存量解密鉴权——否则只查请求体两个都非空的组合，
-        // 会漏掉「本次只改 headers、鉴权维持 DYNAMIC」的冲突面
-        String effectiveServerConfig = StringUtils.isNotBlank(serviceReq.getServerConfig())
-            ? serviceReq.getServerConfig()
-            : encryptionAdapter.decrypt(mcpServiceFromDb.getServerConfig());
-        AuthInfo effectiveAuthInfo = Objects.nonNull(serviceReq.getAuthInfo())
-            ? serviceReq.getAuthInfo()
-            : mcpBase.decryptedAuthInfo(mcpServiceFromDb.getAuthInfo());
-        mcpBase.validDynamicAuthHeaderConflict(effectiveAuthInfo, effectiveServerConfig);
         // 判断oauth是否更新，如果更新，则需要重新部署MCP
         boolean isAUthInfoUpdated = false;
         if (serviceReq.getAuthInfo() != null) {
             isAUthInfoUpdated = !serviceReq.getAuthInfo().equals(mcpBase.decryptedAuthInfo(mcpServiceFromDb.getAuthInfo()));
+        } else if (authInfoPresent) {
+            // #1785 显式提交空鉴权 = 清空：存量确有有效鉴权时视为鉴权变更（触发重部署）。
+            // 有效鉴权判定只看结构与字段存在性，不依赖解密——#1806 已删除的动态鉴权
+            // 同名校验（validDynamicAuthHeaderConflict）是此前唯一的存量解密方，
+            // 现链路不存在原地解密，也无二次解密面（PR 2827 二轮评审口径保留）
+            isAUthInfoUpdated = mcpBase.hasEffectiveAuthInfo(mcpServiceFromDb.getAuthInfo());
         }
         // authInfo信息加密
         serviceReq.setAuthInfo(mcpBase.encryptedAuthInfo(serviceReq.getAuthInfo()));
@@ -3244,6 +3263,16 @@ public class McpServiceManager implements IMcpServiceManagerService {
 
         int count = this.serviceDao.update(modifyService);
         log.info("Service update result: {} rows affected.", count);
+
+        // #1785 显式清空鉴权：update 的 dynamic SQL 对 authInfo=null 跳过该列，
+        // 须专门置 NULL 才能把存量鉴权真正清掉。走只清 auth_info 的专用语句
+        // （PR 2827 评审：updateAuthInfo 无条件 SET fc_instance_status，若在此
+        // 借道清空，shouldTriggerAsync=false 的普通编辑会把服务永久卡在“部署中”；
+        // 部署状态由上方 shouldTriggerAsync 分支与异步任务管理）
+        if (count > 0 && authInfoPresent && serviceReq.getAuthInfo() == null) {
+            log.info("FEAT-1785: clearing auth_info for service {} on explicit empty auth", serviceReq.getId());
+            this.serviceDao.clearAuthInfo(serviceReq.getId());
+        }
 
         // 使用 shouldTriggerAsync 判断，且在异步线程中重新查询完整实体
         if (count > 0 && shouldTriggerAsync) {
@@ -3274,6 +3303,14 @@ public class McpServiceManager implements IMcpServiceManagerService {
             });
         }
 
+        // ==================== FEAT-134: 导入待补配确认 ====================
+        // 用户勾选"已完成目标环境补配"并保存成功后，清除待补配标记及路径。
+        // 该字段不改变 auth scope，也不表示连接验证成功；可用性以重载结果为准。
+        if (Boolean.TRUE.equals(serviceReq.getConfirmImportConfig())) {
+            log.info("FEAT-134: clearing import_config_pending for service {}", serviceReq.getId());
+            this.serviceDao.markImportConfigured(serviceReq.getId(), tenantId, workspaceId);
+        }
+
         return count > 0;
     }
 
@@ -3298,6 +3335,8 @@ public class McpServiceManager implements IMcpServiceManagerService {
         String fcInstanceUrl = EnumMcpStatus.CREATING_STACK.getValue();
         // 清空旧的失败原因
         String failReason = "";
+        // #1785 空鉴权对象归一化（{} → null），清空鉴权不再落空凭据
+        authInfo = mcpBase.normalizeAuthInfo(authInfo);
         mcpBase.validAuthInfo(authInfo);
         AuthInfo authInfoEncrypted = mcpBase.encryptedAuthInfo(authInfo);  // authInfo key值加密
         int count = this.serviceDao.updateAuthInfo(id, authInfoEncrypted, fcInstanceUrl, failReason);
@@ -3458,5 +3497,125 @@ public class McpServiceManager implements IMcpServiceManagerService {
             // host 不是合法的IP地址，可能是域名，不进行网段判断
             log.warn("Host is not a valid IP address, skip subnet check: {}", host);
         }
+    }
+
+    // ==================== FEAT-134: MCP 服务导入导出与重载 ====================
+
+        @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.context.ApplicationContext feApplicationContext;
+
+    private com.openjiuwen.studio.agent.manager.service.mcp.transfer.McpTransferService getMcpTransferService() {
+        return feApplicationContext.getBean(com.openjiuwen.studio.agent.manager.service.mcp.transfer.McpTransferService.class);
+    }
+
+    private com.openjiuwen.studio.agent.manager.service.mcp.transfer.McpOperationService getMcpFeOperationService() {
+        return feApplicationContext.getBean(com.openjiuwen.studio.agent.manager.service.mcp.transfer.McpOperationService.class);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.openjiuwen.studio.agent.manager.service.mcp.transfer.McpOperationDao mcpFeOperationDao;
+
+    @Override
+    public String exportMcpServices(String projectId, String workspaceId,
+        com.openjiuwen.studio.agent.manager.dto.McpTransferExportReq req) {
+        log.info("operation log {}:export mcp services, selection={}", projectId, req.getSelection());
+        return getMcpTransferService().exportServices(projectId, workspaceId, req);
+    }
+
+    @Override
+    public com.openjiuwen.studio.agent.manager.dto.McpTransferOperationResp importMcpServices(String projectId,
+        String workspaceId, String fileContent) {
+        log.info("operation log {}:import mcp services", projectId);
+        com.openjiuwen.studio.agent.manager.dto.McpTransferOperationResp accepted =
+            getMcpTransferService().importServices(projectId, workspaceId, fileContent);
+        // 事务提交后投递异步刷新
+        getMcpTransferService().submitImportRefresh(accepted.getOperationId());
+        return accepted;
+    }
+
+    @Override
+    public com.openjiuwen.studio.agent.manager.dto.McpTransferOperationResp reloadMcpService(String projectId,
+        String workspaceId, String serviceId) {
+        log.info("operation log {}:reload mcp service {}", projectId, serviceId);
+        String tenantId = RequestContextUtils.getRequestUserDomainId();
+        McpServiceEntity entity = serviceDao.getMcpServiceById(serviceId, tenantId, CommonUtil.getDeptCode(),
+            projectId, workspaceId);
+        if (entity == null) {
+            throw new AgentStudioException(StudioError.MCP_SERVICE_NOT_EXIST);
+        }
+        // 可重载状态校验：creatingStack/deleting/deleted/notInstalled 拒绝
+        if (EnumMcpStatus.CREATING_STACK.getValue().equals(entity.getFcInstanceStatus())
+            || EnumMcpStatus.DELETING.getValue().equals(entity.getFcInstanceStatus())
+            || EnumMcpStatus.DELETED.getValue().equals(entity.getFcInstanceStatus())
+            || EnumMcpStatus.NOT_INSTALLED.getValue().equals(entity.getFcInstanceStatus())) {
+            throw new AgentStudioException(StudioError.MCP_OPERATION_IN_PROGRESS,
+                "service status " + entity.getFcInstanceStatus() + " is not reloadable");
+        }
+        // 共享源/全局对象不能从消费空间重载
+        if (entity.getIsShare() == 1 || "global".equals(entity.getVisibility())) {
+            throw new AgentStudioException(StudioError.MCP_SERVICE_NOT_EXIST,
+                "shared source instances cannot be reloaded from consumer workspace");
+        }
+
+        com.openjiuwen.studio.agent.manager.entity.McpOperationEntity operation =
+            new com.openjiuwen.studio.agent.manager.entity.McpOperationEntity();
+        operation.setId(java.util.UUID.randomUUID().toString().replace("-", ""));
+        operation.setOperationType(com.openjiuwen.studio.agent.manager.dto.McpTransferOperationResp.TYPE_RELOAD);
+        operation.setTenantId(tenantId);
+        operation.setProjectId(projectId);
+        operation.setWorkspaceId(workspaceId);
+        operation.setCreatorId(String.valueOf(RequestContextUtils.getRequestUserId()));
+        operation.setStatus(com.openjiuwen.studio.agent.manager.dto.McpTransferOperationResp.STATUS_RUNNING);
+        operation.setTotal(1);
+        operation.setCreatedCount(0);
+        operation.setSuccessCount(0);
+        operation.setFailedCount(0);
+        operation.setCreatedDate(new Timestamp(System.currentTimeMillis()));
+        operation.setDeadlineDate(new Timestamp(System.currentTimeMillis()
+            + com.openjiuwen.studio.agent.manager.service.mcp.transfer.McpOperationService.OPERATION_DEADLINE_MILLIS));
+        mcpFeOperationDao.insertOperation(operation);
+
+        com.openjiuwen.studio.agent.manager.entity.McpOperationItemEntity item =
+            new com.openjiuwen.studio.agent.manager.entity.McpOperationItemEntity();
+        item.setOperationId(operation.getId());
+        item.setItemIndex(0);
+        item.setServiceId(serviceId);
+        item.setOriginalName(entity.getName());
+        item.setActualName(entity.getName());
+        item.setStatus("PENDING");
+        item.setStartedDate(new Timestamp(System.currentTimeMillis()));
+        mcpFeOperationDao.insertOperationItem(item);
+
+        if (!mcpFeOperationDao.claimOperationOnService(serviceId, tenantId, projectId, workspaceId,
+            operation.getId())) {
+            // 抢锁失败：item 落终态 FAILED（否则永久 PENDING——回收只扫 RUNNING 操作，
+            // 而该操作已置 INTERRUPTED 不在回收范围）
+            item.setStatus("FAILED");
+            item.setRefreshStatus("FAILED");
+            item.setErrorCode(StudioError.MCP_OPERATION_IN_PROGRESS.getCode());
+            item.setSafeReason("another operation is active on this service");
+            item.setFinishedDate(new Timestamp(System.currentTimeMillis()));
+            mcpFeOperationDao.finishOperationItem(item);
+            mcpFeOperationDao.markOperationInterrupted(operation.getId());
+            throw new AgentStudioException(StudioError.MCP_OPERATION_IN_PROGRESS,
+                "another operation is active on this service");
+        }
+
+        getMcpFeOperationService().submitReload(operation.getId());
+
+        com.openjiuwen.studio.agent.manager.dto.McpTransferOperationResp resp =
+            new com.openjiuwen.studio.agent.manager.dto.McpTransferOperationResp();
+        resp.setOperationId(operation.getId());
+        resp.setOperationType(operation.getOperationType());
+        resp.setStatus(operation.getStatus());
+        resp.setTotal(1);
+        resp.setServiceId(serviceId);
+        return resp;
+    }
+
+    @Override
+    public com.openjiuwen.studio.agent.manager.dto.McpTransferOperationResp getMcpOperationResult(String projectId,
+        String workspaceId, String operationId) {
+        return getMcpFeOperationService().getOperationResult(projectId, workspaceId, operationId);
     }
 }

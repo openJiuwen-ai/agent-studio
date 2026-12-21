@@ -20,6 +20,7 @@ from agent_builder.prompt.tune.base.case import CaseManager
 from agent_builder.prompt.tune.base.constant import TuneConstant
 from agent_builder.prompt.tune.base.context import History
 from agent_builder.prompt.tune.base.context_manager import ContextManager
+from agent_builder.prompt.tune.base.similarity import normalize_text
 from agent_builder.prompt.tune.base.utils import (
     LLMModelProcess,
     OptimizeInfo,
@@ -46,7 +47,7 @@ from agent_builder.adapter.task_info import TaskInfo
 CANCEL_EVENT = "cancel_event"
 
 
-def _get_history_field(item, field_name, default=None):
+def get_history_field(item, field_name, default=None):
     """读取 history 元素字段，兼容 History(BaseModel) 对象与 dict 两种形态。"""
     if isinstance(item, dict):
         return item.get(field_name, default)
@@ -74,6 +75,9 @@ class JointOptimizer:
     def __init__(self):
         self.model = None
         self.assistant_model = None
+        # 候选生成专用模型（高温），示例/指令等"生成类"调用使用；
+        # 评估/推理等要求稳定性的调用仍使用 self.model
+        self.gen_model = None
         self.evaluator = None
         self.dataset = None
         self.params = JointParams()
@@ -83,6 +87,9 @@ class JointOptimizer:
         self.variable = []
         self.prompt_pool = load_prompt_pool_from_yaml()
         self.selected_optimizer: Optional[BasicOptimizer] = None
+        # 示例轮跨轮记忆：记录每轮生成过的示例段（含部署示例），
+        # 防止输入不变时每轮重复生成同一示例、重复评估并重复记录版本
+        self._seen_example_parts: List[str] = []
 
     @staticmethod
     def get_opt_schema(placeholder):
@@ -274,7 +281,9 @@ class JointOptimizer:
             raise OnStopException(f"Task {task_id} stopped")
         return True
 
-    def chat_completion(self, user_prompt, system_prompt=None, is_assistant=False):
+    def chat_completion(
+        self, user_prompt, system_prompt=None, is_assistant=False, use_gen_model=False
+    ):
         """
         Generates a chat response from user and optional system prompts
         """
@@ -284,11 +293,12 @@ class JointOptimizer:
         messages.append({"role": "user", "content": user_prompt})
         for i in range(TuneConstant.DEFAULT_LLM_CHAT_RETRY_TIMES):
             try:
-                response = (
-                    self.assistant_model.chat(messages)
-                    if is_assistant
-                    else self.model.chat(messages)
-                )
+                if is_assistant:
+                    response = self.assistant_model.chat(messages)
+                elif use_gen_model and self.gen_model is not None:
+                    response = self.gen_model.chat(messages)
+                else:
+                    response = self.model.chat(messages)
                 if not response or response.get("content") is None:
                     raise JiuWenBaseException(
                         StatusCode.LLM_FALSE_RESULT_ERROR.code,
@@ -434,7 +444,9 @@ class JointOptimizer:
                     placeholders_to_update[i]["content"] = content
                     break
 
-    def generate_best_examples(self, progress_info: Dict[str, Any]) -> List:
+    def generate_best_examples(
+        self, progress_info: Dict[str, Any], extra_guidance: str = None
+    ) -> List:
         """
         Generates optimized examples based on critique and error data for a task
         """
@@ -477,9 +489,13 @@ class JointOptimizer:
                 task_description=self.params.filled_instruction,
                 num_examples=self.params.cot_example_num,
             )
+            if extra_guidance:
+                few_shot_opt_prompt += extra_guidance
 
             # 获取模型返回的 synthetic examples
-            response = self.chat_completion(few_shot_opt_prompt)
+            response = self.chat_completion(
+                few_shot_opt_prompt, use_gen_model=True
+            )
             return self.extract_examples_frm_response(response)
 
         except (KeyError, TypeError, AttributeError) as e:
@@ -487,7 +503,9 @@ class JointOptimizer:
             logger.info(f"Error generating best examples: {e}")
             return []
 
-    def select_best_examples(self, progress_info: Dict[str, Any]) -> List:
+    def select_best_examples(
+        self, progress_info: Dict[str, Any], extra_guidance: str = None
+    ) -> List:
         """
         Selects the best examples for a task based on error data and ground truth
         """
@@ -520,9 +538,13 @@ class JointOptimizer:
                 num_examples=self.params.example_num,
                 error_examples=example_string_error,
             )
+            if extra_guidance:
+                few_shot_opt_prompt += extra_guidance
 
             # 获取模型生成的 synthetic examples
-            response = self.chat_completion(few_shot_opt_prompt)
+            response = self.chat_completion(
+                few_shot_opt_prompt, use_gen_model=True
+            )
             return self.extract_examples_frm_response(response)
 
         except (KeyError, TypeError, AttributeError, IndexError) as e:
@@ -541,7 +563,9 @@ class JointOptimizer:
                 answer=answer,
             )
 
-            response = self.chat_completion(user_prompt=prompt_template)
+            response = self.chat_completion(
+                user_prompt=prompt_template, use_gen_model=True
+            )
             return response
 
         except (KeyError, TypeError, AttributeError):
@@ -578,7 +602,7 @@ class JointOptimizer:
         return History(
             optimized_prompt=base_prompt,
             iteration_round=0,
-            success_rate=self.acc_base,
+            success_rate=round(self.acc_base, 2),
             evaluations=evaluations,
         )
 
@@ -652,6 +676,19 @@ class JointOptimizer:
             else self.dataset
         )
 
+    @staticmethod
+    def _build_opt_gen_model(model_info: LLMModelInfo) -> LLMModelProcess:
+        """优化器候选生成专用模型：调用方未显式指定温度时使用更高的预设值，
+        提升候选多样性、降低与原提示词重复的概率；评估/推理模型不受影响。"""
+        overrides = {}
+        if "temperature" not in model_info.model_fields_set:
+            overrides["temperature"] = TuneConstant.DEFAULT_OPTIMIZE_GEN_TEMPERATURE
+        if "top_p" not in model_info.model_fields_set:
+            overrides["top_p"] = TuneConstant.DEFAULT_OPTIMIZE_GEN_TOP_P
+        if overrides:
+            model_info = model_info.model_copy(update=overrides)
+        return LLMModelProcess(model_info)
+
     def do_optimize(
         self,
         task_info: TaskInfo,
@@ -688,6 +725,7 @@ class JointOptimizer:
         try:
             self.model = LLMModelProcess(model_info)
             self.assistant_model = LLMModelProcess(assistant_info)
+            self.gen_model = self._build_opt_gen_model(model_info)
             if (
                 optimize_info.user_compare_options
                 == TuneConstant.LLM_EVALUATION_TYPE_SUBJECTIVE
@@ -711,7 +749,7 @@ class JointOptimizer:
 
             optimize_algo_config = OptimizeAlgoConfig(
                 params=self.params,
-                model=self.model,
+                model=self.gen_model,
                 stop_event=progress_info.get("cancel_event"),
                 evaluator=self.evaluator,
                 tools=progress_info.get("optimize_info").tools,
@@ -735,7 +773,10 @@ class JointOptimizer:
             baseline_history = self.evaluate_baseline(progress_info)
 
             self.prepare_few_shot_examples()
-            if baseline_history.success_rate >= self.params.early_stop_score:
+            # 早停用原始精度 self.acc_base 比较，不用 baseline_history.success_rate
+            # （后者为展示已 round 两位，0.996→1.0 会误判早停；与后续迭代循环用
+            # 未四舍五入的 self.acc_base 保持一致）
+            if self.acc_base >= self.params.early_stop_score:
                 logger.info(
                     "Early stopping activated due to target accuracy being reached."
                 )
@@ -772,6 +813,11 @@ class JointOptimizer:
                 )
                 check_point[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
                 check_point["run_time"] = calc_run_time(check_point["create_time"])
+                # 同步 error_msg 到本地 progress_info：get_checkpoint 返回深拷贝，
+                # error_msg 只写 check_point 会让缓存中的 progress_info 保留旧
+                # error_msg（空），iter_num==0 路径 get 读回缓存会丢失败原因（巡检 #24）
+                if check_point is not progress_info:
+                    progress_info["error_msg"] = check_point["error_msg"]
                 if ContextManager().has_store():
                     try:
                         ContextManager().store_context(task_info.task_id, check_point)
@@ -787,6 +833,31 @@ class JointOptimizer:
     def continue_optimize(self, task_id: str):
         """continue optimize"""
         progress_info = ContextManager().get_checkpoint(task_id)
+        # 进程重启后内存检查点丢失，从 DB 恢复 progress_info（含 dedup_memory），
+        # 避免续跑丢失跨进程去重记忆
+        if progress_info is None:
+            try:
+                progress_info = ContextManager().load_context(task_id)
+            except Exception as e:
+                progress_info = {
+                    "id": task_id,
+                    "error_msg": (
+                        f"Joint optimize continue_optimize failed: "
+                        f"checkpoint missing and load_context error: {e}"
+                    ),
+                }
+                progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
+                progress_info["run_time"] = 0
+                return progress_info
+        if progress_info is None:
+            progress_info = {
+                "id": task_id,
+                "error_msg": "Joint optimize continue_optimize failed: "
+                "checkpoint and store both empty",
+            }
+            progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
+            progress_info["run_time"] = 0
+            return progress_info
         progress_info["id"] = task_id
         ContextManager().set(task_id, progress_info)
         new_run_time = calc_run_time(progress_info.get("create_time"))
@@ -797,35 +868,68 @@ class JointOptimizer:
             task_id, TaskStatus.TASK_STATUS, TaskStatus.TASK_RUNNING
         )
         check_not_none_with_alias(progress_info, "progress_info")
-        raw_templates = progress_info["raw_templates"]
-        optimize_info = progress_info["optimize_info"]
-        model_info = progress_info["model_info"]
-        assistant_info = progress_info["assistant_info"]
+        raw_templates = progress_info.get("raw_templates")
+        optimize_info = progress_info.get("optimize_info")
+        model_info = progress_info.get("model_info")
+        assistant_info = progress_info.get("assistant_info")
         is_loaded = self.load_state(progress_info)
         if optimize_info is None or not is_loaded:
             progress_info["error_msg"] = (
                 "Joint optimize continue_optimize failed, optimize_info is None"
             )
             progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
-            progress_info["run_time"] = calc_run_time(progress_info["create_time"])
-            return
+            progress_info["run_time"] = calc_run_time(progress_info.get("create_time"))
+            return progress_info
         if self.iter_num == 0:
             self.do_optimize(
                 TaskInfo(
                     task_id,
-                    progress_info["name"],
-                    progress_info["desc"],
-                    progress_info["create_time"],
+                    progress_info.get("name"),
+                    progress_info.get("desc"),
+                    progress_info.get("create_time"),
                 ),
                 raw_templates,
                 optimize_info,
                 model_info,
                 assistant_info,
             )
+            # do_optimize 内部新建 dict 存入 ContextManager().set（缓存），
+            # 其异常路径只改该内部对象且不重抛；本地 progress_info 仅置 TASK_RUNNING，
+            # 返回它会丢最终态。从缓存/store 读回 do_optimize 写入的最新 progress_info：
+            # 非 store 模式 do_optimize 完成后 dict 留在缓存，get 可读回；
+            # store 模式 do_optimize 完成后 delete 了缓存，状态已落库，
+            # 需 load_context 从 store 读回最终态
+            latest = ContextManager().get(task_id)
+            if latest is None and ContextManager().has_store():
+                try:
+                    latest = ContextManager().load_context(task_id)
+                except Exception as load_err:
+                    import traceback
+                    logger.error(
+                        f"continue_optimize load final state from store failed: "
+                        f"{load_err}\n{traceback.format_exc()}"
+                    )
+            if latest is not None:
+                # load_context 恢复的 context 不含 id（_load_job_info 不回填），
+                # 下游按 progress_info['id'] 取值会 KeyError，补齐（第11项字段比对）
+                if "id" not in latest:
+                    latest["id"] = task_id
+                progress_info = latest
+            elif ContextManager().has_store():
+                # store 模式 do_optimize 已 delete 缓存且 load_context 读回失败，
+                # 本地 progress_info 仅 TASK_RUNNING 无最终态——标 FAILED 避免误报 RUNNING
+                # （非 store 模式 get 读回 None 是正常完成未留缓存，保留本地 RUNNING）
+                progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
+                progress_info["error_msg"] = (
+                    progress_info.get("error_msg", "")
+                    or "continue_optimize: load final state from store failed"
+                )
+                progress_info["run_time"] = calc_run_time(progress_info.get("create_time"))
         else:
             try:
                 self.model = LLMModelProcess(model_info)
                 self.assistant_model = LLMModelProcess(assistant_info)
+                self.gen_model = self._build_opt_gen_model(model_info)
                 if (
                     optimize_info.user_compare_options
                     == TuneConstant.LLM_EVALUATION_TYPE_SUBJECTIVE
@@ -845,9 +949,15 @@ class JointOptimizer:
                 self.evaluator = JointEvaluatorWithRef(
                     model_info, assistant_info, optimize_info, result_compare_prompt
                 )
+                # store 续跑恢复的 progress_info 不含 cancel_event（load_progress 不回填
+                # 且 get_checkpoint 的 threading.Event() 补丁不覆盖 store 路径）；
+                # OptimizeAlgoConfig.stop_event 非 Optional，缺则 pydantic ValidationError
+                # 或后续 _check_event 对 None 调 is_set 抛 AttributeError，续跑必 FAILED
+                if not progress_info.get(CANCEL_EVENT):
+                    progress_info[CANCEL_EVENT] = threading.Event()
                 optimize_algo_config = OptimizeAlgoConfig(
                     params=self.params,
-                    model=self.model,
+                    model=self.gen_model,
                     stop_event=progress_info.get("cancel_event"),
                     evaluator=self.evaluator,
                     tools=progress_info.get("optimize_info").tools,
@@ -857,6 +967,19 @@ class JointOptimizer:
                 self.selected_optimizer = get_selected_algorithm(
                     optimize_info.optimize_algo, optimize_algo_config
                 )
+                # 续跑恢复指令级去重记忆：selected_optimizer 刚重建，
+                # 从 checkpoint 恢复历史候选记忆，避免重新生成并评估已见候选
+                if self.selected_optimizer is not None:
+                    self.selected_optimizer.seen_prompts = list(
+                        progress_info.get("seen_prompts", [])
+                    )
+                    self.selected_optimizer.seen_instructions = list(
+                        progress_info.get("seen_instructions", [])
+                    )
+                    # 续跑恢复累计跳过轮次，避免续跑后从 0 开始覆盖已持久化的 skipped_rounds
+                    self.selected_optimizer.skip_rounds = progress_info.get(
+                        "skipped_rounds", 0
+                    ) or 0
                 logger.info(f"external knowledge: {self.params.external_knowledge}")
                 self.dataset = CaseManager.validate_with_convert(
                     [case.model_dump() for case in optimize_info.cases],
@@ -866,7 +989,12 @@ class JointOptimizer:
                 self.variable = self._get_variable_from_dataset(
                     self.dataset, raw_templates[0]
                 )
-                progress_info[CANCEL_EVENT] = threading.Event()
+                # 复用上文 line 948 已补的 cancel_event（若已存在），不新建 Event：
+                # selected_optimizer._stop_event 已持有 line 952 传入的 Event，
+                # 新建会致 _check_event 与 _stop_event 各持不同 Event，用户停止置位后者
+                # 但前者永不被置位，取消检查失效（巡检 #20）
+                if not progress_info.get(CANCEL_EVENT):
+                    progress_info[CANCEL_EVENT] = threading.Event()
                 logger.info(f"restart task: {task_id}")
                 self._refine_task_iteratively(progress_info, self.iter_num)
             except OnStopException:
@@ -876,10 +1004,10 @@ class JointOptimizer:
                 if ContextManager().has_store():
                     ContextManager().delete(task_id)
                 logger.info(f"Joint optimize task-{task_id} stopped.")
-                return
+                return progress_info
             except Exception as e:
                 progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
-                progress_info["run_time"] = calc_run_time(progress_info["create_time"])
+                progress_info["run_time"] = calc_run_time(progress_info.get("create_time"))
                 check_point = ContextManager().get_checkpoint(task_id) or progress_info
                 if check_point:
                     check_point["error_msg"] = (
@@ -889,6 +1017,10 @@ class JointOptimizer:
                     )
                     check_point[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FAILED
                     check_point["run_time"] = calc_run_time(check_point["create_time"])
+                    # 同步到本地 progress_info：get_checkpoint 返回深拷贝，error_msg
+                    # 只写 check_point 会让返回的本地对象保留旧 error_msg（异常原因丢失）
+                    if check_point is not progress_info:
+                        progress_info["error_msg"] = check_point["error_msg"]
                     if ContextManager().has_store():
                         try:
                             ContextManager().store_context(task_id, check_point)
@@ -899,6 +1031,8 @@ class JointOptimizer:
                         ContextManager().delete(task_id)
                     else:
                         ContextManager().set_checkpoint(task_id, check_point)
+        # G.CTL.01: 统一返回 progress_info，覆盖 iter_num==0 / 成功 / except 落空路径
+        return progress_info
 
     def save_state(
         self,
@@ -927,6 +1061,18 @@ class JointOptimizer:
             progress_info["iter_num"] = self.iter_num
             progress_info["sampled_incorrect_data"] = self.sampled_incorrect_data
             progress_info["run_time"] = calc_run_time(progress_info["create_time"])
+            # 跨轮去重记忆持久化：continue_optimize 重建 optimizer 时恢复，
+            # 避免断点续跑丢失历史候选记忆、重新生成并评估已出现过的重复候选
+            progress_info["seen_example_parts"] = list(self._seen_example_parts)
+            if self.selected_optimizer is not None:
+                progress_info["seen_prompts"] = list(
+                    self.selected_optimizer.seen_prompts
+                )
+                progress_info["seen_instructions"] = list(
+                    self.selected_optimizer.seen_instructions
+                )
+                # 跳过轮次累计持久化：供任务结果透出"无有效候选轮次"
+                progress_info["skipped_rounds"] = self.selected_optimizer.skip_rounds
 
             if history_record:
                 if "history" not in progress_info:
@@ -941,10 +1087,10 @@ class JointOptimizer:
                 # 去重兜底：候选文本与评分完全相同的记录不重复登记，
                 # 覆盖指令精炼轮模型原样返回仍被登记的残留场景
                 duplicated = any(
-                    _get_history_field(item, "filled_prompt")
+                    get_history_field(item, "filled_prompt")
                     == history_record.filled_prompt
                     and math.isclose(
-                        _get_history_field(item, "success_rate") or 0,
+                        get_history_field(item, "success_rate") or 0,
                         history_record.success_rate or 0,
                     )
                     for item in progress_info["history"]
@@ -971,6 +1117,9 @@ class JointOptimizer:
             self.params.base_instruction, self.params.placeholder
         )
         self.sampled_incorrect_data = progress_info["sampled_incorrect_data"]
+        # 恢复跨轮去重记忆（_seen_example_parts 在 self；_seen_prompts/
+        # _seen_instructions 在 selected_optimizer，selected_optimizer 重建后恢复）
+        self._seen_example_parts = list(progress_info.get("seen_example_parts", []))
         if "cur_accuracy" not in progress_info:
             progress_info["cur_accuracy"] = [
                 hist.success_rate for hist in progress_info["history"]
@@ -1052,7 +1201,7 @@ class JointOptimizer:
 
         return example_strings
 
-    def _refine_task_instruction(self, progress_info: Dict[str, Any]) -> History:
+    def _refine_task_instruction(self, progress_info: Dict[str, Any]) -> Optional[History]:
         """
         Refines task instruction by evaluating and updating based on critique feedback
         """
@@ -1064,6 +1213,14 @@ class JointOptimizer:
         acc_tmp = opt_result.score
         sampled_incorrect_data = opt_result.error_cases
         evaluations = opt_result.evaluations
+        if meta_update_res is None:
+            # 重试耗尽仍无有效改写（重复/仅追加/解析失败）：跳过本轮，
+            # 不评估、不入历史，避免出现与基线相同的重复版本
+            logger.info(
+                "Refine instruction skipped: no valid rewrite generated after "
+                "retries."
+            )
+            return None
         if acc_tmp is None:
             raise JiuWenBaseException(
                 error_code=StatusCode.PROMPT_OPTIMIZE_REFINE_INSTRUCTION_ERROR.code,
@@ -1094,9 +1251,19 @@ class JointOptimizer:
             examples=self._prepare_examples(self.params.examples)
             + self._prepare_examples(self.params.cot_examples),
             filled_prompt=full_prompt,
-            success_rate=acc_tmp,
+            success_rate=round(acc_tmp, 2),
             iteration_round=self.iter_num,
             evaluations=evaluations,
+        )
+
+    def _build_avoid_seen_guidance(self) -> str:
+        """
+        构建示例避重指引：列出近期已生成过的示例段，要求生成明显不同的新示例
+        """
+        recent = self._seen_example_parts[-TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE:]
+        seen_string = "\n---\n".join(recent)
+        return self.prompt_pool["examples_avoid_seen_guidance"].replace(
+            "{{SEEN_EXAMPLES}}", seen_string
         )
 
     def _refine_examples(self, progress_info: Dict[str, Any]) -> Optional[History]:
@@ -1106,27 +1273,104 @@ class JointOptimizer:
         if self.params.example_num == 0 and self.params.cot_example_num == 0:
             return None
 
-        examples_tmp = (
-            self.select_best_examples(progress_info)
-            if self.params.example_num > 0
-            else None
+        current_example_part = (
+            self._prepare_example_strings(self.params.examples)
+            if self.params.examples
+            else ""
+        ) + (
+            self._prepare_example_strings(self.params.cot_examples)
+            if self.params.cot_examples
+            else ""
         )
-        cot_examples_tmp = (
-            self.generate_best_examples(progress_info)
-            if self.params.cot_example_num > 0
-            else None
-        )
+        # 部署示例纳入跨轮记忆：判定重复时不只对比部署示例，
+        # 还要对比历史轮次已生成过的示例段，防止同一未部署示例被反复生成
+        if current_example_part and not any(
+            normalize_text(current_example_part) == normalize_text(seen)
+            for seen in self._seen_example_parts
+        ):
+            self._seen_example_parts.append(current_example_part)
+            # 截断到 EXAMPLE_SEEN_MEMORY_SIZE：避免跨轮无界增长（落库 dedup_memory
+            # TEXT 超 64KB + O(n²) 比对退化），与 _build_avoid_seen_guidance 读窗口一致
+            self._seen_example_parts = self._seen_example_parts[
+                -TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE:
+            ]
 
-        example_string = (
-            self._prepare_example_strings(examples_tmp) if examples_tmp else ""
-        )
-        example_string_cot = (
-            self._prepare_example_strings(cot_examples_tmp) if cot_examples_tmp else ""
-        )
+        for attempt in range(2):
+            # 重试时注入避重指引，明确列出已尝试过的示例
+            extra_guidance = self._build_avoid_seen_guidance() if attempt == 1 else None
+            examples_tmp = (
+                self.select_best_examples(progress_info, extra_guidance=extra_guidance)
+                if self.params.example_num > 0
+                else None
+            )
+            cot_examples_tmp = (
+                self.generate_best_examples(progress_info, extra_guidance=extra_guidance)
+                if self.params.cot_example_num > 0
+                else None
+            )
 
-        full_prompt = self.prompt_combine(
-            self.params.filled_instruction, example_string, example_string_cot
-        )
+            example_string = (
+                self._prepare_example_strings(examples_tmp) if examples_tmp else ""
+            )
+            example_string_cot = (
+                self._prepare_example_strings(cot_examples_tmp) if cot_examples_tmp else ""
+            )
+
+            # 生成失败（返回空）时跳过本轮，避免评估无示例的提示词
+            if not example_string and not example_string_cot:
+                logger.info("Refine examples skipped: no examples generated.")
+                return None
+
+            full_prompt = self.prompt_combine(
+                self.params.filled_instruction, example_string, example_string_cot
+            )
+            new_example_part = example_string + example_string_cot
+            # 示例是否变化是同一性问题而非相似度问题（示例字符串带固定模板外壳，
+            # 不同内容也会高度相似），故用归一化相等判定：与部署示例或历史已见
+            # 示例重复则带避重指引重生成一次，仍重复则跳过本轮，
+            # 避免重复的全量评估与重复的迭代记录
+            new_norm = normalize_text(new_example_part)
+            is_duplicated = (
+                new_norm == normalize_text(current_example_part)
+                or normalize_text(full_prompt)
+                == normalize_text(self.params.full_prompt)
+                or any(
+                    new_norm == normalize_text(seen)
+                    for seen in self._seen_example_parts
+                )
+            )
+            if is_duplicated:
+                if attempt == 0:
+                    # 先把本轮重复示例纳入已见记忆，让下一轮 _build_avoid_seen_guidance
+                    # 能列出本轮失败的具体内容，避免重试仍产出相同示例后才被跳过
+                    self._seen_example_parts.append(new_example_part)
+                    self._seen_example_parts = self._seen_example_parts[
+                        -TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE:
+                    ]
+                    logger.info(
+                        "Refine examples: generated examples duplicated with "
+                        "deployed/seen, regenerating once with avoid-seen "
+                        "guidance."
+                    )
+                    continue
+                # 重试耗尽仍重复：累加跳过计数（_refine_examples 不调 do_optimize，
+                # skip_rounds 未累加），return None 跳过本轮
+                if self.selected_optimizer is not None:
+                    self.selected_optimizer.skip_rounds += 1
+                logger.info(
+                    "Refine examples skipped: examples duplicated with the "
+                    "deployed/seen examples after retry."
+                )
+                return None
+            break
+
+        # 通过判定的示例段纳入跨轮记忆
+        self._seen_example_parts.append(new_example_part)
+        # 截断到 EXAMPLE_SEEN_MEMORY_SIZE：避免跨轮无界增长，与读窗口一致
+        self._seen_example_parts = self._seen_example_parts[
+            -TuneConstant.EXAMPLE_SEEN_MEMORY_SIZE:
+        ]
+
         acc_tmp, sampled_incorrect_data, evaluations = self.eval(
             full_prompt, progress_info
         )
@@ -1147,13 +1391,11 @@ class JointOptimizer:
                 examples=self._prepare_examples(examples_tmp)
                 + self._prepare_examples(cot_examples_tmp),
                 filled_prompt=full_prompt,
-                success_rate=acc_tmp,
+                success_rate=round(acc_tmp, 2),
                 iteration_round=self.iter_num,
                 evaluations=evaluations,
             )
 
-        # 示例精炼未带来提升：指令与示例均未变更，不登记新版本，
-        # 避免多轮示例精炼登记出候选文本完全相同的重复版本
         return None
 
     def _refine_task_iteratively(
@@ -1191,6 +1433,17 @@ class JointOptimizer:
             if iter_num < self.params.num_iter - 1:
                 self.save_state(progress_info, record)
 
+        # 可观测性：累计跳过轮次（去重重试耗尽无有效候选）透出到任务结果，
+        # 避免任务报成功但用户看不到"无有效候选轮次"。
+        # 不设 >= num_iter 门槛——refine_task_flag 随机二选一，指令精炼实际轮次
+        # 可能少于 num_iter，_skip_rounds 达不到 num_iter；始终存累计，有跳过即 warning
+        skipped_rounds = self.selected_optimizer.skip_rounds if self.selected_optimizer else 0
+        progress_info["skipped_rounds"] = skipped_rounds
+        if skipped_rounds > 0:
+            logger.warning(
+                f"Joint optimize task finished with {skipped_rounds} refine "
+                f"round(s) skipped (no effective candidate generated)."
+            )
         progress_info[TaskStatus.TASK_STATUS] = TaskStatus.TASK_FINISHED
         progress_info["run_time"] = calc_run_time(progress_info["create_time"])
         self.save_state(progress_info, record)

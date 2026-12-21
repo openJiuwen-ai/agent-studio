@@ -266,35 +266,85 @@ class ToolFormatter:
         return default_params
 
     @staticmethod
+    def _normalize_schema_object(schema_obj: dict, invisible_names: set = None) -> dict:
+        """递归规范化对象 JSON Schema：过滤不可见字段，提升布尔型 required 到父级数组并保留合法数组型 required"""
+        invisible_names = invisible_names or set()
+        raw_required = schema_obj.get("required")
+        req_list = []
+        if isinstance(raw_required, list):
+            for r in raw_required:
+                if isinstance(r, str):
+                    req_list.append(r)
+
+        visible_properties = {}
+        for key, value in schema_obj.get("properties", {}).items():
+            if key in invisible_names or not isinstance(value, dict):
+                continue
+            if not value.get("visible", True):
+                continue
+            field_required = value.get("required")
+            if isinstance(field_required, bool):
+                if field_required and key not in req_list:
+                    req_list.append(key)
+            cleaned = {}
+            for k, v in value.items():
+                if k == "visible" or (k == "required" and isinstance(v, bool)):
+                    continue
+                cleaned[k] = v
+            if isinstance(cleaned.get("properties"), dict):
+                cleaned = ToolFormatter._normalize_schema_object(cleaned)
+            elif cleaned.get("type") == "array" and isinstance(
+                cleaned.get("items"), dict
+            ):
+                items_schema = cleaned["items"]
+                if isinstance(items_schema.get("properties"), dict):
+                    cleaned["items"] = ToolFormatter._normalize_schema_object(
+                        items_schema
+                    )
+            visible_properties[key] = cleaned
+
+        filtered_required = []
+        for r in req_list:
+            if r in visible_properties and r not in filtered_required:
+                filtered_required.append(r)
+
+        normalized = {}
+        for k, v in schema_obj.items():
+            if k not in ("properties", "required", "visible"):
+                normalized[k] = v
+        normalized["type"] = schema_obj.get("type", "object")
+        normalized["properties"] = visible_properties
+        normalized["required"] = filtered_required
+        return normalized
+
+    @staticmethod
     def _filter_visible_parameters(workflow_info: dict) -> dict:
         """
-        过滤工作流参数，只保留可见的参数
+        过滤工作流参数，只保留可见的参数，并将字段级布尔型 required 提升为标准 JSON Schema required 数组
 
         Args:
             workflow_info: 工作流信息字典
 
         Returns:
-            dict: 过滤后的工作流信息
+            dict: 过滤并规范化后的工作流信息
         """
         filtered_info = {
             "name": workflow_info.get("name"),
             "description": workflow_info.get("description", ""),
         }
 
+        invisible_names = set()
+        for arg in workflow_info.get("arguments") or []:
+            if not isinstance(arg, dict):
+                continue
+            if arg.get("visible") is False and arg.get("name"):
+                invisible_names.add(arg.get("name"))
+
         parameters = workflow_info.get("parameters", {})
         if isinstance(parameters, dict) and "properties" in parameters:
-            visible_properties = {}
-            for key, value in parameters.get("properties", {}).items():
-                if isinstance(value, dict) and value.get("visible", True):
-                    visible_properties[key] = value
-
-            filtered_info["parameters"] = {
-                "type": parameters.get("type", "object"),
-                "properties": visible_properties,
-                "required": [
-                    r for r in parameters.get("required", []) if r in visible_properties
-                ],
-            }
+            filtered_info["parameters"] = ToolFormatter._normalize_schema_object(
+                parameters, invisible_names=invisible_names
+            )
         else:
             filtered_info["parameters"] = parameters
 

@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS `t_agent` (
     `domain_id`                   VARCHAR(64)   NULL     COMMENT '租户ID',
     `agent_variables`             MEDIUMTEXT    NULL     COMMENT 'Agent自定义变量列表',
     `memory_config`               MEDIUMTEXT    NULL     COMMENT 'Agent记忆配置',
+    `context_compression`         MEDIUMTEXT    NULL     COMMENT '超长上下文压缩配置(JSON)',
     `plan_qa_independent`         TINYINT(1)    NULL     COMMENT '规划与问答模型是否独立配置',
     `plan_model`                  VARCHAR(64)   NULL     COMMENT '规划模型资产名称',
     `plan_model_deployment_id`    VARCHAR(128)  NULL     COMMENT '规划模型的deployment_id',
@@ -2013,6 +2014,54 @@ CREATE TABLE ws_mcp_service_def
     is_share                  TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否已共享（0=否，1=是)'
 );
 
+-- FEAT-134 新列走 ALTER（CREATE TABLE 不内联，与 ddl.sql:1002/1231 同款既有模式）。
+-- MySQL 无 ADD COLUMN IF NOT EXISTS；重复执行时 Duplicate column 由
+-- application-manager.yml 的 spring.sql.init.continue-on-error: true 容忍（同文件
+-- 预存在的 4 处裸 ALTER 同理）。首次执行（新库或存量库）列被加上。
+ALTER TABLE ws_mcp_service_def ADD COLUMN snapshot_revision BIGINT NOT NULL DEFAULT 0 COMMENT 'FEAT-134快照修订号';
+ALTER TABLE ws_mcp_service_def ADD COLUMN active_mcp_operation_id VARCHAR(64) NULL COMMENT 'FEAT-134活动操作声明';
+ALTER TABLE ws_mcp_service_def ADD COLUMN import_config_pending TINYINT(1) NOT NULL DEFAULT 0 COMMENT 'FEAT-134导入待补配标记';
+ALTER TABLE ws_mcp_service_def ADD COLUMN import_config_paths TEXT NULL COMMENT 'FEAT-134待补配路径';
+
+CREATE TABLE IF NOT EXISTS ws_mcp_operation
+(
+    id              VARCHAR(64) NOT NULL COMMENT '操作ID（UUID）',
+    operation_type  VARCHAR(16) NOT NULL COMMENT 'IMPORT / RELOAD',
+    tenant_id       VARCHAR(64) NOT NULL,
+    project_id      VARCHAR(64) NOT NULL,
+    workspace_id    VARCHAR(64) NOT NULL,
+    creator_id      VARCHAR(64) NOT NULL,
+    status          VARCHAR(32) NOT NULL COMMENT 'RUNNING / SUCCESS / PARTIAL_SUCCESS / FAILED / INTERRUPTED',
+    total           INT NOT NULL DEFAULT 0,
+    created_count   INT NOT NULL DEFAULT 0,
+    success_count   INT NOT NULL DEFAULT 0,
+    failed_count    INT NOT NULL DEFAULT 0,
+    created_date    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_date   TIMESTAMP NULL DEFAULT NULL,
+    deadline_date   TIMESTAMP NOT NULL COMMENT '受理时固定的执行期限',
+    PRIMARY KEY (id),
+    KEY idx_ws_mcp_operation_ws (tenant_id, project_id, workspace_id, created_date),
+    KEY idx_ws_mcp_operation_deadline (status, deadline_date)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = 'MCP导入/重载操作主表';
+
+CREATE TABLE IF NOT EXISTS ws_mcp_operation_item
+(
+    operation_id    VARCHAR(64) NOT NULL,
+    item_index      INT NOT NULL,
+    service_id      VARCHAR(64) NULL COMMENT '新建/目标服务ID',
+    original_name   VARCHAR(64) NULL,
+    actual_name     VARCHAR(64) NULL,
+    status          VARCHAR(32) NOT NULL COMMENT 'PENDING / SUCCESS / FAILED',
+    refresh_status  VARCHAR(32) NULL COMMENT '导入项工具刷新结果',
+    source_snapshot LONGTEXT NULL COMMENT '清理后的源工具声明（只读参考）',
+    result_json     TEXT NULL COMMENT '工具计数、增删名称及提示',
+    error_code      VARCHAR(64) NULL,
+    safe_reason     VARCHAR(512) NULL COMMENT '脱敏后的失败原因',
+    started_date    TIMESTAMP NULL DEFAULT NULL,
+    finished_date   TIMESTAMP NULL DEFAULT NULL,
+    PRIMARY KEY (operation_id, item_index)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = 'MCP导入/重载操作逐项表';
+
 CREATE TABLE ws_mcp_server_rating
 (
     rating_id    int unsigned auto_increment primary key,
@@ -2199,4 +2248,19 @@ CREATE UNIQUE INDEX uk_ws_mcp_server_source_instance ON ws_mcp_server_def (sourc
 -- t_tool: 用户插件上架标记 + 锚定发布版本（t_release_version.version_id）
 ALTER TABLE `t_tool` ADD COLUMN `platform_published` TINYINT NOT NULL DEFAULT 0 COMMENT '用户插件上架到资产广场（1=是，0=否）';
 ALTER TABLE `t_tool` ADD COLUMN `plaza_version_id` VARCHAR(64) NULL COMMENT '上架锚定的发布版本ID（t_release_version.version_id）';
+
+-- FEAT-131: A2A RDC 注册状态表
+CREATE TABLE IF NOT EXISTS `t_agent_rdc_registration` (
+    `id` varchar(36) NOT NULL COMMENT '主键',
+    `agent_id` varchar(64) NOT NULL COMMENT '应用ID（agentId/workflowId）',
+    `service_id` varchar(128) NULL DEFAULT NULL COMMENT '服务ID（应用类型+版本标识）',
+    `instance_id` varchar(128) NULL DEFAULT NULL COMMENT 'RDC返回的实例ID',
+    `status` varchar(32) NOT NULL COMMENT '注册状态：REGISTERED/REGISTRATION_FAILED/NOT_SUPPORTED/DEREGISTERING/DEREGISTRATION_FAILED',
+    `agent_card_json` longtext NULL COMMENT 'Agent Card JSON（与注册和/.well-known/agent-card.json同源）',
+    `registration_mode` varchar(8) NULL DEFAULT NULL COMMENT '注册模式：A1=注册/A3=注销',
+    `created_on` timestamp NOT NULL COMMENT '创建时间',
+    `updated_on` timestamp NOT NULL COMMENT '更新时间',
+    PRIMARY KEY (`id`) USING BTREE,
+    UNIQUE INDEX `uk_agent_rdc_registration_agent_id`(`agent_id` ASC) USING BTREE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='A2A RDC注册状态表' ROW_FORMAT=Dynamic;
 

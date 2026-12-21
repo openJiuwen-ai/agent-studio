@@ -12,20 +12,39 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import com.openjiuwen.studio.agent.common.enums.NodeType;
+import com.openjiuwen.studio.agent.common.enums.StudioError;
+import com.openjiuwen.studio.agent.common.exception.AgentStudioException;
 import com.openjiuwen.studio.agent.common.utils.I18nUtil;
-import com.openjiuwen.studio.agent.manager.dto.WorkflowValidationVOErrors;
+import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
+import com.openjiuwen.studio.agent.manager.dto.WorkflowEdgeVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowFieldVO;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowFieldVOValue;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowNodeVO;
+import com.openjiuwen.studio.agent.manager.dto.WorkflowVO;
+import com.openjiuwen.studio.agent.manager.dto.WorkflowValidationVO;
+import com.openjiuwen.studio.agent.manager.dto.WorkflowValidationVOErrors;
+import com.openjiuwen.studio.agent.manager.entity.ToolEntity;
+import com.openjiuwen.studio.agent.manager.service.md.ModelServiceManager;
+import com.openjiuwen.studio.agent.manager.service.plugin.IPluginBase;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 
 /**
  * WorkflowValidationService 默认值类型校验相关纯函数单元测试。
@@ -36,6 +55,8 @@ import static org.mockito.ArgumentMatchers.any;
 class WorkflowValidationServiceTest {
 
     private final WorkflowValidationService service = new WorkflowValidationService();
+
+    private IrAdapterService irAdapterService;
 
     @BeforeEach
     void setUp() {
@@ -48,6 +69,10 @@ class WorkflowValidationServiceTest {
         when(i18nUtil.getMessage(anyString())).thenReturn("mocked message {0} {1}");
         when(i18nUtil.getMessage(anyString(), any(Object[].class))).thenReturn("mocked message {0} {1}");
         ReflectionTestUtils.setField(service, "i18nUtil", i18nUtil);
+
+        // 注入 irAdapterService mock：AGENT 节点工具存在性校验（issue-1729 回归链）走该依赖。
+        irAdapterService = mock(IrAdapterService.class);
+        ReflectionTestUtils.setField(service, "irAdapterService", irAdapterService);
     }
 
     // ===== parseJsonValue（高风险：默认值 JSON 字符串解析）=====
@@ -547,9 +572,8 @@ class WorkflowValidationServiceTest {
     }
 
     @Test
-    void validateRefTypeMatch_stringExpectedArrayActual_shouldReport() {
-        // C2 复核确认：string 入参引用 array 上游属真实类型不匹配（上游直传 list 非 JSON 字符串），
-        // 保持严格匹配避免把可拦截的类型不匹配放行到运行时
+    void validateRefTypeMatch_stringExpectedArrayActual_shouldPass() {
+        // #1839 放宽：目标类型为 string 时由 runtime 统一 str() 强转，放行任意非空上游类型（含 array/object）
         WorkflowFieldVO startData = new WorkflowFieldVO();
         startData.setName("data");
         startData.setType("array");
@@ -583,7 +607,7 @@ class WorkflowValidationServiceTest {
         java.util.Set<WorkflowValidationVOErrors> errors = new java.util.HashSet<>();
         ReflectionTestUtils.invokeMethod(service, "validateRefTypeMatch", nodeMap, refMap, pluginNode, pluginInput,
             errors);
-        assertFalse(errors.isEmpty(), "string 入参引用 array 上游应报类型不一致（保持严格匹配）");
+        assertTrue(errors.isEmpty(), "string 入参引用 array 上游应放行（runtime str() 强转）: " + errors);
     }
 
     @Test
@@ -688,5 +712,299 @@ class WorkflowValidationServiceTest {
         ReflectionTestUtils.invokeMethod(service, "validateRefTypeMatch", nodeMap, refMap, pluginNode, pluginInput,
             errors);
         assertFalse(errors.isEmpty(), "插件 integer 引用嵌套 object sys.sub 应报类型不一致");
+    }
+
+    // ===== issue-1729 回归：AGENT 节点引用广场插件的工具存在性校验链 =====
+    // 广场选择插件后写入 configs.plugins 的形态为 {"id": pluginId, "tool_id": toolId}（无 #），
+    // AGENT 分支不做预拼接，原始配置须直达 IrAdapterService.getPluginToolEntity
+    // （id 归一化兜底在 IrAdapter 侧，契约见 IrAdapterServiceTest）。
+
+    @Test
+    void validateNodeExtraConfig_agentNode_dispatchesToAgentToolValidation() {
+        // AGENT 分支须派发到 validateAgentTools（校验链入口接线）
+        Map<String, Object> pluginConfig = new HashMap<>();
+        pluginConfig.put("id", "plaza-plugin-1#tool-9");
+        when(irAdapterService.getPluginToolEntity(any(), any())).thenReturn(new ToolEntity());
+
+        List<WorkflowValidationVOErrors> errors = new java.util.ArrayList<>();
+        // validateToolExist 取 RequestContextUtils.getRequestProjectId()，单测无请求上下文须打桩
+        try (MockedStatic<RequestContextUtils> ctx = mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestProjectId).thenReturn("proj-1");
+            ReflectionTestUtils.invokeMethod(service, "validateNodeExtraConfig", NodeType.AGENT,
+                agentNodeWithPlugins(pluginConfig), errors);
+        }
+
+        assertTrue(errors.isEmpty(), "工具存在时不应产生校验错误");
+        verify(irAdapterService).getPluginToolEntity(any(), eq(pluginConfig));
+    }
+
+    @Test
+    void validateAgentTools_plazaStylePluginConfig_passesRawConfigToIrAdapter() {
+        // 广场形态配置（id 无 #）原样传给 IrAdapter，归一化不在校验层做
+        Map<String, Object> pluginConfig = new HashMap<>();
+        pluginConfig.put("id", "plaza-plugin-1");
+        pluginConfig.put("tool_id", "tool-9");
+        when(irAdapterService.getPluginToolEntity(any(), any())).thenReturn(new ToolEntity());
+
+        List<WorkflowValidationVOErrors> errors = new java.util.ArrayList<>();
+        try (MockedStatic<RequestContextUtils> ctx = mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestProjectId).thenReturn("proj-1");
+            ReflectionTestUtils.invokeMethod(service, "validateAgentTools", agentNodeWithPlugins(pluginConfig), errors);
+        }
+
+        assertTrue(errors.isEmpty(), "工具存在时不应产生校验错误");
+        verify(irAdapterService).getPluginToolEntity(any(), eq(pluginConfig));
+    }
+
+    @Test
+    void validateAgentTools_toolNotExist_recordsError() {
+        // 工具不存在（TOOL_NOT_EXIST）须转为节点校验错误而非抛出
+        Map<String, Object> pluginConfig = new HashMap<>();
+        pluginConfig.put("id", "plaza-plugin-1");
+        pluginConfig.put("tool_id", "tool-9");
+        when(irAdapterService.getPluginToolEntity(any(), any()))
+            .thenThrow(new AgentStudioException(StudioError.TOOL_NOT_EXIST));
+
+        List<WorkflowValidationVOErrors> errors = new java.util.ArrayList<>();
+        try (MockedStatic<RequestContextUtils> ctx = mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestProjectId).thenReturn("proj-1");
+            ReflectionTestUtils.invokeMethod(service, "validateAgentTools", agentNodeWithPlugins(pluginConfig), errors);
+        }
+
+        assertEquals(1, errors.size(), "工具不存在须产生一条校验错误");
+        assertEquals("node_agent", errors.get(0).getId());
+    }
+
+    @Test
+    void validateAgentTools_missingPluginId_recordsError() {
+        // 插件配置缺 id 须报错，且不触发工具查询
+        Map<String, Object> pluginConfig = new HashMap<>();
+        pluginConfig.put("tool_id", "tool-9");
+
+        List<WorkflowValidationVOErrors> errors = new java.util.ArrayList<>();
+        ReflectionTestUtils.invokeMethod(service, "validateAgentTools", agentNodeWithPlugins(pluginConfig), errors);
+
+        assertEquals(1, errors.size(), "缺插件 id 须报错");
+        verify(irAdapterService, never()).getPluginToolEntity(any(), any());
+    }
+
+    /** 构造带 plugins 配置的 AGENT 节点（广场形态：{"id": pluginId, "tool_id": toolId}）。 */
+    private WorkflowValidationService.Node agentNodeWithPlugins(Map<String, Object> pluginConfig) {
+        WorkflowNodeVO nodeInfo = new WorkflowNodeVO();
+        nodeInfo.setId("node_agent");
+        nodeInfo.setType("Agent");
+        Map<String, Object> configs = new HashMap<>();
+        configs.put("plugins", List.of(pluginConfig));
+        nodeInfo.setConfigs(configs);
+        return new WorkflowValidationService.Node(nodeInfo);
+    }
+
+    // ===== 插件 / MCP 精准放宽回归测试（#1839 + 数值拓宽 + 联合类型）=====
+
+    @Test
+    void validate_pluginStringInputRefObjectAndInteger_shouldPass() {
+        WorkflowFieldVO objOutput = buildField("object", List.of(buildSubField("b", "string")));
+        objOutput.setName("payload");
+        WorkflowFieldVO intOutput = buildField("integer", null);
+        intOutput.setName("count");
+
+        WorkflowNodeVO startNode = buildStartNode(List.of(objOutput, intOutput));
+        WorkflowNodeVO pluginNode = buildMiddleNode("node_plugin", "Plugin",
+            List.of(
+                buildRefInput("text_from_obj", "string", "node_start", "payload"),
+                buildRefInput("text_from_int", "string", "node_start", "count")));
+
+        WorkflowValidationVO result = runValidate(startNode, pluginNode);
+        assertTrue(result.isSuccess(), "插件 string 入参引用上游 object/integer 时应校验通过");
+        assertTrue(result.getErrors().isEmpty(), "不应产生类型不一致错误: " + result.getErrors());
+    }
+
+    @Test
+    void validate_mcpStringInputRefObject_shouldPass() {
+        WorkflowFieldVO objOutput = buildField("object", List.of(buildSubField("b", "string")));
+        objOutput.setName("payload");
+
+        WorkflowNodeVO startNode = buildStartNode(List.of(objOutput));
+        WorkflowNodeVO mcpNode = buildMiddleNode("node_mcp", "Mcp",
+            List.of(buildRefInput("text_from_obj", "string", "node_start", "payload")));
+
+        WorkflowValidationVO result = runValidate(startNode, mcpNode);
+        assertTrue(result.isSuccess(), "MCP string 入参引用上游 object 时应校验通过");
+        assertTrue(result.getErrors().isEmpty(), "不应产生类型不一致错误: " + result.getErrors());
+    }
+
+    @Test
+    void validate_pluginNumberInputRefInteger_shouldPass() {
+        WorkflowFieldVO intOutput = buildField("integer", null);
+        intOutput.setName("count");
+        WorkflowFieldVO intArrOutput = buildField("array", Map.of("type", "integer"));
+        intArrOutput.setName("counts");
+        WorkflowFieldVO objOutput = buildField("object", List.of());
+        objOutput.setName("payload");
+
+        WorkflowNodeVO startNode = buildStartNode(List.of(intOutput, intArrOutput, objOutput));
+
+        WorkflowNodeVO passPlugin = buildMiddleNode("node_plugin", "Plugin",
+            List.of(
+                buildRefInput("num_in", "number", "node_start", "count"),
+                buildRefInput("arr_in", "array<number>", "node_start", "counts")));
+        WorkflowValidationVO passResult = runValidate(startNode, passPlugin);
+        assertTrue(passResult.isSuccess(), "number <- integer 与 array<number> <- array<integer> 应放行");
+        assertTrue(passResult.getErrors().isEmpty());
+
+        WorkflowNodeVO failPlugin = buildMiddleNode("node_plugin", "Plugin",
+            List.of(buildRefInput("num_in", "number", "node_start", "payload")));
+        WorkflowValidationVO failResult = runValidate(startNode, failPlugin);
+        assertFalse(failResult.isSuccess(), "number 引用 object 应被拦截");
+        assertFalse(failResult.getErrors().isEmpty());
+    }
+
+    @Test
+    void validate_mcpUnionTypeInput_shouldMatchAnyMember() {
+        WorkflowFieldVO objOutput = buildField("object", List.of());
+        objOutput.setName("payload");
+        WorkflowFieldVO strOutput = buildField("string", null);
+        strOutput.setName("text");
+
+        WorkflowNodeVO startNode = buildStartNode(List.of(objOutput, strOutput));
+
+        WorkflowNodeVO passMcp = buildMiddleNode("node_mcp", "Mcp",
+            List.of(
+                buildRefInput("obj_opt", "object | null", "node_start", "payload"),
+                buildRefInput("union_str_obj", "string | object", "node_start", "payload")));
+        WorkflowValidationVO passResult = runValidate(startNode, passMcp);
+        assertTrue(passResult.isSuccess(), "object | null 与 string | object 引用 object 应放行");
+        assertTrue(passResult.getErrors().isEmpty());
+
+        WorkflowNodeVO failObjNullMcp = buildMiddleNode("node_mcp", "Mcp",
+            List.of(buildRefInput("obj_opt", "object | null", "node_start", "text")));
+        WorkflowValidationVO failObjNullResult = runValidate(startNode, failObjNullMcp);
+        assertFalse(failObjNullResult.isSuccess(), "object | null 引用 string 应被拦截");
+
+        WorkflowNodeVO failIntNullMcp = buildMiddleNode("node_mcp", "Mcp",
+            List.of(buildRefInput("int_opt", "integer | null", "node_start", "text")));
+        WorkflowValidationVO failIntNullResult = runValidate(startNode, failIntNullMcp);
+        assertFalse(failIntNullResult.isSuccess(), "integer | null 引用 string 应被拦截");
+    }
+
+    @Test
+    void validate_pluginObjectInputRefString_shouldReject() {
+        WorkflowFieldVO strOutput = buildField("string", null);
+        strOutput.setName("text");
+
+        WorkflowNodeVO startNode = buildStartNode(List.of(strOutput));
+        WorkflowNodeVO pluginNode = buildMiddleNode("node_plugin", "Plugin",
+            List.of(buildRefInput("obj_in", "object", "node_start", "text")));
+
+        WorkflowValidationVO result = runValidate(startNode, pluginNode);
+        assertFalse(result.isSuccess(), "Plugin object 入参引用 string 应继续拦截");
+        assertFalse(result.getErrors().isEmpty());
+    }
+
+    @Test
+    void validate_pluginUntypedArrayInputRefTypedArray_shouldPass() {
+        WorkflowFieldVO objArrOutput = buildField("array", Map.of("type", "object"));
+        objArrOutput.setName("items");
+        WorkflowFieldVO strArrOutput = buildField("array", Map.of("type", "string"));
+        strArrOutput.setName("texts");
+        WorkflowFieldVO strOutput = buildField("string", null);
+        strOutput.setName("query");
+
+        WorkflowNodeVO startNode = buildStartNode(List.of(objArrOutput, strArrOutput, strOutput));
+
+        WorkflowNodeVO passPlugin = buildMiddleNode("node_plugin", "Plugin",
+            List.of(
+                buildRefInput("arr_obj_in", "array", "node_start", "items"),
+                buildRefInput("arr_str_in", "array", "node_start", "texts")));
+        WorkflowValidationVO passResult = runValidate(startNode, passPlugin);
+        assertTrue(passResult.isSuccess(), "裸 array 入参引用 array<object>/array<string> 应放行");
+        assertTrue(passResult.getErrors().isEmpty());
+
+        WorkflowNodeVO failPlugin = buildMiddleNode("node_plugin", "Plugin",
+            List.of(buildRefInput("arr_in", "array", "node_start", "query")));
+        WorkflowValidationVO failResult = runValidate(startNode, failPlugin);
+        assertFalse(failResult.isSuccess(), "裸 array 入参引用 string 应被拦截");
+        assertFalse(failResult.getErrors().isEmpty());
+    }
+
+    private WorkflowNodeVO buildStartNode(List<WorkflowFieldVO> outputs) {
+        WorkflowNodeVO startNode = new WorkflowNodeVO();
+        startNode.setId("node_start");
+        startNode.setType("Start");
+        startNode.setOutputs(outputs);
+        return startNode;
+    }
+
+    private WorkflowNodeVO buildMiddleNode(String id, String type, List<WorkflowFieldVO> inputs) {
+        Map<String, Object> configs = new HashMap<>();
+        configs.put("id", id + "_cfg");
+        configs.put("tool_id", id + "_tool");
+
+        WorkflowNodeVO node = new WorkflowNodeVO();
+        node.setId(id);
+        node.setType(type);
+        node.setConfigs(configs);
+        node.setInputs(inputs);
+        return node;
+    }
+
+    private WorkflowFieldVO buildRefInput(String name, String declaredType, String refNodeId, String refVarName) {
+        Map<String, String> refMap = new HashMap<>();
+        refMap.put("ref_node_id", refNodeId);
+        refMap.put("ref_var_name", refVarName);
+        refMap.put("source", "user");
+
+        WorkflowFieldVOValue value = new WorkflowFieldVOValue();
+        value.setType(WorkflowFieldVOValue.TypeEnum.REF);
+        value.setContent(refMap);
+
+        WorkflowFieldVO field = new WorkflowFieldVO();
+        field.setName(name);
+        field.setType(declaredType);
+        field.setValue(value);
+        return field;
+    }
+
+    private WorkflowValidationVO runValidate(WorkflowNodeVO startNode, WorkflowNodeVO middleNode) {
+        WorkflowNodeVO endNode = new WorkflowNodeVO();
+        endNode.setId("node_end");
+        endNode.setType("End");
+        endNode.setConfigs(new HashMap<>());
+
+        WorkflowEdgeVO e1 = new WorkflowEdgeVO().setSource(startNode.getId()).setTarget(middleNode.getId());
+        WorkflowEdgeVO e2 = new WorkflowEdgeVO().setSource(middleNode.getId()).setTarget(endNode.getId());
+
+        WorkflowVO workflow = new WorkflowVO();
+        workflow.setId("wf_1");
+        workflow.setName("test_wf");
+        workflow.setNodes(List.of(startNode, middleNode, endNode));
+        workflow.setEdges(List.of(e1, e2));
+
+        ModelServiceManager modelServiceManager = mock(ModelServiceManager.class);
+        when(modelServiceManager.queryAllAvailableServiceIds(anyString(), anyString())).thenReturn(Set.of());
+
+        IPluginBase pluginDomain = mock(IPluginBase.class);
+        when(pluginDomain.validateAuth(anyString(), anyString(), anyMap())).thenReturn(true);
+
+        IrAdapterService irAdapterMock = mock(IrAdapterService.class);
+        when(irAdapterMock.addEdgeExceptionBranch(any(), anyMap())).thenReturn(workflow.getEdges());
+        when(irAdapterMock.addNodeExceptionBranch(any(), anyMap())).thenReturn(workflow.getNodes());
+        when(irAdapterMock.addParallelTag(anyList(), anyList(), anySet())).thenReturn(List.of());
+
+        ReflectionTestUtils.setField(service, "maxNodeNum", 100);
+        ReflectionTestUtils.setField(service, "workflowSchema",
+            "{\"Start\":[],\"Plugin\":[],\"Mcp\":[],\"End\":[]}");
+        ReflectionTestUtils.setField(service, "exceptionNodeTypes", List.of());
+        ReflectionTestUtils.setField(service, "interactiveNodeTypes", List.of());
+        ReflectionTestUtils.setField(service, "modelServiceManager", modelServiceManager);
+        ReflectionTestUtils.setField(service, "pluginDomain", pluginDomain);
+        ReflectionTestUtils.setField(service, "irAdapterService", irAdapterMock);
+
+        RequestContextUtils.setRequestAuthTokenAndProjectId("test-token", "proj_1");
+        try {
+            return service.validate("proj_1", "ws_1", workflow);
+        } finally {
+            RequestContextUtils.remove();
+        }
     }
 }

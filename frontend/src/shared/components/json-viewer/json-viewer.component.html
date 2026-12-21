@@ -15,7 +15,7 @@
               keyIndexType === 'number' ? 'text-[#6c71c4]' : 'text-[#404040]'
             ]"
           >
-            {{ keyIndexType === 'number' ? keyIndex : '"' + keyIndex + '"' }}
+            {{ keyIndexType === 'number' || hideQuotes ? keyIndex : '"' + keyIndex + '"' }}
           </span>
           <span class="mx-2">:</span>
         </ng-container>
@@ -32,6 +32,7 @@
           [jsonData]="item"
           [keyIndex]="i"
           [preOpen]="preOpen"
+          [hideQuotes]="hideQuotes"
         ></json-viewer>
       </div>
     </div>
@@ -50,7 +51,7 @@
               keyIndexType === 'number' ? 'text-[#6c71c4]' : 'text-[#404040]'
             ]"
           >
-            {{ keyIndexType === 'number' ? keyIndex : '"' + keyIndex + '"' }}
+            {{ keyIndexType === 'number' || hideQuotes ? keyIndex : '"' + keyIndex + '"' }}
           </span>
           <span class="mx-2">:</span></ng-container
         >
@@ -79,7 +80,7 @@
                 keyIndexType === 'number' ? 'text-[#6c71c4]' : 'text-[#404040]'
               ]"
             >
-              {{ keyIndexType === 'number' ? keyIndex : '"' + keyIndex + '"' }}
+              {{ keyIndexType === 'number' || hideQuotes ? keyIndex : '"' + keyIndex + '"' }}
             </span>
             <span class="mx-2">:</span>
           </ng-container>
@@ -96,6 +97,7 @@
             [jsonData]="key.value"
             [keyIndex]="key.key"
             [preOpen]="preOpen"
+            [hideQuotes]="hideQuotes"
           ></json-viewer>
         </div>
       </div>
@@ -114,7 +116,7 @@
                 keyIndexType === 'number' ? 'text-[#6c71c4]' : 'text-[#404040]'
               ]"
             >
-              {{ keyIndexType === 'number' ? keyIndex : '"' + keyIndex + '"' }}
+              {{ keyIndexType === 'number' || hideQuotes ? keyIndex : '"' + keyIndex + '"' }}
             </span>
             <span class="mx-2">:</span></ng-container
           >
@@ -139,7 +141,7 @@
           keyIndexType === 'number' ? 'text-[#6c71c4]' : 'text-[#404040]'
         ]"
       >
-        {{ keyIndexType === 'number' ? keyIndex : '"' + keyIndex + '"' }}
+        {{ keyIndexType === 'number' || hideQuotes ? keyIndex : '"' + keyIndex + '"' }}
       </span>
       <span class="mx-2">:</span>
     </span>

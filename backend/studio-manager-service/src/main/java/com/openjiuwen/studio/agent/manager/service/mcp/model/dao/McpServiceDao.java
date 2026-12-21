@@ -58,6 +58,14 @@ public class McpServiceDao {
         return mcpServiceMapper.selectList(ids, tenantId, deptCode,  workspaceId);
     }
 
+    /**
+     * FEAT-134 导出专用：tenant/project/workspace 全过滤（跨租户导出防护）。
+     */
+    public List<McpServiceEntity> listMcpServiceForExport(List<String> ids, String tenantId, String projectId,
+        String workspaceId) {
+        return mcpServiceMapper.selectListForExport(ids, tenantId, projectId, workspaceId);
+    }
+
     public List<McpServiceEntity> listMcpServiceByTenant(String tenantId, String workspaceId) {
         return mcpServiceMapper.selectListByTenant(tenantId, null, workspaceId);
     }
@@ -175,6 +183,18 @@ public class McpServiceDao {
         return mcpServiceMapper.updateAuthInfo(params);
     }
 
+    /**
+     * #1785 显式清空鉴权：仅置 auth_info = NULL，不触碰 fc_instance_status
+     * （动态 update 对 null 跳列，清空凭据须走本语句；部署状态由调用方
+     * 的重部署链路管理，避免无部署任务时服务卡在“部署中”）。
+     */
+    public int clearAuthInfo(String id) {
+        Map<String, Object> params = new HashMap<>();
+        params.put("id", id);
+        params.put("lastUpdatedDate", new Timestamp(System.currentTimeMillis()));
+        return mcpServiceMapper.clearAuthInfo(params);
+    }
+
     public int markAsDeleted(String id, String tenantId, String deptCode) {
         Map<String, Object> params = new HashMap<>();
         params.put("id", id);
@@ -195,6 +215,13 @@ public class McpServiceDao {
 
     public Long getMcpServiceCountByTenantId(String tenantId) {
         return mcpServiceMapper.selectCount(tenantId, null);
+    }
+
+    /**
+     * FEAT-134：清除导入待补配标记（modify 确认后）。
+     */
+    public int markImportConfigured(String serviceId, String tenantId, String workspaceId) {
+        return mcpServiceMapper.markImportConfigured(serviceId, tenantId, workspaceId);
     }
 
     /**

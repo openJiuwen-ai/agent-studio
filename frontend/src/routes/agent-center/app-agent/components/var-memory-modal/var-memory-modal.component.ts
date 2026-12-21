@@ -19,6 +19,7 @@ import { formatTime } from "src/utils/commonFn";
 import { AppAgentRepoService } from "@services/agent-center/app-agent-repo.service";
 import { NzMessageService } from "ng-zorro-antd/message";
 import { AgentVarInfo, InputVarInfo } from "@routes/agent-center/types/my-workspace.types";
+import { applyDebugValues, resolveEditedKeys } from "../preview-debug/preview-input-vars.utils";
 import { Subject, Subscription, takeUntil } from "rxjs";
 import { WindowResizeService } from "@shared/base/window-resize.service";
 import {
@@ -87,6 +88,10 @@ export class VarMemoryModalComponent implements OnInit {
   public copyInputParams: MemoryVariableInputParamType[] = [];
   // 复制一份旧的copyInputParamsName的值，用于预览调试时，用户填写错误数据时，数据能复原
   public oldCopyInputParams: MemoryVariableInputParamType[] = [];
+  // VIEW 打开时的初始副本（含已应用调试值），确认时 diff 出用户显式修改的变量键
+  public initialCopyInputParams: MemoryVariableInputParamType[] = [];
+  // 当前 DSL 默认值快照（variable_key → default_value），用于"改回默认值即移除编辑标记"
+  public dslDefaultValues = new Map<string, unknown>();
   // 用户变量
   public oldCustomParamsName: Array<string> = [];
   isCanReset = true;
@@ -146,7 +151,9 @@ export class VarMemoryModalComponent implements OnInit {
     this.agentDataService.inputMemoryVarsUpdate$().pipe(takeUntil(this.destroy$)).subscribe((list) => {
       this.copyInputParams = [];
       this.oldCopyInputParams = [];
+      this.dslDefaultValues.clear();
       list?.map(varData => {
+        this.dslDefaultValues.set(varData.variable_key, varData.default_value);
         this.copyInputParams.push({
           key: varData.variable_key,
           value: varData.default_value,
@@ -181,6 +188,9 @@ export class VarMemoryModalComponent implements OnInit {
 
   public closeAndSaveMemoryVar(): void {
     if (this.actionType === "VIEW" && this.variableMemoryTabs[1].active) {
+      // 评审加固：先回滚非法输入再写调试入参——否则非法非空值会进入 store
+      // 并被标记为用户编辑值，后续合并还原 isRight=true 后持续随调试请求发送
+      this.setRollbackCopyInputParams();
       this.setInputMemoryToPreview();
       this.beforeHideModal();
       return;
@@ -229,7 +239,21 @@ export class VarMemoryModalComponent implements OnInit {
 
   // 在这里发送数据给预览调试
   public setInputMemoryToPreview() {
-    this.agentDataService.setInputMemoryInPreviewDebugger(this.copyInputParams);
+    this.agentDataService.setInputMemoryInPreviewDebugger(this.copyInputParams, {
+      agentId: this.agentId,
+      editedKeys: this.collectEditedKeys()
+    });
+  }
+
+  /** 解析用户编辑标记全量集合：同智能体保留既有标记；改回 DSL 默认值的键移除标记。 */
+  private collectEditedKeys(): string[] {
+    const sameAgent = this.agentDataService.getInputMemoryInPreviewDebuggerAgentId() === this.agentId;
+    return resolveEditedKeys(
+      this.copyInputParams,
+      this.initialCopyInputParams,
+      this.dslDefaultValues,
+      sameAgent ? this.agentDataService.getInputMemoryInPreviewDebuggerEditedKeys() : []
+    );
   }
 
   // 监听copyInputParams数据格式是否有问题
@@ -284,6 +308,16 @@ export class VarMemoryModalComponent implements OnInit {
       if(this.isShowUserVars){
         this.queryMemoryVarList();
       }
+      // issue #1805：VIEW 打开时用调试面板当前值初始化副本（非空优先），
+      // 避免重开弹窗显示 DSL 旧默认值、确认后被写回覆盖用户已填的调试值
+      this.copyInputParams = applyDebugValues(
+        this.copyInputParams,
+        this.agentDataService.getInputMemoryInPreviewDebugger()
+      );
+      // 评审加固：回滚基准同步为"用户看到的初始状态"（含调试值），非法输入回滚
+      // 时不再退化成 DSL 值；编辑基准用于确认时 diff 出用户显式修改的变量键
+      this.oldCopyInputParams = cloneDeep(this.copyInputParams);
+      this.initialCopyInputParams = cloneDeep(this.copyInputParams);
     } else {
       this.selectedTabIndex = 0;
       if (data?.length) {
