@@ -73,7 +73,7 @@ class _RaceRedis:
         await asyncio.sleep(0)
         return value
 
-    async def set(self, key, value, ex=None):
+    async def set(self, key, value, ex=None, duration=None):
         self.data[key] = value
         await asyncio.sleep(0)
 
@@ -83,7 +83,7 @@ async def test_concurrent_assignment_persist_does_not_lose_update(monkeypatch):
     from jiuwen.extension.workflow_node import loop_set_variable as lsv
 
     redis = _RaceRedis()
-    monkeypatch.setattr(lsv, "get_redis_client", lambda: redis)
+    monkeypatch.setattr(lsv.accessor, "get_redis", lambda: redis)
 
     state = InMemoryState()
     session = _SessionStub(state)

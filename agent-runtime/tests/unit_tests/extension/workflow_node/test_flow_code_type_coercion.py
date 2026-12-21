@@ -16,7 +16,7 @@ from openjiuwen.core.session.node import Session
 
 
 async def _invoke_code(script, fields, inputs, outputs, *, use_workflow_callbacks=True):
-    configs = {"code": script, "userFields": {"inputs": inputs, "outputs": outputs}}
+    configs = {"code": script, "exec_env": "local", "userFields": {"inputs": inputs, "outputs": outputs}}
     node = FlowCode(configs)
     _attach_node_def(node, {"name": "Code", "type": "jiuwen.code"}, configs)
 
@@ -27,7 +27,9 @@ async def _invoke_code(script, fields, inputs, outputs, *, use_workflow_callback
     session.workflow_id.return_value = "workflow"
     session.session_id.return_value = "session"
     session.skip_trace.return_value = True
-    with patch.object(settings.code_execution, "local_exec_mode", "inprocess"):
+    with patch.object(settings.code_execution, "allow_local_exec", True), patch.object(
+        settings.code_execution, "local_exec_mode", "inprocess"
+    ):
         if not use_workflow_callbacks:
             return await node.invoke({"userFields": fields}, session=Session(session), context=None)
         return await node.to_executable().on_invoke({"userFields": fields}, session=session)

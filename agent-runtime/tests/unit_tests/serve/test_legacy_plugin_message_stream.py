@@ -338,6 +338,11 @@ async def test_legacy_plugin_stream_transform_whole_frame_hides_internal_delta_f
     forwarded = []
     for event in events:
         answer = event["data"].get("answer")
+        if isinstance(answer, str):
+            try:
+                answer = json.loads(answer)
+            except (ValueError, TypeError):
+                pass
         if isinstance(answer, dict) and isinstance(answer.get("frame"), dict):
             forwarded.append(answer["frame"])
     assert len(forwarded) >= len(fragments)
