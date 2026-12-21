@@ -278,8 +278,8 @@ async def test_conditional_fork_join_managed_by_lanes():
         if comp_id.startswith("_parallel_done__") and "__node_code__" in comp_id
     )
     assert len(done_ids) == 2, f"应恰好 2 个 lane-done，实际 {done_ids}"
-    done_p = f"_parallel_done__geqp__node_code__node_p"
-    done_q = f"_parallel_done__geqp__node_code__node_q"
+    done_p = "_parallel_done__geqp__node_code__node_p"
+    done_q = "_parallel_done__geqp__node_code__node_q"
     assert done_ids == sorted([done_p, done_q])
 
     # 2) join 入边全部改写到 lane-done；done 列表以 barrier 汇入代码节点
@@ -1364,8 +1364,8 @@ def _build_same_arm_inner_fork_graph():
     一并汇入 wait_for_all 的 X。
 
     正确语义：这四个前驱同属 B.default 这一条激活路径，D1/D2 由内层 I 二选一，
-    X 必须等待「D1 或 D2」且 E1 且 E2 —— 即整体 AND（base 单组），绝不能把
-    内层互斥桶与并行桶做笛卡尔配对。
+    X 必须等待「D1 或 D2」且 E1 且 E2 —— 即 `[{D1, D2}, {E1}, {E2}]`（AND-of-OR），
+    绝不能把内层互斥桶与并行桶做笛卡尔配对。
     """
     import openjiuwen.core.workflow  # noqa: F401  规避循环导入
     from openjiuwen.core.graph.graph import PregelGraph
@@ -1426,9 +1426,9 @@ def _build_merged_coexec_graph():
 
 def test_same_arm_inner_fork_should_keep_single_and_group(_event_loop):
     g, target, preds = _build_same_arm_inner_fork_graph()
-    # 正确：四个前驱在同一条 default 激活路径上，只能是单个 AND 组
+    # 内层互斥桶 {D1,D2} 与共行兄弟 {E1}/{E2} 各自成组：等待 (D1 或 D2) 且 E1 且 E2
     groups = _resolve_barrier_groups(g, target, [{p} for p in preds])
-    assert _norm_groups(groups) == [["D1", "D2", "E1", "E2"]]
+    assert _norm_groups(groups) == [["D1", "D2"], ["E1"], ["E2"]]
 
 
 def _build_three_routes_sharing_outer_arm_graph():

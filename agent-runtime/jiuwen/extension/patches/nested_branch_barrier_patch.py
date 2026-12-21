@@ -698,6 +698,7 @@ def _is_convergence_pass_through(
 def _build_or_groups(
     cond_bucket: dict[tuple[str, str], set[str]],
     remove_preds: set[str],
+    hoist: dict[str, str] | None = None,
 ) -> list[set[str]]:
     """按分支节点组装 OR-group（互斥备选：任一到达即满足该组）。
 
@@ -708,12 +709,18 @@ def _build_or_groups(
     done 节点）变成"任一到达即放行"，导致汇聚节点提前触发。
     嵌套分支与其父分支的条件桶有公共成员时并为一组，保留嵌套互斥备选的
     OR 语义（只走一条分支路径时汇聚节点才能触发）。
+
+    ``hoist`` 把指定嵌套分支的条件桶归属提升到其 root 分支（仅用于组内
+    合并）：当嵌套分支存在直达汇聚点的条件边时，该条件被过滤后无前驱
+    代表，其余条件的前驱必须与 root 分支的同路径前驱同组，避免被拆成
+    必须全部到达的独立 AND 组。
     """
+    merged_hoist = hoist or {}
     buckets_by_bn: dict[str, list[set[str]]] = defaultdict(list)
     for (bn, _cond_id), preds in cond_bucket.items():
         bucket = preds - remove_preds
         if bucket:
-            buckets_by_bn[bn].append(bucket)
+            buckets_by_bn[merged_hoist.get(bn, bn)].append(bucket)
     or_groups: list[set[str]] = []
     for bn in sorted(buckets_by_bn):
         buckets = buckets_by_bn[bn]
@@ -815,6 +822,18 @@ def _resolve_barrier_groups_nested_patched(
     # 只有一条路径会执行它。剪掉归属后 _always_executes 看不到环上的分支，环保护
     # 失效，互斥前驱会被误判为共行前驱并追加闩锁，导致 join 永不触发。
     branch_parent = _build_branch_parent_patched(self)
+    # 嵌套分支带直达 target_id 的条件边时，该条件被过滤后没有前驱代表；
+    # 其余条件的前驱需提升到 root 分支一起做 OR-group 合并，否则会被拆成
+    # 必须全部到达的独立 AND 组，在直达路径上永久等待。
+    direct_target_hoist: dict[str, str] = {}
+    for bn, cond_map in cond_targets.items():
+        if bn not in branch_parent:
+            continue
+        if not any(target_id in targets for targets in cond_map.values()):
+            continue
+        root = self._branch_root(bn, branch_parent)
+        if root != bn:
+            direct_target_hoist[bn] = root
     cyclic_nodes: set[str] | None = None  # 仅在出现剪枝候选时按需计算
     for p in all_predecessors:
         co = cond_owned.get(p, set())
@@ -875,7 +894,7 @@ def _resolve_barrier_groups_nested_patched(
     latch_preds: set[str] = set()      # 保留 OR 成员 + 追加单例闩锁
     remove_preds: set[str] = set()    # 从 OR-group 移除，独立成 AND-group
     # 未移除任何前驱时的 OR-group：判断共行前驱是否为其所在组的汇聚节点
-    or_groups = _build_or_groups(cond_bucket, set())
+    or_groups = _build_or_groups(cond_bucket, set(), direct_target_hoist)
     for p in coexec_candidates:
         kind = _classify_coexec(p, root_cond)
         # 汇聚节点（所在 OR-group 其余成员的下游，如循环的 _loop_exit）不是
@@ -892,7 +911,7 @@ def _resolve_barrier_groups_nested_patched(
 
     result: list[set[str]] = []
     in_or_group: set[str] = set()
-    for group in _build_or_groups(cond_bucket, remove_preds):
+    for group in _build_or_groups(cond_bucket, remove_preds, direct_target_hoist):
         result.append(group)
         in_or_group |= group
     # 未落入任何 OR-group 的条件前驱（含共行兄弟）：各自成 AND-group
@@ -943,7 +962,7 @@ def _make_filtered_selector(original_selector, skip_targets: set[str]):
     """
     is_async = asyncio.iscoroutinefunction(original_selector) or (
         callable(original_selector)
-        and asyncio.iscoroutinefunction(getattr(original_selector, "__call__", None))
+        and asyncio.iscoroutinefunction(original_selector.__call__)
     )
 
     if is_async:
@@ -1106,12 +1125,12 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
           fires after J — causing a barrier deadlock.
         """
         p_conds: set[tuple[str, str]] = set()
-        for (bn, cond_id, _t), nodes in reachable_cond.items():
-            if p in nodes:
+        for (bn, cond_id, _t), reachable_nodes in reachable_cond.items():
+            if p in reachable_nodes:
                 p_conds.add((bn, cond_id))
         p_legacy: set[str] = set()
-        for (bn, _t), nodes in reachable_legacy.items():
-            if p in nodes:
+        for (bn, _t), legacy_nodes in reachable_legacy.items():
+            if p in legacy_nodes:
                 p_legacy.add(bn)
         if not p_conds and not p_legacy:
             return True
@@ -1167,8 +1186,8 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
             other_reaches = False
             for cid, cts in cond_targets.get(bn, {}).items():
                 for ct in cts:
-                    nodes = reachable_cond.get((bn, cid, ct), set())
-                    if b_node in nodes:
+                    cond_nodes = reachable_cond.get((bn, cid, ct), set())
+                    if b_node in cond_nodes:
                         if cid == cond_id:
                             cond_reaches = True
                         else:
