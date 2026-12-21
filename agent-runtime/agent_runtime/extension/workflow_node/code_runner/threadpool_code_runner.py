@@ -1,4 +1,4 @@
-"""Trusted local code runner aligned with InprocessCodeRunner capabilities.
+"""Trusted local code runner for per-invocation execution.
 
 Runs user code in the per-worker dedicated threadpool without a global exec
 lock, using per-invocation namespaces, private print capture, cooperative
@@ -7,8 +7,10 @@ time.sleep cancellation, and a task-local os.system shim (no global patching).
 
 import builtins
 import copy
+import io
 import math
 import os
+import sys
 import time
 from dataclasses import dataclass
 
@@ -34,6 +36,15 @@ class _ModuleProxy:
     def __init__(self, real_module, overrides: dict):
         object.__setattr__(self, "_real", real_module)
         object.__setattr__(self, "_overrides", overrides)
+
+    def __dir__(self):
+        return sorted(set(dir(self._real)).union(self._overrides))
+
+    @property
+    def __all__(self):
+        # IMPORT_STAR otherwise falls back to the proxy's own __dict__.
+        exports = getattr(self._real, "__all__", None)
+        return exports if exports is not None else [n for n in dir(self) if not n.startswith("_")]
 
     def __getattr__(self, name: str):
         overrides = object.__getattribute__(self, "_overrides")
@@ -106,6 +117,8 @@ def _execute(
         "__builtins__": private_builtins,
         "__name__": "__main__",
         "args": args,
+        "sys": sys,
+        "io": io,
     }
 
     if stop.is_set() or time.monotonic() >= deadline:
@@ -145,19 +158,14 @@ class ThreadPoolCodeRunner(CodeRunner):
         )
         if limit <= 0:
             raise TimeoutError("CODE_RUN_TIMEOUT")
-        inputs_snapshot = copy.deepcopy(inputs)
-        log_bytes = DEFAULT_LOG_BYTES
-        return await pool.submit(
-            lambda stop, deadline: _execute(
-                user_code,
-                inputs_snapshot,
-                stop,
-                deadline,
-                log_bytes=log_bytes,
-            ),
-            limit,
-            deadline=workflow_deadline.get(),
-        )
+
+        def prepare():
+            snapshot = copy.deepcopy(inputs)
+            return lambda stop, deadline: _execute(
+                user_code, snapshot, stop, deadline, log_bytes=DEFAULT_LOG_BYTES
+            )
+
+        return await pool.submit(prepare, limit, deadline=workflow_deadline.get(), prepare=True)
 
     async def run(self, user_code, inputs, timeout=None):
         return (await self.run_with_result(user_code, inputs, timeout)).outputs

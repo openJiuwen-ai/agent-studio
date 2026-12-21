@@ -302,7 +302,10 @@ async def lifespan(_app: FastAPI):
 
             pool = start_pool(CodeThreadPoolSettings())
             _app.state.code_threadpool = pool
-            logger.info("Code threadpool workers=%s queue_size=%s", pool.config.workers, pool.config.queue_size)
+            logger.info(
+                "Code threadpool workers=%s queue_size=%s queue_timeout=%s",
+                pool.config.workers, pool.config.queue_size, pool.queue_timeout,
+            )
         yield
     finally:
         if pool is not None:

@@ -1,5 +1,7 @@
 ﻿# 代码节点专用线程池
 
+**升级后需要手动开启。** 默认的 `inprocess` 仍可能因共享实例锁而串行执行。仅升级版本不能消除 #1845 中指定发布版本并发执行时的 504。要使用专用池，请设置 `LOCAL_CODE_EXEC_MODE=threadpool` 并重启所有 Runtime worker。
+
 Runtime 的 LOCAL_CODE_EXEC_MODE 支持 inprocess（默认）、subprocess 和 threadpool。仅对可信本地工作流启用 threadpool。所有执行线程都与 Runtime 共享同一进程的权限和资源，不能借此隔离不可信代码。
 
 ## 路由
@@ -13,7 +15,9 @@ Runtime 的 LOCAL_CODE_EXEC_MODE 支持 inprocess（默认）、subprocess 和 t
 
 选择 sandbox 仍可能在 Runtime 本机执行代码。远端响应丢失时，本地重试可能重复产生副作用。请只在允许本地执行的可信环境使用，涉及写入的操作需保证幂等。
 
-本地线程数不限制远端沙箱的调用量。JiuwenBox 内部使用的线程资源不受本参数控制。原有 inprocess 和 subprocess 路由保持兼容。
+本地线程数不限制远端沙箱的调用量。JiuwenBox 内部使用的线程资源不受本参数控制。在三种本地模式下，远端执行器直接查找 `flow_code_sandbox_sys_op`，无需先注册 `flow_code_sys_op`。回退到本地 subprocess 仍需要后者。策略查找在创建执行器之前完成，查找本身抛出的异常不会触发创建失败回退。
+
+工作流调用入口在所有模式下读取工作流时限，并在调用期间设置、退出时恢复 `workflow_deadline`。线程池使用它约束排队和执行时间，嵌套调用取较早的截止时间。
 
 ## 部署
 
@@ -23,12 +27,35 @@ Runtime 的 LOCAL_CODE_EXEC_MODE 支持 inprocess（默认）、subprocess 和 t
 LOCAL_CODE_EXEC_MODE=threadpool
 CODE_THREADPOOL_WORKERS=32
 CODE_THREADPOOL_QUEUE_SIZE=8
+CODE_THREADPOOL_QUEUE_TIMEOUT=5
 SECURITY_SANDBOX_TIMEOUT=360
 ~~~
 
-- 每个 worker 独立限额。默认线程上限 8（`CODE_THREADPOOL_WORKERS`）、等待队列 16（`CODE_THREADPOOL_QUEUE_SIZE`）。队列为 0 时满载立即拒绝。执行软超时复用已有 `SECURITY_SANDBOX_TIMEOUT`（默认 300 秒），排队超时固定 5 秒。
-- 能力与 `inprocess` 对齐：支持完整内置函数、Python 标准库及已安装第三方依赖，通过 `copy.deepcopy` 隔离输入，`main()` 须返回字典；沿用 `CODE_BLACK_LIST` 黑名单检查，并在任务私有命名空间内将 `os.system` 屏蔽为返回 `-1`（不修改宿主全局 `os.system`）。
-- 普通 `print` 写入任务私有缓冲（上限 64 KB，按 UTF-8 字节截断，不修改全局 `sys.stdout`），并发任务间日志无串扰。
-- 忙时返回 CODE_POOL_BUSY，排队与执行软超时分别为 CODE_QUEUE_TIMEOUT、CODE_RUN_TIMEOUT。终止排队任务会删除等待项。正在执行的 time.sleep 支持协作式取消。任意阻塞或死循环无法强制终止，直到函数实际结束才释放容量。
+### 容量与超时
+
+| 参数 | 默认值 | 生效范围 |
+| --- | --- | --- |
+| CODE_THREADPOOL_WORKERS | 8 | 每个 worker 的执行线程数，1 到 128 |
+| CODE_THREADPOOL_QUEUE_SIZE | 16 | 每个 worker 的等待项上限，0 到 1024。设为 0 时满载立即拒绝 |
+| CODE_THREADPOOL_QUEUE_TIMEOUT | 5 | 排队上限，单位秒，必须为有限正数，允许小数 |
+| SECURITY_SANDBOX_TIMEOUT | 300 | 执行软超时，单位秒，从执行线程接手任务开始计算 |
+
+按最忙的单个 worker 估算同时运行的代码节点数。48 个请求均匀分布到两个 worker、每个请求同时运行一个节点时，每个 worker 需要 24 个执行线程才能不排队。示例给每个 worker 32 个线程以容纳分布偏差。队列只吸收短时突发，增大队列不会提高执行吞吐量。
+
+例如同一 worker 同时收到 9 个耗时 10 秒的节点，默认前 8 个执行，第 9 个可能在 5 秒后排队超时。若允许等待一轮，可把排队时间调到 10 秒以上并为执行保留时间。排队和执行均受工作流剩余预算约束。
+
+| 错误码 | 发生条件 | 排查方向 |
+| --- | --- | --- |
+| CODE_POOL_BUSY | 执行名额和等待队列均满 | 降低并发，检查请求分布和线程占用 |
+| CODE_QUEUE_TIMEOUT | 排队上限或工作流截止时间已到 | 检查排队耗时与剩余预算 |
+| CODE_RUN_TIMEOUT | 执行超过软时限或工作流剩余预算 | 检查节点耗时、外部依赖和执行时限 |
+
+### 与 inprocess 的差异
+
+- 支持 Python 标准库和已安装的第三方依赖，预置 `sys` 和 `io`。`main(args)` 须返回字典。
+- 先检查容量，拒绝的请求不复制输入。直接执行的任务在执行线程中调用 `copy.deepcopy`。排队时，每个 worker 最多使用一个额外的快照线程按顺序提前复制，执行线程复用已开始的复制结果。调用方应在等待结果期间保持原输入不变，尤其不要在异步快照完成前并发修改嵌套对象。
+- 节点内直接调用的 `print` 写入任务私有缓冲，按 UTF-8 字节截断到 64 KB。库函数内部调用的 `print`、显式写到其他文件的输出以及 `sys.stdout.write` 不进入 `function_log`，可能出现在服务日志。避免输出敏感信息。
+- 沿用 `CODE_BLACK_LIST` 检查。节点中普通导入得到的 `os.system` 返回 -1，宿主模块不变。通过 `importlib`、原生 `builtins.__import__`、`sys.modules` 或已导入的库获取的真实模块不受任务代理限制。该模式只适用于可信代码，需要隔离时不要启用。
+- 排队取消会删除等待项。代理提供的 `time.sleep` 支持协作式取消，包括星号导入。运行中的复制、任意阻塞或死循环无法强制中断，执行名额在执行线程实际结束后才释放。
 - 停机排空等待上限默认 15 秒，仅限制服务等待排空的时间。超时后仍有活跃线程时需由外部进程管理器处理。不能保证解释器立即退出。
-- 通过启动日志 Code threadpool workers=... queue_size=... 核实容量。回滚时停止新流量、确认在途任务排空、恢复之前的 LOCAL_CODE_EXEC_MODE 并重启。回退到 inprocess 后发布版节点仍有锁竞争。
+- 通过启动日志 Code threadpool workers=... queue_size=... queue_timeout=... 核实容量。回滚时停止新流量、确认在途任务排空、恢复之前的 LOCAL_CODE_EXEC_MODE 并重启。回退到 inprocess 后发布版节点仍有锁竞争。

@@ -33,7 +33,12 @@ from agent_runtime.extension.workflow_node.flow_code import (
 async def test_config(monkeypatch):
     monkeypatch.setenv("LOCAL_CODE_EXEC_MODE", "threadpool")
     assert CodeExecutionSettings().local_exec_mode == "threadpool"
-    assert set(CodeThreadPoolSettings.model_fields) == {"workers", "queue_size"}
+    monkeypatch.setenv("CODE_THREADPOOL_QUEUE_TIMEOUT", "0.25")
+    assert CodeThreadPoolSettings().queue_timeout == 0.25
+    monkeypatch.setenv("CODE_THREADPOOL_QUEUE_TIMEOUT", "0")
+    with pytest.raises(ValidationError):
+        CodeThreadPoolSettings()
+    monkeypatch.setenv("CODE_THREADPOOL_QUEUE_TIMEOUT", "5")
     monkeypatch.setenv("CODE_THREADPOOL_WORKERS", "0")
     with pytest.raises(ValidationError):
         CodeThreadPoolSettings()
@@ -44,8 +49,7 @@ async def _pool_fixture(monkeypatch):
     monkeypatch.setattr(settings.code_execution, "local_exec_mode", "threadpool")
     monkeypatch.setattr(settings.security_sandbox, "server", "")
     monkeypatch.setattr(settings.security_sandbox, "timeout_seconds", 5)
-    manager = start_pool(CodeThreadPoolSettings(workers=2, queue_size=1))
-    manager.queue_timeout = 1.0
+    manager = start_pool(CodeThreadPoolSettings(workers=2, queue_size=1, queue_timeout=1.0))
     try:
         yield manager
     finally:
@@ -164,6 +168,65 @@ async def test_cooperative_sleep(pool):
     assert pool.snapshot()["inflight"] == 0
 
 
+async def test_star_import_preserves_proxy_and_preloaded_modules(pool):
+    runner = ThreadPoolCodeRunner()
+    result = await runner.run("""
+from time import *
+import time
+from os import *
+def main(args):
+    return {"sleep": sleep is time.sleep, "clock": callable(monotonic),
+            "modules": [sys.__name__, io.__name__], "system": system("ignored")}
+""", {})
+    assert result == {"sleep": True, "clock": True, "modules": ["sys", "io"], "system": -1}
+    with pytest.raises(TimeoutError, match="CODE_RUN_TIMEOUT"):
+        await runner.run("from time import *\ndef main(args): sleep(3); return {}", {}, 0.1)
+    await asyncio.wait_for(pool.drained.wait(), 1)
+
+
+async def test_large_input_copy_does_not_block_loop(pool):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    loop_thread = threading.get_ident()
+
+    class Probe:
+        def __deepcopy__(self, memo):
+            assert threading.get_ident() != loop_thread
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3)
+            return "copied"
+
+    inputs = {"probe": Probe(), "items": [{"values": [i]} for i in range(10000)]}
+    task = asyncio.create_task(ThreadPoolCodeRunner().run("def main(args): return args", inputs))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert not task.done()
+    finally:
+        release.set()
+    result = await task
+    assert result["probe"] == "copied"
+    assert result["items"] == inputs["items"]
+    assert result["items"][0]["values"] is not inputs["items"][0]["values"]
+
+
+async def test_busy_pool_rejects_before_copy(pool):
+    release = threading.Event()
+    jobs = [asyncio.create_task(pool.submit(lambda *_: release.wait(3), 4)) for _ in range(3)]
+    try:
+        await asyncio.sleep(0)
+        assert pool.snapshot()["queued"] == 1
+        inputs = {"items": [{"values": [i]} for i in range(10000)]}
+        with (
+            patch("copy.deepcopy", side_effect=AssertionError("rejected input copied")),
+            pytest.raises(RuntimeError, match="CODE_POOL_BUSY"),
+        ):
+            await ThreadPoolCodeRunner().run("def main(args): return args", inputs)
+    finally:
+        release.set()
+        await asyncio.gather(*jobs)
+
+
 async def test_limits_and_inprocess_parity(pool, monkeypatch):
     from decimal import Decimal
 
@@ -261,6 +324,31 @@ async def test_exec_timeout_reuses_sandbox_timeout(pool, monkeypatch):
         await _call_execute_with_log(node, {})
     await asyncio.wait_for(pool.drained.wait(), 1)
     assert pool.snapshot()["inflight"] == 0
+
+
+@pytest.mark.parametrize("mode", ["inprocess", "subprocess"])
+async def test_sandbox_does_not_require_local_operation(monkeypatch, mode):
+    monkeypatch.setattr(settings.code_execution, "local_exec_mode", mode)
+    monkeypatch.setattr(settings.security_sandbox, "server", "http://sandbox.invalid")
+    node = FlowCode(FlowCodeConfig(exec_env="sandbox", code="def main(args): return args"))
+    with patch("openjiuwen.core.runner.Runner.resource_mgr") as resources:
+        _call_ensure_code_runner(node)
+        resources.get_sys_operation.assert_called_once_with("flow_code_sandbox_sys_op")
+
+
+@pytest.mark.parametrize("error, hint", [
+    (RuntimeError("CODE_POOL_BUSY"), "队列已满"),
+    (TimeoutError("CODE_QUEUE_TIMEOUT"), "排队超时"),
+    (TimeoutError("CODE_RUN_TIMEOUT"), "执行超时"),
+])
+async def test_pool_errors_keep_code_and_hint(pool, error, hint):
+    node = FlowCode(FlowCodeConfig(exec_env="local", code="def main(args): return args"))
+    _call_ensure_code_runner(node)
+    with (
+        patch.object(pool, "submit", side_effect=error),
+        pytest.raises(type(error), match=f"{error}.*{hint}"),
+    ):
+        await _call_execute_with_log(node, {})
 
 
 async def test_missing_sandbox_falls_back_once(pool):
@@ -382,15 +470,75 @@ async def test_input_snapshot_isolation(pool):
 
     tasks = [asyncio.create_task(block()) for _ in range(2)]
     await asyncio.sleep(0)
-    inputs = {"items": [1]}
+    copied = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    class Items(list):
+        def __deepcopy__(self, memo):
+            snapshot = list(self)
+            loop.call_soon_threadsafe(copied.set)
+            return snapshot
+
+    inputs = {"items": Items([1])}
     job = asyncio.create_task(
         ThreadPoolCodeRunner().run("def main(args): return args", inputs)
     )
-    await asyncio.sleep(0)
+    # A loop yield alone does not synchronize with a background snapshot.
+    await asyncio.wait_for(copied.wait(), 1)
+    assert pool.snapshot()["queued"] == 1
     inputs["items"].append(2)
     release.set()
     await asyncio.gather(*tasks)
     assert await job == {"items": [1]}
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "timeout", "execute"])
+async def test_queued_snapshot_lifecycle(pool, outcome):
+    release_workers = threading.Event()
+    release_copy = threading.Event()
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    copies = []
+
+    class SlowInput:
+        def __deepcopy__(self, memo):
+            copies.append(threading.get_ident())
+            loop.call_soon_threadsafe(started.set)
+            assert release_copy.wait(3)
+            return "snapshot"
+
+    workers = [
+        asyncio.create_task(pool.submit(lambda *_: release_workers.wait(3), 4))
+        for _ in range(2)
+    ]
+    await asyncio.sleep(0)
+    if outcome == "timeout":
+        pool.queue_timeout = 0.2
+    job = asyncio.create_task(
+        ThreadPoolCodeRunner().run("def main(args): return args", {"x": SlowInput()})
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        if outcome == "cancel":
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        elif outcome == "timeout":
+            with pytest.raises(TimeoutError, match="CODE_QUEUE_TIMEOUT"):
+                await job
+        release_workers.set()
+        await asyncio.gather(*workers)
+        assert not pool.drained.is_set()
+        if outcome == "execute":
+            assert pool.snapshot()["inflight"] == 1
+    finally:
+        release_workers.set()
+        release_copy.set()
+    if outcome == "execute":
+        assert await job == {"x": "snapshot"}
+    await asyncio.wait_for(pool.drained.wait(), 1)
+    assert len(copies) == 1
+    assert pool.snapshot()["queued"] == 0
 
 
 async def test_cancel_sleep_frees_worker(pool):
@@ -449,8 +597,9 @@ async def test_worker_exception_does_not_leak_capacity(pool):
     def fail(*args):
         raise _WorkerCrash()
 
-    with pytest.raises(RuntimeError, match="CODE_EXECUTION_FAILED"):
+    with pytest.raises(RuntimeError, match="CODE_EXECUTION_FAILED") as caught:
         await asyncio.wait_for(pool.submit(fail, 1), 2)
+    assert isinstance(caught.value.__cause__, _WorkerCrash)
     assert pool.snapshot()["inflight"] == 0
 
 
@@ -531,8 +680,9 @@ async def test_thread_reuse_has_no_global_state_leak(monkeypatch):
 
 async def test_system_exit_is_contained_as_task_failure(pool):
     runner = ThreadPoolCodeRunner()
-    with pytest.raises(RuntimeError, match="CODE_EXECUTION_FAILED"):
+    with pytest.raises(RuntimeError, match="CODE_EXECUTION_FAILED") as caught:
         await asyncio.wait_for(runner.run("raise SystemExit(1)", {}), 2)
+    assert isinstance(caught.value.__cause__, SystemExit)
     assert pool.snapshot()["inflight"] == 0
 
 

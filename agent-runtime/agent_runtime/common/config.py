@@ -406,6 +406,7 @@ class CodeThreadPoolSettings(BaseSettings):
     )
     workers: int = Field(default=8, ge=1, le=128)
     queue_size: int = Field(default=16, ge=0, le=1024)
+    queue_timeout: float = Field(default=5.0, gt=0)
 
 
 class CodeExecutionSettings(BaseSettings):

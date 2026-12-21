@@ -269,9 +269,21 @@ class FlowCode(WorkflowComponent):
 
     async def _run_once(self, runner, user_fields, exec_timeout):
         if isinstance(runner, ThreadPoolCodeRunner):
-            result = await runner.run_with_result(
-                self._conf.code, user_fields, timeout=exec_timeout
-            )
+            try:
+                result = await runner.run_with_result(
+                    self._conf.code, user_fields, timeout=exec_timeout
+                )
+            except (RuntimeError, TimeoutError) as exc:
+                messages = {
+                    "CODE_POOL_BUSY": "代码线程池和等待队列已满，请降低并发或稍后重试",
+                    "CODE_QUEUE_TIMEOUT": "代码节点排队超时，请检查工作流时限和 CODE_THREADPOOL_QUEUE_TIMEOUT",
+                    "CODE_RUN_TIMEOUT": "代码执行超时，请检查工作流时限和 SECURITY_SANDBOX_TIMEOUT",
+                }
+                message = messages.get(str(exc))
+                if message is None:
+                    raise
+                error = TimeoutError if isinstance(exc, TimeoutError) else RuntimeError
+                raise error(f"{exc}: {message}") from exc
             if result.log_truncated:
                 workflow_logger.warning("Code node output log truncated")
             return result.outputs, result.function_log

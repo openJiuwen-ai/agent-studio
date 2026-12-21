@@ -6,25 +6,26 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import Context
 from dataclasses import dataclass, field
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_QUEUE_TIMEOUT: float = 5.0
 DEFAULT_SHUTDOWN_GRACE: float = 15.0
 
 
 @dataclass
 class _Job:
-    fn: Callable[[threading.Event, float], object]
+    fn: Callable[[threading.Event, float], object] | Callable[[], Callable]
     timeout: float
     reply: asyncio.Future
     queue_deadline: float
     outer_deadline: float
     submitted: float
+    prepare: bool = False
+    prepared: Future | None = None
     id: str = field(default_factory=lambda: uuid4().hex)
     stop: threading.Event = field(default_factory=threading.Event)
     gate: threading.Lock = field(default_factory=threading.Lock)
@@ -36,12 +37,16 @@ class _Job:
 class CodeThreadPool:
     def __init__(self, config):
         self.config = config
-        self.queue_timeout = DEFAULT_QUEUE_TIMEOUT
+        self.queue_timeout = config.queue_timeout
         self.shutdown_grace = DEFAULT_SHUTDOWN_GRACE
         self.loop = asyncio.get_running_loop()
         self.executor = ThreadPoolExecutor(
             config.workers, thread_name_prefix="workflow-code"
         )
+        # One copy at a time can run ahead while all execution slots are busy.
+        # Keep the backlog in pending, never in an unbounded executor queue.
+        self.snapshot_executor = ThreadPoolExecutor(1, thread_name_prefix="workflow-snapshot")
+        self.preparing = None
         self.pending = OrderedDict()
         self.running = {}
         self.closed = False
@@ -55,7 +60,8 @@ class CodeThreadPool:
             "active_after_cancel": sum(j.stop.is_set() for j in self.running.values()),
         }
 
-    async def submit(self, fn, timeout, *, deadline=float("inf")):
+    async def submit(self, fn, timeout, *, deadline=float("inf"), prepare=False):
+        """With prepare=True, fn builds the actual job after admission, off the loop."""
         if self.closed or self.loop is not asyncio.get_running_loop():
             raise RuntimeError("CODE_POOL_UNAVAILABLE")
         if (
@@ -78,6 +84,7 @@ class CodeThreadPool:
             min(now + self.queue_timeout, deadline),
             deadline,
             now,
+            prepare=prepare,
         )
         job.timer = self.loop.call_later(job.queue_deadline - now, self._expire, job)
         self.pending[job.id] = job
@@ -134,10 +141,37 @@ class CodeThreadPool:
                 self._cancel(job, "CODE_POOL_UNAVAILABLE")
                 self.running.pop(key)
                 logger.exception("Failed to submit code job %s", job.id)
-                if not self.running:
+                if not self.running and self.preparing is None:
                     self.drained.set()
                 continue
             future.add_done_callback(lambda f, j=job: self._notify(self._finish, j, f))
+
+        self._prepare_next()
+
+    def _prepare_next(self):
+        if self.closed or self.preparing is not None:
+            return
+        for job in self.pending.values():
+            if job.prepare and job.prepared is None and time.monotonic() < job.queue_deadline:
+                # If dispatched during the copy, the worker consumes the same
+                # future. Only the worker waits or handles a copy exception.
+                try:
+                    future = self.snapshot_executor.submit(Context().run, job.fn)
+                except RuntimeError:
+                    # Prefetch is optional. Let the execution worker copy instead.
+                    logger.exception("Cannot prefetch code inputs for job %s", job.id)
+                    return
+                self.preparing = future
+                self.drained.clear()
+                job.prepared = future
+                future.add_done_callback(lambda _: self._notify(self._prepared))
+                break
+
+    def _prepared(self):
+        self.preparing = None
+        self._prepare_next()
+        if not self.running and self.preparing is None:
+            self.drained.set()
 
     def _notify(self, callback, *args):
         try:
@@ -160,11 +194,15 @@ class CodeThreadPool:
             job.timeout = min(job.timeout, job.outer_deadline - now)
         self._notify(self._started, job)
         try:
-            return job.fn(job.stop, now + job.timeout)
+            if job.prepared is not None:
+                fn = job.prepared.result()
+            else:
+                fn = job.fn() if job.prepare else job.fn
+            return fn(job.stop, now + job.timeout)
         except BaseException as exc:
             if isinstance(exc, Exception) and not isinstance(exc, StopIteration):
                 raise
-            raise RuntimeError("CODE_EXECUTION_FAILED") from None
+            raise RuntimeError("CODE_EXECUTION_FAILED") from exc
         finally:
             with job.gate:
                 job.finished = time.monotonic()
@@ -190,7 +228,7 @@ class CodeThreadPool:
             len(self.running),
             len(self.pending),
         )
-        if not self.running:
+        if not self.running and self.preparing is None:
             self.drained.set()
         self._dispatch()
 
@@ -199,12 +237,14 @@ class CodeThreadPool:
         for job in [*self.pending.values(), *self.running.values()]:
             self._cancel(job)
         self.executor.shutdown(wait=False, cancel_futures=True)
-        if self.running:
+        self.snapshot_executor.shutdown(wait=False, cancel_futures=True)
+        if self.running or self.preparing is not None:
             try:
                 await asyncio.wait_for(self.drained.wait(), self.shutdown_grace)
             except TimeoutError:
                 logger.warning(
-                    "Code pool shutdown with %d unfinished jobs", len(self.running)
+                    "Code pool shutdown with %d unfinished jobs, snapshot_active=%s",
+                    len(self.running), self.preparing is not None,
                 )
 
 
@@ -213,7 +253,7 @@ _pool = None
 
 def start_pool(config):
     global _pool
-    if _pool is not None and (not _pool.closed or _pool.running):
+    if _pool is not None and (not _pool.closed or not _pool.drained.is_set()):
         raise RuntimeError("Code thread pool already started")
     _pool = CodeThreadPool(config)
     return _pool
@@ -229,5 +269,5 @@ async def stop_pool():
     global _pool
     if _pool is not None:
         await _pool.close()
-        if not _pool.running:
+        if _pool.drained.is_set():
             _pool = None
