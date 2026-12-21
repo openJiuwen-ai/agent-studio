@@ -1002,3 +1002,44 @@ class TestParallelJoinConvergence:
         assert paced_code.count("J") == 1, "汇聚节点应只执行一次"
         assert paced_code[-1] == "J", "异常边直连汇聚时 J 在另一条车道完成前执行"
         assert len(_final_chunks(chunks)) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", [False, True])
+    async def test_error_edge_to_join_via_intermediate_normal_path_waits_for_other_lanes(
+        self, loop_ir, paced_code, failing
+    ):
+        """车道正常路径经中间节点 E 汇入 J、异常边直连 J（target 带 parallelBranchId）。
+
+        此时 plan 只登记 (T1, J, T1@@exception_1) 而没有 (T1, J, None)，异常边
+        改写必须先按 branchId 查询，否则异常分支绕过 lane-done 直连 J 提前触发。
+        """
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end"}
+        ] + [
+            _paced_component("T1", raise_=failing, error_branch=True),
+            _paced_component("T2", slow=True),
+            _paced_component("T3", slow=True),
+            _paced_component("T4", slow=True),
+            _paced_component("T5", slow=True),
+            _paced_component("E"),
+            _paced_component("J"),
+        ]
+        loop_ir["connections"] = [
+            _parallel_edge("node_start", "T1", fork=True),
+            _parallel_edge("node_start", "T2", fork=True),
+            _edge("T1", "E"),
+            _parallel_edge("E", "J", join=True),
+            _parallel_edge("T1", "J", branch_id="T1@@exception_1", join=True),
+            _edge("T2", "T3"),
+            _edge("T3", "T4"),
+            _edge("T4", "T5"),
+            _parallel_edge("T5", "J", join=True),
+            _edge("J", "node_end"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        chunks = await _collect(wf, f"ut-error-edge-to-join-via-intermediate-{failing}")
+        assert paced_code.count("E") == int(not failing)
+        assert paced_code.count("J") == 1, "汇聚节点应只执行一次"
+        assert paced_code[-1] == "J", "异常边绕过 lane-done 直连汇聚，J 在长车道完成前执行"
+        assert len(_final_chunks(chunks)) == 1

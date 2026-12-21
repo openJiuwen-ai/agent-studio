@@ -1977,9 +1977,15 @@ class IRConverter:
                 _tgt = ((connection.get("target") or {}).get("componentId") or "").strip()
                 if _src and _tgt and _src not in _loop_body_ids:
                     # 车道末端的异常边直连汇聚点时同样经 lane-done 哨兵，
-                    # 失败路径不绕过车道完成信号（异常边无条件分支 ID，
-                    # 按无条件 lookup）。
-                    _tgt = parallel_join_plan.rewrite_target(_src, _tgt) or _tgt
+                    # 失败路径不绕过车道完成信号。异常边 target 带
+                    # parallelBranchId 时，plan 以 (src, tgt, 异常 branchId)
+                    # 登记；车道正常路径经中间节点汇入时不存在无分支键，
+                    # 需先按 branchId 查询再回退无条件 lookup（与循环体一致）。
+                    _tgt = (
+                        parallel_join_plan.rewrite_target(_src, _tgt, _bid)
+                        or parallel_join_plan.rewrite_target(_src, _tgt)
+                        or _tgt
+                    )
                     error_branch_groups.setdefault(_src, []).append((_tgt, _bid))
 
         IRConverter._add_branch_connections_with_default_last(
