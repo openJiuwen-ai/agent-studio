@@ -1166,6 +1166,7 @@ class LLMChain(WorkflowComponent):
 
     # 与节点 conf.allowLiteralBraces 任一为真即开启；便于 K8S/现场用环境变量全局放开
     _ALLOW_LITERAL_BRACES_ENV = "ALLOW_LITERAL_BRACES"
+    _SAFE_PLACEHOLDER = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*")
 
     def _allow_literal_braces(self) -> bool:
         """未声明/非安全名的 {{...}} 按字面量保留。
@@ -1199,9 +1200,7 @@ class LLMChain(WorkflowComponent):
         allow_literal = self._allow_literal_braces()
 
         placeholder_find_pattern = re.compile(r"\{\{([^{}]*)\}\}")
-        placeholder_safe_pattern = re.compile(
-            r"^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$"
-        )
+        placeholder_safe_pattern = self._SAFE_PLACEHOLDER
 
         for text in texts:
             for match in placeholder_find_pattern.finditer(text):
@@ -1242,10 +1241,21 @@ class LLMChain(WorkflowComponent):
     def _render_prompt(self, template: str, inputs: dict) -> str:
         """渲染提示模板；默认校验未定义变量，allowLiteralBraces 时保留未替换花括号。"""
         result = self._normalize_template_placeholders(template)
-        for key, value in inputs.items():
-            placeholder = f"{{{{{key}}}}}"
-            if placeholder in result:
-                result = result.replace(placeholder, str(value))
+
+        def resolve(match: re.Match) -> str:
+            key = match.group(1)
+            if key in inputs:
+                return str(inputs[key])
+            if "." not in key or "__" in key or not self._SAFE_PLACEHOLDER.fullmatch(key):
+                return match.group(0)
+            value = inputs
+            for part in key.split("."):
+                if not isinstance(value, dict) or part not in value:
+                    return match.group(0)
+                value = value[part]
+            return str(value)
+
+        result = re.sub(r"\{\{([^{}]+)\}\}", resolve, result)
         if self._allow_literal_braces():
             return result
         # 校验：如果还有未替换的 {{...}}，说明引用了不存在的变量
