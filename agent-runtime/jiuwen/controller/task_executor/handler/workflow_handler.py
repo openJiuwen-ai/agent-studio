@@ -1291,11 +1291,8 @@ class WorkflowHandler(BaseHandler):
                             action_after_completion
                         )
                 # 检测提问器中断，不会上报中断消息，后续统一逻辑
-                elif (
-                    output.data.get("should_interrupt", False)
-                    or output.data.get("node_type") == NodeType.QUESTIONER.value
-                ):
-                    workflow_status["questioner_interrupted"] = True
+                # QA 帧恒带 should_interrupt=True，必须先按 need_reply 判断：
+                # need_reply 为假时工作流并未停下等待用户回复，不能算中断
                 elif output.data.get("node_type") == NodeType.QA.value:
                     logger.debug(
                         "task_id: %s| QA Message detected in workflow stream: %s",
@@ -1304,6 +1301,11 @@ class WorkflowHandler(BaseHandler):
                     )
                     if output.data.get("need_reply", True):
                         workflow_status["questioner_interrupted"] = True
+                elif (
+                    output.data.get("should_interrupt", False)
+                    or output.data.get("node_type") == NodeType.QUESTIONER.value
+                ):
+                    workflow_status["questioner_interrupted"] = True
                 if output.msg == StreamDataMsg.MESSAGE_END.value:
                     self.__process_message_end_event(
                         output,
