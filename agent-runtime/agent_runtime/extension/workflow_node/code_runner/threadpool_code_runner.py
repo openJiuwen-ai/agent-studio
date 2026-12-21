@@ -40,13 +40,14 @@ class _ModuleProxy:
     def __dir__(self):
         return sorted(set(dir(self._real)).union(self._overrides))
 
-    @property
-    def __all__(self):
-        # IMPORT_STAR otherwise falls back to the proxy's own __dict__.
-        exports = getattr(self._real, "__all__", None)
-        return exports if exports is not None else [n for n in dir(self) if not n.startswith("_")]
-
     def __getattr__(self, name: str):
+        if name == "__all__":
+            # IMPORT_STAR otherwise falls back to the proxy's own __dict__.
+            real = object.__getattribute__(self, "_real")
+            exports = getattr(real, "__all__", None)
+            if exports is not None:
+                return exports
+            return [n for n in dir(self) if not n.startswith("_")]
         overrides = object.__getattribute__(self, "_overrides")
         if name in overrides:
             return overrides[name]

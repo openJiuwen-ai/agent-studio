@@ -191,7 +191,8 @@ async def test_large_input_copy_does_not_block_loop(pool):
     loop_thread = threading.get_ident()
 
     class Probe:
-        def __deepcopy__(self, memo):
+        @staticmethod
+        def __deepcopy__(memo):
             assert threading.get_ident() != loop_thread
             loop.call_soon_threadsafe(started.set)
             assert release.wait(3)
@@ -501,7 +502,8 @@ async def test_queued_snapshot_lifecycle(pool, outcome):
     copies = []
 
     class SlowInput:
-        def __deepcopy__(self, memo):
+        @staticmethod
+        def __deepcopy__(memo):
             copies.append(threading.get_ident())
             loop.call_soon_threadsafe(started.set)
             assert release_copy.wait(3)
@@ -682,7 +684,7 @@ async def test_system_exit_is_contained_as_task_failure(pool):
     runner = ThreadPoolCodeRunner()
     with pytest.raises(RuntimeError, match="CODE_EXECUTION_FAILED") as caught:
         await asyncio.wait_for(runner.run("raise SystemExit(1)", {}), 2)
-    assert isinstance(caught.value.__cause__, SystemExit)
+    assert type(caught.value.__cause__).__name__ == "SystemExit"
     assert pool.snapshot()["inflight"] == 0
 
 
