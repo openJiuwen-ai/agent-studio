@@ -323,8 +323,7 @@ class FlowCode(WorkflowComponent):
         ):
             raise ValueError("CODE_POLICY_DENIED: unknown execution environment")
 
-        # SandboxRunner resolves its own SysOperation. Only local subprocess
-        # fallback and custom runners need the local code operation.
+        # SandboxRunner resolves its own SysOperation and never falls back to local execution.
         code_op = None
         if exec_env != "sandbox":
             from openjiuwen.core.runner import Runner

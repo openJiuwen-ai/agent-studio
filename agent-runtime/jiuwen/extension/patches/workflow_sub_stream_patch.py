@@ -177,7 +177,11 @@ async def _patched_compiled_invoke(self, inputs, session, config=None):
 
         # 子图继承父工作流绝对截止时间；消费者可预留少量余量用于返回节点错误。
         # 该替换可能没有静态图包装器，需在此设置并在 finally 恢复。
-        budget = session.get_env(WORKFLOW_EXECUTE_TIMEOUT) if hasattr(session, "get_env") else None
+        # 内部 WorkflowSession 通过 config() 暴露环境，外层会话可直接提供 get_env。
+        get_config = getattr(session, "config", None)
+        session_config = get_config() if callable(get_config) else None
+        get_env = getattr(session_config, "get_env", None) or getattr(session, "get_env", None)
+        budget = get_env(WORKFLOW_EXECUTE_TIMEOUT) if get_env else None
         deadline = workflow_deadline.get()
         if isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0:
             deadline = min(deadline, time.monotonic() + budget - min(10, budget * 0.1))
