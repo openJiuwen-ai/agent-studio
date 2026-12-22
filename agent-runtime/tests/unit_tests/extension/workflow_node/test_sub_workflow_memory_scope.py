@@ -440,6 +440,36 @@ def test_parallel_sibling_root_key_delete_removes_scope():
     assert workflow_session.state().get_global("MEMORY_VARIABLE") is None
 
 
+def test_child_loop_node_memory_write_is_not_merged_as_parent_write():
+    """子工作流内循环节点（executable_id 带 sub 前缀）写记忆变量不并入父快照。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE.breakFlag": "from_sibling"})
+    # 子工作流内循环体节点写入：executable_id 为 {sub_id}.{loop_node}
+    child_loop_node = _child_node_session(session, "node_loop")
+    child_loop_node.state().update_global(
+        {
+            "MEMORY_VARIABLE.breakFlag": "child",
+            "MEMORY_VARIABLE.childOnly": "x",
+            "start_user_fields": {"q": "child_loop"},
+        }
+    )
+    workflow_session.state().commit()
+
+    component._exit_sub_memory_scope(session, snapshot, updated_memory=None)
+
+    assert workflow_session.state().get_global("MEMORY_VARIABLE") == {
+        "breakFlag": "from_sibling",
+        "shared": "parent",
+        "obj": {"a": 1},
+    }
+    assert workflow_session.state().get_global("start_user_fields") == {"q": "parent"}
+    assert not hasattr(_global_state(session), _PARENT_WRITE_TRACKER_ATTR)
+
+
 def test_mapped_memory_wins_over_parallel_sibling_write():
     """同一变量被并行分支和映射的子工作流同时写入时，子最终值回写父（与串行执行一致）。"""
     workflow_session = _real_workflow_session(PARENT_MEMORY)

@@ -108,7 +108,13 @@ _PARENT_WRITE_TRACKER_ATTR = "_sub_workflow_parent_write_tracker"
 
 
 def _is_sub_workflow_write(node_id: str, sub_id: str) -> bool:
-    """写入是否属于 sub_id（SubWorkflow 节点本身及其子工作流内的节点）。"""
+    """写入是否属于 sub_id（SubWorkflow 节点本身及其子工作流内的节点）。
+
+    判据依赖框架的前缀契约：NodeSession 经 create_executable_id 按父会话
+    executable_id 给节点拼前缀，子工作流图以 SubWorkflowSession（executable_id
+    即 sub_id）为根编译执行，内部节点（含循环体等子图节点）的 executable_id
+    均以 ``{sub_id}.`` 开头；写入 node_id 即该 executable_id。
+    """
     return node_id == sub_id or node_id.startswith(f"{sub_id}.")
 
 
@@ -1335,10 +1341,11 @@ class SubWorkflow(WorkflowComponent):
         _process_interactive_inputs 通过 NodeSession(session, node_id) 将
         user_inputs 写入 comp_state，而 NodeSession 构造时
         create_parent_id(session) 在 session 为 SubWorkflowSession 时
-        返回 session.executable_id()，导致 state key 被加上 SubWorkflow
-        前缀。但子工作流内部节点（如循环中的 QA）的 executable_id 不含
-        该前缀，因此 comp_state 的 key 永远无法匹配，user_inputs 路由
-        在 SubWorkflow 场景下本质上是不可用的。
+        返回 session.executable_id()（即 SubWorkflow 节点的 executable_id），
+        导致 state key 被再拼一层 SubWorkflow 前缀。子工作流内部节点的
+        executable_id 本身已带该前缀（完整路径，循环内节点还多一层循环节点
+        路径，如 {sub_id}.{loop_id}.{node_id}），前缀层级对不上使得 comp_state
+        的 key 无法匹配，user_inputs 路由在 SubWorkflow 场景下本质上是不可用的。
 
         raw_inputs 路由的安全性：
         raw_inputs 写入 workflow_state（全局共享），QA 节点通过
