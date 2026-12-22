@@ -539,6 +539,51 @@ def test_interrupt_keeps_parallel_sibling_writes_for_resume():
     assert "childOnly" not in memory
 
 
+def test_interrupt_parallel_sibling_delete_is_not_resurrected_on_resume():
+    """中断恢复：并行分支删除的记忆变量键不因标记合并语义在恢复轮复活。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    first_session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(first_session, is_resume=False)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE.breakFlag": None})
+    workflow_session.state().commit()
+    component._release_sub_memory_scope(first_session, snapshot)
+    marker = first_session.get_state(SUB_WF_MEMORY_SCOPE_KEY)
+    assert "breakFlag" not in marker["MEMORY_VARIABLE"]
+
+    resumed_session = _sub_session(workflow_session)
+    resumed = component._enter_sub_memory_scope(resumed_session, is_resume=True)
+    assert "breakFlag" not in resumed["MEMORY_VARIABLE"]
+    component._exit_sub_memory_scope(resumed_session, resumed, updated_memory=None)
+
+    memory = workflow_session.state().get_global("MEMORY_VARIABLE")
+    assert "breakFlag" not in memory
+    assert memory["shared"] == "parent"
+    assert memory["obj"] == {"a": 1}
+
+
+def test_interrupt_parallel_sibling_root_delete_is_not_resurrected_on_resume():
+    """中断恢复：并行分支以根键 None 删除整个 MEMORY_VARIABLE，恢复轮不复存在。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    first_session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(first_session, is_resume=False)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE": None})
+    workflow_session.state().commit()
+    component._release_sub_memory_scope(first_session, snapshot)
+    marker = first_session.get_state(SUB_WF_MEMORY_SCOPE_KEY)
+    assert marker.get("MEMORY_VARIABLE") is None
+
+    resumed_session = _sub_session(workflow_session)
+    resumed = component._enter_sub_memory_scope(resumed_session, is_resume=True)
+    assert resumed.get("MEMORY_VARIABLE") is None
+    component._exit_sub_memory_scope(resumed_session, resumed, updated_memory=None)
+
+    assert workflow_session.state().get_global("MEMORY_VARIABLE") is None
+
+
 def test_parallel_sub_workflows_keep_sibling_writes_and_uninstall_tracker():
     """同一 superstep 的两个 SubWorkflow：各自退出后父值正确，全部退出后记录器卸载。"""
     workflow_session = _real_workflow_session(PARENT_MEMORY)
