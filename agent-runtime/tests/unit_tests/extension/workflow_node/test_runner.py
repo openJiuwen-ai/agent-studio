@@ -24,15 +24,27 @@ class TestLocalRunner:
         assert LocalRunner().name() == "local"
 
     @staticmethod
-    def test_create_returns_inprocess_code_runner_by_default():
-        """默认 LOCAL_CODE_EXEC_MODE=inprocess，LocalRunner.create() 返回 InprocessCodeRunner"""
-        from agent_runtime.extension.workflow_node.code_runner.inprocess_code_runner import (
-            InprocessCodeRunner,
+    def test_create_returns_threadpool_code_runner_by_default():
+        """默认 LOCAL_CODE_EXEC_MODE=threadpool，LocalRunner.create() 返回 ThreadPoolCodeRunner"""
+        from agent_runtime.extension.workflow_node.code_runner.threadpool_code_runner import (
+            ThreadPoolCodeRunner,
         )
 
         runner = LocalRunner()
         created = runner.create(MagicMock())
-        assert isinstance(created, InprocessCodeRunner)
+        assert isinstance(created, ThreadPoolCodeRunner)
+
+    @staticmethod
+    def test_create_returns_inprocess_code_runner_when_inprocess():
+        """LOCAL_CODE_EXEC_MODE=inprocess 时，LocalRunner.create() 返回 InprocessCodeRunner"""
+        from agent_runtime.extension.workflow_node.code_runner.inprocess_code_runner import (
+            InprocessCodeRunner,
+        )
+
+        with patch("agent_runtime.common.config.settings") as mock_settings:
+            mock_settings.code_execution.local_exec_mode = "inprocess"
+            created = LocalRunner().create(MagicMock())
+            assert isinstance(created, InprocessCodeRunner)
 
     @staticmethod
     def test_create_returns_local_code_runner_when_subprocess():
