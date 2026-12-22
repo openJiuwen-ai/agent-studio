@@ -34,11 +34,13 @@ from agent_runtime.event_handler.base.field_processor import FieldDataProcessor
 from agent_runtime.event_handler.base.conversation import ConversationManager
 from agent_runtime.serve.execution_events import ExecutionEventStream
 
-# workflow 流式模式的终态帧原始事件名：workflow_end 由引擎发出（process_workflow_end
-# 置位 dialogue_end/end_time），done 由 stream_response R-20 保证唯一且末尾。
+# workflow 流式模式的终态帧原始事件名：引擎成功结束发出 workflow_finished
+# （process_workflow_finished 置位 dialogue_end/end_time）；workflow_end 仍保留给
+# 旧帧/错误路径。done 由 stream_response R-20 保证唯一且末尾。
 # 先到者触发落库租约的前置登记（见 get_handler_body_iterator）。
 _WORKFLOW_TERMINAL_EVENTS = frozenset({
     ConversationEvent.WORKFLOW_END.value,
+    EventMapping.WORKFLOW_END.value,
     ConversationEvent.DONE.value,
 })
 
