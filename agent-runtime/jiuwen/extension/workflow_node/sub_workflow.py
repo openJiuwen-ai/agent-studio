@@ -664,6 +664,11 @@ class SubWorkflow(WorkflowComponent):
             return
         try:
             _merge_parent_memory_writes(snapshot, writes)
+            # update_state 走 update_dict 递归合并语义（只覆盖出现的键，不删除旧
+            # 标记里多余的键）。并行分支的删除写入（键置 None 或根键整删）在新快照
+            # 中表现为键消失，直接合并会被旧标记里的旧值复活。先清空旧标记再写回，
+            # 两次 staged 写按序生效，得到精确替换语义。
+            self._write_session_exec_state(session, SUB_WF_MEMORY_SCOPE_KEY, None)
             self._write_session_exec_state(session, SUB_WF_MEMORY_SCOPE_KEY, snapshot)
             # 立即提交本节点的 session state：中断退出后没有再提交的机会，
             # 更新后的标记要随 checkpoint 带到下一请求
