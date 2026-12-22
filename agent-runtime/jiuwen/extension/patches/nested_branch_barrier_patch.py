@@ -135,6 +135,20 @@ def _build_adjacency_list(self) -> dict[str, list[str]]:
     return adj
 
 
+def _build_regular_adjacency_list(self) -> dict[str, list[str]]:
+    """构建仅含普通边（不含条件分支边）的邻接表。"""
+    regular: dict[str, list[str]] = defaultdict(list)
+    for (src, tgt) in self.edges:
+        if not isinstance(tgt, str):
+            continue
+        if isinstance(src, str):
+            regular[src].append(tgt)
+        elif isinstance(src, list):
+            for s in src:
+                regular[s].append(tgt)
+    return regular
+
+
 def _forward_reachable_patched(self, start_node: str) -> set[str]:
     """BFS forward search: all nodes reachable from *start_node*.
 
@@ -531,7 +545,9 @@ def _resolve_barrier_groups_hybrid(
        路径恰好一个互不相同的臂）。这条是嵌套菱形区别于"同一外层臂内的嵌套
        分叉"的关键：菱形的并行 lane 在外层分支的 if 臂、直达前驱在 default
        臂；而同臂内的嵌套分叉（如 ir13：default 臂既扇出内层分支又扇出并行
-       节点）各前驱在外层分支上同属一臂，必须整体 AND 等待，不能配对。
+       节点）各前驱在外层分支上同属一臂，没有贯穿全部路由的互斥锚点，必须
+       回退 base 按分支桶组装（ir13 为 ``[{D1, D2}, {E1}, {E2}]``，即等待
+       ``(D1 或 D2) ∧ E1 ∧ E2``），不能把桶做笛卡尔配对。
        仅要求 ``len(arms) >= 2`` 并不够：若 route_count 多于锚点臂数（如外层
        if 臂内既有并行 fork 又有内层判断产生额外子路由、default 臂直达），共
        享同一外层臂的子路由彼此并不互斥，全笛卡尔积会让汇聚点被部分前驱提前
@@ -648,16 +664,31 @@ def _is_upstream_without_cycles(
     ``_forward_reachable`` 会遍历回边和条件边，经回边或经 barrier 下游的
     连线得到的可达是假可达。这里把环上节点和 barrier 当作叶子，不再向外
     扩展。
+
+    从分支节点扩展时只走普通边，与 ``_pred_covers`` 口径一致：条件边在
+    运行时只会走其中一条臂，经下游分支未确定的条件臂得到的"可达"是假
+    上游，不能据此把共行前驱判成汇聚直通并加闩锁。
     """
     adj = getattr(graph, "_adj_cache", None)
     if adj is None:
         adj = _build_adjacency_list(graph)
         graph._adj_cache = adj  # type: ignore[attr-defined]
+    regular_adj = getattr(graph, "_regular_adj_cache", None)
+    if regular_adj is None:
+        regular_adj = _build_regular_adjacency_list(graph)
+        graph._regular_adj_cache = regular_adj  # type: ignore[attr-defined]
+    branch_nodes = set(graph.branches.keys())
     cyclic_nodes = _get_cyclic_nodes(graph)
     visited: set[str] = {start}
     queue: deque[str] = deque([start])
     while queue:
-        for nxt in adj.get(queue.popleft(), []):
+        node = queue.popleft()
+        neighbors = (
+            regular_adj.get(node, [])
+            if node in branch_nodes
+            else adj.get(node, [])
+        )
+        for nxt in neighbors:
             if nxt == p:
                 return True
             if nxt in visited or nxt == barrier or nxt in cyclic_nodes:

@@ -223,6 +223,37 @@ def test_no_parent_memory_drops_all_child_memory():
     assert session.get_global_state("global_variables.userId") == "u1"
 
 
+class _UncopyableValue:
+    def __deepcopy__(self, memo):
+        raise RuntimeError("cannot deepcopy")
+
+
+class _SnapshotFailSession(FakeSession):
+    """_session_var_defs 返回不可深拷贝的值，模拟快照失败。"""
+
+    def get_global_state(self, key=None):
+        if key == "_session_var_defs":
+            return self._global.get(key)
+        return super().get_global_state(key)
+
+
+def test_snapshot_failure_keeps_parent_value():
+    """快照失败的键不记为 None：退出时不得清空父值，其余键照常恢复。"""
+    session = _SnapshotFailSession({"MEMORY_VARIABLE": {"breakFlag": "0"}})
+    sentinel = _UncopyableValue()
+    session._global["_session_var_defs"] = sentinel
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    assert "_session_var_defs" not in snapshot
+    session.update_global_state({"MEMORY_VARIABLE.breakFlag": "1"})
+
+    component._exit_sub_memory_scope(session, snapshot, updated_memory=None)
+
+    assert session.get_global_state("MEMORY_VARIABLE.breakFlag") == "0"
+    assert session._global.get("_session_var_defs") is sentinel
+
+
 class _InvokeChildWorkflow:
     """子工作流替身：invoke 时模拟子 Start/SetVariable 写共享 global_state。"""
 

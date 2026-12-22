@@ -9,6 +9,7 @@ from agent_runtime.runner.workflow_stream_data_wrapper import WorkflowStreamData
 from jiuwen.extension.workflow.execution_session_ctx import get_stream_final_output
 from jiuwen.extension.workflow_node.end import End
 from jiuwen.extension.workflow_node.flow_api import RAW_OUTPUT_DELTA, FlowApi, strip_internal_delta
+from jiuwen.extension.workflow_node.flow_custom_api import FlowCustomApi
 from jiuwen.serve.controllers.execution.ir_converter import IRConverter, _legacy_raw_output_ref_source
 from openjiuwen.core.session.stream import BaseStreamMode
 from openjiuwen.core.workflow import create_workflow_session
@@ -91,6 +92,61 @@ async def _run_workflow(monkeypatch, message_inputs, session_id):
         "components": [
             {"id": "start", "type": "jiuwen.start"},
             _plugin_component(),
+            {
+                "id": "message",
+                "type": "jiuwen.message",
+                "configs": {"template": "{{text}}"},
+                "inputs": {"userFields": message_inputs},
+            },
+            {
+                "id": "end",
+                "type": "jiuwen.end",
+                "configs": {"responseTemplate": "{{result}}", "isStreamOut": False},
+                "inputs": {"userFields": {"result": "${message.result}"}},
+            },
+        ],
+        "connections": _connections(("start", "plugin"), ("plugin", "message"), ("message", "end")),
+    }
+    chunks, events = await _execute(ir, session_id)
+    return fragments, chunks, events, plugin_final_outputs
+
+
+def _custom_plugin_component():
+    return {
+        "id": "plugin",
+        "type": "jiuwen.plugin",
+        "configs": {
+            "callMode": "custom",
+            "streaming": True,
+            "userFields": {"outputs": [{"id": "raw_output", "required": True}]},
+        },
+    }
+
+
+def _install_fake_custom_api(monkeypatch):
+    """替换自定义调用插件（FlowCustomApi）的底层工具，保留真实流式处理。"""
+    fragments = [json.dumps(answer) for answer in ANSWERS]
+    plugin_final_outputs = []
+    original_get_stream_output = FlowCustomApi.get_stream_output
+
+    def record_stream_output(self):
+        result = original_get_stream_output(self)
+        plugin_final_outputs.append(result)
+        return result
+
+    monkeypatch.setattr(FlowCustomApi, "_build_api_from_ir", lambda self: _FakeApi(fragments))
+    monkeypatch.setattr(FlowCustomApi, "get_stream_output", record_stream_output)
+    return fragments, plugin_final_outputs
+
+
+async def _run_custom_workflow(monkeypatch, message_inputs, session_id):
+    """运行"自定义调用插件分两批输出 → Message → End"工作流。"""
+    fragments, plugin_final_outputs = _install_fake_custom_api(monkeypatch)
+    ir = {
+        "workflowId": session_id,
+        "components": [
+            {"id": "start", "type": "jiuwen.start"},
+            _custom_plugin_component(),
             {
                 "id": "message",
                 "type": "jiuwen.message",
@@ -298,6 +354,22 @@ async def test_legacy_plugin_message_streams_only_deltas_with_bracket_ref(monkey
         monkeypatch,
         {"text": "${plugin.userFields['raw_output']}"},
         "legacy-plugin-message-stream-bracket",
+    )
+
+    assert [json.loads(answer) for answer in _message_answers(events, "message")] == ANSWERS
+    assert _message_answers(events, "message_end") == ["".join(fragments)]
+    assert plugin_final_outputs == [{"userFields": {"raw_output": "".join(fragments)}}]
+    assert _workflow_final_answers(chunks) == ["".join(fragments)]
+    _assert_internal_field_absent(events)
+
+
+@pytest.mark.asyncio
+async def test_legacy_custom_plugin_message_streams_only_deltas(monkeypatch):
+    """callMode=custom 的旧插件（FlowCustomApi）同样输出增量字段供 Message 绑定。"""
+    fragments, chunks, events, plugin_final_outputs = await _run_custom_workflow(
+        monkeypatch,
+        {"text": "${plugin.userFields.raw_output}"},
+        "legacy-custom-plugin-message-stream",
     )
 
     assert [json.loads(answer) for answer in _message_answers(events, "message")] == ANSWERS

@@ -387,7 +387,11 @@ class SubWorkflow(WorkflowComponent):
         return scope if isinstance(scope, dict) else None
 
     def _snapshot_memory_scope(self, session: Session) -> dict:
-        """快照父工作流 memory 作用域（深拷贝，避免后续共享池修改污染快照）。"""
+        """快照父工作流 memory 作用域（深拷贝，避免后续共享池修改污染快照）。
+
+        深拷贝失败的键不写入快照（而不是记为 None），退出时据此跳过清理与
+        还原，保留父值不动，避免把父值误清空。
+        """
         snapshot = {}
         for key in SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS:
             try:
@@ -398,7 +402,6 @@ class SubWorkflow(WorkflowComponent):
                     key,
                     exc_info=True,
                 )
-                snapshot[key] = None
         return snapshot
 
     def _enter_sub_memory_scope(self, session: Session, is_resume: bool) -> dict:
@@ -435,12 +438,14 @@ class SubWorkflow(WorkflowComponent):
         变量随子树删除，实现与旧框架一致的默认隔离。
         """
         try:
-            session.update_global_state(
-                {key: None for key in SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS}
-            )
+            restore_keys = [
+                key for key in SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS if key in snapshot
+            ]
+            if restore_keys:
+                session.update_global_state({key: None for key in restore_keys})
             restored = {
                 key: deepcopy(snapshot[key])
-                for key in SUB_WF_MEMORY_SCOPE_GLOBAL_KEYS
+                for key in restore_keys
                 if snapshot.get(key) is not None
             }
             if restored:
