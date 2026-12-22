@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 
 from agent_runtime.event_handler.event_handler import EventHandler
 from agent_runtime.event_handler.base.trace import Trace
+from agent_runtime.event_handler.base.enums import EventStatus
 from agent_runtime.event_handler.base.field_processor import FieldDataProcessor
 from agent_runtime.common.background_task import INFLIGHT_KEY_PREFIX
 
@@ -335,7 +336,17 @@ class TestGetNonStreamResult:
             yield
 
         result = await handler.get_non_stream_result("workflow", events())
-        expected = JSONResponse(content=json.loads(result.body))
+        expected = JSONResponse(content={
+            "conversation_id": "",
+            "outputs": {"text": "中文", "values": [False, None, 1.25, {}]},
+            "messages": [],
+            "status": EventStatus.SUCCESS.value,
+            "start_time": 1000,
+            "end_time": 2000,
+            "events": [],
+            "knowledge_base_files_info": [],
+            "node_info": [],
+        })
 
         assert result.body == expected.body
         assert result.headers == expected.headers
