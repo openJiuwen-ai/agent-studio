@@ -15,6 +15,7 @@ breakFlag）互相覆盖。修复后在 SubWorkflow 边界做快照/恢复：
 4. 未映射同名变量恢复父值，子独有变量被删除，object 变量精确替换。
 """
 
+import threading
 from copy import deepcopy
 
 import pytest
@@ -223,11 +224,6 @@ def test_no_parent_memory_drops_all_child_memory():
     assert session.get_global_state("global_variables.userId") == "u1"
 
 
-class _UncopyableValue:
-    def __deepcopy__(self, memo):
-        raise RuntimeError("cannot deepcopy")
-
-
 class _SnapshotFailSession(FakeSession):
     """_session_var_defs 返回不可深拷贝的值，模拟快照失败。"""
 
@@ -240,7 +236,8 @@ class _SnapshotFailSession(FakeSession):
 def test_snapshot_failure_keeps_parent_value():
     """快照失败的键不记为 None：退出时不得清空父值，其余键照常恢复。"""
     session = _SnapshotFailSession({"MEMORY_VARIABLE": {"breakFlag": "0"}})
-    sentinel = _UncopyableValue()
+    # threading.Lock 不可 deepcopy，作为快照失败的哨兵值
+    sentinel = threading.Lock()
     session._global["_session_var_defs"] = sentinel
     component = _build_component()
 
