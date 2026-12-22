@@ -701,11 +701,12 @@ class TestServerLifespanCodeThreadPool:
             TestServerLifespanCodeThreadPool._build_mocks("threadpool")
         )
         mock_checkpointer = AsyncMock()
+        mock_redis_client = mock_redis_mgr.get_client.return_value
 
         with patch("agent_runtime.serve.server.settings", mock_settings), \
              patch("agent_runtime.serve.server.Runner.resource_mgr", mock_resource_mgr), \
              patch("agent_runtime.serve.server.RedisClientManager.get_instance", return_value=mock_redis_mgr), \
-             patch("agent_runtime.serve.server.init_redis_provider", AsyncMock(return_value=mock_redis_mgr.get_client.return_value)), \
+             patch("agent_runtime.serve.server.init_redis_provider", AsyncMock(return_value=mock_redis_client)), \
              patch("agent_runtime.serve.server.configure_log_config"), \
              patch("agent_runtime.serve.server.CheckpointerFactory.create", return_value=mock_checkpointer), \
              patch("agent_runtime.serve.server.CheckpointerFactory.set_default_checkpointer"), \
@@ -741,11 +742,12 @@ class TestServerLifespanCodeThreadPool:
             TestServerLifespanCodeThreadPool._build_mocks(mode)
         )
         mock_checkpointer = AsyncMock()
+        mock_redis_client = mock_redis_mgr.get_client.return_value
 
         with patch("agent_runtime.serve.server.settings", mock_settings), \
              patch("agent_runtime.serve.server.Runner.resource_mgr", mock_resource_mgr), \
              patch("agent_runtime.serve.server.RedisClientManager.get_instance", return_value=mock_redis_mgr), \
-             patch("agent_runtime.serve.server.init_redis_provider", AsyncMock(return_value=mock_redis_mgr.get_client.return_value)), \
+             patch("agent_runtime.serve.server.init_redis_provider", AsyncMock(return_value=mock_redis_client)), \
              patch("agent_runtime.serve.server.configure_log_config"), \
              patch("agent_runtime.serve.server.CheckpointerFactory.create", return_value=mock_checkpointer), \
              patch("agent_runtime.serve.server.CheckpointerFactory.set_default_checkpointer"), \
