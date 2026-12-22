@@ -38,6 +38,7 @@ import pytest
 import jiuwen.serve.controllers.execution.ir_converter  # noqa: F401
 
 from agent_runtime.common.config import settings
+from agent_runtime.extension.workflow_node.flow_code import FlowCode
 from jiuwen.serve.controllers.execution import open_utils as ou
 from jiuwen.serve.controllers.execution import workflow_instance_cache as wic
 from jiuwen.serve.controllers.execution.ir_converter import IRConverter
@@ -94,6 +95,83 @@ def _interaction_frames(chunks):
         if isinstance(chunk_type, str) and "__interaction__" in chunk_type:
             frames.append(c)
     return frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["single", "parallel", "direct"])
+async def test_conditional_parallel_join_after_qa(route, monkeypatch):
+    ir = _load_ir(QA_IR_PATH)
+    qa = next(node for node in ir["components"] if node["type"] == "EI.qa")
+    qa_id = qa["id"]
+
+    def branch(node_id, expression):
+        return {
+            "id": node_id,
+            "type": "jiuwen.branch",
+            "configs": {
+                "branches": [
+                    {"id": f"{node_id}-if", "boolExpression": expression},
+                    {"id": "default"},
+                ]
+            },
+        }
+
+    def edge(source, target, *, condition=None, fork=False, join=False):
+        source_info = {"componentId": source}
+        target_info = {"componentId": target}
+        if condition:
+            source_info["branchId"] = f"{source}-{condition}"
+        if fork:
+            source_info["parallelBranchId"] = "parallel_group"
+        if join:
+            target_info["parallelBranchId"] = "parallel_group"
+        return {"source": source_info, "target": target_info}
+
+    query = "${node_start.systemFields.query}"
+    ir["components"].extend([
+        branch("node_entry", f"({query} == 'direct')"),
+        branch("node_fork", f"({query} == 'parallel')"),
+        {
+            "id": "node_other",
+            "type": "jiuwen.code",
+            "configs": {"code": "def main(args): return {'ready': '1'}"},
+            "outputs": {"userFields": {"ready": ""}},
+        },
+        branch("node_join", f"({query} != 'parallel') || (${{node_other.userFields.ready}} == '1')"),
+    ])
+    ir["connections"] = [
+        edge("node_start", "node_entry"),
+        edge("node_entry", "node_join", condition="if"),
+        edge("node_entry", "node_fork", condition="default"),
+        edge("node_fork", qa_id, condition="default"),
+        edge("node_fork", qa_id, condition="if", fork=True),
+        edge("node_fork", "node_other", condition="if", fork=True),
+        edge(qa_id, "node_join", join=True),
+        edge("node_other", "node_join", join=True),
+        edge("node_join", "node_end", condition="if"),
+    ]
+
+    other_started = asyncio.Event()
+
+    async def invoke_other(self, inputs, session, context):
+        other_started.set()
+        await asyncio.sleep(0.02)
+        return {"userFields": {"ready": "1"}}
+
+    monkeypatch.setattr(FlowCode, "invoke", invoke_other)
+    wf = await (await IRConverter.async_ir_to_workflow(ir)).instantiate()
+    session_id = f"conditional-join-{route}"
+    chunks = await _drive(wf, create_workflow_session(session_id=session_id), {"query": route})
+    if route == "direct":
+        _final_payload(chunks)
+    else:
+        assert _interaction_frames(chunks)
+        assert not any(getattr(chunk, "type", None) == "workflow_final" for chunk in chunks)
+        resumed = await _drive(
+            wf, create_workflow_session(session_id=session_id), InteractiveInput(raw_inputs="reply")
+        )
+        assert _final_payload(resumed).get("answer") == "reply"
+    assert other_started.is_set() == (route == "parallel")
 
 
 class TestFlowQAConcurrentInteract:

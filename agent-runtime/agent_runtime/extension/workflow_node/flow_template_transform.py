@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Optional, Union
 
-from agent_runtime.extension.workflow_node.flow_code import _coerce_inputs
+from agent_runtime.extension.workflow_node.flow_code import _fill_null_inputs
 from agent_runtime.extension.workflow_node.template_jinja import TemplateRenderError, render_jinja
 from openjiuwen.core.common.constants.constant import USER_FIELDS
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -84,7 +84,7 @@ class FlowTemplateTransform(WorkflowComponent):
             user_fields = inputs.get(USER_FIELDS, inputs) if inputs else {}
             inputs_schema = self._conf.user_fields.get("inputs", []) if self._conf.user_fields else []
             if inputs_schema and isinstance(user_fields, dict):
-                user_fields = _coerce_inputs(user_fields, inputs_schema)
+                user_fields = _fill_null_inputs(user_fields, inputs_schema)
             rendered = render_jinja(self._conf.template, user_fields if isinstance(user_fields, dict) else {})
             workflow_logger.debug(
                 "FlowTemplateTransform component invoke succeeded",
