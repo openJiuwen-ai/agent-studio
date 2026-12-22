@@ -13,6 +13,7 @@ done.data.answer 写入会话历史 getMessages→updateConversation)。仅当 r
 # pylint: disable=no-self-use
 
 import json
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -92,6 +93,24 @@ def _mock_execution_registry(monkeypatch):
 
 class TestStreamResponseTerminalDone:
     """策略 A:done 唯一、末尾，且原样保留 runner done 的 payload。"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("structured", [True, False], ids=["private", "public"])
+    async def test_nested_decimal_in_event_and_deferred_done(self, structured):
+        amounts = {"amounts": [{"amount": Decimal("100.0")}]}
+        done = _dict("done", {"precise": Decimal("12345678901234567890.123400")})
+        runner = _FakeRunner([_dict("workflow_finished", amounts), done, _dict("task_end"), done])
+
+        frames = await _collect(stream_response(MagicMock(), "exec", runner, structured_output=structured))
+        events = frames if structured else _parse_events(frames)
+
+        assert events == [
+            _dict("workflow_finished", {"amounts": [{"amount": "100.0"}]}),
+            _dict("task_end"),
+            _dict("done", {"precise": "12345678901234567890.123400"}),
+        ]
+        assert isinstance(amounts["amounts"][0]["amount"], Decimal)
+        assert isinstance(done["data"]["precise"], Decimal)
 
     @pytest.mark.asyncio
     async def test_r20_real_sequence_preserves_done_payload(self):

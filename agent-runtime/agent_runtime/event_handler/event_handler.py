@@ -32,7 +32,7 @@ from agent_runtime.event_handler.base.trace import Trace
 from agent_runtime.event_handler.base.enums import EventMapping
 from agent_runtime.event_handler.base.field_processor import FieldDataProcessor
 from agent_runtime.event_handler.base.conversation import ConversationManager
-from agent_runtime.serve.execution_events import ExecutionEventStream
+from agent_runtime.serve.execution_events import ExecutionEventStream, execution_json_default
 
 # workflow 流式模式的终态帧原始事件名：workflow_end 由引擎发出（process_workflow_end
 # 置位 dialogue_end/end_time），done 由 stream_response R-20 保证唯一且末尾。
@@ -41,6 +41,20 @@ _WORKFLOW_TERMINAL_EVENTS = frozenset({
     ConversationEvent.WORKFLOW_END.value,
     ConversationEvent.DONE.value,
 })
+
+
+class _ExecutionJSONResponse(JSONResponse):
+    """Keep Starlette's strict JSON rendering, with the execution event fallback."""
+
+    def render(self, content: Any) -> bytes:
+        return json.dumps(
+            content,
+            ensure_ascii=False,
+            allow_nan=False,
+            indent=None,
+            separators=(",", ":"),
+            default=execution_json_default,
+        ).encode("utf-8")
 
 
 class EventHandler:
@@ -131,7 +145,8 @@ class EventHandler:
     @staticmethod
     def serialize_sse(item: dict) -> bytes:
         """Serialize a dict to SSE data line."""
-        return f"data: {json.dumps(item, ensure_ascii=False)}\n\n".encode("utf-8")
+        payload = json.dumps(item, ensure_ascii=False, default=execution_json_default)
+        return f"data: {payload}\n\n".encode("utf-8")
 
     @classmethod
     async def generate_output_data(cls, output_event: Any) -> AsyncGenerator:
@@ -354,7 +369,7 @@ class EventHandler:
         non_stream_output.setdefault("node_info", [])
         non_stream_output.setdefault("events", [])
         response = NonStreamingResponse.model_construct(**non_stream_output)
-        return JSONResponse(content=response.model_dump(exclude_none=True, by_alias=True))
+        return _ExecutionJSONResponse(content=response.model_dump(exclude_none=True, by_alias=True))
 
     @classmethod
     async def encapsulate_stream_response(

@@ -98,7 +98,9 @@ def test_event_copy_isolates_mutable_containers_and_shares_immutable_text():
     assert original["data"]["values"][0] == {"secret": 1}
 
 
-@pytest.mark.parametrize("payload", [{"bad": object()}, {"bad": b"bytes"}, {("tuple",): "key"}])
+@pytest.mark.parametrize("payload", [
+    {"bad": object()}, {"bad": b"bytes"}, {("tuple",): "key"}, {Decimal("1.5"): "value"},
+])
 def test_event_copy_preserves_json_validation(payload):
     with pytest.raises(TypeError):
         copy_json_event(payload)
@@ -108,7 +110,7 @@ def test_event_copy_preserves_json_validation(payload):
     {"value": datetime(2026, 1, 1)},
     {b"key": "value"},
     {"value": frozenset({1})},
-    {"value": Decimal("1.5")},
+    {("tuple",): "value"},
 ])
 def test_event_copy_matches_json_error_type_and_message(payload):
     with pytest.raises(TypeError) as legacy:
@@ -116,6 +118,23 @@ def test_event_copy_matches_json_error_type_and_message(payload):
     with pytest.raises(TypeError) as structured:
         copy_json_event(payload)
     assert str(structured.value) == str(legacy.value)
+
+
+def test_event_copy_serializes_nested_decimal_without_mutating_source():
+    amounts = [Decimal("100.0"), Decimal("12345678901234567890.123400"),
+               Decimal("-0.00"), Decimal("1E+30"), Decimal("NaN"),
+               Decimal("sNaN"), Decimal("Infinity"), Decimal("-Infinity")]
+    original = {"data": {"amounts": (amounts, {"empty": "", "none": None, "list": [], "dict": {}})}}
+
+    copied = copy_json_event(original)
+
+    assert copied == {"data": {"amounts": [
+        ["100.0", "12345678901234567890.123400", "-0.00", "1E+30",
+         "NaN", "sNaN", "Infinity", "-Infinity"],
+        {"empty": "", "none": None, "list": [], "dict": {}},
+    ]}}
+    assert original["data"]["amounts"][0] is amounts
+    assert all(isinstance(amount, Decimal) for amount in amounts)
 
 
 def test_event_copy_rejects_cycles_but_allows_repeated_containers():
@@ -468,9 +487,13 @@ async def test_app_run_encapsulation_accepts_private_events(monkeypatch, streami
 
     assert app_run.ir_execute is orchestration.execute_ir_events
     monkeypatch.setattr(EventHandler, "_persist_conversation", AsyncMock())
+    amount = Decimal("100.0")
+    items = events()
+    items[2]["data"].update(node_type="jiuwen.end", origin_answer={"amounts": [{"amount": amount}]})
+    items.insert(-1, {"event": "workflow_finished", "data": {"userFields": {"amount": amount}}})
 
     async def source():
-        for item in events():
+        for item in items:
             yield copy_json_event(item)
 
     request = Request({"type": "http", "method": "POST", "path": "/test", "headers": [],
@@ -481,12 +504,19 @@ async def test_app_run_encapsulation_accepts_private_events(monkeypatch, streami
     if streaming:
         result = await app_run._encapsulate_stream_response(response, "workflow", request, "local")
         assert isinstance(result, StreamingResponse)
-        frames = [chunk async for chunk in result.body_iterator]
-        assert json.loads(frames[-1].decode()[6:])["event"] == "end"
+        frames = [EventHandler.parse_sse_line(chunk) async for chunk in result.body_iterator]
+        names = [frame["event"] for frame in frames]
+        assert names[-1] == "end"
+        assert names.count("end") == 1
+        assert "error" not in names
+        assert frames[-2]["data"]["userFields"] == {"amount": "100.0"}
     else:
         result = await app_run._encapsulate_non_stream_response(response, "workflow", request, "local")
         assert result.status_code == 200
-        assert json.loads(result.body)["messages"][0]["content"] == events()[2]["data"]["answer"]
+        body = json.loads(result.body)
+        assert "error_code" not in body
+        assert body["outputs"]["responseContent"] == {"amounts": [{"amount": "100.0"}]}
+    assert items[2]["data"]["origin_answer"]["amounts"][0]["amount"] is amount
 
 
 @pytest.mark.asyncio
