@@ -386,6 +386,58 @@ def test_parallel_sibling_memory_writes_are_kept():
     assert _global_state(session).get_updates() == {}
 
 
+def test_parallel_sibling_root_memory_dict_write_keeps_untouched_keys():
+    """父节点根键整字典写 MEMORY_VARIABLE 时按 update_dict 语义递归合并，不丢未触及键。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE": {"obj": {"b": 2}}})
+    workflow_session.state().commit()
+
+    component._exit_sub_memory_scope(session, snapshot, updated_memory=None)
+
+    assert workflow_session.state().get_global("MEMORY_VARIABLE") == {
+        "breakFlag": "0",
+        "shared": "parent",
+        "obj": {"a": 1, "b": 2},
+    }
+
+
+def test_parallel_sibling_root_key_dict_write_merges_not_replaces():
+    """父节点根键整字典写入（如 start_user_fields）部分更新时保留父快照其它键。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    _sibling_write(workflow_session, {"start_user_fields": {"extra": "sibling"}})
+    workflow_session.state().commit()
+
+    component._exit_sub_memory_scope(session, snapshot, updated_memory=None)
+
+    assert workflow_session.state().get_global("start_user_fields") == {
+        "q": "parent",
+        "extra": "sibling",
+    }
+
+
+def test_parallel_sibling_root_key_delete_removes_scope():
+    """父节点以根键 None 删除整个作用域时，还原后该作用域保持删除。"""
+    workflow_session = _real_workflow_session(PARENT_MEMORY)
+    session = _sub_session(workflow_session)
+    component = _build_component()
+
+    snapshot = component._enter_sub_memory_scope(session, is_resume=False)
+    _sibling_write(workflow_session, {"MEMORY_VARIABLE": None})
+    workflow_session.state().commit()
+
+    component._exit_sub_memory_scope(session, snapshot, updated_memory=None)
+
+    assert workflow_session.state().get_global("MEMORY_VARIABLE") is None
+
+
 def test_mapped_memory_wins_over_parallel_sibling_write():
     """同一变量被并行分支和映射的子工作流同时写入时，子最终值回写父（与串行执行一致）。"""
     workflow_session = _real_workflow_session(PARENT_MEMORY)
