@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
@@ -47,7 +48,8 @@ from agent_runtime.common.trace_compat import create_workflow_session_with_trace
 from agent_runtime.error_contract.factory import is_plugin_response_format_error
 
 try:
-    from opentelemetry import trace as _otel_trace  # noqa: F401 - optional OTel availability check
+    from opentelemetry import context as otel_context
+    from opentelemetry import trace as otel_trace
     from agent_runtime.observability.otel_trace_context import (
         record_effective_trace_id_hex,
         reset_request_derived_trace_id,
@@ -91,6 +93,28 @@ class _ResumeTraceStream:
     def __init__(self, iterator, trace_id: int):
         self._iterator = iterator
         self._trace_id = trace_id
+        self._restore_ambient = None
+        self._workflow_ambient = None
+
+    @contextmanager
+    def _trace_scope(self):
+        with _resume_trace_scope(self._trace_id):
+            if self._restore_ambient is None:
+                self._restore_ambient = not otel_trace.get_current_span().get_span_context().is_valid
+                if self._restore_ambient:
+                    self._workflow_ambient = otel_context.get_current()
+            if not self._restore_ambient:
+                yield
+                return
+
+            # Keep the Core span visible across pulls without leaving it in the caller
+            # (e.g. run_blocking) or reusing a token from another task's Context.
+            token = otel_context.attach(self._workflow_ambient)
+            try:
+                yield
+            finally:
+                self._workflow_ambient = otel_context.get_current()
+                otel_context.detach(token)
 
     def __aiter__(self):
         return self
@@ -99,22 +123,32 @@ class _ResumeTraceStream:
         if self._iterator is None:
             raise StopAsyncIteration
         try:
-            with _resume_trace_scope(self._trace_id):
+            with self._trace_scope():
                 return await anext(self._iterator)
         except StopAsyncIteration:
             self._iterator = None
+            self._workflow_ambient = None
             raise
 
     async def aclose(self):
         close = getattr(self._iterator, "aclose", None)
         self._iterator = None
-        if close is not None:
-            # Keep closing in the current task, even after AnyIO cancellation.
-            with anyio.CancelScope(shield=True), _resume_trace_scope(self._trace_id):
-                try:
-                    await close()
-                except Exception:
-                    workflow_logger.warning("Failed to close the QA resume workflow stream", exc_info=True)
+        try:
+            if close is not None:
+                # Keep closing in the current task, even after AnyIO cancellation.
+                with anyio.CancelScope(shield=True), self._trace_scope():
+                    try:
+                        await close()
+                    except asyncio.CancelledError:
+                        # A cancelled Future inside aclose() is a cleanup failure, not
+                        # necessarily cancellation of the request task driving the flow.
+                        if (task := asyncio.current_task()) is None or task.cancelling():
+                            raise
+                        workflow_logger.warning("Failed to close the QA resume workflow stream", exc_info=True)
+                    except Exception:
+                        workflow_logger.warning("Failed to close the QA resume workflow stream", exc_info=True)
+        finally:
+            self._workflow_ambient = None
 
 
 from agent_runtime.common.logging_context import apply_template_masking_patch

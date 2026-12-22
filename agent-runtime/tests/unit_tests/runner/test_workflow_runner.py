@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from opentelemetry import context as otel_context, trace as otel_trace
+from opentelemetry.sdk.trace import TracerProvider
 
 from agent_runtime.observability.otel_id_generator import RequestDerivedIdGenerator
 from agent_runtime.observability.otel_trace_context import (
@@ -310,14 +312,43 @@ async def test_qa_resume_restores_trace_in_both_prefetch_and_body_tasks(resumed_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exit_reason", ["start-only", "early-close", "business-error", "cancel"])
+async def test_qa_run_blocking_restores_ambient_span_without_an_upstream_span(resumed_workflow):
+    runner, req, workflow, _ = resumed_workflow
+    tracer = TracerProvider(id_generator=RequestDerivedIdGenerator()).get_tracer(__name__)
+
+    async def upstream(*_args, **_kwargs):
+        # Core attaches the root without detaching it in the iterator's task.
+        span = tracer.start_span("qa")
+        assert span.get_span_context().trace_id == _SAVED_TRACE_ID
+        otel_context.attach(otel_trace.set_span_in_context(span))
+        span.end()
+        yield {"event": "done", "data": {"answer": "QA finished"}}
+
+    workflow.stream = upstream
+    ambient = otel_context.attach(otel_context.Context())
+    try:
+        with _request_trace(_BODY_TRACE_ID):
+            assert await runner.run_blocking(req) == "QA finished"
+            with tracer.start_as_current_span("after QA") as span:
+                assert span.parent is None
+                assert span.get_span_context().trace_id == _BODY_TRACE_ID
+    finally:
+        otel_context.detach(ambient)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_reason", [
+    "start-only", "early-close", "business-error", "close-cancelled-future", "cancel", "cancel-during-close",
+])
 async def test_qa_resume_closes_its_upstream_without_leaking_trace(resumed_workflow, exit_reason):
     runner, req, workflow, _ = resumed_workflow
     generator = RequestDerivedIdGenerator()
     upstream_opened = []
     close_traces = []
     entered = asyncio.Event()
+    closing = asyncio.Event()
     closed = asyncio.Event()
+    error_reasons = {"business-error", "close-cancelled-future", "cancel-during-close"}
     event = {"event": "message", "data": {"answer": "part"}}
 
     class Upstream:
@@ -327,7 +358,7 @@ async def test_qa_resume_closes_its_upstream_without_leaking_trace(resumed_workf
         async def __anext__(self):
             assert generator.generate_trace_id() == _SAVED_TRACE_ID
             entered.set()
-            if exit_reason == "business-error":
+            if exit_reason in error_reasons:
                 raise RuntimeError("workflow failed")
             if exit_reason == "cancel":
                 await asyncio.Future()
@@ -339,6 +370,13 @@ async def test_qa_resume_closes_its_upstream_without_leaking_trace(resumed_workf
             closed.set()
             if exit_reason == "business-error":
                 raise ValueError("close failed")
+            if exit_reason == "close-cancelled-future":
+                future = asyncio.Future()
+                future.cancel()
+                await future
+            if exit_reason == "cancel-during-close":
+                closing.set()
+                await asyncio.Future()
 
     def upstream(*_args, **_kwargs):
         upstream_opened.append(generator.generate_trace_id())
@@ -356,9 +394,9 @@ async def test_qa_resume_closes_its_upstream_without_leaking_trace(resumed_workf
     async def consume():
         with _request_trace(_BODY_TRACE_ID):
             try:
-                if exit_reason in {"early-close", "business-error", "cancel"}:
+                if exit_reason != "start-only":
                     received = await anext(stream)
-                    if exit_reason == "business-error":
+                    if exit_reason in error_reasons:
                         assert received["event"] == "error"
                         assert closed.is_set(), "close before exposing the business error"
                     else:
@@ -368,8 +406,8 @@ async def test_qa_resume_closes_its_upstream_without_leaking_trace(resumed_workf
                 assert generator.generate_trace_id() == _BODY_TRACE_ID
 
     body = asyncio.create_task(consume())
-    if exit_reason == "cancel":
-        await asyncio.wait_for(entered.wait(), timeout=2)
+    if exit_reason in {"cancel", "cancel-during-close"}:
+        await asyncio.wait_for((entered if exit_reason == "cancel" else closing).wait(), timeout=2)
         body.cancel()
         with pytest.raises(asyncio.CancelledError):
             await body
