@@ -54,8 +54,9 @@ async def test_inprocess_decimal_survives_graph_until_event_encoding(monkeypatch
             async for chunk in workflow.stream(
                 {"query": "test"}, session, stream_modes=[BaseStreamMode.OUTPUT, BaseStreamMode.CUSTOM]
             ):
-                if chunk.type == "message_end" and hasattr(chunk, "data"):
-                    report = chunk.data.get("userFields", {}).get("report")
+                if chunk.type == "message_end":
+                    payload = getattr(chunk, "payload", getattr(chunk, "data", {}))
+                    report = payload.get("userFields", {}).get("report")
                     if report is not None:
                         raw_amounts.append(report["amounts"][0])
                 for event in wrapper.wrap_stream_data(chunk):
