@@ -245,7 +245,9 @@ def _merge_parent_memory_writes(snapshot: dict, writes: list[dict]) -> None:
                 if sub_key:
                     update_dict({sub_key: deepcopy(value)}, snapshot[root])
                 else:
-                    snapshot[root] = deepcopy(value)
+                    # 根键整字典写入同样按 update_dict 语义并入（dict 递归合并、None 删除），
+                    # 不能整体替换，否则父快照中未被该写入触及的键会丢失
+                    update_dict({root: deepcopy(value)}, snapshot)
             except Exception:
                 # 单条并入失败只影响该条写入，不阻断下面的父值还原
                 workflow_logger.debug(
