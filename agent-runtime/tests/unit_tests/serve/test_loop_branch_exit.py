@@ -1059,6 +1059,9 @@ class TestParallelJoinConvergence:
         llm_calls = []
 
         class _StubStreamLLM(WorkflowComponent):
+            def __init__(self, config=None):
+                super().__init__()
+
             async def stream(self, inputs, session, context):
                 llm_calls.append(session.get_component_id())
                 # 与 LLMChain._stream_real_time 的分片形状一致：{userFields: {raw_output: 片段}}
@@ -1071,16 +1074,10 @@ class TestParallelJoinConvergence:
                 # 流式节点结束后引擎据此写回节点输出；失败以 result='1' 交给节点级异常路由
                 return {"result": "1" if failing else "0", "userFields": {"raw_output": "abc"}}
 
-        original_create = IRConverter._create_component
+        # 在转换器模块命名空间替换 LLMChain，使 jiuwen.llm 节点落成可控的流式桩
+        from jiuwen.serve.controllers.execution import ir_converter as ir_converter_module
 
-        async def _mock_create(node, global_model, *, node_by_id=None, ir_connections=None):
-            if node.get("type") == "jiuwen.llm":
-                return _StubStreamLLM(), "jiuwen.llm", dict(node.get("configs") or {})
-            return await original_create(
-                node, global_model, node_by_id=node_by_id, ir_connections=ir_connections
-            )
-
-        monkeypatch.setattr(IRConverter, "_create_component", staticmethod(_mock_create))
+        monkeypatch.setattr(ir_converter_module, "LLMChain", _StubStreamLLM)
 
         from jiuwen.extension.workflow_node.end import End
 
