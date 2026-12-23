@@ -511,6 +511,36 @@ async def test_private_prefetch_error_keeps_json_error_response(monkeypatch, reg
     registry.unregister.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_private_prefetch_keeps_single_frame_when_otel_disabled(monkeypatch, registry):
+    """检视意见：OTel 关闭时不会写登记，预取只取 1 帧（不得固定缓冲满 8 帧）。"""
+    produced = []
+
+    class CountingRunner:
+        async def run_streaming(self, req, execution_id):
+            for item in events():
+                produced.append(item["event"])
+                yield item
+
+    monkeypatch.setattr(orchestration, "async_ir_load", AsyncMock(return_value={"configs": {"mode": "workflow"}}))
+    monkeypatch.setattr(orchestration, "init_moderation_from_ir", lambda _: None)
+    monkeypatch.setattr(orchestration, "get_config", lambda: SimpleNamespace(enabled=False))
+    monkeypatch.setattr(orchestration, "_get_runner_by_type", lambda _: CountingRunner())
+    monkeypatch.setattr(orchestration.settings.otel, "enabled", False)
+    request = Request({"type": "http", "method": "POST", "path": "/test", "headers": [], "query_string": b""})
+    request.state.instance_id = "wf"
+    request.state.entry_type = "workflow"
+    request.state.project_id = "project"
+    response = await orchestration.execute_ir_events(
+        ExecutionRequest(conversationId="conv", irPath="local"), request
+    )
+    assert isinstance(response, ExecutionEventStream)
+    # 仅预取首帧；剩余帧待流式消费
+    assert produced == ["workflow_start"]
+    rest = [item async for item in response.body_iterator]
+    assert [item["event"] for item in rest] == [item["event"] for item in events()[1:]]
+
+
 def test_event_copy_uses_json_numeric_subclass_values():
     class Number(int):
         def __int__(self):

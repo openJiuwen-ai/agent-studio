@@ -545,18 +545,20 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                 _request_conversation_id(request),
                 getattr(request.state, "execution_id", ""),
             )
+            # #1789 Low：有上游 traceparent 时真实 trace_id 来自上游（不需
+            # id_generator 派生），fallback=上游 trace_id=实际，即使 generator
+            # 挂载失败也应写头；无上游时 trace_id 依赖 generator 派生，
+            # generator 失败则头误导须抑制。
+            _fallback_headers_allowed = settings.otel.enabled and (
+                is_derived_id_generator_active() or _upstream_ctx is not None
+            )
+            _need_fallback_headers = (
+                "X-OTel-Trace-Id" not in response.headers and _fallback_headers_allowed
+            )
             if _registered_otel_headers:
                 for _otel_key, _otel_value in _registered_otel_headers.items():
                     response.headers[_otel_key] = _otel_value
-            elif (
-                "X-OTel-Trace-Id" not in response.headers
-                and settings.otel.enabled
-                and (is_derived_id_generator_active() or _upstream_ctx is not None)
-            ):
-                # #1789 Low：有上游 traceparent 时真实 trace_id 来自上游（不需
-                # id_generator 派生），fallback=上游 trace_id=实际，即使 generator
-                # 挂载失败也应写头；无上游时 trace_id 依赖 generator 派生，
-                # generator 失败则头误导须抑制。
+            elif _need_fallback_headers:
                 _write_trace_response_headers(response, _fallback_trace_id_hex)
             return response
         except JiuWenBaseException:
@@ -577,12 +579,13 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                 _request_conversation_id(request),
                 getattr(request.state, "execution_id", ""),
             )
+            _fallback_headers_allowed = settings.otel.enabled and (
+                is_derived_id_generator_active() or _upstream_ctx is not None
+            )
             if _registered_otel_headers:
                 for _otel_key, _otel_value in _registered_otel_headers.items():
                     err_response.headers[_otel_key] = _otel_value
-            elif settings.otel.enabled and (
-                is_derived_id_generator_active() or _upstream_ctx is not None
-            ):
+            elif _fallback_headers_allowed:
                 _write_trace_response_headers(err_response, _fallback_trace_id_hex)
             return err_response
         finally:

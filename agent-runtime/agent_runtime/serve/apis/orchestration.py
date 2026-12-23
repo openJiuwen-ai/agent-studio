@@ -291,9 +291,12 @@ async def _execute_ir(req: ExecutionRequest, request: Request, *, structured_out
         # issue 1754：根 Span 在首个事件产出之后才建立；为让响应头带上真实 trace_id，
         # 最多缓冲 _PREFETCH_MAX_EVENTS(=8) 帧等待登记出现（正常 1~2 帧即命中，
         # 8 为长首 token 场景的兜底上限：期间 HTTP 头未提交，超限则按空头继续）。
+        # OTel 关闭时不会建立根 Span / 写登记，只预取 1 帧（保持基线语义，避免
+        # 默认配置下每条流式请求都固定缓冲满 8 帧）。
+        _prefetch_limit = _PREFETCH_MAX_EVENTS if settings.otel.enabled else 1
         _first_events = []
         try:
-            for _ in range(_PREFETCH_MAX_EVENTS):
+            for _ in range(_prefetch_limit):
                 _first_events.append(await anext(gen))
                 # 根 Span 建立前的帧无法带 trace_id；登记出现即停止预取
                 if get_session_trace(req.conversation_id, execution_id):
