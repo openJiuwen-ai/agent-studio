@@ -102,12 +102,9 @@ class Aggregate(WorkflowComponent):
         if not lst:
             return None
         for x in lst:
-            if isinstance(x, str):
-                if x:
-                    return x
-            elif x is not None:
+            if x not in [None, [], {}, ""]:
                 return x
-        return None
+        return "" if "" in lst else None
 
     @staticmethod
     def _validate_param_type(lst: list) -> None:
