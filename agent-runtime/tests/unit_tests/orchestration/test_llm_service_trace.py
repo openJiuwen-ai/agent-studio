@@ -9,12 +9,18 @@ from jiuwen.orchestration.model_io.llm_service import LLMChatService
 
 
 class _BoomFactory:
-    def get_model(self, **kwargs):
+    @staticmethod
+    def get_model(**kwargs):
         raise RuntimeError("model boom")
 
 
+class _Service(LLMChatService):
+    def invoke(self, inputs, **kwargs):
+        raise NotImplementedError(type(self).__name__)
+
+
 def _service() -> LLMChatService:
-    return LLMChatService(url="http://localhost:8000", model="test-model")
+    return _Service(url="http://localhost:8000", model="test-model")
 
 
 def _patch_llm_trace(monkeypatch, trace: AsyncMock) -> None:
