@@ -133,4 +133,61 @@ async def test_astream_awaits_llm_end_on_success(monkeypatch):
     assert [item[0]["content"] for item in chunks] == ["first", "second"]
     trace.on_llm_start.assert_awaited_once()
     trace.on_llm_error.assert_not_awaited()
-    trace.on_llm_end.assert_awaited_once_with(dict(content="second"))
+    trace.on_llm_end.assert_awaited_once_with(dict(content="firstsecond"))
+
+
+@pytest.mark.asyncio
+async def test_astream_early_close_reports_interruption_not_success(monkeypatch):
+    trace = AsyncMock()
+    _patch_llm_trace(
+        monkeypatch,
+        trace,
+        factory=_Factory([_chunk("first"), _chunk("second")]),
+    )
+
+    stream = _service().astream({"query": "hi"})
+    first = await stream.__anext__()
+    assert first[0]["content"] == "first"
+    await stream.aclose()
+
+    trace.on_llm_end.assert_not_awaited()
+    trace.on_llm_error.assert_awaited_once()
+    assert "interrupted" in str(trace.on_llm_error.await_args.args[0])
+
+
+@pytest.mark.asyncio
+async def test_trace_end_failure_does_not_fail_completed_calls(monkeypatch):
+    trace = AsyncMock()
+    trace.on_llm_end.side_effect = ValueError("trace backend down")
+    _patch_llm_trace(
+        monkeypatch, trace, factory=_Factory([_chunk("hello")])
+    )
+
+    result = await _service().ainvoke({"query": "hi"})
+
+    assert result[0]["content"] == "hello"
+    trace.on_llm_end.assert_awaited_once()
+    trace.on_llm_error.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_astream_end_reports_tool_calls(monkeypatch):
+    trace = AsyncMock()
+    chunks = [
+        SimpleNamespace(
+            type="ai",
+            content="calling ",
+            tool_calls=SimpleNamespace(name="search", args={"q": "x"}),
+        ),
+        _chunk("done"),
+    ]
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory(chunks))
+
+    _ = [item async for item in _service().astream({"query": "hi"})]
+
+    trace.on_llm_end.assert_awaited_once_with(
+        dict(
+            content="calling done",
+            tool_calls=[{"name": "search", "arguments": {"q": "x"}}],
+        )
+    )

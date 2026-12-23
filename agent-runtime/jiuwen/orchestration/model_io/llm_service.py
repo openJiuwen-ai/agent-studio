@@ -6,7 +6,9 @@ LLMChatService module defines an interface class to handle the interaction with 
 
 __all__ = ("LLMChatService",)
 
+
 import json
+import logging
 from typing import ClassVar, List, Dict, Any, Tuple, Type, Iterator
 
 from jiuwen.common.llm_service.base import ModelFactory
@@ -27,6 +29,16 @@ from jiuwen.orchestration.model_io.utils import (
     SupportUniMsgId,
 )
 from pydantic import Field as pydantic_Field, StrictStr
+
+_logger = logging.getLogger(__name__)
+
+
+async def _report_trace_event(trace_manager: Any, method_name: str, *args: Any) -> None:
+    """Report one trace lifecycle hook without letting a handler break the call."""
+    try:
+        await getattr(trace_manager, method_name)(*args)
+    except Exception:
+        _logger.warning("LLM trace hook %s failed", method_name, exc_info=True)
 
 
 class _LLMRole:
@@ -200,12 +212,18 @@ class LLMChatService(
                             }
                         }
                     )
-
-            await trace_manager.on_llm_end(dict(content=res.get("content", "")))
-            return [res]
         except Exception as e:
-            await trace_manager.on_llm_error(e)
-            raise e
+            await _report_trace_event(trace_manager, "on_llm_error", e)
+            raise
+
+        # Success reporting stays outside the model try block: a trace handler
+        # failure must neither turn a completed call into an error nor trigger
+        # an extra on_llm_error after the successful call.
+        outputs: Dict[str, Any] = {"content": res.get("content", "")}
+        if res.get("function_call"):
+            outputs["tool_calls"] = [res["function_call"]]
+        await _report_trace_event(trace_manager, "on_llm_end", outputs)
+        return [res]
 
     async def astream(self, inputs: InputType, **kwargs) -> Iterator[ListChunk[MessageChunk]]:
         """
@@ -213,8 +231,10 @@ class LLMChatService(
         """
         utf_str = "utf-8"
         trace_manager = await self._before_action(inputs, kwargs)
-        trace_closed = False
-        last_content = ""
+        content_parts: List[str] = []
+        tool_calls: List[Dict[str, Any]] = []
+        submitted = False
+        completed = False
         try:
             _, body = self._to_request_param(
                 self._ensure_query_dialog(inputs), stream_mode=True
@@ -240,16 +260,32 @@ class LLMChatService(
                     if ss.tool_calls.name:
                         res.update({"name": ss.tool_calls.name})
                         res.update({"arguments": ss.tool_calls.args})
-                    last_content = res.get("content", "")
+                        tool_calls.append({
+                            "name": ss.tool_calls.name,
+                            "arguments": ss.tool_calls.args,
+                        })
+                    content_parts.append(res.get("content", "") or "")
                     yield [res]
-
+            completed = True
         except Exception as e:
-            trace_closed = True
-            await trace_manager.on_llm_error(e)
-            raise e
+            submitted = True
+            await _report_trace_event(trace_manager, "on_llm_error", e)
+            raise
         finally:
-            if not trace_closed:
-                await trace_manager.on_llm_end(dict(content=last_content))
+            if completed:
+                outputs: Dict[str, Any] = {"content": "".join(content_parts)}
+                if tool_calls:
+                    outputs["tool_calls"] = tool_calls
+                await _report_trace_event(trace_manager, "on_llm_end", outputs)
+            elif not submitted:
+                # Consumer stopped early (break/aclose) or the task was
+                # cancelled: report an interrupted stream instead of a
+                # successful end, and never mask the cancellation itself.
+                await _report_trace_event(
+                    trace_manager,
+                    "on_llm_error",
+                    RuntimeError("LLM stream interrupted before completion"),
+                )
 
     def _to_request_param(
         self, query_dialog: Dialog, stream_mode=False
