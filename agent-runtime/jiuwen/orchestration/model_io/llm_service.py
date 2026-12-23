@@ -201,6 +201,7 @@ class LLMChatService(
                         }
                     )
 
+            await trace_manager.on_llm_end(dict(content=res.get("content", "")))
             return [res]
         except Exception as e:
             await trace_manager.on_llm_error(e)
@@ -212,6 +213,8 @@ class LLMChatService(
         """
         utf_str = "utf-8"
         trace_manager = await self._before_action(inputs, kwargs)
+        trace_closed = False
+        last_content = ""
         try:
             _, body = self._to_request_param(
                 self._ensure_query_dialog(inputs), stream_mode=True
@@ -237,12 +240,16 @@ class LLMChatService(
                     if ss.tool_calls.name:
                         res.update({"name": ss.tool_calls.name})
                         res.update({"arguments": ss.tool_calls.args})
-
+                    last_content = res.get("content", "")
                     yield [res]
 
         except Exception as e:
+            trace_closed = True
             await trace_manager.on_llm_error(e)
             raise e
+        finally:
+            if not trace_closed:
+                await trace_manager.on_llm_end(dict(content=last_content))
 
     def _to_request_param(
         self, query_dialog: Dialog, stream_mode=False
