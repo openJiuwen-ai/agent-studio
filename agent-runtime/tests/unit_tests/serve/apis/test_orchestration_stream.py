@@ -13,6 +13,7 @@ done.data.answer 写入会话历史 getMessages→updateConversation)。仅当 r
 # pylint: disable=no-self-use
 
 import json
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -21,6 +22,7 @@ from agent_runtime.serve.apis.orchestration import (
     _fallback_terminal_done,
     _serialize_stream_chunk,
     _stream_event_of,
+    debug_stream_response,
     stream_response,
 )
 
@@ -92,6 +94,24 @@ def _mock_execution_registry(monkeypatch):
 
 class TestStreamResponseTerminalDone:
     """策略 A:done 唯一、末尾，且原样保留 runner done 的 payload。"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("structured", [True, False], ids=["private", "public"])
+    async def test_nested_decimal_in_event_and_deferred_done(self, structured):
+        amounts = {"amounts": [{"amount": Decimal("100.0")}]}
+        done = _dict("done", {"precise": Decimal("12345678901234567890.123400")})
+        runner = _FakeRunner([_dict("workflow_finished", amounts), done, _dict("task_end"), done])
+
+        frames = await _collect(stream_response(MagicMock(), "exec", runner, structured_output=structured))
+        events = frames if structured else _parse_events(frames)
+
+        assert events == [
+            _dict("workflow_finished", {"amounts": [{"amount": "100.0"}]}),
+            _dict("task_end"),
+            _dict("done", {"precise": "12345678901234567890.123400"}),
+        ]
+        assert isinstance(amounts["amounts"][0]["amount"], Decimal)
+        assert isinstance(done["data"]["precise"], Decimal)
 
     @pytest.mark.asyncio
     async def test_r20_real_sequence_preserves_done_payload(self):
@@ -303,6 +323,24 @@ class TestSerializeStreamChunk:
         assert out.startswith("data: ")
         payload = json.loads(out[6:].strip())
         assert payload["data"]["answer"] == "y"
+
+
+@pytest.mark.asyncio
+async def test_debug_stream_serializes_nested_decimal_and_keeps_done():
+    outputs = {"amounts": [{"amount": Decimal("100.00")}]}
+
+    class DebugRunner:
+        async def run_debug_streaming(self, req, component_id, execution_id):
+            yield _dict("start")
+            yield _dict("workflow_node_message", {"outputs": outputs})
+            yield _dict("done")
+
+    frames = await _collect(debug_stream_response(None, "code", "exec", DebugRunner()))
+    events = [json.loads(frame.removeprefix("data: ")) for frame in frames]
+
+    assert [event["event"] for event in events] == ["start", "workflow_node_message", "done"]
+    assert events[1]["data"]["outputs"] == {"amounts": [{"amount": "100.00"}]}
+    assert isinstance(outputs["amounts"][0]["amount"], Decimal)
 
 
 class TestFallbackTerminalDone:

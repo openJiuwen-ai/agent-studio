@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,6 +13,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 
 from agent_runtime.event_handler.event_handler import EventHandler
 from agent_runtime.event_handler.base.trace import Trace
+from agent_runtime.event_handler.base.enums import EventStatus
 from agent_runtime.event_handler.base.field_processor import FieldDataProcessor
 from agent_runtime.common.background_task import INFLIGHT_KEY_PREFIX
 
@@ -238,6 +240,23 @@ class TestGenerateOutputData:
 
     @staticmethod
     @pytest.mark.asyncio
+    async def test_model_output_with_decimal_is_serialized_as_sse():
+        from agent_runtime.event_handler.base.models import EventField
+
+        precise = Decimal("12345678901234567890.123400")
+        field = EventField(event="message", data={"origin": [{"amount": precise}]}, createdTime=1000)
+
+        chunks = [chunk async for chunk in EventHandler.generate_output_data(field)]
+
+        assert len(chunks) == 1
+        assert EventHandler.parse_sse_line(chunks[0]) == {
+            "event": "message", "data": {"origin": [{"amount": "12345678901234567890.123400"}]},
+            "createdTime": 1000,
+        }
+        assert field.data["origin"][0]["amount"] is precise
+
+    @staticmethod
+    @pytest.mark.asyncio
     async def test_unsupported_type_returns_nothing():
         chunks = []
         async for chunk in EventHandler.generate_output_data(42):
@@ -282,6 +301,72 @@ class TestGetNonStreamResult:
 
         result = await handler.get_non_stream_result("workflow", empty_iterator())
         assert isinstance(result, JSONResponse)
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_end_output_with_decimal_without_sse(monkeypatch):
+        handler = EventHandler()
+        handler.trace = Trace(handler_type="workflow", instance_id="wf", start_time=1000)
+        monkeypatch.setattr(handler, "serialize_sse", MagicMock(side_effect=AssertionError("unexpected SSE encoding")))
+        precise = Decimal("12345678901234567890.123400")
+
+        async def events():
+            yield {"event": "message_end", "data": {"node_type": "jiuwen.end", "answer": "rendered",
+                   "origin_answer": {"amounts": [{"amount": precise}]}}}
+            yield {"event": "done", "createdTime": 2000}
+
+        result = await handler.get_non_stream_result("workflow", events())
+
+        assert result.status_code == 200
+        body = json.loads(result.body)
+        assert "error_code" not in body
+        assert body["outputs"]["responseContent"] == {"amounts": [{"amount": "12345678901234567890.123400"}]}
+        assert handler.trace.outputs["responseContent"]["amounts"][0]["amount"] is precise
+        handler.serialize_sse.assert_not_called()
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_non_decimal_json_matches_stock_response_bytes():
+        handler = EventHandler()
+        handler.trace = Trace(handler_type="workflow", instance_id="wf", start_time=1000, end_time=2000,
+                              outputs={"text": "中文", "values": [False, None, 1.25, {}]})
+
+        async def events():
+            return
+            yield
+
+        result = await handler.get_non_stream_result("workflow", events())
+        expected = JSONResponse(content={
+            "conversation_id": "",
+            "outputs": {"text": "中文", "values": [False, None, 1.25, {}]},
+            "messages": [],
+            "status": EventStatus.SUCCESS.value,
+            "start_time": 1000,
+            "end_time": 2000,
+            "events": [],
+            "knowledge_base_files_info": [],
+            "node_info": [],
+        })
+
+        assert result.body == expected.body
+        assert result.headers == expected.headers
+
+    @staticmethod
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value, error", [
+        (float("nan"), ValueError), (float("inf"), ValueError), (float("-inf"), ValueError),
+        ({Decimal("1.5"): "value"}, TypeError), (object(), TypeError),
+    ])
+    async def test_strict_json_still_rejects_unsupported_values(value, error):
+        handler = EventHandler()
+        handler.trace = Trace(handler_type="workflow", outputs={"value": value})
+
+        async def events():
+            return
+            yield
+
+        with pytest.raises(error):
+            await handler.get_non_stream_result("workflow", events())
 
     @staticmethod
     @pytest.mark.asyncio

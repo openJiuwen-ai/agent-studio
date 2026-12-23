@@ -4,6 +4,7 @@
 
 import json
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, AsyncIterator
 
 
@@ -16,11 +17,18 @@ class ExecutionEventStream:
     headers: dict = field(default_factory=dict)
 
 
+def execution_json_default(value: Any) -> str:
+    """Encode Decimal values like the subprocess code runner; reject other objects."""
+    if isinstance(value, Decimal):
+        return str(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def copy_json_event(event: dict) -> dict:
     """Preserve JSON round-trip isolation without copying immutable text buffers.
 
     Normalize mutable containers, tuples and object keys like json.dumps/loads.
-    Validate unsupported values before yielding, preserving the prefetch boundary.
+    Encode Decimal leaves and validate unsupported values before yielding.
     """
     ancestors = set()
 
@@ -55,6 +63,6 @@ def copy_json_event(event: dict) -> dict:
                 return [copy_value(item) for item in value]
             finally:
                 ancestors.remove(identity)
-        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+        return execution_json_default(value)
 
     return copy_value(event)
