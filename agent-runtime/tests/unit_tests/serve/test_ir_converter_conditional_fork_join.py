@@ -34,6 +34,7 @@ from jiuwen.serve.controllers.execution.ir_converter import IRConverter
 from jiuwen.serve.controllers.execution.ir_parallel_utils import (
     build_parallel_join_plan,
     build_dead_lane_skip_plan,
+    collect_parallel_outcome_joins,
 )
 from openjiuwen.core.workflow.components.component import WorkflowComponent
 
@@ -1030,6 +1031,42 @@ def _branch_cfg(*conds):
     branches = [{"boolExpression": expr, "id": bid} for bid, expr in conds]
     branches.append({"id": "default"})
     return {"branches": branches}
+
+
+def _outcome_edges(*, right_arm="fork-if", right_group="g", right_failure="fallback"):
+    return [
+        _par_edge("fork", "qa", branch="fork-if", sfork="g"),
+        _par_edge("fork", "lookup", branch=right_arm, sfork=right_group),
+        _par_edge("qa", "left"),
+        _par_edge("lookup", "right", branch="lookup@@branch_0"),
+        _par_edge("lookup", "fallback", branch="lookup@@branch_1", tjoin="g"),
+        _par_edge("left", "join", branch="left@@branch_0", tjoin="g"),
+        _par_edge("left", "fallback", branch="left@@branch_1", tjoin="g"),
+        _par_edge("right", "join", branch="right@@branch_0", tjoin="g"),
+        _par_edge("right", right_failure, branch="right@@branch_1", tjoin="g"),
+        _par_edge("join", "fallback", branch="join-default"),
+        _par_edge("fallback", "fork", branch="fallback-if"),
+    ]
+
+
+def test_parallel_outcome_join_stops_at_join_before_back_edge():
+    (join,) = collect_parallel_outcome_joins(_outcome_edges())
+    assert (join.success, join.failure) == ("join", "fallback")
+    assert set(join.lanes) == {("left",), ("lookup", "right")}
+
+
+@pytest.mark.parametrize(
+    "edges",
+    [
+        pytest.param(_outcome_edges(right_arm="fork-default"), id="exclusive-arms"),
+        pytest.param(_outcome_edges(right_group="other"), id="different-groups"),
+        pytest.param(_outcome_edges(right_failure="other"), id="different-fallbacks"),
+        pytest.param(_outcome_edges() + [_par_edge("other", "right")], id="shared-lane"),
+        pytest.param(_outcome_edges() + [_par_edge("other", "join")], id="uncovered-input"),
+    ],
+)
+def test_parallel_outcome_join_preserves_independent_routes(edges):
+    assert collect_parallel_outcome_joins(edges) == []
 
 
 def _build_cross_branch_lane_reuse_ir() -> dict:

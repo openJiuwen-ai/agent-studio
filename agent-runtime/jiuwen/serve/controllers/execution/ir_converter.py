@@ -145,6 +145,7 @@ from jiuwen.serve.controllers.execution.ir_parallel_utils import (
     build_parallel_join_plan,
     collect_batch_lane_skip_routes,
     collect_parallel_join_nodes,
+    collect_parallel_outcome_joins,
 )
 from agent_runtime.common.ir_exceptions import IRBuildException
 
@@ -1872,6 +1873,8 @@ class IRConverter:
                 )
             root_connections.append(_conn)
         parallel_join_nodes = collect_parallel_join_nodes(root_connections, node_by_id)
+        outcome_joins = collect_parallel_outcome_joins(root_connections)
+        parallel_join_nodes = parallel_join_nodes - {join.success for join in outcome_joins}
         parallel_join_plan = build_parallel_join_plan(root_connections, node_by_id)
         # Cross-branch lane reuse: an outer branch arm may activate only a
         # strict subset of a parallel join's lanes (e.g. nested 判断 whose
@@ -2212,6 +2215,32 @@ class IRConverter:
                 ).strip()
                 if _src and _tgt:
                     error_branch_groups.setdefault(_src, []).append((_tgt, _bid))
+
+        # A successful lane must not independently dispatch the shared IF.
+        # Complete each lane on either outcome, including an early failure,
+        # so no pending success token can leak into the next iteration.
+        for join in outcome_joins:
+            gate_id = f"_parallel_outcome__{join.success}"
+            gate = BranchComponent()
+            done_ids = []
+            for lane in join.lanes:
+                done_id = f"{gate_id}__{lane[-1]}"
+                done_ids.append(done_id)
+                workflow.add_workflow_comp(done_id, _ParallelInvokeLaneDoneComponent(), inputs_schema={})
+                for source in lane:
+                    failure_port = f"{source}@@branch_1"
+                    gate.add_branch(
+                        _resolve_branch_condition(node_by_id[source], node_by_id[source]["type"], failure_port),
+                        join.failure,
+                        branch_id=failure_port,
+                    )
+                    error_branch_groups[source] = [
+                        (done_id if target in (join.success, join.failure) else target, port)
+                        for target, port in error_branch_groups[source]
+                    ]
+            gate.add_branch("True", join.success)
+            workflow.add_workflow_comp(gate_id, gate, inputs_schema={})
+            workflow.add_connection(done_ids, gate_id)
 
         for _src_id, _branches in error_branch_groups.items():
             _branch_comp = BranchComponent()
