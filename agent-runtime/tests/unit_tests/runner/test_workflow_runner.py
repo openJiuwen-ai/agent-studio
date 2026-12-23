@@ -253,7 +253,11 @@ def resumed_workflow(monkeypatch):
     session = object()
     make_session = MagicMock(return_value=session)
     wrapper = MagicMock()
-    wrapper.wrap_stream_data.side_effect = lambda chunk, **_: [chunk]
+
+    def wrap_stream_data(chunk, **_):
+        return [chunk]
+
+    wrapper.wrap_stream_data.side_effect = wrap_stream_data
     monkeypatch.setattr(workflow_runner, "async_ir_load", AsyncMock(return_value={"workflowId": "wf-qa"}))
     monkeypatch.setattr(workflow_runner.IRConverter, "extract_node_defs", AsyncMock(return_value={}))
     monkeypatch.setattr(workflow_runner, "aget_or_create_workflow_instance", AsyncMock(return_value=workflow))

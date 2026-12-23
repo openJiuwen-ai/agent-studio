@@ -142,7 +142,8 @@ class _ResumeTraceStream:
                     except asyncio.CancelledError:
                         # A cancelled Future inside aclose() is a cleanup failure, not
                         # necessarily cancellation of the request task driving the flow.
-                        if (task := asyncio.current_task()) is None or task.cancelling():
+                        task = asyncio.current_task()
+                        if task is None or task.cancelling():
                             raise
                         workflow_logger.warning("Failed to close the QA resume workflow stream", exc_info=True)
                     except Exception:
