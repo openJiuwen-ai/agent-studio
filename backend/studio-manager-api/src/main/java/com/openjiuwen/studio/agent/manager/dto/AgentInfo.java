@@ -207,6 +207,11 @@ public class AgentInfo implements Serializable {
     @Valid
     private AgentMemoryConfig memoryConfig = null;
 
+    @JsonProperty("context_compression")
+    @Schema(description = "超长上下文压缩配置", example = "{}")
+    @Valid
+    private ContextCompressionConfig contextCompression = null;
+
     @JsonProperty("status")
     @Schema(description = "智能体状态", example = "draft")
     private String status = null;
@@ -645,6 +650,15 @@ public class AgentInfo implements Serializable {
         return this;
     }
 
+    public ContextCompressionConfig getContextCompression() {
+        return contextCompression;
+    }
+
+    public AgentInfo setContextCompression(ContextCompressionConfig contextCompression) {
+        this.contextCompression = contextCompression;
+        return this;
+    }
+
     public String getStatus() {
         return status;
     }
@@ -918,6 +932,7 @@ public class AgentInfo implements Serializable {
         sb.append("    agentVariables: ").append(toIndentedString(agentVariables)).append("\n");
         sb.append("    inputVariables: ").append(toIndentedString(inputVariables)).append("\n");
         sb.append("    memoryConfig: ").append(toIndentedString(memoryConfig)).append("\n");
+        sb.append("    contextCompression: ").append(toIndentedString(contextCompression)).append("\n");
         sb.append("    status: ").append(toIndentedString(status)).append("\n");
         sb.append("    url: ").append(toIndentedString(url)).append("\n");
         sb.append("    creator: ").append(toIndentedString(creator)).append("\n");
@@ -975,6 +990,7 @@ public class AgentInfo implements Serializable {
             && Objects.equals(this.contentReview, agentInfo.contentReview) && Objects.equals(this.safetyBarrier,
             agentInfo.safetyBarrier) && Objects.equals(this.agentVariables, agentInfo.agentVariables) && Objects.equals(
             this.inputVariables, agentInfo.inputVariables) && Objects.equals(this.memoryConfig, agentInfo.memoryConfig)
+            && Objects.equals(this.contextCompression, agentInfo.contextCompression)
             && Objects.equals(this.status, agentInfo.status) && Objects.equals(this.url, agentInfo.url)
             && Objects.equals(this.creator, agentInfo.creator) && Objects.equals(this.creatorId, agentInfo.creatorId)
             && Objects.equals(this.createTime, agentInfo.createTime) && Objects.equals(this.updateTime,
@@ -997,7 +1013,7 @@ public class AgentInfo implements Serializable {
             modelDeploymentId, modelName, serviceName, modelEndpoint, modelVersion, modelType, model, modelConfig,
             tools, workflows, mcpServers, skills, knowledgeRepos, knowledgeRetrievePolicy, triggerList, memoryVariables,
             prologue, suggestQueries, additionalQuestionsConfig, voiceInteraction, reference, contentReview,
-            safetyBarrier, agentVariables, inputVariables, memoryConfig, status, url, creator, creatorId, createTime,
+            safetyBarrier, agentVariables, inputVariables, memoryConfig, contextCompression, status, url, creator, creatorId, createTime,
             updateTime, publishTime, workflowSwitchEnabled, schedulingMode, planQaIndependent, planModelDeploymentId,
             planModelName, planModelType, planModel, workspaceId, searchEngine, isTemplate, planModelConfig, isShare,
             channelType, freeTrialQuota, scenes, planning);

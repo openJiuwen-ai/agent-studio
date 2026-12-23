@@ -162,11 +162,35 @@ def _resolve_field_type(field_def: dict) -> str | None:
     return field_type
 
 
+def _coerce_object_input(value: dict | None, field_def: dict) -> dict:
+    """为缺失或为 None 的直接子字段补默认值。"""
+    if value is not None and not field_def.get("schema"):
+        return value
+    field_id = field_def["id"]
+    original = {} if value is None else value
+    try:
+        converted, errors = force_convert({field_id: {}}, [field_def])
+    except JiuWenBaseException as exc:
+        errors = exc
+    if errors:
+        workflow_logger.warning(
+            f"Code input object default conversion failed for {field_id!r}: {errors}"
+        )
+        return original
+    defaults = converted[field_id]
+    defaults.update({
+        key: item for key, item in original.items() if item is not None or key not in defaults
+    })
+    return defaults
+
+
 def _coerce_inputs(user_fields: dict, inputs_schema: list[dict]) -> dict:
     """根据 input schema 对 Code 节点的输入做类型转换（含 None 默认值填充）。
 
     当上游节点未提供值导致输入为 None 时，根据 schema 类型做合理默认值填充：
     - string 类型: None → ""
+    - array 类型: None → []
+    - object 类型: None 或 dict 按旧架构补齐缺失的直接子字段，保留已有值
     - 其他类型: 保持 None 不变
 
     Args:
@@ -180,11 +204,14 @@ def _coerce_inputs(user_fields: dict, inputs_schema: list[dict]) -> dict:
         return user_fields
 
     type_map: dict[str, str] = {}
+    field_map: dict[str, dict] = {}
     for field_def in inputs_schema:
         if isinstance(field_def, dict) and "id" in field_def:
             resolved = _resolve_field_type(field_def)
             if resolved:
-                type_map[field_def["id"]] = resolved
+                field_id = field_def["id"]
+                type_map[field_id] = resolved
+                field_map[field_id] = field_def
 
     if not type_map:
         return user_fields
@@ -192,27 +219,17 @@ def _coerce_inputs(user_fields: dict, inputs_schema: list[dict]) -> dict:
     coerced = {}
     for key, value in user_fields.items():
         target_type = type_map.get(key)
-        if target_type:
+        if target_type == "object" and (value is None or isinstance(value, dict)):
+            coerced[key] = _coerce_object_input(value, field_map[key])
+        elif target_type:
             coerced[key] = _coerce_value(value, target_type, input_mode=True)
         else:
             coerced[key] = value
     return coerced
 
 
-def _default_object_input(field_id: str, definition: dict) -> dict:
-    try:
-        converted, errors = force_convert({field_id: {}}, [definition])
-    except JiuWenBaseException as exc:
-        errors = exc
-    else:
-        if not errors:
-            return converted[field_id]
-    workflow_logger.warning("Code input object default conversion failed for %r: %s", field_id, errors)
-    return {}
-
-
 def _fill_null_inputs(user_fields: dict, definitions: list[dict] | dict) -> dict:
-    """Apply code node defaults to null inputs and unexpanded empty objects."""
+    """Apply code node defaults to null inputs and object fields."""
     if not isinstance(user_fields, dict):
         return user_fields
     if isinstance(definitions, dict):
@@ -228,9 +245,8 @@ def _fill_null_inputs(user_fields: dict, definitions: list[dict] | dict) -> dict
         value = user_fields[field_id]
         field_type = str(definition.get("type", "")).lower()
         if field_type == "object":
-            is_empty_object = isinstance(value, dict) and not value
-            if value is None or (is_empty_object and definition.get("schema")):
-                defaults[field_id] = _default_object_input(field_id, definition)
+            if value is None or isinstance(value, dict):
+                defaults[field_id] = _coerce_object_input(value, definition)
         elif value is None:
             if field_type == "string":
                 defaults[field_id] = ""

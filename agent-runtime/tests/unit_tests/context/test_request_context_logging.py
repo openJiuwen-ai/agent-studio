@@ -7,6 +7,10 @@ from starlette.responses import Response
 
 from agent_runtime.context.request_context import _request_ctx
 from agent_runtime.context.middleware import RequestContextMiddleware, _to_otel_trace_id
+from agent_runtime.observability.otel_trace_context import (
+    _request_derived_trace_id,
+    get_captured_entry_span_context,
+)
 from agent_runtime.common.logging_context import (
     COMMON_LOG_FORMAT,
     DEFAULT_LOG_FORMAT,
@@ -128,16 +132,24 @@ class RequestContextLoggingTest(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(request.state.request_id, _HEX32_PATTERN)
         self.assertRegex(request.state.execution_id, _HEX32_PATTERN)
 
-    async def test_hex_request_id_does_not_create_an_unexported_otel_parent(self):
-        """业务 Request ID 不能通过虚构父 Span 强制变成 OTel Trace ID。"""
+    async def test_otel_context_trace_id_matches_request_id_hex32(self):
+        """#1789:32 位十六进制 X-Request-Id 时,派生 trace_id 经 ContextVar 绑定(供真实根 Span)。
+
+        !2689 曾削弱为断言 ambient NonRecordingSpan 的 trace_id;现恢复并改写为
+        断言新机制:无 traceparent 时不再注入虚拟父(ambient 无效),trace_id 由
+        RequestDerivedIdGenerator 经 ContextVar 绑定 = X-Request-Id 派生值。
+        同时覆盖 issue #1754：无上游 traceparent 时不得用 request_id 虚构 OTel 父 Span。
+        """
         middleware = RequestContextMiddleware(app=lambda scope, receive, send: None)
         captured = {}
 
         hex_trace_id = "aabbccdd11223344556677889900ff00"
 
         async def call_next(request):
+            # 无 traceparent → 不注入 ambient span(无效);派生 trace_id 经 ContextVar 绑定
             span = otel_trace.get_current_span()
-            captured["valid_parent"] = span.get_span_context().is_valid
+            captured["ambient_valid"] = span.get_span_context().is_valid
+            captured["derived_trace_id"] = _request_derived_trace_id.get()
             captured["request_id"] = _request_ctx.get().request_id
             return Response("ok")
 
@@ -155,19 +167,23 @@ class RequestContextLoggingTest(unittest.IsolatedAsyncioTestCase):
 
         await middleware.dispatch(request, call_next)
 
-        self.assertFalse(captured["valid_parent"])
+        # ambient 不再注入 NonRecordingSpan(真实根由 SDK 创建,ambient 无效)
+        self.assertFalse(captured["ambient_valid"])
+        # 派生 trace_id 经 ContextVar 绑定 = 32 hex 直接使用
+        self.assertEqual(captured["derived_trace_id"], int(hex_trace_id, 16))
+        # 业务 Request ID 保持不变（不虚构父 Span，issue #1754）
         self.assertEqual(captured["request_id"], hex_trace_id)
 
-    async def test_non_hex_request_id_does_not_create_an_unexported_otel_parent(self):
-        """非十六进制业务 ID 同样不应创建无记录父 Span。"""
+    async def test_otel_context_trace_id_hashed_for_non_hex_request_id(self):
+        """#1789:非 32 hex 的 X-Request-Id 时,派生 trace_id = md5 哈希经 ContextVar 绑定。"""
         middleware = RequestContextMiddleware(app=lambda scope, receive, send: None)
         captured = {}
 
         raw_request_id = "mytest-trace-123456"
 
         async def call_next(request):
-            span = otel_trace.get_current_span()
-            captured["valid_parent"] = span.get_span_context().is_valid
+            captured["ambient_valid"] = otel_trace.get_current_span().get_span_context().is_valid
+            captured["derived_trace_id"] = _request_derived_trace_id.get()
             captured["request_id"] = _request_ctx.get().request_id
             return Response("ok")
 
@@ -185,7 +201,9 @@ class RequestContextLoggingTest(unittest.IsolatedAsyncioTestCase):
 
         await middleware.dispatch(request, call_next)
 
-        self.assertFalse(captured["valid_parent"])
+        expected = _to_otel_trace_id(raw_request_id)
+        self.assertFalse(captured["ambient_valid"])
+        self.assertEqual(captured["derived_trace_id"], expected)
         self.assertEqual(captured["request_id"], raw_request_id)
 
     async def test_otel_context_detached_after_dispatch(self):

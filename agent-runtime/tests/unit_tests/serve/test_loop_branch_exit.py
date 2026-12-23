@@ -3,6 +3,9 @@
 import json
 from pathlib import Path
 
+import asyncio
+import logging
+
 import pytest
 
 from agent_runtime.extension.workflow_node.flow_code import FlowCode
@@ -962,3 +965,80 @@ class TestLoopBranchExit:
             "outer_branch@@exception_1",
             "outer_branch-default",
         ]
+
+
+class TestLoopNestedBranchDynamicBarrier:
+    """loop body 嵌套分支 + 条件汇聚的动态 barrier 端到端验证。"""
+
+    @pytest.mark.asyncio
+    async def test_nested_branch_join_completes_without_deadlock(
+        self, loop_ir, _stub_code, caplog,
+    ):
+        """loop body 嵌套分支 + 条件汇聚:动态 barrier 接管,正常完成不死锁。"""
+        # _bug_fix_log 走 INFO 级（workflow_logger 是 LazyLogger 经 LogManager 代理，
+        # DEBUG 级不经标准 logging.propagate 传播，caplog 捕获不到）；显式
+        # set_level(INFO) 确保 caplog 捕获 INFO 记录。生产可经日志后端调到 WARNING
+        # 过滤本诊断日志（消息带 [bug-fix] 前缀，便于精确过滤）。
+        caplog.set_level(logging.INFO, logger="workflow")
+        # 复刻生产故障拓扑(智能调阅「合并相同事件ids」):loop body 内嵌套分支,
+        # round_end(wait_for_all) 的前驱归属重叠但不相同的条件集合,静态 CNF 会
+        # 把它们并成大 OR 组导致 join 提前触发/重复执行。动态 barrier 接管后,
+        # is_ready 等待本次运行实际激活的前驱完成,join 每轮执行一次。
+        loop = loop_ir["components"][2]
+        loop["configs"]["loopBody"] = [
+            "node_branch", "inner_branch", "lane_a", "lane_b", "lane_c",
+        ]
+        loop["configs"]["breakCondition"] = "True"
+        loop_ir["components"] = [
+            c for c in loop_ir["components"]
+            if c["type"] in {"jiuwen.start", "jiuwen.end", "jiuwen.loop"}
+        ] + [
+            {"id": "node_branch", "type": "jiuwen.branch", "configs": {
+                "branches": [{"id": "nb-if", "boolExpression": "1==1"},
+                             {"id": "nb-default", "boolExpression": "True"}]}},
+            {"id": "inner_branch", "type": "jiuwen.branch", "configs": {
+                "branches": [{"id": "ib-b0", "boolExpression": "1==1"},
+                             {"id": "ib-b1", "boolExpression": "True"}]}},
+            _code_component("lane_a", "return {}"),
+            _code_component("lane_b", "return {}"),
+            _code_component("lane_c", "return {}"),
+        ]
+        loop_ir["connections"] = [
+            _edge("node_start", loop["id"]),
+            _edge(loop["id"], "node_end"),
+            _edge(f"{loop['id']}_input", "node_branch"),
+            _edge("node_branch", "lane_a", "nb-if"),
+            _edge("node_branch", "inner_branch", "nb-default"),
+            _edge("inner_branch", "lane_b", "ib-b0"),
+            _edge("inner_branch", "lane_c", "ib-b1"),
+            _edge("lane_a", f"{loop['id']}_output"),
+            _edge("lane_b", f"{loop['id']}_output"),
+            _edge("lane_c", f"{loop['id']}_output"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        # asyncio.wait_for 兜底:动态 barrier 若死锁(reporter 不发消息→
+        # join 永等)则超时失败,而非挂死测试进程。
+        chunks = await asyncio.wait_for(
+            _collect(wf, "ut-nested-branch-dyn-barrier"), timeout=20)
+        assert chunks, "loop body 嵌套分支应产出输出帧"
+        # 动态 barrier 接管 round_end join(日志锚点 dyn-barrier applied)
+        assert any("dyn-barrier applied" in r.message for r in caplog.records), (
+            "loop body 嵌套分支 round_end 应触发动态 barrier 接管")
+        # nb-if(1==1 恒真)路径只激活 lane_a;inner_branch 未达故 lane_b/lane_c
+        # 不激活。动态 barrier 只等激活的前驱(lane_a + _loop_exit),join 执行
+        # 一次不重复——这正是生产故障(join 提前/重复执行)的修复验证。
+        # 注（Low 1030）：本 e2e 断言对 join 重复触发的观测力有限——lane_a 是
+        # join 上游、breakCondition=True 一轮即退出，join 重复触发不会让 lane_a
+        # 再执行也不让循环多跑一轮，故 count("lane_a")==1 / len(_stub_code)==1
+        # 对 join 提前/重复触发近乎恒真；"lane_b/lane_c not in _stub_code" 亦恒真。
+        # 真正有约束力的是 dyn-barrier applied 日志（编译期 channel swap）+ 20s
+        # 超时（死锁兜底）。join 恰好就绪一次的强断言由单元测试
+        # test_consume_rearms_and_late_irrelevant_pred_does_not_refire 覆盖
+        # （直接断言 is_ready/consume 后迟到前驱不 refire）。保留 lane_a/len
+        # 断言作为路径执行锚点。
+        assert _stub_code.count("lane_a") == 1, "lane_a 应执行一次"
+        assert len(_stub_code) == 1, (
+            f"loop body 应仅 lane_a 单次执行，实际调用={_stub_code}")
+        # lane_b/lane_c 不在 nb-if 激活路径（恒真断言，但保留作为路径锚点）
+        assert "lane_b" not in _stub_code, "nb-if 路径不激活 lane_b"
+        assert "lane_c" not in _stub_code, "nb-if 路径不激活 lane_c"

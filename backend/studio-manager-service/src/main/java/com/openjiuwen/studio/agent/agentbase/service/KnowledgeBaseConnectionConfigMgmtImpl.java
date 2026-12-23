@@ -52,11 +52,13 @@ import org.springframework.stereotype.Service;
 
 import jakarta.annotation.PostConstruct;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Service
@@ -318,18 +320,96 @@ public class KnowledgeBaseConnectionConfigMgmtImpl implements IKnowledgeBaseConn
                 KnowledgeBaseConnectionEntity connection = dbConnections.get(0);
                 KnowledgeBaseConnectorEntity connector = connectorMapper.find(connectorId);
 
-                kbConnectionStorageService.writeConnectionToObs(
-                    connection,
-                    connector != null ? connector.getType() : "inside",
-                    connector != null ? connector.getName() : "OpenJiuwen",
-                    null);
+                syncOpenJiuwenConnectionToObs(connection, connector, null);
                 log.info("Synced OpenJiuwenInside connection from DB: connectionId={}", connection.getId());
+            } else if (kbConnectionStorageService.hasOpenJiuwenModelConfig(DEFAULT_CONNECTION_ID)) {
+                log.info("OBS already contains OpenJiuwen model_config, skip sync without DB row: connectionId={}",
+                    DEFAULT_CONNECTION_ID);
             } else {
-                log.info("No OpenJiuwenInside connection to sync (no DB row)");
+                Optional<KnowledgeBaseEntity> openJiuwenKb =
+                    findOpenJiuwenKbForConnection(DEFAULT_CONNECTION_ID, null, null);
+                if (openJiuwenKb.isPresent()) {
+                    kbConnectionStorageService.writeOpenJiuwenConnectionToObs(
+                        DEFAULT_CONNECTION_ID, openJiuwenKb.get());
+                    log.info("Synced OpenJiuwenInside connection from KB without DB row: connectionId={}, kbId={}",
+                        DEFAULT_CONNECTION_ID, openJiuwenKb.get().getId());
+                } else {
+                    log.info("No OpenJiuwenInside connection to sync (no DB row)");
+                }
             }
         } catch (Exception e) {
             log.error("Failed to sync OpenJiuwenInside connection to OBS", e);
         }
+    }
+
+    /**
+     * 按连接 ID（以及可选 domainId/projectId）查找已配置 Embedding 模型的 OpenJiuwen 知识库。
+     * 复用 selectByConnectionId 避免全表扫描；当全局默认连接未指定 domainId 且存在多个不同租户的知识库时，
+     * 拒绝跨租户猜测以避免共享连接文件串用其他租户的 model_config。
+     */
+    private Optional<KnowledgeBaseEntity> findOpenJiuwenKbForConnection(String connectionId,
+        String domainId, String projectId) {
+        if (StringUtils.isEmpty(connectionId)) {
+            return Optional.empty();
+        }
+        List<KnowledgeBaseEntity> connectionKbs = knowledgeBaseMapper.selectByConnectionId(connectionId);
+        if (CollectionUtils.isEmpty(connectionKbs)) {
+            return Optional.empty();
+        }
+        List<KnowledgeBaseEntity> matched = connectionKbs.stream()
+            .filter(kb -> kb != null && StringUtils.isNotEmpty(kb.getEmbeddingModelServiceId()))
+            .filter(kb -> StringUtils.isEmpty(domainId) || Strings.CS.equals(domainId, kb.getDomainId()))
+            .filter(kb -> StringUtils.isEmpty(projectId) || Strings.CS.equals(projectId, kb.getProjectId()))
+            .collect(Collectors.toList());
+        if (matched.isEmpty()) {
+            return Optional.empty();
+        }
+        if (StringUtils.isEmpty(domainId)) {
+            Set<String> distinctDomains = matched.stream()
+                .map(KnowledgeBaseEntity::getDomainId)
+                .filter(StringUtils::isNotEmpty)
+                .collect(Collectors.toSet());
+            if (distinctDomains.size() > 1) {
+                log.warn("Multiple domains ({}) share OpenJiuwen connectionId={}, skip guessing model_config",
+                    distinctDomains.size(), connectionId);
+                return Optional.empty();
+            }
+        }
+        return matched.stream()
+            .max(Comparator.comparingLong(kb -> {
+                if (kb.getUpdateTime() != null) {
+                    return kb.getUpdateTime();
+                }
+                return kb.getCreateTime() != null ? kb.getCreateTime() : 0L;
+            }));
+    }
+
+    /**
+     * 写入 OpenJiuwenInside 连接文件到 OBS：
+     * 1. 若 OBS 中已存在有效的 model_config，则直接保留不覆写；
+     * 2. 否则按连接与租户/项目维度回填 OpenJiuwen 知识库的 model_config/reranker_config；
+     * 3. 尚无可用 OpenJiuwen 知识库时回退写入基础连接文件。
+     */
+    private void syncOpenJiuwenConnectionToObs(KnowledgeBaseConnectionEntity connection,
+        KnowledgeBaseConnectorEntity connector, String projectId) {
+        if (kbConnectionStorageService.hasOpenJiuwenModelConfig(connection.getId())) {
+            log.info("OBS already contains OpenJiuwen model_config, skip overwriting: connectionId={}",
+                connection.getId());
+            return;
+        }
+        Optional<KnowledgeBaseEntity> openJiuwenKb =
+            findOpenJiuwenKbForConnection(connection.getId(), connection.getDomainId(), projectId);
+        if (openJiuwenKb.isPresent()) {
+            kbConnectionStorageService.writeOpenJiuwenConnectionToObs(connection.getId(), openJiuwenKb.get());
+            log.info("Synced OpenJiuwenInside connection with model_config from KB: connectionId={}, kbId={}",
+                connection.getId(), openJiuwenKb.get().getId());
+            return;
+        }
+        kbConnectionStorageService.writeConnectionToObs(
+            connection,
+            connector != null ? connector.getType() : "inside",
+            connector != null ? connector.getName() : "OpenJiuwen",
+            null);
     }
 
     /**
@@ -419,11 +499,7 @@ public class KnowledgeBaseConnectionConfigMgmtImpl implements IKnowledgeBaseConn
             try {
                 KnowledgeBaseConnectorEntity connector = connectorMapper.find(body.getConnectorId());
                 if (OPENJIUWEN_INSIDE.getValue().equals(body.getConnectorId())) {
-                    kbConnectionStorageService.writeConnectionToObs(
-                        entity,
-                        connector != null ? connector.getType() : "inside",
-                        connector != null ? connector.getName() : "OpenJiuwen",
-                        null);
+                    syncOpenJiuwenConnectionToObs(entity, connector, projectId);
                 } else {
                     kbConnectionStorageService.syncDefaultConnectionToObs(
                         entity,
@@ -577,11 +653,7 @@ public class KnowledgeBaseConnectionConfigMgmtImpl implements IKnowledgeBaseConn
                 fullEntity.setConnectorId(entity.getConnectorId());
             }
             if (OPENJIUWEN_INSIDE.getValue().equals(body.getConnectorId())) {
-                kbConnectionStorageService.writeConnectionToObs(
-                    obsEntity,
-                    connector != null ? connector.getType() : "inside",
-                    connector != null ? connector.getName() : "OpenJiuwen",
-                    null);
+                syncOpenJiuwenConnectionToObs(obsEntity, connector, projectId);
             } else {
                 kbConnectionStorageService.syncDefaultConnectionToObs(
                     obsEntity,

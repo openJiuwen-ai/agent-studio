@@ -267,7 +267,7 @@
           </div>
         </div>
         <div class="json-wrap" *ngIf="!callItem?.inputsCollapsed">
-          <json-viewer [jsonData]="callItem.inputs"></json-viewer>
+          <json-viewer [jsonData]="callItem.metadata?.display_inputs ?? callItem.inputs" [hideQuotes]="true"></json-viewer>
         </div>
       </div>
       <div *ngIf="!callItem.isIOEmptyOutputs; else noOutputs" class="cell-bg-border">
@@ -282,7 +282,7 @@
           </div>
         </div>
         <div class="json-wrap" *ngIf="!callItem?.outputsCollapsed">
-          <json-viewer [jsonData]="callItem.outputs"></json-viewer>
+          <json-viewer [jsonData]="callItem.outputs" [hideQuotes]="true"></json-viewer>
         </div>
       </div>
       <ng-container
@@ -354,7 +354,7 @@
           </div>
         </div>
         <div class="json-wrap" *ngIf="!callItem?.inputsCollapsed">
-          <json-viewer [jsonData]="callItem.inputs"></json-viewer>
+          <json-viewer [jsonData]="callItem.metadata?.display_inputs ?? callItem.inputs" [hideQuotes]="true"></json-viewer>
         </div>
       </div>
       <ng-container *ngIf="getMessagesByUuid(callItem.messages, callItem.roundSelected?.uuid) as curIO">
@@ -366,7 +366,7 @@
               <asset-copy-success-icon *ngIf="curIO[0]?.copyIcon" class="cursor-pointer"></asset-copy-success-icon>
             </div>
             <div class="json-wrap">
-              <json-viewer [jsonData]="removeUuid(curIO[0])"></json-viewer>
+              <json-viewer [jsonData]="removeUuid(curIO[0])" [hideQuotes]="true"></json-viewer>
             </div>
           </div>
         </ng-container>
@@ -379,7 +379,7 @@
             <asset-copy-success-icon *ngIf="curIO[1]?.copyIcon" class="cursor-pointer"></asset-copy-success-icon>
           </div>
           <div class="json-wrap">
-            <json-viewer [jsonData]="removeUuid(curIO[1])"></json-viewer>
+            <json-viewer [jsonData]="removeUuid(curIO[1])" [hideQuotes]="true"></json-viewer>
           </div>
         </div>
       </ng-container>

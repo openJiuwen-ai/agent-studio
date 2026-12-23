@@ -229,6 +229,7 @@ export class agentCommonLogic {
       agent_variables,
       input_variables,
       memory_config,
+      context_compression,
       scenes,
       skills
     } = data;
@@ -275,6 +276,7 @@ export class agentCommonLogic {
       agent_variables,
       input_variables,
       memory_config,
+      context_compression: context_compression || null,
       scenes: scenes || [],
       skills: skills || []
     };

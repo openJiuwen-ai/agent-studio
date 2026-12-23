@@ -115,6 +115,28 @@ async def test_code_parses_boolean_output_strings(value, expected):
 
 @pytest.mark.parametrize("use_workflow_callbacks", [True, False])
 @pytest.mark.asyncio
+async def test_code_fills_missing_and_null_object_children(use_workflow_callbacks):
+    original = {"name": None, "enabled": False, "extra": 7}
+    result = await _invoke_code(
+        "def main(args): return args",
+        {"details": original},
+        [{"id": "details", "type": "object", "schema": [
+            {"id": "name", "type": "string"},
+            {"id": "label", "type": "string"},
+            {"id": "enabled", "type": "boolean"},
+        ]}],
+        [],
+        use_workflow_callbacks=use_workflow_callbacks,
+    )
+    expected = {"name": "", "label": "", "enabled": False}
+    if not use_workflow_callbacks:
+        expected["extra"] = 7
+    assert result["userFields"]["details"] == expected
+    assert original == {"name": None, "enabled": False, "extra": 7}
+
+
+@pytest.mark.parametrize("use_workflow_callbacks", [True, False])
+@pytest.mark.asyncio
 async def test_code_applies_null_input_defaults(use_workflow_callbacks):
     result = await _invoke_code(
         "def main(args): return {'inputs': args, 'text_length': len(args['text'])}",

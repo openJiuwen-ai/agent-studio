@@ -147,7 +147,7 @@ def register_skill_tools(agent: ReActAgent, agent_id: str, skill_work_dir: str) 
         card = SysOperationCard(id=sys_op_id, mode=OperationMode.LOCAL)
         add_result = Runner.resource_mgr.add_sys_operation(card, tag=agent_id)
         if not add_result.is_ok() and "resource already exist" not in str(add_result.error()):
-            workflow_logger.warning(f"Failed to add sys_operation: {add_result.error()}")
+            workflow_logger.warning("Failed to add sys_operation: %s", add_result.error())
             return
 
         # 框架自动注册了 read_file 等工具，将 skill 所需工具添加到 ability_manager
@@ -162,11 +162,11 @@ def register_skill_tools(agent: ReActAgent, agent_id: str, skill_work_dir: str) 
             tool = Runner.resource_mgr.get_tool(tool_id, tag=agent_id)
             if tool is not None:
                 agent.ability_manager.add(tool.card)
-                workflow_logger.info(f"Registered skill tool: {tool_id}")
+                workflow_logger.info("Registered skill tool: %s", tool_id)
             else:
-                workflow_logger.warning(f"Skill tool not found after sys_operation registration: {tool_id}")
+                workflow_logger.warning("Skill tool not found after sys_operation registration: %s", tool_id)
     except Exception as e:
-        workflow_logger.error(f"Failed to register skill tools: {e}", exc_info=True)
+        workflow_logger.error("Failed to register skill tools: %s", e, exc_info=True)
 
 
 class ReActAgentRunner:
@@ -219,9 +219,22 @@ class ReActAgentRunner:
             if enable_history is not False
             else []
         )
+        # 压缩处理器必须随种子上下文一起创建（Issue #1475）：
+        # ContextEngine 以 session_id+context_id 缓存上下文，池命中时忽略
+        # processors 参数；若种子调用不带 processors，随后 ReActAgent.
+        # _init_context 携带 processors 的 create_context 会命中缓存返回
+        # 无处理器的上下文，导致压缩处理器永远不挂载。
+        agent_config = getattr(agent, "_config", None)
+        if agent_config is None:
+            workflow_logger.warning(
+                "cannot read agent config while seeding history; "
+                "context processors may not be attached"
+            )
+        processors = getattr(agent_config, "context_processors", None)
         await agent.context_engine.create_context(
             session=session,
             history_messages=history_messages,
+            processors=processors,
         )
         # ReActAgent.stream 会再次从 session 恢复上下文。先保存可避免旧 checkpoint
         # 覆盖本次请求从 Redis 加载的历史；resumeInput 场景不会调用此方法。
@@ -232,7 +245,7 @@ class ReActAgentRunner:
         try:
             return await async_ir_load(ir_path)
         except Exception as e:
-            workflow_logger.error(f"Failed to load IR from {ir_path}: {e}")
+            workflow_logger.error("Failed to load IR from %s: %s", ir_path, e)
             raise
 
     @staticmethod
@@ -309,8 +322,12 @@ class ReActAgentRunner:
         """解析最大迭代次数"""
         return ir_json.get("configs", {}).get("maxIteration", 5)
 
-    async def _create_llm(self, ir_json: dict) -> Model:
-        """根据 IR 配置创建 LLM 模型实例"""
+    async def _create_llm(self, ir_json: dict) -> tuple[Model, object]:
+        """根据 IR 配置创建 LLM 模型实例
+
+        返回 (Model, LLMCompConfig)：LLMCompConfig 一并返回，
+        供上下文压缩处理器复用主模型的 model/model_client 配置。
+        """
         from jiuwen.serve.controllers.execution.ir_converter import _get_model_config_provider
 
         adapted_conf = _adapt_react_agent_config(ir_json)
@@ -321,13 +338,14 @@ class ReActAgentRunner:
 
         # IR 策略的 X-Auth-Token 属请求级凭证：Model 跨执行复用，token 由
         # 代理在每次调用时按当次请求注入（非 IR 策略原样返回）。
-        return bind_request_scoped_auth(
+        model = bind_request_scoped_auth(
             Model(
                 model_client_config=llm_comp_config.model_client_config,
                 model_config=llm_comp_config.model_config,
             ),
             llm_comp_config.model_client_config,
         )
+        return model, llm_comp_config
 
     def _convert_arguments_to_schema(self, arguments: list) -> dict:
         """将 IR 的 arguments 转换为 JSON Schema 格式"""
@@ -401,7 +419,7 @@ class ReActAgentRunner:
                 }
                 functions.append(func)
         except Exception as e:
-            workflow_logger.warning(f"Failed to get agent functions: {e}")
+            workflow_logger.warning("Failed to get agent functions: %s", e)
 
         return functions
 
@@ -445,9 +463,9 @@ class ReActAgentRunner:
                 agent.ability_manager.add(card)
                 tool_ids.append(tool_id)
             except Exception as e:
-                workflow_logger.error(f"Failed to register plugin {plugin_conf.get('name')}: {e}")
+                workflow_logger.error("Failed to register plugin %s: %s", plugin_conf.get('name'), e)
 
-        workflow_logger.info(f"Registered {len(tool_ids)} plugins success")
+        workflow_logger.info("Registered %s plugins success", len(tool_ids))
         return tool_ids
 
     async def _register_mcp_servers(
@@ -476,9 +494,9 @@ class ReActAgentRunner:
                 agent.ability_manager.add(mcp_config)
                 tool_ids.extend(mcp_tool_ids)
             except Exception as e:
-                workflow_logger.error(f"Failed to register MCP server {mcp_conf.get('name')}: {e}")
+                workflow_logger.error("Failed to register MCP server %s: %s", mcp_conf.get('name'), e)
 
-        workflow_logger.info(f"Registered {len(tool_ids)} MCP tools success")
+        workflow_logger.info("Registered %s MCP tools success", len(tool_ids))
         return tool_ids
 
     async def _register_workflows(self, ir_json: dict, agent: ReActAgent, agent_id: str) -> list[str]:
@@ -511,20 +529,20 @@ class ReActAgentRunner:
                 wf_name = workflow.card.name
                 wf_desc = sub_ir.get("workflow", {}).get("description", "")
 
+                properties: dict = {}
+                required_args: list = []
+                for arg in wf_conf.get("arguments", []):
+                    arg_name = arg.get("name", "")
+                    properties[arg_name] = {
+                        "type": arg.get("type", "string"),
+                        "description": arg.get("description", ""),
+                    }
+                    if arg.get("required", False):
+                        required_args.append(arg_name)
                 input_params = {
                     "type": "object",
-                    "properties": {
-                        arg.get("name", ""): {
-                            "type": arg.get("type", "string"),
-                            "description": arg.get("description", ""),
-                        }
-                        for arg in wf_conf.get("arguments", [])
-                    },
-                    "required": [
-                        arg.get("name", "")
-                        for arg in wf_conf.get("arguments", [])
-                        if arg.get("required", False)
-                    ],
+                    "properties": properties,
+                    "required": required_args,
                 }
 
                 # 清理旧注册
@@ -535,7 +553,9 @@ class ReActAgentRunner:
                     except Exception:
                         # 清理旧注册：未注册或已清理属正常情况，仅 debug 记录，不影响后续注册
                         workflow_logger.debug(
-                            f"Skip stale workflow/tool cleanup for key={key} (tag={agent_id})",
+                            "Skip stale workflow/tool cleanup for key=%s (tag=%s)",
+                            key,
+                            agent_id,
                             exc_info=True,
                         )
 
@@ -571,9 +591,9 @@ class ReActAgentRunner:
                 agent.ability_manager.add(new_card)
                 workflow_ids.append(workflow_id)
             except Exception as e:
-                workflow_logger.error(f"Failed to register workflow {wf_conf.get('name')}: {e}")
+                workflow_logger.error("Failed to register workflow %s: %s", wf_conf.get('name'), e)
 
-        workflow_logger.info(f"Registered {len(workflow_ids)} workflows success")
+        workflow_logger.info("Registered %s workflows success", len(workflow_ids))
         return workflow_ids
 
     async def _download_skills(self, skill_dir: str, skill_info_list: list) -> str:
@@ -581,7 +601,11 @@ class ReActAgentRunner:
         import os
         import zipfile
 
-        workflow_logger.info(f"[SkillDownload] skill_dir='{skill_dir}', skill_count={len(skill_info_list)}")
+        workflow_logger.info(
+            "[SkillDownload] skill_dir='%s', skill_count=%s",
+            skill_dir,
+            len(skill_info_list),
+        )
 
         from agent_runtime.common.config import settings
         skill_storage_dir = settings.skill_storage.skill_storage_dir
@@ -595,12 +619,16 @@ class ReActAgentRunner:
 
         if not os.path.exists(skill_local_path_prefix):
             if not os.path.exists(work_dir):
-                workflow_logger.error(f"[SkillDownload] Both {skill_local_path_prefix} and {work_dir} not found")
+                workflow_logger.error(
+                    "[SkillDownload] Both %s and %s not found",
+                    skill_local_path_prefix,
+                    work_dir,
+                )
                 return None
             try:
                 os.makedirs(skill_local_path_prefix, exist_ok=True)
             except Exception as e:
-                workflow_logger.error(f"[SkillDownload] Failed to create directory: {e}")
+                workflow_logger.error("[SkillDownload] Failed to create directory: %s", e)
                 return None
 
         if not skill_info_list:
@@ -630,9 +658,9 @@ class ReActAgentRunner:
                 os.remove(local_zip_path)
 
                 if os.path.isfile(skill_md_path):
-                    workflow_logger.info(f"[SkillDownload] Downloaded {skill_name}")
+                    workflow_logger.info("[SkillDownload] Downloaded %s", skill_name)
             except Exception as e:
-                workflow_logger.error(f"[SkillDownload] Failed {skill_name}: {e}")
+                workflow_logger.error("[SkillDownload] Failed %s: %s", skill_name, e)
 
         return skill_local_path_prefix
 
@@ -653,8 +681,9 @@ class ReActAgentRunner:
             # 解析 URL 获取路径部分（去掉查询参数）
             path = urlparse(url).path.lower()
             # 如果路径以图片格式结尾，排除
-            if any(path.endswith(ext) for ext in image_extensions):
-                return False
+            for ext in image_extensions:
+                if path.endswith(ext):
+                    return False
         return True
 
     def _register_file_reader_tool(self, agent: ReActAgent, agent_id: str) -> None:
@@ -672,7 +701,7 @@ class ReActAgentRunner:
             agent.ability_manager.add(file_reader.card)
 
         except Exception as e:
-            workflow_logger.error(f"Failed to register: {e}", exc_info=True)
+            workflow_logger.error("Failed to register: %s", e, exc_info=True)
 
     @staticmethod
     def _register_skill_tools(agent: ReActAgent, agent_id: str, skill_work_dir: str) -> None:
@@ -696,15 +725,16 @@ class ReActAgentRunner:
 
         agent.lazy_init_skill()
 
-        if agent._skill_util and skill_info_list and actual_work_dir:
+        skill_util = getattr(agent, "_skill_util", None)
+        if skill_util and skill_info_list and actual_work_dir:
             for skill in skill_info_list:
                 skill_name = skill.get("name", "")
                 try:
-                    await agent._skill_util.register_skills(
+                    await skill_util.register_skills(
                         os.path.join(actual_work_dir, skill_name), agent
                     )
                 except Exception as e:
-                    workflow_logger.warning(f"Failed to register skill {skill_name}: {e}")
+                    workflow_logger.warning("Failed to register skill %s: %s", skill_name, e)
 
     def _create_agent(
         self,
@@ -712,6 +742,7 @@ class ReActAgentRunner:
         skill_work_dir: str = "",
         global_variables: dict = None,
         has_file_links: bool = False,
+        llm_comp_config: object = None,
     ) -> tuple[ReActAgent, str]:
         """根据 IR 配置创建 ReActAgent 实例
 
@@ -720,6 +751,7 @@ class ReActAgentRunner:
             skill_work_dir: skill 文件的实际工作目录
             global_variables: 全局变量（含用户入参变量）
             has_file_links: query 中是否包含文件链接
+            llm_comp_config: 主模型 LLMCompConfig，压缩开启时摘要模型复用它
         """
         prompt_template = self._parse_prompt_template(
             ir_json, skill_work_dir, global_variables, has_file_links
@@ -740,11 +772,53 @@ class ReActAgentRunner:
         # ContextEngine 会把当前尚未完成的 user 消息也视为一轮，因此窗口需要
         # 在用户配置的历史轮数基础上加 1。
         config.configure_context_engine(default_window_round_num=history_size + 1)
+        # 超长上下文压缩（Issue #1475）：IR configs.context.compression 开启时
+        # 注册分层压缩处理器（L1 工具结果预算裁剪 + L2 LLM 摘要压缩）。
+        self._configure_compression(config, ir_json, llm_comp_config)
 
         agent = ReActAgent(card)
         agent.configure(config)
 
         return agent, agent_id
+
+    @staticmethod
+    def _configure_compression(config: ReActAgentConfig, ir_json: dict, llm_comp_config) -> None:
+        """按 IR 压缩配置注册上下文压缩处理器（未开启时为 no-op）。"""
+        from agent_runtime.runner.context.compression import (
+            CompressionSettings,
+            build_context_engine_config_overrides,
+            build_react_processors,
+        )
+
+        settings = CompressionSettings.from_ir(ir_json)
+        if settings is None:
+            return
+
+        if llm_comp_config is None:
+            workflow_logger.warning(
+                "compression enabled in IR but llm_comp_config is missing; "
+                "context compression processors not registered"
+            )
+            return
+
+        for key, value in build_context_engine_config_overrides(settings).items():
+            setattr(config.context_engine_config, key, value)
+        processors = build_react_processors(
+            settings,
+            getattr(llm_comp_config, "model_config", None),
+            getattr(llm_comp_config, "model_client_config", None),
+        )
+        config.configure_context_processors(processors)
+        processor_names: list[str] = []
+        for processor_name, _ in processors:
+            processor_names.append(processor_name)
+        workflow_logger.info(
+            "context compression enabled: processors=%s tokens_threshold=%s "
+            "tool_result_budget=%s",
+            processor_names,
+            settings.tokens_threshold,
+            settings.tool_result_tokens_threshold,
+        )
 
     async def run_streaming(
             self, req: ExecutionRequest, execution_id: str | None = None
@@ -776,9 +850,7 @@ class ReActAgentRunner:
         try:
             ir_json = await self._load_ir(req.ir_path)
         except Exception as e:
-            workflow_logger.error(
-                f"Failed to load IR from {req.ir_path}: {e}", exc_info=True
-            )
+            workflow_logger.error("Failed to load IR from %s: %s", req.ir_path, e, exc_info=True)
             yield adapter.adapt_error(f"Failed to load workflow configuration: {e}")
             return
 
@@ -786,10 +858,11 @@ class ReActAgentRunner:
         # 注：react 路径不接 build_traced_model——多智能体同步桥线程下装饰
         # 会话的 ambient 上下文与执行 trace 树脱钩，产孤儿 llm span（缺参
         # 追问链复现）；react 覆盖待后续接线承接，本模块维持裸模型。
+        # 压缩开启时一并返回的 LLMCompConfig 供摘要处理器复用主模型配置。
         try:
-            llm = await self._create_llm(ir_json)
+            llm, llm_comp_config = await self._create_llm(ir_json)
         except Exception as e:
-            workflow_logger.error(f"Failed to create LLM: {e}")
+            workflow_logger.error("Failed to create LLM: %s", e)
             yield adapter.adapt_error(f"Failed to create LLM: {e}")
             return
 
@@ -802,9 +875,12 @@ class ReActAgentRunner:
             skill_info_list = skills_conf.get("skill_info", [])
             try:
                 skill_work_dir = await self._download_skills(skill_dir, skill_info_list) or ""
-                workflow_logger.info(f"[run_streaming] Skill download completed, skill_work_dir={skill_work_dir}")
+                workflow_logger.info(
+                    "[run_streaming] Skill download completed, skill_work_dir=%s",
+                    skill_work_dir,
+                )
             except Exception as e:
-                workflow_logger.error(f"[run_streaming] Skill download failed: {e}", exc_info=True)
+                workflow_logger.error("[run_streaming] Skill download failed: %s", e, exc_info=True)
 
         # 获取 query 并检测文件链接
         query = self._resolve_user_query(req)
@@ -869,11 +945,12 @@ class ReActAgentRunner:
                         mcp_input_parameters[str(plugin_key)] = plugin_templates
             set_request_mcp_input_parameters(mcp_input_parameters)
             agent, agent_id = self._create_agent(
-                ir_json, skill_work_dir, global_variables, has_file_links
+                ir_json, skill_work_dir, global_variables, has_file_links,
+                llm_comp_config=llm_comp_config,
             )
             agent.set_llm(llm)
         except Exception as e:
-            workflow_logger.error(f"Failed to create agent: {e}")
+            workflow_logger.error("Failed to create agent: %s", e)
             yield adapter.adapt_error(f"Failed to create agent: {e}")
             return
 
@@ -882,7 +959,7 @@ class ReActAgentRunner:
             from openjiuwen.extensions.tracer_otel.otel_rail import OtelRail
             await agent.register_rail(OtelRail())
         except Exception as e:
-            workflow_logger.debug(f"OtelRail registration skipped: {e}")
+            workflow_logger.debug("OtelRail registration skipped: %s", e)
 
         # 4. 注册工具
         try:
@@ -902,7 +979,7 @@ class ReActAgentRunner:
             if has_file_links:
                 self._register_file_reader_tool(agent, agent_id)
         except Exception as e:
-            workflow_logger.error(f"Failed to register tools: {e}")
+            workflow_logger.error("Failed to register tools: %s", e)
             yield adapter.adapt_error(f"Failed to register tools: {e}")
             return
 
@@ -972,12 +1049,14 @@ class ReActAgentRunner:
             # 构建 LLM metaData（模型参数）
             # 从 agent 的 ability_manager 获取已注册的工具
             functions = self._get_agent_functions(agent)
+            model_conf = ir_json.get("configs", {}).get("modelConfig", {})
+            hyper_params = model_conf.get("hyperParameters", {})
             llm_meta_data = {
                 "class_name": "Openai",
                 "instance_attributes": {
-                    "model": ir_json.get("configs", {}).get("modelConfig", {}).get("modelName", ""),
-                    "temperature": ir_json.get("configs", {}).get("modelConfig", {}).get("hyperParameters", {}).get("temperature", 0.0),
-                    "top_p": ir_json.get("configs", {}).get("modelConfig", {}).get("hyperParameters", {}).get("top_p", 1.0),
+                    "model": model_conf.get("modelName", ""),
+                    "temperature": hyper_params.get("temperature", 0.0),
+                    "top_p": hyper_params.get("top_p", 1.0),
                     "functions": functions,
                 }
             }
@@ -1022,7 +1101,7 @@ class ReActAgentRunner:
             )
 
         except Exception as e:
-            workflow_logger.error(f"ReActAgent stream failed: {e}", exc_info=True)
+            workflow_logger.error("ReActAgent stream failed: %s", e, exc_info=True)
             yield adapter.adapt_error(f"Agent execution failed: {e}")
         finally:
             if session:
@@ -1062,7 +1141,7 @@ class ReActAgentRunner:
                     if answer:
                         result_parts.append(str(answer))
             except Exception as e:
-                workflow_logger.error(f"Error processing agent run blocking chunk: {e}")
+                workflow_logger.error("Error processing agent run blocking chunk: %s", e)
 
         # 出口 join（检视意见）：run_streaming 的 finally 把 post_run 后台化，
         # blocking 调用方拿到响应时 checkpoint 可能仍在飞——「响应返回即已

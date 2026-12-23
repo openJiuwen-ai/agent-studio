@@ -9,7 +9,7 @@
     position: relative;
     width: 520px;
     max-height: calc(100vh - 200px);
-    //overflow: hidden; /* 整体不滚动 */
+    /* 内容超出面板时由内部 .scrollable-content 滚动，箭头等装饰元素保持可见 */
   }
 
   .item-container {
@@ -26,9 +26,17 @@
   .scrollable-content {
     overflow-y: auto;
     scrollbar-gutter: stable;
-    padding-right: 16px;
-    margin-right: -16px;
-    max-height: calc(100vh - 200px);
+    padding-right: 4px;
+    max-height: calc(100vh - 260px);
+  }
+
+  .compression-input {
+    width: 120px;
+  }
+
+  .compression-prompt {
+    resize: vertical;
+    min-height: 56px;
   }
 
   .common-line {

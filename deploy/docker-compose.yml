@@ -236,6 +236,21 @@ services:
       enable_tool_url_check: ${ENABLE_TOOL_URL_CHECK:-true}
       # 审计日志开关，设为 true 开启，默认 false。详见 docs/zh/how-to/audit-log-guide.md
       studio_operationLog_switch: ${STUDIO_OPERATION_LOG_SWITCH:-false}
+      # ===== FEAT-130: RemoteAgent 节点（低码调用高码 Agent）— RDC 选卡模式接入，由 studio-manager 读取 =====
+      # RDC 接入开关，false（默认）时选卡模式不可用（目录接口返回未配置提示），直连模式不受影响
+      studio_remote_agent_rdc_enabled: ${STUDIO_REMOTE_AGENT_RDC_ENABLED:-false}
+      # RDC V2 API 地址（D1~D4 接口），启用选卡模式时必填
+      studio_remote_agent_rdc_endpoint: ${STUDIO_REMOTE_AGENT_RDC_ENDPOINT:-}
+      # 统一租户 ID，须与高码 Agent 注册所在租户一致，否则目录为空；默认 default
+      studio_remote_agent_rdc_tenant_id: ${STUDIO_REMOTE_AGENT_RDC_TENANT_ID:-default}
+      # 网关统一鉴权凭证引用（凭证中心 ID），须在 .env 中配置，禁止填写明文
+      studio_remote_agent_rdc_credential_ref: ${STUDIO_REMOTE_AGENT_RDC_CREDENTIAL_REF:-}
+      # RDC 查询 / 健康检查超时（毫秒），默认 5000
+      studio_remote_agent_rdc_timeout_ms: ${STUDIO_REMOTE_AGENT_RDC_TIMEOUT_MS:-5000}
+      studio_remote_agent_rdc_health_check_timeout_ms: ${STUDIO_REMOTE_AGENT_RDC_HEALTH_CHECK_TIMEOUT_MS:-5000}
+      # A2A 治理网关地址，启用选卡模式时必填。必须包含 /a2a 路径（runtime 原样作为 POST 地址，
+      # 不会自动拼接），缺少时请求打到网关根路径返回 404，节点报 102001
+      studio_remote_agent_gateway_endpoint: ${STUDIO_REMOTE_AGENT_GATEWAY_ENDPOINT:-}
       # Redisson codec 反序列化允许的最大字符串长度(字符数)，覆盖 Jackson 2.18 默认 20MB 限制，用于反序列化调用链缓存等大字符串值。默认 100MB
       redis_max_string_length: ${REDIS_MAX_STRING_LENGTH:-100000000}
       # 写入 Redis 前对单条消息内容做截断的长度(字符数)，超过则截断并追加 [TRUNCATED] 标记。设为 -1 不截断。默认 -1
@@ -246,6 +261,15 @@ services:
       jackson_max_string_length: ${JACKSON_MAX_STRING_LENGTH:-50000000}
       # 引用未发布插件：默认关闭，置 true 时允许引用未发布的插件
       plugin_publish_choice: ${PLUGIN_PUBLISH_CHOICE:-false}
+      RDC_ENABLED: ${RDC_ENABLED:-false}
+      RDC_BASE_URL: ${RDC_BASE_URL:-http://rdc:8092}
+      RDC_TENANT_ID: ${RDC_TENANT_ID:-}
+      RDC_TOKEN: ${RDC_TOKEN:-}
+      RDC_RUNTIME_BASE_URL: ${RDC_RUNTIME_BASE_URL:-http://studio-runtime:31016}
+      RDC_RUNTIME_PORT: ${RDC_RUNTIME_PORT:-31016}
+      RDC_TIMEOUT_MS: ${RDC_TIMEOUT_MS:-10000}
+      RDC_HEARTBEAT_TIMEOUT_MS: ${RDC_HEARTBEAT_TIMEOUT_MS:-5000}
+      RDC_ENDPOINT_PATH: ${RDC_ENDPOINT_PATH:-/a2a}
     depends_on:
       mysql:
         condition: service_healthy
@@ -270,6 +294,8 @@ services:
     mem_limit: 4g
     ports:
       - "${RUNTIME_PORT:-31014}:31014"
+      # A2A adapter port — uncomment when RDC_ENABLED=true and A2A_ADAPTER_ENABLED=true
+      # - "${A2A_ADAPTER_PORT:-31016}:31016"
     volumes:
       # 日志聚合：暴露 Python/NGINX 日志供 Vector 采集（可选，见 ./deploy.sh logging）
       - runtime_logs:/opt/cloud/logs
@@ -345,6 +371,7 @@ services:
       PLUGIN_SSL_API_CERT: ${PLUGIN_SSL_API_CERT:-false}
       PLUGIN_SSL_ALLOW_LEGACY_RENEGOTIATION: ${PLUGIN_SSL_ALLOW_LEGACY_RENEGOTIATION:-false}
       WORKFLOW_EXECUTE_TIMEOUT: ${WORKFLOW_EXECUTE_TIMEOUT:-900}
+      WORKFLOW_CONSTANT_YAML: ${WORKFLOW_CONSTANT_YAML:-workflow_constant.yaml}
       IR_LLM_API_KEY: ${IR_LLM_API_KEY:-sk-placeholder}
       DATASOURCE_OBS_PATH_STYLE: ${DATASOURCE_OBS_PATH_STYLE:-path}
       GUNICORN_WORK_NUM: ${GUNICORN_WORK_NUM:-1}
@@ -357,6 +384,14 @@ services:
       # 开启后 worker 监听 SERVER_PORT+1..+N，nginx 监听 SERVER_PORT。
       NGINX_LOAD_BALANCING: ${NGINX_LOAD_BALANCING:-false}
       LB_STRATEGY: ${LB_STRATEGY:-least_conn}
+      # ======== [选填] A2A 适配层（FEAT-131） ========
+      # 启用后在 uvicorn 前启动 TCP 适配层，剥离高码网关 HTTP/2(h2c) 升级头
+      # 非 LB 模式下需启用（高码 gateway 直连 runtime）；LB 模式下 Nginx 已处理协议兼容，通常无需启用
+      A2A_ADAPTER_ENABLED: ${A2A_ADAPTER_ENABLED:-false}
+      A2A_ENABLED: ${A2A_ENABLED:-false}
+      # 适配层监听端口（RDC 注册地址应指向此端口），默认 31016
+      A2A_ADAPTER_PORT: ${A2A_ADAPTER_PORT:-31016}
+      A2A_AUTH_TOKEN: ${A2A_AUTH_TOKEN:-}
       STORAGE_TYPE: ${STORAGE_TYPE:-OBS}
       STORAGE_CUSTOM_MODULE: ${RUNTIME_STORAGE_CUSTOM_MODULE:-}
       STORAGE_CUSTOM_CLASS: ${RUNTIME_STORAGE_CUSTOM_CLASS:-}

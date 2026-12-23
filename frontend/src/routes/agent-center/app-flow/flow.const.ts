@@ -212,6 +212,7 @@ export const NODE_NAMES = [
   'loopend',
   'intentdetectioncontainer',
   'http',
+  'remoteagent',
 ];
 
 export const WORKFLOW_SVGS = {
@@ -265,13 +266,14 @@ export const WORKFLOW_SVGS = {
   DataSynthesis: cdnAssetUrl('assets/agent-center/flow/DataSynthesis.svg'),
   Comment: cdnAssetUrl('assets/agent-center/flow/annotate.svg'),
   Request: cdnAssetUrl('assets/agent-center/flow/Http.svg'),
+  RemoteAgent: cdnAssetUrl('assets/agent-center/flow/RemoteAgent.svg'),
 };
 
 export const WF_MAX_PARAMS_NUM = 100;
 
 export const LAZY_LOAD_LIMIT = 100;
 
-export const EXCEPTION_PORT_NODE = ['Workflow', 'LLM', 'Plugin', 'Code', 'IntentDetection', 'Mcp'];
+export const EXCEPTION_PORT_NODE = ['Workflow', 'LLM', 'Plugin', 'Code', 'IntentDetection', 'Mcp', 'RemoteAgent'];
 
 export const NODE_TYPE = {
   AGENT: 'agent',

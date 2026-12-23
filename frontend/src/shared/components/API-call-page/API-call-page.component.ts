@@ -260,9 +260,12 @@ export class APICallPageComponent implements OnInit {
       this.requestInfo[1].field =
         this.pageType === 'agents' ? 'Agent_id' : 'Workflow_id';
       let projectId = this.ctxServ.projectId;
-      this.runtime_api_endpoint_prefix =
+      const configuredPrefix =
         this.configServ.getConfigs()?.runtime_api_endpoint_prefix ?? '';
-      this.host = `https://${this.runtime_api_endpoint_prefix}`;
+      this.runtime_api_endpoint_prefix = configuredPrefix || window.location.host;
+      this.host = configuredPrefix
+        ? `https://${configuredPrefix}`
+        : window.location.origin;
       this.path = `/v1/${projectId}/${this.pageType}/${this.id}/conversations/${
         this.uuid
       }?${this.isDeepResearch ? 'agent_type=deepresearch&' : ''}version=${

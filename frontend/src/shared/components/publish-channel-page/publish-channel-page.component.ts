@@ -692,7 +692,9 @@ export class PublishChannelPageComponent {
     this.runtime_api_endpoint_prefix =
       this.configServ.getConfigs()?.runtime_api_endpoint_prefix ?? '';
     let projectId = this.ctxServ.projectId;
-    let host = `https://${this.runtime_api_endpoint_prefix}`;
+    let host = this.runtime_api_endpoint_prefix
+      ? `https://${this.runtime_api_endpoint_prefix}`
+      : window.location.origin;
     let path = `/v1/${projectId}/${this.pageType}/${
       this.id
     }/conversations/{conversation_id}?${
