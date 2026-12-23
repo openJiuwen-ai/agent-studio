@@ -199,19 +199,22 @@ class LLMChatService(
 
             ss = chat_agent.invoke(inputs)
 
-            if ss.type == "ai":
-                res = Message(role="assistant", content=ss.content)
-                if ss.tool_calls.name:
-                    res.update(
-                        {
-                            "function_call": {
-                                "name": ss.tool_calls.name,
-                                "arguments": json.dumps(
-                                    ss.tool_calls.args, ensure_ascii=False
-                                ),
-                            }
+            if ss.type != "ai":
+                raise RuntimeError(
+                    f"LLM response has unexpected message type: {ss.type!r}"
+                )
+            res = Message(role="assistant", content=ss.content)
+            if ss.tool_calls.name:
+                res.update(
+                    {
+                        "function_call": {
+                            "name": ss.tool_calls.name,
+                            "arguments": json.dumps(
+                                ss.tool_calls.args, ensure_ascii=False
+                            ),
                         }
-                    )
+                    }
+                )
         except Exception as e:
             await _report_trace_event(trace_manager, "on_llm_error", e)
             raise
@@ -236,56 +239,66 @@ class LLMChatService(
         submitted = False
         completed = False
         try:
-            _, body = self._to_request_param(
-                self._ensure_query_dialog(inputs), stream_mode=True
-            )
-            chat_agent = ModelFactory().get_model(
-                model_type=self.model_source,
-                model_name=self.model,
-                temperature=self.temperature,
-                top_p=self.top_p,
-            )
-            functions = json.loads(body.decode(utf_str)).get("functions", [])
-            inputs = LanguageModelInput(
-                messages=ModelUtil.switch_message(
-                    json.loads(body.decode(utf_str))["messages"]
-                ),
-                tools=functions if functions else None,
-            )
+            try:
+                _, body = self._to_request_param(
+                    self._ensure_query_dialog(inputs), stream_mode=True
+                )
+                chat_agent = ModelFactory().get_model(
+                    model_type=self.model_source,
+                    model_name=self.model,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                )
+                functions = json.loads(body.decode(utf_str)).get("functions", [])
+                inputs = LanguageModelInput(
+                    messages=ModelUtil.switch_message(
+                        json.loads(body.decode(utf_str))["messages"]
+                    ),
+                    tools=functions if functions else None,
+                )
+                iterator = iter(chat_agent.stream(inputs))
+            except Exception as e:
+                submitted = True
+                await _report_trace_event(trace_manager, "on_llm_error", e)
+                raise
 
-            response = chat_agent.stream(inputs)
-            for ss in response:
-                if ss.type == "ai":
-                    res = Message(role="assistant", content=ss.content)
-                    if ss.tool_calls.name:
-                        res.update({"name": ss.tool_calls.name})
-                        res.update({"arguments": ss.tool_calls.args})
-                        tool_calls.append({
-                            "name": ss.tool_calls.name,
-                            "arguments": ss.tool_calls.args,
-                        })
-                    content_parts.append(res.get("content", "") or "")
-                    yield [res]
-            completed = True
-        except Exception as e:
-            submitted = True
-            await _report_trace_event(trace_manager, "on_llm_error", e)
-            raise
+            while True:
+                # Only exceptions raised while pulling the next chunk are model
+                # failures. Exceptions injected into this generator at ``yield``
+                # (consumer athrow/close/cancel) are handled in ``finally``.
+                try:
+                    ss = next(iterator)
+                except StopIteration:
+                    completed = True
+                    break
+                except Exception as e:
+                    submitted = True
+                    await _report_trace_event(trace_manager, "on_llm_error", e)
+                    raise
+                if ss.type != "ai":
+                    continue
+                res = Message(role="assistant", content=ss.content)
+                if ss.tool_calls.name:
+                    res.update({"name": ss.tool_calls.name})
+                    res.update({"arguments": ss.tool_calls.args})
+                    tool_calls.append({
+                        "name": ss.tool_calls.name,
+                        "arguments": ss.tool_calls.args,
+                    })
+                content_parts.append(res.get("content", "") or "")
+                yield [res]
         finally:
-            if completed:
+            if completed or not submitted:
                 outputs: Dict[str, Any] = {"content": "".join(content_parts)}
                 if tool_calls:
                     outputs["tool_calls"] = tool_calls
+                if not completed:
+                    # Consumer stopped early (break/aclose), injected an
+                    # exception, or the task was cancelled. Close the span with
+                    # the partial output instead of recording an LLM error, so
+                    # normal early stops do not pollute error statistics.
+                    outputs["interrupted"] = True
                 await _report_trace_event(trace_manager, "on_llm_end", outputs)
-            elif not submitted:
-                # Consumer stopped early (break/aclose) or the task was
-                # cancelled: report an interrupted stream instead of a
-                # successful end, and never mask the cancellation itself.
-                await _report_trace_event(
-                    trace_manager,
-                    "on_llm_error",
-                    RuntimeError("LLM stream interrupted before completion"),
-                )
 
     def _to_request_param(
         self, query_dialog: Dialog, stream_mode=False

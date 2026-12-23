@@ -137,7 +137,7 @@ async def test_astream_awaits_llm_end_on_success(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_astream_early_close_reports_interruption_not_success(monkeypatch):
+async def test_astream_early_close_closes_span_without_error(monkeypatch):
     trace = AsyncMock()
     _patch_llm_trace(
         monkeypatch,
@@ -150,9 +150,48 @@ async def test_astream_early_close_reports_interruption_not_success(monkeypatch)
     assert first[0]["content"] == "first"
     await stream.aclose()
 
-    trace.on_llm_end.assert_not_awaited()
+    trace.on_llm_error.assert_not_awaited()
+    trace.on_llm_end.assert_awaited_once_with(
+        dict(content="first", interrupted=True)
+    )
+
+
+@pytest.mark.asyncio
+async def test_astream_consumer_injected_error_is_not_model_error(monkeypatch):
+    trace = AsyncMock()
+    _patch_llm_trace(
+        monkeypatch,
+        trace,
+        factory=_Factory([_chunk("first"), _chunk("second")]),
+    )
+
+    stream = _service().astream({"query": "hi"})
+    assert (await stream.__anext__())[0]["content"] == "first"
+    with pytest.raises(ValueError, match="consumer boom"):
+        await stream.athrow(ValueError("consumer boom"))
+
+    trace.on_llm_error.assert_not_awaited()
+    trace.on_llm_end.assert_awaited_once_with(
+        dict(content="first", interrupted=True)
+    )
+
+
+@pytest.mark.asyncio
+async def test_ainvoke_non_ai_response_reports_model_error(monkeypatch):
+    trace = AsyncMock()
+    non_ai = SimpleNamespace(
+        type="tool",
+        content="",
+        tool_calls=SimpleNamespace(name=None, args=None),
+    )
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([non_ai]))
+
+    with pytest.raises(RuntimeError, match="unexpected message type"):
+        await _service().ainvoke({"query": "hi"})
+
+    trace.on_llm_start.assert_awaited_once()
     trace.on_llm_error.assert_awaited_once()
-    assert "interrupted" in str(trace.on_llm_error.await_args.args[0])
+    trace.on_llm_end.assert_not_awaited()
 
 
 @pytest.mark.asyncio
