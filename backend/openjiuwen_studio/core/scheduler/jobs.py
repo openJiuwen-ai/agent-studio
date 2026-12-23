@@ -71,9 +71,24 @@ def _normalize_dow_token(token: str) -> str:
         base, step = token.split("/", 1)
         if not step.isdigit():
             return token
+        if base == "*":
+            # `*` is the full POSIX week (0..7, where 0 and 7 are both
+            # Sunday). Sampling the step here keeps POSIX order instead of
+            # letting APScheduler sample its own 0=Mon..6=Sun range, which
+            # would turn */2 into Mon/Wed/Fri/Sun rather than Sun/Tue/Thu/Sat.
+            expanded = _expand_numeric_dow_range("0", "7", int(step))
+            if expanded is not None:
+                return expanded
         if "-" in base:
             start, end = base.split("-", 1)
             expanded = _expand_numeric_dow_range(start, end, int(step))
+            if expanded is not None:
+                return expanded
+        elif base.isdigit():
+            # `1/2` means "from Monday to the end of the POSIX week, every
+            # other day" (Mon, Wed, Fri, Sun), so expand the open-ended range
+            # before sampling instead of handing the raw number to APScheduler.
+            expanded = _expand_numeric_dow_range(base, "7", int(step))
             if expanded is not None:
                 return expanded
         return f"{_normalize_dow_token(base)}/{step}"
@@ -92,7 +107,8 @@ def _normalize_posix_cron(cron_expr: str) -> str:
     values to 3-letter abbreviations so that APScheduler's from_crontab()
     interprets them correctly (APScheduler numeric 0=Mon ≠ POSIX numeric 0=Sun).
     Numeric ranges are expanded to explicit names so that 0-7 (every day) and
-    wraparound ranges such as 5-1 keep their POSIX meaning.
+    wraparound ranges such as 5-1 keep their POSIX meaning. Stepped wildcards
+    such as */2 are expanded the same way (Sun, Tue, Thu, Sat in POSIX order).
     """
     parts = cron_expr.strip().split()
     if len(parts) != 5:
