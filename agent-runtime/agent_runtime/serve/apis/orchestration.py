@@ -20,7 +20,7 @@ from agent_runtime.common.ir_interfaces import (
     StorageReadError,
 )
 from agent_runtime.context.request_context import _request_ctx
-from agent_runtime.serve.execution_events import ExecutionEventStream, copy_json_event
+from agent_runtime.serve.execution_events import ExecutionEventStream, copy_json_event, execution_json_default
 from agent_runtime.runner.controller_runner import ControllerRunner
 from agent_runtime.runner.react_agent_runner import ReActAgentRunner
 from agent_runtime.runner.workflow_runner import WorkflowRunner, ModelConfigStrategy
@@ -345,7 +345,7 @@ def _serialize_stream_chunk(chunk):
     """保持 bytes/bytearray 原样输出，dict 序列化为 SSE 帧；不重写非 done 的普通帧。"""
     if isinstance(chunk, (bytes, bytearray)):
         return bytes(chunk)
-    return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+    return f"data: {json.dumps(chunk, ensure_ascii=False, default=execution_json_default)}\n\n"
 
 
 def _fallback_terminal_payload(execution_id: str) -> dict:
@@ -738,7 +738,7 @@ async def debug_stream_response(
 ):
     """单组件调试 SSE 流"""
     async for chunk in runner.run_debug_streaming(req, component_id, execution_id):
-        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        yield _serialize_stream_chunk(chunk)
 
 
 def prepare_params(req: Union[ExecutionRequest, ComponentDebugRequest]):
