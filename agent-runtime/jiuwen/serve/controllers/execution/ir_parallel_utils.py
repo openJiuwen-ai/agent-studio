@@ -246,7 +246,11 @@ def collect_parallel_outcome_joins(connections: list[dict]) -> list[ParallelOutc
     for (fork, _, group), starts in forks.items():
         if len(starts) < 2:
             continue
-        paths = [path for start in starts if (path := trace_lane(fork, start, group))]
+        paths = []
+        for start in starts:
+            path = trace_lane(fork, start, group)
+            if path:
+                paths.append(path)
         if len(paths) != len(starts):
             continue
         success, failure, _ = paths[0]

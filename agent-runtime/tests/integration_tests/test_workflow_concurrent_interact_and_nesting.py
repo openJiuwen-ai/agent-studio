@@ -225,7 +225,7 @@ async def test_parallel_error_routes_join_once_after_qa(failed, monkeypatch):
     calls = []
 
     async def invoke(self, inputs, session, context, **kwargs):
-        name = self._conf.code
+        name = self.config.code
         calls.append(name)
         failure = name == failed or (failed == "both" and name in ("node_left", "node_right"))
         return {"userFields": {}, "result": "1" if failure else "0"}
