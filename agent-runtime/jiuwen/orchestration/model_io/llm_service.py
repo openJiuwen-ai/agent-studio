@@ -156,7 +156,7 @@ class LLMChatService(
     async def ainvoke(self, inputs: InputType, **kwargs) -> MessageBatch:
         """chat_agent invoke"""
         utf_str = "utf-8"
-        trace_manager = self._before_action(inputs, kwargs)
+        trace_manager = await self._before_action(inputs, kwargs)
         try:
             query_dialog = self._ensure_query_dialog(inputs)
 
@@ -211,7 +211,7 @@ class LLMChatService(
         Used to read data from the response of an HTTP request in streaming mode.
         """
         utf_str = "utf-8"
-        trace_manager = asyncio.run(self._before_action(inputs, kwargs))
+        trace_manager = await self._before_action(inputs, kwargs)
         try:
             _, body = self._to_request_param(
                 self._ensure_query_dialog(inputs), stream_mode=True
