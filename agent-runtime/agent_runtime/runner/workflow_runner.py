@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
 import time
 import uuid
+from contextlib import contextmanager
 from enum import Enum
 from typing import AsyncGenerator
+
+import anyio
 
 from agent_runtime.common.ir_exceptions import IRBuildException
 from agent_runtime.common.ir_interfaces import ModelConfigProvider
@@ -46,7 +50,6 @@ from agent_runtime.error_contract.factory import is_plugin_response_format_error
 try:
     from opentelemetry import context as otel_context
     from opentelemetry import trace as otel_trace
-    from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
     from agent_runtime.observability.otel_trace_context import (
         record_effective_trace_id_hex,
         reset_request_derived_trace_id,
@@ -70,6 +73,83 @@ def _to_otel_trace_id(trace_id_str: str) -> int:
             return val
     return int(hashlib.md5(trace_id_str.encode()).hexdigest(), 16)
 
+
+@contextmanager
+def _resume_trace_scope(trace_id: int | None):
+    """Override only the ID for new roots; leave the active OTel span alone."""
+    if trace_id is None:
+        yield
+        return
+    token = set_request_derived_trace_id(trace_id)
+    try:
+        yield
+    finally:
+        reset_request_derived_trace_id(token)
+
+
+class _ResumeTraceStream:
+    """Drive a QA stream without holding the Studio trace token between pulls."""
+
+    def __init__(self, iterator, trace_id: int):
+        self._iterator = iterator
+        self._trace_id = trace_id
+        self._restore_ambient = None
+        self._workflow_ambient = None
+
+    @contextmanager
+    def _trace_scope(self):
+        with _resume_trace_scope(self._trace_id):
+            if self._restore_ambient is None:
+                self._restore_ambient = not otel_trace.get_current_span().get_span_context().is_valid
+                if self._restore_ambient:
+                    self._workflow_ambient = otel_context.get_current()
+            if not self._restore_ambient:
+                yield
+                return
+
+            # Keep the Core span visible across pulls without leaving it in the caller
+            # (e.g. run_blocking) or reusing a token from another task's Context.
+            token = otel_context.attach(self._workflow_ambient)
+            try:
+                yield
+            finally:
+                self._workflow_ambient = otel_context.get_current()
+                otel_context.detach(token)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._iterator is None:
+            raise StopAsyncIteration
+        try:
+            with self._trace_scope():
+                return await anext(self._iterator)
+        except StopAsyncIteration:
+            self._iterator = None
+            self._workflow_ambient = None
+            raise
+
+    async def aclose(self):
+        close = getattr(self._iterator, "aclose", None)
+        self._iterator = None
+        try:
+            if close is not None:
+                # Keep closing in the current task, even after AnyIO cancellation.
+                with anyio.CancelScope(shield=True), self._trace_scope():
+                    try:
+                        await close()
+                    except asyncio.CancelledError:
+                        # A cancelled Future inside aclose() is a cleanup failure, not
+                        # necessarily cancellation of the request task driving the flow.
+                        task = asyncio.current_task()
+                        if task is None or task.cancelling():
+                            raise
+                        workflow_logger.warning("Failed to close the QA resume workflow stream", exc_info=True)
+                    except Exception:
+                        workflow_logger.warning("Failed to close the QA resume workflow stream", exc_info=True)
+        finally:
+            self._workflow_ambient = None
 
 
 from agent_runtime.common.logging_context import apply_template_masking_patch
@@ -478,11 +558,9 @@ class WorkflowRunner:
 
         # 5. 创建 session，中断恢复时复用上一轮的 trace_id
         t_session = time.perf_counter()
-        # Outer try/finally ensures OTel context token is always detached,
-        # even if client disconnects at early yield points (start/workflow_start).
+        resume_trace_id = None
+        resume_stream = None
         try:
-            _derived_trace_id_token = None
-            _otel_ambient_override_token = None
             # 恢复段 exec_id：建 session 前读取一次，inputs 构建时复用
             saved_exec_id = None
             if is_interrupted:
@@ -496,58 +574,15 @@ class WorkflowRunner:
                     f"redis_get_exec_id|{round((time.perf_counter() - t_redis_get) * 1000)}"
                 )
                 if saved_trace_id:
-                    # Update current OTel context to use saved_trace_id
                     if _HAS_OTEL:
-                        # #1789 评论1：QA 恢复段须显式落在 saved_trace_id，不能依赖
-                        # 「ambient 无效」这一隐含前提。若请求带合法上游 traceparent，
-                        # middleware 已 attach 上游 ambient（is_valid=True）→ SDK start_span
-                        # 继承父 trace_id 不调 generator → set_request_derived_trace_id 不
-                        # 生效 → 恢复段与段1断成两条 Trace。改为 attach 一个 INVALID 的
-                        # NonRecordingSpan 覆盖上游 ambient（is_valid=False → SDK 视为无父
-                        # → 真实根 parent=None + generate_trace_id() → generator 取 ContextVar
-                        # 的 saved_trace_id）。既真实根（无悬空父）又落在 saved_trace_id。
-                        _derived_trace_id_token = set_request_derived_trace_id(
-                            _to_otel_trace_id(saved_trace_id)
+                        resume_trace_id = _to_otel_trace_id(saved_trace_id)
+                        # Prefetch reaches here before returning the response headers.
+                        record_effective_trace_id_hex(format(resume_trace_id, "032x"))
+                    with _resume_trace_scope(resume_trace_id):
+                        session = create_workflow_session_with_trace(
+                            session_id=session_id, trace_id=saved_trace_id,
+                            execution_id=saved_exec_id or exec_id,
                         )
-                        # #1789 warning1：record_effective_trace_id_hex 把 saved 派生
-                        # hex 写入共享 holder。注意流式时序限制：StreamingResponse 的 body
-                        # 是 run_streaming 生成器，Starlette BaseHTTPMiddleware 在 call_next
-                        # 返回后写头时 body 尚未消费，生成器未执行 → 此 record 在生成器体内
-                        # 第一个 yield 前执行，但此时响应头已写完，holder 空 → 流式 QA 恢复
-                        # X-OTel-Trace-Id 走 fallback（本次 request_id 派生），非 saved 派生
-                        # （非流式 run_blocking body 在 call_next 内消费，holder 有效）。
-                        # 此 record 对非流式有效；流式保留作未来修复（需提前到 StreamingResponse
-                        # 返回前，重构 server.py get_stream_result + workflow_runner）。
-                        record_effective_trace_id_hex(
-                            format(_to_otel_trace_id(saved_trace_id), "032x")
-                        )
-                        # #1789 复审警告1：仅当当前 ambient 无效（无上游 traceparent）时才
-                        # attach INVALID 覆盖，让 generator 用 saved_trace_id（无上游=真实根
-                        # saved 派生）；有上游 traceparent 时 ambient 有效（middleware attach
-                        # 归一化后上游），保持继承（恢复段沿用上游 trace_id，与首段同 trace，
-                        # 避免无条件覆盖致两段拆成两条 trace 的回归）。无上游时 ambient 已
-                        # INVALID（middleware 不注入），此处判断后 attach（保险，防外层
-                        # ambient 残留）。
-                        _current_ambient = otel_trace.get_current_span(
-                            otel_context.get_current()
-                        )
-                        if not _current_ambient.get_span_context().is_valid:
-                            _invalid_ambient = NonRecordingSpan(
-                                SpanContext(
-                                    trace_id=0,
-                                    span_id=0,
-                                    is_remote=False,
-                                    trace_flags=TraceFlags(0),
-                                    trace_state=TraceState(),
-                                )
-                            )
-                            _otel_ambient_override_token = otel_context.attach(
-                                otel_trace.set_span_in_context(_invalid_ambient)
-                            )
-                    session = create_workflow_session_with_trace(
-                        session_id=session_id, trace_id=saved_trace_id,
-                        execution_id=saved_exec_id or exec_id,
-                    )
                 else:
                     session = create_workflow_session_with_trace(
                         session_id=session_id, execution_id=saved_exec_id or exec_id)
@@ -664,9 +699,14 @@ class WorkflowRunner:
 
                 t_compile_invoke_start = time.perf_counter()
                 chunk_count = 0
-                async for chunk in workflow.stream(
-                    inputs, session, context=context, stream_modes=stream_modes
-                ):
+                with _resume_trace_scope(resume_trace_id):
+                    workflow_stream = workflow.stream(
+                        inputs, session, context=context, stream_modes=stream_modes
+                    )
+                    if resume_trace_id is not None:
+                        resume_stream = _ResumeTraceStream(aiter(workflow_stream), resume_trace_id)
+                        workflow_stream = resume_stream
+                async for chunk in workflow_stream:
                     if chunk_count == 0:
                         performance_logger.info(
                             f"first_chunk_latency|{round((time.perf_counter() - t_compile_invoke_start) * 1000)}"
@@ -688,19 +728,22 @@ class WorkflowRunner:
                 performance_logger.info(f"total_chunks|{chunk_count}")
 
                 # Trigger memory extraction after successful workflow execution
-                await self._trigger_memory_extraction(
-                    MemoryExtractionContext(
-                        ir_json=ir_json,
-                        user_id=req.user_id,
-                        conversation_id=req.conversation_id,
-                        user_query=req.query or "",
-                        assistant_response="".join(memory_response_parts),
-                        enable_memory_extract=bool(req.params.enable_memory_extract),
+                with _resume_trace_scope(resume_trace_id):
+                    await self._trigger_memory_extraction(
+                        MemoryExtractionContext(
+                            ir_json=ir_json,
+                            user_id=req.user_id,
+                            conversation_id=req.conversation_id,
+                            user_query=req.query or "",
+                            assistant_response="".join(memory_response_parts),
+                            enable_memory_extract=bool(req.params.enable_memory_extract),
+                        )
                     )
-                )
             except Termination:
                 raise
             except ExecutionError as e:
+                if resume_stream is not None:
+                    await resume_stream.aclose()
                 last_node = workflow_wrapper.get_last_node()
                 node_id = last_node.get("node_id", "")
                 node_type = last_node.get("node_type", "")
@@ -759,6 +802,8 @@ class WorkflowRunner:
                     await TraceIdStore.delete(workflow_id, session_id)
 
             except BaseError as e:
+                if resume_stream is not None:
+                    await resume_stream.aclose()
                 last_node = workflow_wrapper.get_last_node() if workflow_wrapper else {}
                 node_id = last_node.get("node_id", "")
                 node_type = last_node.get("node_type", "")
@@ -797,6 +842,8 @@ class WorkflowRunner:
                     "createdTime": int(time.time() * 1000),
                 }
             except Exception as e:
+                if resume_stream is not None:
+                    await resume_stream.aclose()
                 # SYNC-01 P5-R3 Phase 5 决策 A: 105015(PLUGIN_RESPONSE_FORMAT_ERROR,
                 # 未发布)不在此 yield raw error event（会外露 105015 + str(exc)含哨兵）;
                 # re-raise 让其传播到 stream_response except(流式 from_plugin_exception
@@ -843,14 +890,8 @@ class WorkflowRunner:
                     "createdTime": int(time.time() * 1000),
                 }
         finally:
-            # #1789：恢复段经 RequestDerivedIdGenerator 派生注入的 trace_id，逆序 reset。
-            # 入口 Span 捕获 holder 由 middleware 管理（父任务 set/reset），此处不清理——
-            # QA 恢复在 call_next 子任务内，holder 经 in-place mutate 回传父任务供响应头，
-            # 此段无需也无法清理 holder（避免子任务清理影响父任务读）。
-            if _derived_trace_id_token is not None:
-                reset_request_derived_trace_id(_derived_trace_id_token)
-            if _otel_ambient_override_token is not None:
-                otel_context.detach(_otel_ambient_override_token)
+            if resume_stream is not None:
+                await resume_stream.aclose()
 
     async def run_blocking(self, req: ExecutionRequest, execution_id: str | None = None) -> str:
         """执行 IR 工作流并返回完整结果"""
