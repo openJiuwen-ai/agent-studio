@@ -22,6 +22,7 @@ from agent_runtime.serve.apis.orchestration import (
     _fallback_terminal_done,
     _serialize_stream_chunk,
     _stream_event_of,
+    debug_stream_response,
     stream_response,
 )
 
@@ -322,6 +323,24 @@ class TestSerializeStreamChunk:
         assert out.startswith("data: ")
         payload = json.loads(out[6:].strip())
         assert payload["data"]["answer"] == "y"
+
+
+@pytest.mark.asyncio
+async def test_debug_stream_serializes_nested_decimal_and_keeps_done():
+    outputs = {"amounts": [{"amount": Decimal("100.00")}]}
+
+    class DebugRunner:
+        async def run_debug_streaming(self, req, component_id, execution_id):
+            yield _dict("start")
+            yield _dict("workflow_node_message", {"outputs": outputs})
+            yield _dict("done")
+
+    frames = await _collect(debug_stream_response(None, "code", "exec", DebugRunner()))
+    events = [json.loads(frame.removeprefix("data: ")) for frame in frames]
+
+    assert [event["event"] for event in events] == ["start", "workflow_node_message", "done"]
+    assert events[1]["data"]["outputs"] == {"amounts": [{"amount": "100.00"}]}
+    assert isinstance(outputs["amounts"][0]["amount"], Decimal)
 
 
 class TestFallbackTerminalDone:

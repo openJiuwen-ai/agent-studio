@@ -738,7 +738,7 @@ async def debug_stream_response(
 ):
     """单组件调试 SSE 流"""
     async for chunk in runner.run_debug_streaming(req, component_id, execution_id):
-        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        yield _serialize_stream_chunk(chunk)
 
 
 def prepare_params(req: Union[ExecutionRequest, ComponentDebugRequest]):
