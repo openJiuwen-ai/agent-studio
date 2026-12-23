@@ -121,12 +121,18 @@ def _shortest_distance(
 def build_parallel_join_plan(
     connections: list[dict],
     node_by_id: dict[str, dict] | None = None,
+    fork_input_sources: frozenset[str] = frozenset(),
 ) -> ParallelJoinPlan:
     """Build a converter-side plan for parallel fork/join edge rewriting.
 
     The old BPMN converter treats ``source.parallelBranchId`` as a fork marker
     and ``target.parallelBranchId`` as a join marker.  This plan groups target
     incoming edges by the lane that starts at the matching fork source.
+
+    ``*_input`` sources are skipped by default because root-level IR carries
+    loop internals behind synthetic input nodes.  A loop-body plan passes its
+    own input node in ``fork_input_sources`` so lanes fanning out directly
+    from the loop entry are planned as well.
     """
 
     adjacency = _build_reachability_graph(connections, node_by_id)
@@ -142,7 +148,9 @@ def build_parallel_join_plan(
         target = _component_id(target_info)
         if not source or not target:
             continue
-        if source.endswith("_input") or target.endswith("_output"):
+        if source.endswith("_input") and source not in fork_input_sources:
+            continue
+        if target.endswith("_output"):
             continue
         source_parallel_id = (source_info.get("parallelBranchId") or "").strip()
         target_parallel_id = (target_info.get("parallelBranchId") or "").strip()

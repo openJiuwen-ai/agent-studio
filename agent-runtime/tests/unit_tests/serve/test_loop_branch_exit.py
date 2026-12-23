@@ -1,5 +1,6 @@
 # -*- coding: UTF-8 -*-
 """四场景修复 UT 测试文件（入库存档，供 CI 运行）。"""
+import asyncio
 import json
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from jiuwen.serve.controllers.execution.ir_converter import IRConverter
 from jiuwen.extension.workflow_node.intent_detection import IntentDetection
 from openjiuwen.core.graph.graph import PregelGraph
 from openjiuwen.core.session import execution_session_ctx
-from openjiuwen.core.workflow import Workflow, create_workflow_session
+from openjiuwen.core.workflow import Workflow, WorkflowComponent, create_workflow_session
 from openjiuwen.core.workflow.components.flow.branch_router import BranchRouter
 from openjiuwen.core.workflow.components.flow.loop.loop_comp import LoopGroup
 
@@ -801,3 +802,343 @@ class TestLoopBranchExit:
         chunks = await _collect(wf, f"ut-outer-error-failure-{normal_direct_to_end}")
         assert [chunk.payload["answer"] for chunk in chunks if chunk.type == "workflow_final"] == ["ok"]
         assert _stub_code == ["node_code", "error_handler"]
+
+
+_PARALLEL_GROUP = "pg"
+
+
+@pytest.fixture
+def paced_code(monkeypatch):
+    """按代码标记控制节点耗时与失败，稳定复现并行车道的到达顺序。"""
+    calls = []
+
+    async def fake_code(self, inputs, session, context):
+        calls.append(session.get_component_id())
+        if "slow" in self.config.code:
+            await asyncio.sleep(0.05)
+        if "raise" in self.config.code:
+            raise RuntimeError("stubbed failure")
+        return {"userFields": {"result": "ok"}}
+
+    monkeypatch.setattr(FlowCode, "invoke", fake_code)
+    return calls
+
+
+def _parallel_edge(
+    source: str, target: str, *, branch_id: str | None = None, fork=False, join=False
+) -> dict:
+    """并行分支边：车道首边的 source、汇入边的 target 带 parallelBranchId。"""
+    edge = _edge(source, target, branch_id)
+    if fork:
+        edge["source"]["parallelBranchId"] = _PARALLEL_GROUP
+    if join:
+        edge["target"]["parallelBranchId"] = _PARALLEL_GROUP
+    return edge
+
+
+def _paced_component(node_id: str, *, slow=False, raise_=False, error_branch=False):
+    code = f"# {'slow' if slow else ''} {'raise' if raise_ else ''}"
+    exception = {"handleType": "errorBranch"} if error_branch else None
+    return _code_component(node_id, code, exception)
+
+
+def _final_chunks(chunks):
+    return [chunk for chunk in chunks if chunk.type == "workflow_final"]
+
+
+class TestParallelJoinConvergence:
+    """并行车道汇聚回归（P0-1 循环体内并行汇聚 / P0-2 车道末端异常分支）。"""
+
+    @pytest.mark.asyncio
+    async def test_lanes_inside_loop_join_after_both_lanes_each_round(
+        self, loop_ir, paced_code
+    ):
+        """P0-1：循环体内 A | B->B1->B2 汇入 J，J 每轮只在两条车道都结束后执行一次。"""
+        loop = loop_ir["components"][2]
+        loop["configs"]["loopBody"] = ["A", "B", "B1", "B2", "J"]
+        loop["configs"].pop("breakCondition", None)
+        loop["inputs"]["numLoopVar"] = 2
+        loop_id = loop["id"]
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end", "jiuwen.loop"}
+        ] + [
+            _paced_component("A"),
+            _paced_component("B", slow=True),
+            _paced_component("B1", slow=True),
+            _paced_component("B2", slow=True),
+            _paced_component("J"),
+        ]
+        loop_ir["connections"] = [
+            _edge("node_start", loop_id),
+            _edge(loop_id, "node_end"),
+            _parallel_edge(f"{loop_id}_input", "A", fork=True),
+            _parallel_edge(f"{loop_id}_input", "B", fork=True),
+            _parallel_edge("A", "J", join=True),
+            _edge("B", "B1"),
+            _edge("B1", "B2"),
+            _parallel_edge("B2", "J", join=True),
+            _edge("J", f"{loop_id}_output"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        chunks = await _collect(wf, "ut-parallel-join-in-loop")
+        assert paced_code.count("J") == 2, "汇聚节点每轮应只执行一次"
+        for round_calls in (paced_code[:5], paced_code[5:]):
+            assert set(round_calls) == {"A", "B", "B1", "B2", "J"}
+            assert round_calls[-1] == "J", "短车道结束时汇聚节点被提前触发"
+        assert len(_final_chunks(chunks)) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", [False, True])
+    async def test_error_route_of_lane_end_node_joins(
+        self, loop_ir, paced_code, failing
+    ):
+        """P0-2：车道末端节点配异常分支，成功和失败后汇聚节点都应执行。"""
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end"}
+        ] + [
+            _paced_component("T1", raise_=failing, error_branch=True),
+            _paced_component("T2", slow=True),
+            _paced_component("E"),
+            _paced_component("J"),
+        ]
+        loop_ir["connections"] = [
+            _parallel_edge("node_start", "T1", fork=True),
+            _parallel_edge("node_start", "T2", fork=True),
+            _parallel_edge("T1", "J", join=True),
+            _parallel_edge("T2", "J", join=True),
+            _edge("T1", "E", "T1@@exception_1"),
+            _edge("E", "J"),
+            _edge("J", "node_end"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        chunks = await _collect(wf, f"ut-lane-end-error-joins-{failing}")
+        assert paced_code.count("E") == int(failing)
+        assert paced_code.count("J") == 1, "车道末端节点走异常分支后汇聚节点未执行"
+        assert len(_final_chunks(chunks)) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", [False, True])
+    async def test_loop_entry_fork_with_lane_end_error_branch_waits_for_long_lane(
+        self, loop_ir, paced_code, failing
+    ):
+        """循环入口扇出 + 短车道末端异常分支：J 在长车道完成后执行且只执行一次。
+
+        车道边以 {loop}_input 为 fork source，循环计划必须把它当作 fork，
+        否则 T1 的异常路由正常目标不经 lane-done 改写，成功路径会提前触发 J。
+        """
+        loop = loop_ir["components"][2]
+        loop["configs"]["loopBody"] = ["T1", "T2", "T3", "T4", "T5", "E", "J"]
+        loop["configs"].pop("breakCondition", None)
+        loop["inputs"]["numLoopVar"] = 1
+        loop_id = loop["id"]
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end", "jiuwen.loop"}
+        ] + [
+            _paced_component("T1", raise_=failing, error_branch=True),
+            _paced_component("T2", slow=True),
+            _paced_component("T3", slow=True),
+            _paced_component("T4", slow=True),
+            _paced_component("T5", slow=True),
+            _paced_component("E"),
+            _paced_component("J"),
+        ]
+        loop_ir["connections"] = [
+            _edge("node_start", loop_id),
+            _edge(loop_id, "node_end"),
+            _parallel_edge(f"{loop_id}_input", "T1", fork=True),
+            _parallel_edge(f"{loop_id}_input", "T2", fork=True),
+            _parallel_edge("T1", "J", join=True),
+            _edge("T1", "E", "T1@@exception_1"),
+            _edge("E", "J"),
+            _edge("T2", "T3"),
+            _edge("T3", "T4"),
+            _edge("T4", "T5"),
+            _parallel_edge("T5", "J", join=True),
+            _edge("J", f"{loop_id}_output"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        chunks = await _collect(wf, f"ut-loop-entry-fork-error-branch-{failing}")
+        assert paced_code.count("E") == int(failing)
+        assert paced_code.count("J") == 1, "汇聚节点应只在全部车道完成后执行一次"
+        assert paced_code[-1] == "J", "汇聚节点在长车道完成前被提前触发"
+        assert len(_final_chunks(chunks)) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("marked", [False, True])
+    async def test_error_edge_directly_to_join_waits_for_other_lanes(
+        self, loop_ir, paced_code, marked
+    ):
+        """车道末端的异常边直连汇聚点：失败路径也要等另一条车道完成后触发 J。
+
+        marked 表示异常边的 target 是否带 parallelBranchId（前后端两种标注）。
+        """
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end"}
+        ] + [
+            _paced_component("T1", raise_=True, error_branch=True),
+            _paced_component("T2", slow=True),
+            _paced_component("T3", slow=True),
+            _paced_component("T4", slow=True),
+            _paced_component("T5", slow=True),
+            _paced_component("J"),
+        ]
+        loop_ir["connections"] = [
+            _parallel_edge("node_start", "T1", fork=True),
+            _parallel_edge("node_start", "T2", fork=True),
+            _parallel_edge("T1", "J", join=True),
+            _parallel_edge("T1", "J", branch_id="T1@@exception_1", join=marked),
+            _edge("T2", "T3"),
+            _edge("T3", "T4"),
+            _edge("T4", "T5"),
+            _parallel_edge("T5", "J", join=True),
+            _edge("J", "node_end"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        chunks = await _collect(wf, f"ut-error-edge-direct-to-join-{marked}")
+        assert paced_code.count("J") == 1, "汇聚节点应只执行一次"
+        assert paced_code[-1] == "J", "异常边直连汇聚时 J 在另一条车道完成前执行"
+        assert len(_final_chunks(chunks)) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", [False, True])
+    async def test_error_edge_to_join_via_intermediate_normal_path_waits_for_other_lanes(
+        self, loop_ir, paced_code, failing
+    ):
+        """车道正常路径经中间节点 E 汇入 J、异常边直连 J（target 带 parallelBranchId）。
+
+        此时 plan 只登记 (T1, J, T1@@exception_1) 而没有 (T1, J, None)，异常边
+        改写必须先按 branchId 查询，否则异常分支绕过 lane-done 直连 J 提前触发。
+        """
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end"}
+        ] + [
+            _paced_component("T1", raise_=failing, error_branch=True),
+            _paced_component("T2", slow=True),
+            _paced_component("T3", slow=True),
+            _paced_component("T4", slow=True),
+            _paced_component("T5", slow=True),
+            _paced_component("E"),
+            _paced_component("J"),
+        ]
+        loop_ir["connections"] = [
+            _parallel_edge("node_start", "T1", fork=True),
+            _parallel_edge("node_start", "T2", fork=True),
+            _edge("T1", "E"),
+            _parallel_edge("E", "J", join=True),
+            _parallel_edge("T1", "J", branch_id="T1@@exception_1", join=True),
+            _edge("T2", "T3"),
+            _edge("T3", "T4"),
+            _edge("T4", "T5"),
+            _parallel_edge("T5", "J", join=True),
+            _edge("J", "node_end"),
+        ]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        chunks = await _collect(wf, f"ut-error-edge-to-join-via-intermediate-{failing}")
+        assert paced_code.count("E") == int(not failing)
+        assert paced_code.count("J") == 1, "汇聚节点应只执行一次"
+        assert paced_code[-1] == "J", "异常边绕过 lane-done 直连汇聚，J 在长车道完成前执行"
+        assert len(_final_chunks(chunks)) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("exception_direct", [False, True])
+    @pytest.mark.parametrize("failing", [False, True])
+    async def test_streaming_lane_terminal_with_error_branch_joins_once(
+        self, loop_ir, paced_code, monkeypatch, failing, exception_direct
+    ):
+        """流式车道末端（stream=true 的 LLM）配异常分支、汇聚点为 End：成功路径不得报 112052。
+
+        流式末端不进 lane_sentinels，其 lane-done 是 TRANSFORM；异常路由组件的 "True"/异常边
+        若 batch 直连该 lane-done，节点正常结束时流分片已消费完，再被触发即报 'no stream data in'。
+        exception_direct 表示异常边直连汇聚点（target 带 parallelBranchId），否则经中间节点 E 汇入。
+        """
+        llm_calls = []
+
+        class _StubStreamLLM(WorkflowComponent):
+            def __init__(self, config=None):
+                super().__init__()
+
+            async def stream(self, inputs, session, context):
+                llm_calls.append(session.get_component_id())
+                # 与 LLMChain._stream_real_time 的分片形状一致：{userFields: {raw_output: 片段}}
+                for chunk in ("a", "b", "c"):
+                    await asyncio.sleep(0.01)
+                    yield {"userFields": {"raw_output": chunk}}
+                yield {"userFields": {"final_output": {"raw_output": "abc"}}}
+
+            def get_stream_output(self):
+                # 流式节点结束后引擎据此写回节点输出；失败以 result='1' 交给节点级异常路由
+                return {"result": "1" if failing else "0", "userFields": {"raw_output": "abc"}}
+
+        # 在转换器模块命名空间替换 LLMChain，使 jiuwen.llm 节点落成可控的流式桩
+        from jiuwen.serve.controllers.execution import ir_converter as ir_converter_module
+
+        monkeypatch.setattr(ir_converter_module, "LLMChain", _StubStreamLLM)
+
+        from jiuwen.extension.workflow_node.end import End
+
+        original_transform = End.transform
+        end_triggers = []
+
+        async def traced_transform(self, inputs, session, context):
+            end_triggers.append(session.get_component_id())
+            async for frame in original_transform(self, inputs, session, context):
+                yield frame
+
+        monkeypatch.setattr(End, "transform", traced_transform)
+
+        loop_ir["components"] = [
+            component for component in loop_ir["components"]
+            if component["type"] in {"jiuwen.start", "jiuwen.end"}
+        ] + [
+            {
+                "id": "L",
+                "type": "jiuwen.llm",
+                "configs": {
+                    "stream": True,
+                    "responseFormat": {"type": "text"},
+                    "exceptionProcess": {"handleType": "errorBranch"},
+                },
+                "inputs": {"userFields": {"query": "hello"}},
+            },
+            _paced_component("T2", slow=True),
+            _paced_component("T3", slow=True),
+            _paced_component("T4", slow=True),
+            _paced_component("T5", slow=True),
+            _paced_component("E"),
+        ]
+        for component in loop_ir["components"]:
+            if component["type"] == "jiuwen.end":
+                component["inputs"] = {"userFields": {"result": "${L.userFields.raw_output}"}}
+                component["configs"]["userFields"]["inputs"][0]["value"] = "${L.userFields.raw_output}"
+        loop_ir["connections"] = [
+            _parallel_edge("node_start", "L", fork=True),
+            _parallel_edge("node_start", "T2", fork=True),
+            _parallel_edge("L", "node_end", join=True),
+            _edge("T2", "T3"),
+            _edge("T3", "T4"),
+            _edge("T4", "T5"),
+            _parallel_edge("T5", "node_end", join=True),
+        ]
+        if exception_direct:
+            loop_ir["connections"].append(
+                _parallel_edge("L", "node_end", branch_id="L@@exception_1", join=True)
+            )
+        else:
+            loop_ir["connections"] += [_edge("L", "E", "L@@exception_1"), _edge("E", "node_end")]
+        wf = await IRConverter.build_openjiuwen_workflow_from_ir(loop_ir)
+        chunks = await _collect(
+            wf, f"ut-stream-lane-terminal-error-branch-{failing}-{exception_direct}"
+        )
+        finals = _final_chunks(chunks)
+        assert llm_calls == ["L"], "流式车道末端应执行一次"
+        assert end_triggers == ["node_end"], "汇聚点应只触发一次"
+        assert set(paced_code) == {"T2", "T3", "T4", "T5"} | (
+            {"E"} if failing and not exception_direct else set()
+        )
+        assert len(finals) == 1
+        assert finals[0].payload["answer"] == "abc", "流式车道的输出应完整送达汇聚点"
