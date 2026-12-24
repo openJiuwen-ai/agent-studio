@@ -329,6 +329,9 @@ docker compose restart
 排查时应先通过业务关联属性找到实际 `trace_id`，再到追踪系统查询。
 
 入口接收合法的 W3C `traceparent` / `tracestate`，并保留已有的真实追踪上下文。
+`OTEL_SAMPLE_RATE=0` 表示禁用采样，具有最高优先级：入口会清除入站 `traceparent`
+的采样标志（保留 `trace_id` / `span_id` / `tracestate` 以维持链路关联），
+即使上游携带已采样标志也不会导出 Span。
 中断恢复继续使用保存的业务关联 ID，但不会据此伪造 OTel 父节点。如果上游父 Span
 未被同一追踪后端采集，局部链路仍可能显示为不完整；应检查上游采集、采样和后端的
 部分链路展示能力。此修复只影响新执行，不会自动修复已存储的历史缺根数据。

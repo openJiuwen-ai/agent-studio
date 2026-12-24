@@ -326,7 +326,11 @@ Resolve the actual `trace_id` through correlation attributes before searching
 the tracing backend.
 
 The middleware accepts valid W3C `traceparent` / `tracestate` and preserves an
-existing tracing context. Interrupted workflows retain the saved business ID
+existing tracing context. `OTEL_SAMPLE_RATE=0` disables sampling and takes
+precedence: the middleware clears the sampled flag of an inbound `traceparent`
+while keeping `trace_id` / `span_id` / `tracestate` for trace correlation, so
+no spans are exported even when the upstream requests sampling.
+Interrupted workflows retain the saved business ID
 without fabricating an OTel parent. If the upstream parent is not collected by
 the same backend, a partial trace can still appear incomplete; inspect upstream
 collection, sampling, and backend support for partial traces. The fix affects

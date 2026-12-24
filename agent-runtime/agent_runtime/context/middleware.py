@@ -59,6 +59,10 @@ except ImportError:
         pass
 from opentelemetry import context as otel_context
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+from agent_runtime.observability.otel_parent_flags import (
+    sanitize_inbound_parent_context,
+)
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -239,9 +243,12 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # Preserve a real upstream parent, if present. Without one, the SDK
             # starts an actual root span. A random NonRecordingSpan would never
             # be exported and makes every local trace appear to have no root.
+            # OTEL_SAMPLE_RATE=0 时清除入站 SAMPLED 标志，禁止上游绕过本地零采样。
             _otel_token = otel_context.attach(
-                TraceContextTextMapPropagator().extract(
-                    carrier=request.headers, context=otel_context.get_current()
+                sanitize_inbound_parent_context(
+                    TraceContextTextMapPropagator().extract(
+                        carrier=request.headers, context=otel_context.get_current()
+                    )
                 )
             )
             request_token = _request_ctx.set(ctx)

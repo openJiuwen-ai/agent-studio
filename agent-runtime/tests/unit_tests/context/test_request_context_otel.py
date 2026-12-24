@@ -69,6 +69,30 @@ class RequestContextOtelTest(unittest.IsolatedAsyncioTestCase):
         await self.invoke({"traceparent": "00-123456789012345678901234567890ab-1234567890abcdef-00"})
         self.assertEqual(len(self.exporter.get_finished_spans()), 0)
 
+    async def test_zero_sample_rate_ignores_sampled_upstream_traceparent(self):
+        """OTEL_SAMPLE_RATE=0 为最高优先级：上游 sampled=1 也不得导出 Span。"""
+        from unittest.mock import patch
+        captured = {}
+
+        async def downstream(_request):
+            span_ctx = trace.get_current_span().get_span_context()
+            captured["trace_id"] = span_ctx.trace_id
+            captured["sampled"] = int(span_ctx.trace_flags) & 1
+            with self.tracer.start_as_current_span("workflow"):
+                await asyncio.sleep(0)
+            return Response("ok")
+
+        with patch("agent_runtime.common.config.settings") as fake_settings:
+            fake_settings.otel.sample_rate = 0.0
+            await self.middleware.dispatch(
+                self.request({"traceparent":
+                              "00-123456789012345678901234567890ab-1234567890abcdef-01"}),
+                downstream,
+            )
+        self.assertEqual(captured["trace_id"], int("123456789012345678901234567890ab", 16))
+        self.assertEqual(captured["sampled"], 0)
+        self.assertEqual(len(self.exporter.get_finished_spans()), 0)
+
     async def test_invalid_traceparent_does_not_fabricate_parent(self):
         for value in ["bad", "00-" + "0" * 32 + "-1234567890abcdef-01"]:
             self.exporter.clear()
