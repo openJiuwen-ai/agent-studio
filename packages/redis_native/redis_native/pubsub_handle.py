@@ -82,12 +82,15 @@ class NativePubSubHandle:
             await self._pubsub.aclose()
         except REDIS_PY_ERRORS as exc:
             first_exc = exc
-        if self._close_owner is not None:
-            try:
-                await self._close_owner()
-            except REDIS_PY_ERRORS as exc:
-                if first_exc is None:
-                    first_exc = exc
+        finally:
+            # finally 保证取消（CancelledError）路径也释放 close_owner：
+            # 否则集群单节点客户端滞留订阅器 _open_clients 直到 provider 关闭
+            if self._close_owner is not None:
+                try:
+                    await self._close_owner()
+                except REDIS_PY_ERRORS as exc:
+                    if first_exc is None:
+                        first_exc = exc
         if first_exc is not None:
             raise translate_error(
                 first_exc, operation="pubsub.aclose"
