@@ -5,6 +5,7 @@
 # pylint: disable=no-self-use
 
 import asyncio
+import contextlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -434,6 +435,33 @@ class TestSubscriber:
         assert calls["n"] == 2  # 第一轮断线，第二轮重连成功
         await asyncio.sleep(0)  # 让 task.cancel() 信号得到调度
         assert task.cancelled() or task.done()  # 重连后的广播仍完成了本地取消
+
+    @pytest.mark.asyncio
+    async def test_subscriber_closes_handle_even_if_unsubscribe_raises(self):
+        """unsubscribe 抛错时 aclose 仍被调用（先取消订阅协程以结束循环）。"""
+        client = _make_redis()
+        pubsub = MagicMock()
+        pubsub.subscribe = AsyncMock()
+        pubsub.unsubscribe = AsyncMock(side_effect=ConnectionError("node down"))
+        pubsub.aclose = AsyncMock()
+
+        async def _listen():
+            raise ConnectionError("redis gone")
+            yield  # pragma: no cover 使其成为 async generator
+
+        pubsub.listen = _listen
+        client.pubsub_cap.pubsub = MagicMock(return_value=pubsub)
+        registry = ExecutionRegistry()
+        with _patch_redis(client), \
+             patch("agent_runtime.serve.execution_registry.SUBSCRIBER_RETRY_SECONDS", 0):
+            task = asyncio.create_task(registry.subscribe_runtime_cancel())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        assert pubsub.unsubscribe.await_count >= 1
+        assert pubsub.aclose.await_count == pubsub.unsubscribe.await_count
 
     @pytest.mark.asyncio
     async def test_subscriber_uses_pubsub_client_not_redis(self):
