@@ -1580,7 +1580,6 @@ public class WorkflowValidationService {
      * 期望类型与引用类型是否兼容。
      * 支持 MCP oneOf/anyOf 联合类型（`|` 分隔）、目标为 string 的运行时隐式强转、裸 array 兼容 array<*> 以及 integer -> number 拓宽。
      * 注：含 string 的联合类型（如 string | null、string | object）沿用 string 放宽以兼容可选参数；
-     * 若 MCP schema 为 object | string 且运行时传入标量，_convert_one_of_type 按声明顺序尝试可能会报错，已在运行时跟进 issue 记录。
      */
     private boolean isRefTypeCompatible(String expectedType, String actualType) {
         if (StringUtils.isAnyBlank(expectedType, actualType)) {

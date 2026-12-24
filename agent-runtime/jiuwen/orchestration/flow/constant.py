@@ -66,6 +66,8 @@ def _load_positive_int(key: str, default: int) -> int:
     """
     raw = workflow_constant.get(key, default)
     try:
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+            raise ValueError
         value = int(raw)
     except (TypeError, ValueError):
         logger.warning(f"workflow constant {key}={raw!r} is not an integer, fallback to {default}")

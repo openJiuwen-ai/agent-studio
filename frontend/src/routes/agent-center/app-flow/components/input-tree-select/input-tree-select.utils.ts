@@ -12,7 +12,6 @@ export const ANY_ARRAY_COMPATIBLE_TYPE = 'array<*>';
  * 与后端 WorkflowValidationService.isRefTypeCompatible 对齐：
  * 支持 string 强转、裸 array 兼容 array<*>、integer -> number、| 联合类型及 file/*。
  * 注：含 string 的联合类型（如 string | null、string | object）沿用 string 放宽以兼容可选参数；
- * 若 MCP schema 为 object | string 且传入标量，运行时 _convert_one_of_type 按声明顺序尝试可能会报错。
  */
 export function getCompatibleTypes(type: string): string[] {
   const t = type?.toLowerCase()?.trim();

@@ -362,7 +362,9 @@ class FlowCard(WorkflowComponent):
             # 3. 处理结构化输出
             final_output = self._format_structured_output(rendered_output, user_fields)
 
-            renderer = self._new_renderer()
+            # 结构化模板依赖完整的 _NODE_OUTPUT，分块发送最终文本，避免重放原始模板。
+            structured = self._config.enable_struct_message and self._config.struct_output_template
+            renderer = None if structured else self._new_renderer()
             emitted = False
             if renderer is not None and hasattr(renderer, "render_stream"):
                 try:

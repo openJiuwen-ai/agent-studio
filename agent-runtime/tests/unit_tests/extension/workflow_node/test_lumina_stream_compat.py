@@ -134,3 +134,17 @@ async def test_card_write_failure_does_not_replay(card_session):
         async for _ in card.transform({"x": fragments()}, card_session, None):
             pytest.fail("unexpected fallback after write failure")
     card_session.write_custom_stream.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_structured_card_stream_matches_terminal_event(card_session):
+    card = FlowCard(FlowCardConfig(
+        template="Hi {{x}}", enable_struct_message=True, struct_output_template="[{{_NODE_OUTPUT}}]"
+    ))
+    frames = [
+        frame.payload["response"]
+        async for frame in card.stream({"userFields": {"x": "A"}}, card_session, None)
+    ]
+    events = [call.args[0] for call in card_session.write_custom_stream.await_args_list]
+    assert [event.type for event in events] == ["partial_content", "message_end"]
+    assert "".join(frames) == events[0].data["answer"] == events[1].data["answer"] == "[Hi A]"

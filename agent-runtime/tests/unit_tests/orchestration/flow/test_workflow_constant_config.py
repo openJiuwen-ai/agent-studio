@@ -217,3 +217,9 @@ class TestExtensionFlowInputDefaults:
         assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["array"] == []
         assert flow_input_module.TYPE_DEFAULT_VALUE_DICT["object"] == {}
         importlib.reload(flow_input_module)
+
+
+@pytest.mark.parametrize("raw", [True, False, 1.9, float("inf"), float("nan")])
+def test_non_integer_timeout_uses_default(monkeypatch, raw):
+    monkeypatch.setitem(_constant.workflow_constant, "task_execute_timeout", raw)
+    assert _constant._load_positive_int("task_execute_timeout", 300) == 300
