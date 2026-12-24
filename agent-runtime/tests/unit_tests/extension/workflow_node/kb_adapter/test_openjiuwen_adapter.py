@@ -3,12 +3,18 @@
 
 """OpenJiuwenKBAdapter 单元测试 — 检索模式映射、score 过滤、reranker_config 传递。"""
 
+import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from agent_runtime.common import kb_config_providers
+from agent_runtime.common.kb_config_providers import OBSKnowledgeBaseConfigProvider
 from agent_runtime.extension.workflow_node.kb_adapter.openjiuwen_adapter import (
     OpenJiuwenKBAdapter,
+)
+from agent_runtime.extension.workflow_node.kb_adapter.openjiuwen_kb_manager import (
+    OpenJiuwenKBManager,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -250,3 +256,140 @@ async def test_search_results_sorted_by_score_desc():
         )
         scores = [r.score for r in results]
         assert scores == sorted(scores, reverse=True)
+
+
+# ---------------------------------------------------------------------------
+# 知识库级模型配置：所有 OpenJiuwen 知识库共用一个连接文件，模型须取自知识库自身
+# ---------------------------------------------------------------------------
+
+
+async def _search_and_collect_options(connection_config, knowledge_bases):
+    """执行检索，返回 {kb_id: KBSearchOptions}。"""
+    with patch(
+        "agent_runtime.extension.workflow_node.kb_adapter.openjiuwen_adapter.OpenJiuwenKBManager",
+        return_value=_mock_manager([]),
+    ) as mock_cls:
+        await OpenJiuwenKBAdapter().search(
+            query="q",
+            connection_config=connection_config,
+            knowledge_bases=knowledge_bases,
+            retrieval_params={},
+        )
+        calls = mock_cls.return_value.search.call_args_list
+        return {c.kwargs["kb_id"]: c.kwargs["options"] for c in calls}
+
+
+async def test_each_kb_uses_its_own_models():
+    """两个知识库各自使用自己的 embedding / rerank 模型，不受共享连接影响。"""
+    options = await _search_and_collect_options(
+        {
+            "model_config": {"model_service_id": "model-B"},
+            "reranker_config": {"model_service_id": "rerank-B"},
+        },
+        [
+            {
+                "external_id": "kb-a",
+                "model_config": {"model_service_id": "model-A"},
+                "reranker_config": {"model_service_id": "rerank-A"},
+            },
+            {
+                "external_id": "kb-b",
+                "model_config": {"model_service_id": "model-B"},
+                "reranker_config": {"model_service_id": "rerank-B"},
+            },
+        ],
+    )
+    assert options["kb-a"].model_config == {"model_service_id": "model-A"}
+    assert options["kb-a"].reranker_config == {"model_service_id": "rerank-A"}
+    assert options["kb-b"].model_config == {"model_service_id": "model-B"}
+    assert options["kb-b"].reranker_config == {"model_service_id": "rerank-B"}
+
+
+async def test_kb_without_reranker_does_not_inherit_shared_one():
+    """知识库有自己的 embedding 但未配置 rerank 时，不得套用共享连接里别的知识库的 rerank。"""
+    options = await _search_and_collect_options(
+        {
+            "model_config": {"model_service_id": "model-B"},
+            "reranker_config": {"model_service_id": "rerank-B"},
+        },
+        [{"external_id": "kb-a", "model_config": {"model_service_id": "model-A"}}],
+    )
+    assert not options["kb-a"].reranker_config
+
+
+async def test_legacy_kb_file_falls_back_to_shared_connection():
+    """旧版知识库文件没有 modelConfig（解析为空 dict），回退到共享连接配置。"""
+    options = await _search_and_collect_options(
+        {
+            "model_config": {"model_service_id": "model-B"},
+            "reranker_config": {"model_service_id": "rerank-B"},
+        },
+        [{"external_id": "kb-old", "model_config": {}, "reranker_config": {}}],
+    )
+    assert options["kb-old"].model_config == {"model_service_id": "model-B"}
+    assert options["kb-old"].reranker_config == {"model_service_id": "rerank-B"}
+
+
+async def test_search_after_restart_does_not_pin_wrong_model_for_upload(monkeypatch):
+    """进程重启后先检索再上传：缓存里的知识库必须绑定自己的模型，而不是共享连接的模型。"""
+    files = {
+        "kb-connection/ir/connection/conn.json": {
+            "connectionId": "conn",
+            "connectorId": "OpenJiuwen",
+            "params": [
+                {"code": "model_config", "value": json.dumps({"model_service_id": "model-B"})}
+            ],
+        },
+        "kb-connection/ir/knowledge-base/kb-a.json": {
+            "knowledgeBaseId": "kb-a",
+            "externalId": "kb-a",
+            "connectionId": "conn",
+            "modelConfig": {"model_service_id": "model-A"},
+        },
+    }
+
+    built_models = []
+
+    class _FakeStorage:
+        @staticmethod
+        async def get_content(object_key):
+            return json.dumps(files[object_key])
+
+    class _FakeKB:
+        def __init__(self, embed_model, index_type):
+            built_models.append(embed_model)
+            self.embed_model = embed_model
+            self.config = type("Config", (), {"index_type": index_type})()
+            self.retriever = None
+
+        @staticmethod
+        async def retrieve(query, config):
+            return []
+
+    async def _resolve(_self, model_config):
+        return model_config["model_service_id"]
+
+    monkeypatch.setattr(kb_config_providers, "get_storage_provider", _FakeStorage)
+    monkeypatch.setattr(kb_config_providers, "_cache", {})
+    monkeypatch.setattr(kb_config_providers, "_cache_ts", {})
+    monkeypatch.setattr(OpenJiuwenKBManager, "_instance", None)
+    monkeypatch.setattr(OpenJiuwenKBManager, "_resolve_embedding_config", _resolve)
+    monkeypatch.setattr(OpenJiuwenKBManager, "_get_embed_model", lambda _self, _kb_id, config: config)
+    monkeypatch.setattr(
+        OpenJiuwenKBManager,
+        "_build_kb",
+        lambda _self, _kb_id, embed_model, index_type="hybrid": _FakeKB(embed_model, index_type),
+    )
+
+    kb_config = await OBSKnowledgeBaseConfigProvider().get_kb_config(
+        {"configs": {"connectionId": "conn", "knowledgeBaseIds": ["kb-a"]}}
+    )
+    await OpenJiuwenKBAdapter().search(
+        query="q",
+        connection_config=kb_config["connection"],
+        knowledge_bases=kb_config["knowledge_bases"],
+        retrieval_params={},
+    )
+
+    # 上传文档时复用的就是这里构建并缓存的知识库实例
+    assert built_models == ["model-A"]

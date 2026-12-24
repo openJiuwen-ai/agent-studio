@@ -182,12 +182,8 @@ public class KbConnectionStorageService {
         }
 
         try {
-            Map<String, Object> modelConfigMap = new HashMap<>();
-            modelConfigMap.put("model_service_id", kbEntity.getEmbeddingModelServiceId());
-            modelConfigMap.put("workspace_id", kbEntity.getWorkspaceId());
-            modelConfigMap.put("project_id", "0");
-            modelConfigMap.put("auth_id", "");
-            String modelConfigJson = JacksonUtils.toJson(modelConfigMap);
+            String modelConfigJson = JacksonUtils.toJson(
+                buildModelConfig(kbEntity.getEmbeddingModelServiceId(), kbEntity.getWorkspaceId()));
 
             List<KbConnectionObsData.KbConnectionParamData> params = new ArrayList<>();
             params.add(KbConnectionObsData.KbConnectionParamData.builder()
@@ -196,12 +192,8 @@ public class KbConnectionStorageService {
                 .build());
 
             if (StringUtils.isNotEmpty(kbEntity.getRerankModelServiceId())) {
-                Map<String, Object> rerankerConfigMap = new HashMap<>();
-                rerankerConfigMap.put("model_service_id", kbEntity.getRerankModelServiceId());
-                rerankerConfigMap.put("workspace_id", kbEntity.getWorkspaceId());
-                rerankerConfigMap.put("project_id", "0");
-                rerankerConfigMap.put("auth_id", "");
-                String rerankerConfigJson = JacksonUtils.toJson(rerankerConfigMap);
+                String rerankerConfigJson = JacksonUtils.toJson(
+                    buildModelConfig(kbEntity.getRerankModelServiceId(), kbEntity.getWorkspaceId()));
                 params.add(KbConnectionObsData.KbConnectionParamData.builder()
                     .code("reranker_config")
                     .value(rerankerConfigJson)
@@ -397,9 +389,28 @@ public class KbConnectionStorageService {
     }
 
     /**
+     * 构建 Python 运行时用于解析模型服务的配置（连接文件与知识库文件共用同一结构）
+     */
+    private Map<String, Object> buildModelConfig(String modelServiceId, String workspaceId) {
+        Map<String, Object> modelConfig = new HashMap<>();
+        modelConfig.put("model_service_id", modelServiceId);
+        modelConfig.put("workspace_id", workspaceId);
+        modelConfig.put("project_id", "0");
+        modelConfig.put("auth_id", "");
+        return modelConfig;
+    }
+
+    /**
      * 构建知识库文件的JSON数据结构（仅含知识库自身信息 + connectionId 引用）
+     * <p>
+     * 所有 OpenJiuwen 知识库共用同一个连接文件，模型配置必须随知识库自身存储，
+     * 否则后写入的知识库会覆盖其他知识库的模型。
+     * </p>
      */
     private KbKnowledgeBaseObsData buildKnowledgeBaseData(KnowledgeBaseEntity knowledgeBase) {
+        String embeddingModelServiceId = knowledgeBase.getEmbeddingModelServiceId();
+        String rerankModelServiceId = knowledgeBase.getRerankModelServiceId();
+        String workspaceId = knowledgeBase.getWorkspaceId();
         return KbKnowledgeBaseObsData.builder()
             .knowledgeBaseId(knowledgeBase.getId())
             .knowledgeBaseName(knowledgeBase.getName())
@@ -407,6 +418,10 @@ public class KbConnectionStorageService {
             .externalId(knowledgeBase.getExternalId())
             .status(knowledgeBase.getStatus())
             .connectionId(knowledgeBase.getKnowledgeBaseConnectionId())
+            .modelConfig(StringUtils.isNotEmpty(embeddingModelServiceId)
+                ? buildModelConfig(embeddingModelServiceId, workspaceId) : null)
+            .rerankerConfig(StringUtils.isNotEmpty(rerankModelServiceId)
+                ? buildModelConfig(rerankModelServiceId, workspaceId) : null)
             .build();
     }
 }
