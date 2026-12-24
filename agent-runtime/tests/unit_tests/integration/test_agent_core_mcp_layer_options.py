@@ -1,4 +1,5 @@
 # coding: utf-8
+# pylint: disable=protected-access  # 单测需直接验证内部合并逻辑 _merge_options
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
 
 """AgentCoreMcpLayer options / legacy kwargs 兼容契约最小覆盖。"""

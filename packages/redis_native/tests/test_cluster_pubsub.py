@@ -1,4 +1,5 @@
 # -*- coding: UTF-8 -*-
+# pylint: disable=protected-access  # 单测需直接验证内部 keepalive 选项构造
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """ClusterPubSubSubscriber 单测：节点轮换 / 连接参数 / 连接生命周期 / Capability 接线。
 
@@ -180,12 +181,15 @@ class TestPubSubCapabilityClusterWiring:
         closed = []
 
         class _ClusterSubscriber:
+            def __init__(self, pubsub):
+                self._pubsub = pubsub
+
             def create_pubsub(self):
                 async def _close_client():
                     closed.append(True)
-                return pubsub_obj, _close_client
+                return self._pubsub, _close_client
 
-        cap = NativePubSubCapability(main, _ClusterSubscriber())
+        cap = NativePubSubCapability(main, _ClusterSubscriber(pubsub_obj))
         handle = cap.pubsub()
         asyncio.run(handle.aclose())
         assert closed == [True]
@@ -197,12 +201,15 @@ class TestPubSubCapabilityClusterWiring:
         pubsub_obj = FakePubSub(aclose_error=redis_exc.ConnectionError("pubsub down"))
 
         class _ClusterSubscriber:
+            def __init__(self, pubsub):
+                self._pubsub = pubsub
+
             def create_pubsub(self):
                 async def _close_client():
                     closed.append(True)
-                return pubsub_obj, _close_client
+                return self._pubsub, _close_client
 
-        cap = NativePubSubCapability(main, _ClusterSubscriber())
+        cap = NativePubSubCapability(main, _ClusterSubscriber(pubsub_obj))
         handle = cap.pubsub()
         with pytest.raises(RedisConnectionError):
             asyncio.run(handle.aclose())

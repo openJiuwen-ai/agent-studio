@@ -143,7 +143,8 @@ class TestSanitizeInboundParentContext:
         result = sanitize_inbound_parent_context(ctx, sample_rate=0.0)
         assert result is ctx
 
-    def test_empty_parent_unchanged(self):
+    @staticmethod
+    def test_empty_parent_unchanged():
         empty = otel_context.Context()
         assert sanitize_inbound_parent_context(empty, sample_rate=0.0) is empty
 
@@ -185,7 +186,6 @@ def test_middleware_rate_zero_injects_unsampled_parent():
 
     from starlette.requests import Request
     from starlette.responses import Response
-    from opentelemetry import trace as otel_trace
     from agent_runtime.context.middleware import RequestContextMiddleware
 
     middleware = RequestContextMiddleware(app=lambda scope, receive, send: None)

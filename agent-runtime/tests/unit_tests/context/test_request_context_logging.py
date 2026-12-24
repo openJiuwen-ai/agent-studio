@@ -230,6 +230,7 @@ class RequestContextLoggingTest(unittest.IsolatedAsyncioTestCase):
         valid_hex = "aabbccdd11223344556677889900ff00"
         result = _to_otel_trace_id(valid_hex)
         self.assertEqual(result, int(valid_hex, 16))
+
     def test_log_formats_align_with_jiuwen_field_order(self):
         self.assertEqual(
             COMMON_LOG_FORMAT,
