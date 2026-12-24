@@ -10,7 +10,7 @@
 """
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from openjiuwen.core.session.tracer import TracerHandlerRegistry
@@ -1096,6 +1096,96 @@ async def test_knowledge_retrieval_miss_sets_document_count_zero():
     attrs = span.attributes or {}
     assert attrs.get(RETRIEVAL_DOCUMENT_COUNT) == 0
     assert attrs.get(RETRIEVAL_KNOWLEDGE_BASE) == "kb-bank-faq"
+
+
+async def _run_retrieval_like_engine(handler, kb_ids, hits):
+    """按引擎真实回调顺序驱动：on_post_invoke 带 outputs，on_call_done 不带。"""
+    await _open_root(handler)
+    await handler.on_call_start(
+        COMP_ID,
+        metadata={
+            "workflow_id": "wf",
+            "component_id": COMP_ID,
+            "component_type": "jiuwen.knowledgeRetrieval",
+            "component_name": "知识检索",
+            "data_source_ids": kb_ids,
+        },
+        inputs={"query": "利率"},
+        parent_node_id=ROOT_ID,
+    )
+    await handler.on_post_invoke(
+        COMP_ID,
+        {"userFields": {"output_list": hits}},
+        inputs={"query": "利率"},
+    )
+    await handler.on_call_done(COMP_ID, parent_node_id=ROOT_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hit_count", [0, 3])
+async def test_retrieval_document_count_with_engine_callback_order(hit_count):
+    """issue #1777：真实运行中 on_call_done 不带 outputs，document_count 仍须上报。"""
+    from agent_runtime.observability.tracer_otel_studio import RETRIEVAL_DOCUMENT_COUNT
+
+    handler, exporter = _new_handler()
+    hits = [{"content": "x", "knowledge_base_id": "kb-1"}] * hit_count
+    await _run_retrieval_like_engine(handler, ["kb-1"], hits)
+
+    attrs = _finished_span(exporter, "retrieval 知识检索").attributes or {}
+    assert attrs.get(RETRIEVAL_DOCUMENT_COUNT) == hit_count
+
+
+@pytest.mark.asyncio
+async def test_single_kb_data_source_id_matches_knowledge_base():
+    """issue #1777：单库两个属性必须是相同字符串，看板据此归属知识库。"""
+    from agent_runtime.observability.tracer_otel_studio import (
+        GEN_AI_DATA_SOURCE_ID,
+        RETRIEVAL_KNOWLEDGE_BASE,
+    )
+
+    handler, exporter = _new_handler()
+    await _run_retrieval_like_engine(handler, ["kb-1"], [])
+
+    attrs = _finished_span(exporter, "retrieval 知识检索").attributes or {}
+    assert attrs.get(GEN_AI_DATA_SOURCE_ID) == "kb-1"
+    assert attrs.get(RETRIEVAL_KNOWLEDGE_BASE) == "kb-1"
+
+
+@pytest.mark.asyncio
+async def test_multi_kb_data_source_id_keeps_list():
+    """多库保留 ID 列表，knowledge_base 为 multi。"""
+    from agent_runtime.observability.tracer_otel_studio import (
+        GEN_AI_DATA_SOURCE_ID,
+        RETRIEVAL_KNOWLEDGE_BASE,
+    )
+
+    handler, exporter = _new_handler()
+    await _run_retrieval_like_engine(handler, ["kb-1", "kb-2"], [])
+
+    attrs = _finished_span(exporter, "retrieval 知识检索").attributes or {}
+    assert list(attrs.get(GEN_AI_DATA_SOURCE_ID)) == ["kb-1", "kb-2"]
+    assert attrs.get(RETRIEVAL_KNOWLEDGE_BASE) == "multi"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kb_ids, expected", [(["kb-1"], "kb-1"), (["kb-1", "kb-2"], ("kb-1", "kb-2"))])
+async def test_ambient_annotation_uses_same_data_source_format(monkeypatch, kb_ids, expected):
+    """组件内补写发生在 handler 之后，格式必须一致，否则会把单库改回数组。"""
+    from agent_runtime.extension.workflow_node.flow_knowledge_retrieval import (
+        FlowKnowledgeRetrieval,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    node = FlowKnowledgeRetrieval({"connectionId": "c", "knowledgeBaseIds": kb_ids})
+    # 补写发生在加载配置之前，在此处中断即可，无需真实检索
+    monkeypatch.setattr(node, "ensure_kb_config", AsyncMock(side_effect=RuntimeError("stop")))
+    with provider.get_tracer("t").start_as_current_span("s"), pytest.raises(Exception, match="stop"):
+        await node.invoke({"userFields": {"query": "q"}}, session=MagicMock(), context=None)
+
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["gen_ai.data_source.id"] == expected
 
 
 def test_resume_registers_http_execution_id_alias():
