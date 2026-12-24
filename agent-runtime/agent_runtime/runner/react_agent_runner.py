@@ -821,7 +821,8 @@ class ReActAgentRunner:
         )
 
     async def run_streaming(
-            self, req: ExecutionRequest, execution_id: str | None = None
+            self, req: ExecutionRequest, execution_id: str | None = None,
+            env_scope: dict | None = None,
     ) -> AsyncGenerator[Dict, None]:
         """流式运行 ReActAgent 并 yield SSE 事件。
 
@@ -832,7 +833,7 @@ class ReActAgentRunner:
         agent 的绑定值源（跨请求凭证串用）。
         """
         try:
-            async for event in self._run_streaming_impl(req, execution_id):
+            async for event in self._run_streaming_impl(req, execution_id, env_scope):
                 yield event
         finally:
             from agent_runtime.context.request_context import (
@@ -841,7 +842,8 @@ class ReActAgentRunner:
             clear_request_runtime_bindings()
 
     async def _run_streaming_impl(
-            self, req: ExecutionRequest, execution_id: str | None = None
+            self, req: ExecutionRequest, execution_id: str | None = None,
+            env_scope: dict | None = None,
     ) -> AsyncGenerator[Dict, None]:
         exec_id = execution_id or req.conversation_id or str(uuid.uuid4())
         adapter = ReactStreamDataAdapter(execution_id=exec_id)
@@ -1022,10 +1024,13 @@ class ReActAgentRunner:
             # （core OtelRail 与装饰器路径 identity 兜底的同一取值口径），
             # 供 llm span 供给 gen_ai.user.id。缺数据不注入：user_id 为空时
             # 传 None（恢复已有 session 也不落空键覆盖上一轮播种的值）。
+            _source_metadata = dict(env_scope or {})
+            if req.user_id:
+                _source_metadata["user_id"] = req.user_id
             session = create_agent_session_with_trace(
                 session_id=session_id,
                 card=agent.card,
-                source_metadata={"user_id": req.user_id} if req.user_id else None,
+                source_metadata=_source_metadata or None,
                 # OTel 执行级隔离：executionId 随 AgentSession 继承到内嵌工作流
                 execution_id=exec_id,
             )
@@ -1127,10 +1132,13 @@ class ReActAgentRunner:
                         track_key=req.conversation_id,
                     )
 
-    async def run_blocking(self, req: ExecutionRequest, execution_id: str | None = None) -> str:
+    async def run_blocking(
+        self, req: ExecutionRequest, execution_id: str | None = None,
+        env_scope: dict | None = None,
+    ) -> str:
         """运行 ReActAgent 并返回完整的 LLM 响应字符串"""
         result_parts = []
-        async for chunk in self.run_streaming(req, execution_id):
+        async for chunk in self.run_streaming(req, execution_id, env_scope=env_scope):
             if chunk is None:
                 continue
             try:

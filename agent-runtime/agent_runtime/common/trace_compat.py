@@ -106,6 +106,70 @@ _wf_accepts_trace_id = _accepts_trace_id(_wf_params)
 # X-Execution-Id），旧 core 不透传（能力探测，签名不可得时保守为 False）。
 _agent_accepts_execution_id = callable_accepts_kwarg(_create_agent_session, "execution_id")
 _wf_accepts_execution_id = callable_accepts_kwarg(_create_workflow_session, "execution_id")
+# issue #1755：旧 core 的建会话可能没有 source_metadata 形参，透传会 TypeError
+_agent_accepts_source_metadata = callable_accepts_kwarg(_create_agent_session, "source_metadata")
+
+# issue #1755：请求级环境作用域（workspace/environment/project）随会话下发，
+# 供 OTel Span 写属性。Core 支持才透传（能力探测，旧版 Core 不报错）。
+_ENV_SCOPE_KEYS = ("workspace_id", "environment_id", "project_id")
+_wf_accepts_env_scope = {
+    key: callable_accepts_kwarg(_create_workflow_session, key) for key in _ENV_SCOPE_KEYS
+}
+
+# 请求级环境作用域的显式播种（issue #1755）：runner 在自身 task 内绑定，
+# 供装饰器 identity 与后续会话创建读取；不依赖 middleware 的 ContextVar 是否
+# 跨 task 可见（#1754 已实证跨 task 传播不可靠）。
+_BOUND_ENV_SCOPE = ContextVar("oj_request_env_scope", default=None)
+
+
+def bind_request_env_scope(scope: dict | None):
+    """绑定当前执行的环境作用域（有值才绑）；返回 Token 供调用方 reset。"""
+    if scope:
+        return _BOUND_ENV_SCOPE.set(dict(scope))
+    return None
+
+
+def reset_request_env_scope(token) -> None:
+    """解除绑定（跨请求/task 复用时不残留上一个请求的 workspace）。"""
+    if token is not None:
+        try:
+            _BOUND_ENV_SCOPE.reset(token)
+        except (ValueError, LookupError):
+            pass
+
+
+def supports_workflow_env_scope() -> bool:
+    """当前安装的 Core 是否支持工作流环境作用域形参（公共能力查询）。"""
+    return bool(_wf_accepts_env_scope.get("workspace_id")) and bool(
+        _wf_accepts_env_scope.get("environment_id"))
+
+
+def supports_agent_source_metadata() -> bool:
+    """当前安装的 Core 是否支持 agent 会话 source_metadata 形参（公共能力查询）。"""
+    return bool(_agent_accepts_source_metadata)
+
+
+def _request_env_scope() -> dict:
+    """读取已兜底的环境作用域：请求上下文优先，绑定值仅作无请求时的兜底。
+
+    issue #1755 复审：绑定值若优先，上一个请求的 workspace 会覆盖本请求的
+    （keep-alive / task 复用时尤其明显），等于伪造属性；故顺序反转。
+    """
+    try:
+        from agent_runtime.context.request_context import _request_ctx
+
+        ctx = _request_ctx.get()
+    except Exception:  # noqa: BLE001 - 上下文不可用时静默降级（不阻断执行）
+        ctx = None
+    scope = {
+        key: getattr(ctx, key, "")
+        for key in _ENV_SCOPE_KEYS
+        if ctx is not None and getattr(ctx, key, "")
+    }
+    if scope:
+        return scope
+    bound = _BOUND_ENV_SCOPE.get()
+    return dict(bound) if bound else {}
 
 
 # 定义级会话"显式不绑请求 trace"的哨兵：定义级产物跨执行复用，绑定任一
@@ -129,7 +193,18 @@ def create_agent_session_with_trace(session_id: str = None, trace_id=None,
     ``user_id`` 时同步记录到 ``_CURRENT_USER_ID``（runner 建会话处播种，
     rail 路径 core 自读 session、装饰器路径 ModelWrapper 兜底取用）。
     """
-    source_metadata = kwargs.get("source_metadata") or {}
+    source_metadata = dict(kwargs.get("source_metadata") or {})
+    # issue #1755：补环境作用域（显式值优先，缺失才补），供 core rail 写 Span 属性
+    for _key, _value in _request_env_scope().items():
+        source_metadata.setdefault(_key, _value)
+    if not _agent_accepts_source_metadata:
+        # 旧 core 无该形参：既不透传也不播种（保持既有行为）
+        kwargs.pop("source_metadata", None)
+        source_metadata = {}
+    elif source_metadata:
+        kwargs["source_metadata"] = source_metadata
+    else:
+        kwargs.pop("source_metadata", None)
     user_id = source_metadata.get("user_id")
     if user_id:
         _CURRENT_USER_ID.set(str(user_id))
@@ -161,6 +236,10 @@ def create_workflow_session_with_trace(session_id: str = None, trace_id: str = N
         kwargs["execution_id"] = execution_id
     else:
         kwargs.pop("execution_id", None)
+    # issue #1755：环境作用域同样按能力探测透传（显式入参优先）
+    for _key, _value in _request_env_scope().items():
+        if _wf_accepts_env_scope.get(_key) and not kwargs.get(_key):
+            kwargs[_key] = _value
     return _create_workflow_session(session_id=session_id, **kwargs)
 
 
@@ -277,12 +356,16 @@ def _decorate_model_with_facts(decorate, model, session, identity):
     """
     user_id = "" if identity and identity.get("user_id") else (current_user_id() or "")
     display_name = _model_display_name(model)
-    if user_id or display_name:
+    # issue #1755：请求级环境作用域（缺省才补，不覆盖显式值），供 llm span 写属性
+    env_scope = _request_env_scope()
+    if user_id or display_name or env_scope:
         identity = dict(identity) if identity else {}
         if user_id:
             identity["user_id"] = str(user_id)
         if display_name:
             identity["class_name"] = display_name
+        for _key, _value in env_scope.items():
+            identity.setdefault(_key, _value)
     if identity and callable_accepts_kwarg(decorate, "identity"):
         return decorate(model, session, identity=identity)
     return decorate(model, session)
