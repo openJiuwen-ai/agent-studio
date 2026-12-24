@@ -58,6 +58,7 @@ except ImportError:
     def reset_session_id(_token):
         pass
 from opentelemetry import context as otel_context
+from opentelemetry import trace as otel_trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from agent_runtime.observability.otel_parent_flags import (
@@ -85,6 +86,25 @@ def _valid_header(value: str | None) -> bool:
     if not value or len(value) > 64:
         return False
     return frozenset(value) <= _ALLOWED_HEADER_CHARS
+
+
+def _extract_inbound_otel_context(headers):
+    """提取入站 traceparent/tracestate 为 OTel 上下文。
+
+    若已有本地活动 Span（如全局 ASGI 自动埋点创建的 HTTP server span），
+    保留该 Span 作为父级，不用入站头覆盖它，避免业务 Span 成为 server span
+    的兄弟节点；仅在无本地活动 Span 时从请求头建立远端父上下文。
+    随后统一应用零采样策略（OTEL_SAMPLE_RATE=0 清除远端 SAMPLED 标志）。
+    """
+    current = otel_context.get_current()
+    current_span_ctx = otel_trace.get_current_span(current).get_span_context()
+    if current_span_ctx.is_valid and not current_span_ctx.is_remote:
+        extracted = current
+    else:
+        extracted = TraceContextTextMapPropagator().extract(
+            carrier=headers, context=current
+        )
+    return sanitize_inbound_parent_context(extracted)
 
 
 def _to_otel_trace_id(trace_id_str: str) -> int:
@@ -243,13 +263,10 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             # Preserve a real upstream parent, if present. Without one, the SDK
             # starts an actual root span. A random NonRecordingSpan would never
             # be exported and makes every local trace appear to have no root.
-            # OTEL_SAMPLE_RATE=0 时清除入站 SAMPLED 标志，禁止上游绕过本地零采样。
+            # 已有本地活动 Span（ASGI 埋点 server span）时保留之；OTEL_SAMPLE_RATE=0
+            # 时清除入站 SAMPLED 标志，禁止上游绕过本地零采样。
             _otel_token = otel_context.attach(
-                sanitize_inbound_parent_context(
-                    TraceContextTextMapPropagator().extract(
-                        carrier=request.headers, context=otel_context.get_current()
-                    )
-                )
+                _extract_inbound_otel_context(request.headers)
             )
             request_token = _request_ctx.set(ctx)
             trace_token = set_session_id(trace_id)

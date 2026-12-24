@@ -107,6 +107,30 @@ class RequestContextOtelTest(unittest.IsolatedAsyncioTestCase):
         root = next(s for s in self.exporter.get_finished_spans() if s.name == "workflow")
         self.assertEqual(root.parent.span_id, existing.context.span_id)
 
+    async def test_local_server_span_not_replaced_by_incoming_traceparent(self):
+        """已有本地活动 Span（ASGI server span）时，入站 traceparent 不得覆盖它。"""
+        seen = {}
+
+        async def downstream(_request):
+            ctx = trace.get_current_span().get_span_context()
+            seen["trace_id"] = ctx.trace_id
+            seen["span_id"] = ctx.span_id
+            with self.tracer.start_as_current_span("workflow"):
+                await asyncio.sleep(0)
+            return Response("ok")
+
+        with self.tracer.start_as_current_span("http.server") as server_span:
+            await self.middleware.dispatch(
+                self.request({"traceparent":
+                              "00-123456789012345678901234567890ab-1234567890abcdef-01"}),
+                downstream,
+            )
+            server_ctx = server_span.get_span_context()
+            self.assertEqual(seen["span_id"], server_ctx.span_id)
+            self.assertEqual(seen["trace_id"], server_ctx.trace_id)
+        root = next(s for s in self.exporter.get_finished_spans() if s.name == "workflow")
+        self.assertEqual(root.parent.span_id, server_ctx.span_id)
+
     async def test_exception_restores_incoming_context(self):
         async def failing(_request):
             raise RuntimeError("isolated-test-error")
