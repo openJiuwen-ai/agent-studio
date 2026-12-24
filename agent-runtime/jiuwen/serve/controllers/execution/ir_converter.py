@@ -139,6 +139,7 @@ from jiuwen.serve.controllers.execution.ir_parallel_utils import (
     build_parallel_join_plan,
     collect_batch_lane_skip_routes,
     collect_parallel_join_nodes,
+    plan_parallel_outcomes,
 )
 from agent_runtime.common.ir_exceptions import IRBuildException
 
@@ -1762,8 +1763,17 @@ class IRConverter:
 
         node_by_id = {node.get("id"): node for node in components if node.get("id")}
         connections = _normalize_list(ir_data.get("connections") or [])
-        parallel_join_nodes = collect_parallel_join_nodes(connections, node_by_id)
-        parallel_join_plan = build_parallel_join_plan(connections, node_by_id)
+        # Pre-collect all loop body component IDs so that root-level connection
+        # processing can skip inter-body connections (they belong to LoopGroup, not main workflow).
+        _loop_body_ids: set[str] = set()
+        for _n in components:
+            if _n.get("type") == "jiuwen.loop":
+                for _bid in (_n.get("configs") or {}).get("loopBody") or []:
+                    if isinstance(_bid, str) and _bid in node_by_id:
+                        _loop_body_ids.add(_bid)
+        outcome_joins, plan_connections = plan_parallel_outcomes(connections, _loop_body_ids)
+        parallel_join_nodes = collect_parallel_join_nodes(plan_connections, node_by_id)
+        parallel_join_plan = build_parallel_join_plan(plan_connections, node_by_id)
 
         component_by_id: dict[str, Any] = {}
 
@@ -1866,15 +1876,6 @@ class IRConverter:
         lane_sentinels: dict[str, str] = _detect_mixed_lane_sentinels(
             parallel_join_plan, parallel_stream_done_inputs, ir_stream_source_ids
         )
-
-        # Pre-collect all loop body component IDs so that root-level connection
-        # processing can skip inter-body connections (they belong to LoopGroup, not main workflow).
-        _loop_body_ids: set[str] = set()
-        for _n in components:
-            if _n.get("type") == "jiuwen.loop":
-                for _bid in (_n.get("configs") or {}).get("loopBody") or []:
-                    if isinstance(_bid, str) and _bid in node_by_id:
-                        _loop_body_ids.add(_bid)
 
         pending_end_nodes: list[dict] = []
         pending_branch_nodes: list[dict] = []
@@ -1981,6 +1982,8 @@ class IRConverter:
         IRConverter._add_branch_connections_with_default_last(
             component_by_id, node_by_id, branch_connections
         )
+
+        _wire_parallel_outcomes(workflow, outcome_joins, node_by_id, error_branch_groups)
 
         routed_error_sources: set[str] = set()
         routed_error_connections: list[tuple[str, str, str]] = []
@@ -4455,6 +4458,34 @@ def _parse_exception_config(node: dict) -> ExceptionConfig | None:
         _node_type=node_type,
         is_config=True,
     )
+
+
+def _wire_parallel_outcomes(workflow, outcome_joins, node_by_id, error_branch_groups):
+    # A successful lane must not independently dispatch the shared IF.
+    # Complete each lane on either outcome, including an early failure,
+    # so no pending success token can leak into the next iteration.
+    for join in outcome_joins:
+        gate_id = f"_parallel_outcome__{join.success}"
+        gate = _ExecutionScopedBranchComponent()
+        done_ids = []
+        for lane in join.lanes:
+            done_id = f"{gate_id}__{lane[-1]}"
+            done_ids.append(done_id)
+            workflow.add_workflow_comp(done_id, _ParallelInvokeLaneDoneComponent(), inputs_schema={})
+            for source in lane:
+                failure_port = f"{source}@@branch_1"
+                gate.add_branch(
+                    _resolve_branch_condition(node_by_id[source], node_by_id[source]["type"], failure_port),
+                    join.failure,
+                    branch_id=failure_port,
+                )
+                error_branch_groups[source] = [
+                    (done_id if target in (join.success, join.failure) else target, port)
+                    for target, port in error_branch_groups[source]
+                ]
+        gate.add_branch("True", join.success)
+        workflow.add_workflow_comp(gate_id, gate, inputs_schema={})
+        workflow.add_connection(done_ids, gate_id)
 
 
 def _resolve_branch_condition(

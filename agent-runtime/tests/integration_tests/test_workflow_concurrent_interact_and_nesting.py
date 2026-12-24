@@ -174,6 +174,92 @@ async def test_conditional_parallel_join_after_qa(route, monkeypatch):
     assert other_started.is_set() == (route == "parallel")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [None, "default", "node_lookup", "node_left", "node_right", "both"])
+async def test_parallel_error_routes_join_once_after_qa(failed, monkeypatch):
+    """Two success ports converge on an IF. Any failure takes the same fallback."""
+    ir = _load_ir(QA_IR_PATH)
+    qa = next(n["id"] for n in ir["components"] if n["type"] == "EI.qa")
+
+    def edge(src, dst, port=None, *, fork=False, join=False):
+        source = {"componentId": src}
+        target = {"componentId": dst}
+        if port:
+            source["branchId"] = src + port
+        if fork:
+            source["parallelBranchId"] = "group"
+        if join:
+            target["parallelBranchId"] = "group"
+        return {"source": source, "target": target}
+
+    def branch(name):
+        return {"id": name, "type": "jiuwen.branch", "configs": {
+            "branches": [{"id": name + "-if", "boolExpression": "(1 == 1)"}]
+        }}
+
+    join = branch("node_join")
+    join["configs"]["branches"][0]["boolExpression"] = f"(${{{qa}.userFields.response}} == 'reply')"
+    join["configs"]["branches"].append({"id": "default"})
+    ir["components"].extend([branch("node_fork"), join])
+    ir["connections"] = [
+        edge("node_start", "node_fork"),
+        edge("node_fork", qa, "-if", fork=True),
+        edge("node_fork", "node_lookup", "-if", fork=True),
+        edge(qa, "node_left"),
+        edge("node_join", "node_success", "-if"),
+        edge("node_join", "node_fallback", "-default", join=True),
+        edge("node_success", "node_fork"),
+        edge("node_fallback", "node_end"),
+    ]
+    for name in ("node_lookup", "node_left", "node_right", "node_success", "node_fallback"):
+        configs = {"code": name}
+        if name not in ("node_success", "node_fallback"):
+            configs["exceptionProcess"] = {"handleType": "errorbranch", "retryTimes": 0}
+            target = "node_right" if name == "node_lookup" else "node_join"
+            ir["connections"].extend([
+                edge(name, target, "@@branch_0", join=target == "node_join"),
+                edge(name, "node_fallback", "@@branch_1", join=True),
+            ])
+        ir["components"].append({"id": name, "type": "jiuwen.code", "configs": configs})
+
+    calls = []
+
+    async def invoke(self, inputs, session, context, **kwargs):
+        name = self.config.code
+        calls.append(name)
+        failure = name == failed or (failed == "both" and name in ("node_left", "node_right"))
+        return {"userFields": {}, "result": "1" if failure else "0"}
+
+    monkeypatch.setattr(FlowCode, "invoke", invoke)
+    wf = await (await IRConverter.async_ir_to_workflow(ir)).instantiate()
+    sid = f"parallel-error-{failed}"
+
+    async def drive(inputs):
+        session = create_workflow_session(session_id=sid)
+        return await asyncio.wait_for(_drive(wf, session, inputs), timeout=5)
+
+    chunks = await drive({"query": "start"})
+    assert _interaction_frames(chunks)
+    # Re-enter the same fork in one session. A duplicate dispatch must fail
+    # on the round that produced it, even if later rounds still complete.
+    for turn in range(2, 11):
+        reply = "finish" if turn == 10 or failed == "default" else "reply"
+        chunks = await drive(InteractiveInput(raw_inputs=reply))
+        if failed:
+            _final_payload(chunks)
+            assert calls.count("node_fallback") == 1
+            assert "node_success" not in calls
+            return
+        if turn < 10:
+            assert "node_fallback" not in calls
+            assert _interaction_frames(chunks)
+            assert calls.count("node_success") == turn - 1
+        else:
+            _final_payload(chunks)
+            assert calls.count("node_success") == 8
+            assert calls.count("node_fallback") == 1
+
+
 class TestFlowQAConcurrentInteract:
     """FlowQA 中断-恢复的并发隔离（缺口 1 补齐；Critical-1 真实引擎面）。"""
 
