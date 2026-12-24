@@ -27,12 +27,65 @@ from jiuwen.serve.controllers.execution.utils import (
 from openjiuwen.core.common.logging import workflow_logger
 from openjiuwen.core.common.logging import performance_logger
 from openjiuwen.core.session.agent import Session, create_agent_session
+from opentelemetry import context as otel_context
+from opentelemetry import trace as otel_trace
+from opentelemetry.trace import Status, StatusCode
 from agent_runtime.common.trace_compat import create_agent_session_with_trace
 from agent_runtime.common.background_task import (
     await_pending,
     backgrounding_enabled,
     run_in_background_tracked,
 )
+
+
+def _register_controller_root_trace(span, session_id: str, execution_id: str) -> None:
+    """Controller 根 Span 在首帧前已建立，同步登记供 HTTP 层读取。"""
+    if span is None or not session_id:
+        return
+    span_ctx = span.get_span_context()
+    if span_ctx is None or not span_ctx.is_valid:
+        return
+    from agent_runtime.common.otel_trace_context import (
+        get_business_trace_id,
+        register_session_trace,
+        set_otel_trace_context,
+    )
+
+    trace_hex = format(span_ctx.trace_id, "032x")
+    span_hex = format(span_ctx.span_id, "016x")
+    correlation_id = get_business_trace_id()
+    set_otel_trace_context(trace_hex, span_hex, correlation_id)
+    register_session_trace(
+        str(session_id), trace_hex, span_hex, correlation_id, str(execution_id or "")
+    )
+
+
+def _bind_request_span(span, ir_json: dict) -> None:
+    """把 IR 的智能体身份写到请求级根 span 上（span 名随后更新）。"""
+    if span is None or not isinstance(ir_json, dict):
+        return
+    agent_name = str(ir_json.get("agentName") or "")
+    agent_id = str(ir_json.get("agentId") or "")
+    try:
+        if agent_name:
+            span.update_name(f"invoke_agent {agent_name}")
+            span.set_attribute("gen_ai.agent.name", agent_name)
+        if agent_id:
+            span.set_attribute("gen_ai.agent.id", agent_id)
+    except Exception as exc:
+        workflow_logger.debug("Failed to bind request span: %s", exc)
+
+
+def _mark_span_error(span, message: str, error_state: dict | None = None) -> None:
+    """按调用方实际收到的错误标记根 span（早退分支也覆盖）。"""
+    if error_state is not None:
+        error_state["has_error"] = True
+    if span is None:
+        return
+    try:
+        span.set_status(Status(StatusCode.ERROR, str(message)[:256]))
+    except Exception as exc:
+        workflow_logger.debug("Failed to mark span error: %s", exc)
 
 
 def _parse_controller_stream_chunk(chunk) -> dict | None:
@@ -75,16 +128,81 @@ class ControllerRunner:
         self,
         req: ExecutionRequest,
         execution_id: str | None = None,
+        env_scope: dict | None = None,
     ) -> AsyncGenerator[Any]:
-        """Execute Controller mode IR and yield SSE bytes.
+        """Execute Controller mode IR and yield SSE bytes (request-root span).
 
-        Args:
-            req: Execution request with conversation_id, query, ir_path, params, headers
-            execution_id: Request-level execution ID for SSE event tracking
-
-        Yields:
-            SSE event dictionaries in the format expected by the API
+        请求级根 span 必须在 ``_run_streaming`` 之前创建并 attach：多智能体的
+        后台消息循环在 ``IRConverter.ir_to_agent_group`` 内 ``create_task``，
+        只继承创建时的上下文；没有活动 span 时成员会各自成为新 trace 的根。
+        上游带 traceparent 时（middleware 已 attach），这里创建的 span 自动
+        挂在上游下；不带时它就是本次调用的真实根 span。
         """
+        try:
+            tracer = setup_otel_tracer()
+        except Exception as exc:
+            workflow_logger.debug("Failed to setup OTel tracer: %s", exc)
+            tracer = None
+        span = None
+        token = None
+        error_state = {"has_error": False}
+        if tracer is not None:
+            try:
+                span = tracer.start_span("invoke_agent")
+                span.set_attribute("gen_ai.operation.name", "invoke_agent")
+                span.set_attribute(
+                    "openjiuwen.session.id", str(req.conversation_id or "")
+                )
+                for _attr, _key in (
+                    ("openjiuwen.workspace.id", "workspace_id"),
+                    ("openjiuwen.environment.id", "environment_id"),
+                    ("openjiuwen.project.id", "project_id"),
+                ):
+                    _value = (env_scope or {}).get(_key) or ""
+                    if _value:
+                        span.set_attribute(_attr, str(_value))
+                token = otel_context.attach(otel_trace.set_span_in_context(span))
+                _register_controller_root_trace(
+                    span, req.conversation_id or "", execution_id or ""
+                )
+            except Exception as exc:
+                workflow_logger.debug("Failed to start request root span: %s", exc)
+                span = None
+                token = None
+        try:
+            from openjiuwen.agent_teams.context import set_env_scope as _set_team_env_scope
+
+            if env_scope:
+                _set_team_env_scope(env_scope)
+        except Exception as exc:  # noqa: BLE001
+            workflow_logger.warning(
+                "agent_teams env scope unavailable, team spans will lack "
+                "workspace/environment/project attributes: %s: %s",
+                type(exc).__name__, exc)
+        try:
+            async for chunk in self._run_streaming(
+                req, execution_id, span, error_state, env_scope
+            ):
+                yield chunk
+            if span is not None and not error_state["has_error"]:
+                span.set_status(Status(StatusCode.OK))
+        except Exception as exc:
+            _mark_span_error(span, f"{type(exc).__name__}: {exc}", error_state)
+            raise
+        finally:
+            if token is not None:
+                otel_context.detach(token)
+            if span is not None:
+                span.end()
+
+    async def _run_streaming(
+        self,
+        req: ExecutionRequest,
+        execution_id: str | None = None,
+        span=None,
+        error_state: dict | None = None,
+        env_scope: dict | None = None,
+    ) -> AsyncGenerator[Any]:
         session_id = req.conversation_id
         exec_id = execution_id or session_id or str(uuid.uuid4())
         adapter = ControllerStreamDataAdapter(execution_id=exec_id)
@@ -92,10 +210,12 @@ class ControllerRunner:
         # 1. Load IR from storage
         try:
             ir_json = await async_ir_load(req.ir_path)
+            _bind_request_span(span, ir_json)
         except Exception as e:
             workflow_logger.error(
                 f"Failed to load IR from {req.ir_path}: {e}", exc_info=True
             )
+            _mark_span_error(span, f"IR load failed: {e}", error_state)
             yield adapter.adapt_error(
                 f"Failed to load workflow configuration: {e}", exec_id
             )
@@ -169,6 +289,7 @@ class ControllerRunner:
                 ] = req_params
         except Exception as e:
             workflow_logger.error(f"Failed to build agent input: {e}", exc_info=True)
+            _mark_span_error(span, f"build_agent_input failed: {e}", error_state)
             yield adapter.adapt_error(f"Failed to build runtime context: {e}", exec_id)
             return
 
@@ -190,6 +311,7 @@ class ControllerRunner:
             workflow_logger.error(
                 f"Failed to create agent group from IR: {e}", exc_info=True
             )
+            _mark_span_error(span, f"agent group creation failed: {e}", error_state)
             yield adapter.adapt_error(f"Failed to create agent group: {e}", exec_id)
             return
 
@@ -234,10 +356,13 @@ class ControllerRunner:
             # （core OtelRail 与装饰器路径 identity 兜底的同一取值口径），
             # 供 llm span 供给 gen_ai.user.id。缺数据不注入：user_id 为空时
             # 传 None（恢复已有 session 也不落空键覆盖上一轮播种的值）。
+            _source_metadata = dict(env_scope or {})
+            if req.user_id:
+                _source_metadata["user_id"] = req.user_id
             session = create_agent_session_with_trace(
                 session_id=session_id,
                 card=agent_group.card,
-                source_metadata={"user_id": req.user_id} if req.user_id else None,
+                source_metadata=_source_metadata or None,
                 # OTel 执行级隔离：executionId 随 AgentSession 继承到内嵌工作流
                 execution_id=exec_id,
             )
@@ -313,6 +438,7 @@ class ControllerRunner:
 
             tb_str = traceback.format_exc()
             workflow_logger.error(f"Exception traceback: {tb_str}")
+            _mark_span_error(span, f"agent execution failed: {e}", error_state)
             yield adapter.adapt_error(f"Agent execution failed: {e}\n{tb_str}", exec_id)
             await AsyncStateManager().delete_state(session_id)
             return
@@ -396,7 +522,10 @@ class ControllerRunner:
                 "Failed to trigger memory extraction: %s", e, exc_info=True
             )
 
-    async def run_blocking(self, req: ExecutionRequest, execution_id: str | None = None) -> str:
+    async def run_blocking(
+        self, req: ExecutionRequest, execution_id: str | None = None,
+        env_scope: dict | None = None,
+    ) -> str:
         """Execute Controller mode IR and return complete result.
 
         run_streaming 正常流产 SSE bytes、错误流产 dict;_parse_controller_stream_chunk
@@ -406,7 +535,7 @@ class ControllerRunner:
         message_parts: list[str] = []
         message_end_answer = ""
         workflow_end_answer = ""
-        async for chunk in self.run_streaming(req, execution_id):
+        async for chunk in self.run_streaming(req, execution_id, env_scope=env_scope):
             if chunk is None:
                 continue
             try:

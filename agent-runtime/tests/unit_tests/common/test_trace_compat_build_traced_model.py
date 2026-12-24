@@ -564,7 +564,8 @@ class TestUserFactsSeeding:
         trace_compat.create_agent_session_with_trace(session_id="s1")
         assert "source_metadata" not in seen
         trace_compat.create_agent_session_with_trace(session_id="s2", source_metadata={})
-        assert seen.get("source_metadata") == {}
+        # issue #1755：空 metadata 不下传（旧 core 无该形参时也不崩）
+        assert "source_metadata" not in seen
         assert trace_compat.current_user_id() is None
 
     @staticmethod
@@ -601,6 +602,10 @@ class TestRunnerUserIdSeeding:
             assert (
                 'source_metadata={"user_id": req.user_id} if req.user_id else None'
                 in source
+                or (
+                    '_source_metadata["user_id"] = req.user_id' in source
+                    and "source_metadata=_source_metadata or None" in source
+                )
             ), f"{rel_path}: runner must seed user_id into session source_metadata"
 
 

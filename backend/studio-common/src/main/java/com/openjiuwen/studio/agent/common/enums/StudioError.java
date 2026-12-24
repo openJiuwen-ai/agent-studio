@@ -696,6 +696,10 @@ public enum StudioError {
      * 已上架到资产广场的资源不可直接删除，需先下架（对标团队共享删除校验）
      */
     RESOURCE_PUBLISHED_CANNOT_BE_DELETE(BAD_REQUEST, COMMON, "1133"),
+    /**
+     * 下游响应格式不符合约定（2xx 响应无法按约定协议解析，如期望 JSON 却收到 SSE）
+     */
+    DOWNSTREAM_RESPONSE_INVALID(BAD_GATEWAY, COMMON, "1134"),
 
 
     /**
