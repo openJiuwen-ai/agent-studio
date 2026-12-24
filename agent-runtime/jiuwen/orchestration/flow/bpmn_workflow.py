@@ -1472,6 +1472,7 @@ class BpmnWorkflow(BaseWorkflow):
                     node_name=invokable.name,
                 ),
                 structure_pos=STRUCTURE_POSITION_INPUTS,
+                json_strings=invokable.type in (NodeType.API.value, NodeType.MCP.value),
             )
         # 开始组件的输入就是workflow的输入
         if invokable.type == NodeType.START.value:
