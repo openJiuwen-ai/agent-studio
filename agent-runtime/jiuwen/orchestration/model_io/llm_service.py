@@ -62,27 +62,44 @@ def _content_text(value: Any) -> str:
     return ""
 
 
-def _append_stream_text(parts: List[str], text: str, is_final: bool = False) -> None:
-    """Accumulate one streamed text part.
+def _append_stream_text(parts: List[str], text: str, is_final: bool = False) -> str:
+    """Accumulate one streamed text part and return the delta still to be emitted.
 
     ``qwen._stream`` closes the stream with a frame whose content is the already
-    accumulated ``total_message`` and that carries the terminal ``finish_reason``;
-    appending it blindly would duplicate the whole answer in the trace payload.
-    Only such a terminal frame is de-duplicated, so ordinary repeated deltas
-    (e.g. ``"a"`` followed by ``"a"``) are still appended verbatim.
+    accumulated ``total_message`` and that carries the terminal ``finish_reason``.
+    Appending it blindly would duplicate the whole answer in the trace payload and
+    in any consumer that merges chunks by string concatenation, so such a terminal
+    frame only contributes the part that was never streamed. Ordinary repeated
+    deltas (e.g. ``"a"`` followed by ``"a"``) are still appended verbatim.
     """
     if not text:
-        return
+        return ""
     if is_final:
         accumulated = "".join(parts)
         if text == accumulated:
-            return
+            return ""
         if len(text) > len(accumulated) and text.startswith(accumulated):
-            # A cumulative frame carrying the full text so far: replace wholesale.
+            # A cumulative frame carrying the full text so far: keep the frame's
+            # text as the accumulated value and emit only the unseen tail.
             parts.clear()
             parts.append(text)
-            return
+            return text[len(accumulated):]
     parts.append(text)
+    return text
+
+
+def _trace_tool_calls(calls: List[Any]) -> List[Dict[str, Any]]:
+    """Serialise every tool call for the trace payload, skipping unnamed ones."""
+    serialised: List[Dict[str, Any]] = []
+    for call in calls:
+        name = _call_name(call)
+        if not name:
+            continue
+        serialised.append({
+            "name": name,
+            "arguments": _arguments_text(_call_args(call)),
+        })
+    return serialised
 
 
 def _iter_tool_calls(value: Any) -> List[Any]:
@@ -265,6 +282,7 @@ class LLMChatService(
         """chat_agent invoke"""
         utf_str = "utf-8"
         trace_manager = await self._before_action(inputs, kwargs)
+        trace_tool_calls: List[Dict[str, Any]] = []
         try:
             query_dialog = self._ensure_query_dialog(inputs)
 
@@ -311,6 +329,9 @@ class LLMChatService(
                         }
                     }
                 )
+            # ``Message`` can only carry one function_call, but the trace payload
+            # has no such limit: report every call the model asked for.
+            trace_tool_calls = _trace_tool_calls(calls)
         except Exception as e:
             await _report_trace_event(trace_manager, "on_llm_error", e)
             raise
@@ -319,8 +340,8 @@ class LLMChatService(
         # failure must neither turn a completed call into an error nor trigger
         # an extra on_llm_error after the successful call.
         outputs: Dict[str, Any] = {"content": _content_text(res.get("content", ""))}
-        if res.get("function_call"):
-            outputs["tool_calls"] = [res["function_call"]]
+        if trace_tool_calls:
+            outputs["tool_calls"] = trace_tool_calls
         await _report_trace_event(trace_manager, "on_llm_end", outputs)
         return [res]
 
@@ -381,20 +402,17 @@ class LLMChatService(
                             res.update({
                                 "arguments": _arguments_text(_call_args(calls[0])),
                             })
-                        for call in calls:
-                            name = _call_name(call)
-                            if not name:
-                                continue
-                            tool_calls.append({
-                                "name": name,
-                                "arguments": _arguments_text(_call_args(call)),
-                            })
+                        tool_calls.extend(_trace_tool_calls(calls))
                     is_final = _is_final_chunk(ss)
-                    _append_stream_text(
-                        content_parts,
-                        _content_text(res.get("content", "")),
-                        is_final=is_final,
-                    )
+                    text = _content_text(res.get("content", ""))
+                    delta = _append_stream_text(content_parts, text, is_final=is_final)
+                    if delta != text:
+                        # The terminal frame repeated already streamed text.
+                        # Re-emitting it would double the answer for consumers
+                        # that merge chunks by string concatenation
+                        # (``MessageChunk.__add__``), so only the unseen tail
+                        # (usually nothing) is kept.
+                        res.update({"content": delta})
                     if is_final:
                         saw_final_frame = True
                 except StopIteration:

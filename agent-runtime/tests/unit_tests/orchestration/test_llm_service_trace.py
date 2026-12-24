@@ -319,6 +319,34 @@ async def test_astream_final_cumulative_frame_is_not_duplicated(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_astream_terminal_frame_is_not_emitted_as_delta(monkeypatch):
+    """终帧全文不再作为 delta 重复下发，按字符串拼接的消费方不会得到 HelloHello。"""
+    trace = AsyncMock()
+    chunks = [_chunk("Hel"), _chunk("lo"), _final_chunk("Hello")]
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory(chunks))
+
+    out = [item async for item in _service().astream({"query": "hi"})]
+
+    assert "".join(item[0]["content"] for item in out) == "Hello"
+    assert out[-1][0]["content"] == ""
+    trace.on_llm_end.assert_awaited_once_with(dict(content="Hello"))
+
+
+@pytest.mark.asyncio
+async def test_astream_partial_cumulative_frame_emits_only_the_tail(monkeypatch):
+    """终帧只补未下发过的尾部，消费方拼接结果仍等于全文且不重复。"""
+    trace = AsyncMock()
+    chunks = [_chunk("Hel"), _final_chunk("Hello")]
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory(chunks))
+
+    out = [item async for item in _service().astream({"query": "hi"})]
+
+    assert [item[0]["content"] for item in out] == ["Hel", "lo"]
+    assert "".join(item[0]["content"] for item in out) == "Hello"
+    trace.on_llm_end.assert_awaited_once_with(dict(content="Hello"))
+
+
+@pytest.mark.asyncio
 async def test_astream_repeated_identical_deltas_are_kept(monkeypatch):
     trace = AsyncMock()
     chunks = [_chunk("a"), _chunk("a"), _final_chunk("aa", finish_reason="length")]
@@ -385,6 +413,32 @@ async def test_ainvoke_accepts_tool_calls_list(monkeypatch):
         "arguments": '{"q": "x"}',
     }
     trace.on_llm_error.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ainvoke_reports_every_tool_call_to_trace(monkeypatch):
+    """Message 只能带一个 function_call，但 trace 载荷应列全模型请求的所有 call。"""
+    trace = AsyncMock()
+    chunk = SimpleNamespace(
+        type="ai",
+        content="calls",
+        tool_calls=[
+            SimpleNamespace(name="search", args={"q": "x"}),
+            SimpleNamespace(name="fetch", args={"id": 2}),
+        ],
+    )
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([chunk]))
+
+    result = await _service().ainvoke({"query": "hi"})
+
+    assert result[0]["function_call"]["name"] == "search"
+    trace.on_llm_end.assert_awaited_once_with({
+        "content": "calls",
+        "tool_calls": [
+            {"name": "search", "arguments": '{"q": "x"}'},
+            {"name": "fetch", "arguments": '{"id": 2}'},
+        ],
+    })
 
 
 @pytest.mark.asyncio
