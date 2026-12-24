@@ -227,6 +227,62 @@ async def test_astream_end_reports_tool_calls(monkeypatch):
     trace.on_llm_end.assert_awaited_once_with(
         dict(
             content="calling done",
-            tool_calls=[{"name": "search", "arguments": {"q": "x"}}],
+            tool_calls=[{"name": "search", "arguments": '{"q": "x"}'}],
         )
     )
+
+
+@pytest.mark.asyncio
+async def test_astream_chunk_conversion_error_reports_model_error(monkeypatch):
+    trace = AsyncMock()
+    broken = SimpleNamespace(type="ai", content="oops", tool_calls=None)
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([broken]))
+
+    with pytest.raises(AttributeError):
+        _ = [item async for item in _service().astream({"query": "hi"})]
+
+    trace.on_llm_start.assert_awaited_once()
+    trace.on_llm_error.assert_awaited_once()
+    trace.on_llm_end.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_astream_multimodal_content_does_not_break_trace_end(monkeypatch):
+    trace = AsyncMock()
+    chunks = [
+        SimpleNamespace(
+            type="ai",
+            content=[{"type": "text", "text": "see "}, {"type": "image_url"}],
+            tool_calls=SimpleNamespace(name=None, args=None),
+        ),
+        _chunk("done"),
+    ]
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory(chunks))
+
+    _ = [item async for item in _service().astream({"query": "hi"})]
+
+    trace.on_llm_error.assert_not_awaited()
+    trace.on_llm_end.assert_awaited_once_with(dict(content="see done"))
+
+
+@pytest.mark.asyncio
+async def test_tool_call_arguments_schema_is_consistent_across_paths(monkeypatch):
+    trace = AsyncMock()
+    chunk = SimpleNamespace(
+        type="ai",
+        content="call",
+        tool_calls=SimpleNamespace(name="search", args={"q": "x"}),
+    )
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([chunk]))
+    await _service().ainvoke({"query": "hi"})
+    ainvoke_end = trace.on_llm_end.await_args.args[0]
+
+    trace.reset_mock()
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([chunk]))
+    _ = [item async for item in _service().astream({"query": "hi"})]
+    astream_end = trace.on_llm_end.await_args.args[0]
+
+    assert ainvoke_end["tool_calls"] == astream_end["tool_calls"]
+    assert ainvoke_end["tool_calls"] == [
+        {"name": "search", "arguments": '{"q": "x"}'}
+    ]

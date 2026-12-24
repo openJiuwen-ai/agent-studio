@@ -41,6 +41,37 @@ async def _report_trace_event(trace_manager: Any, method_name: str, *args: Any) 
         _logger.warning("LLM trace hook %s failed", method_name, exc_info=True)
 
 
+def _content_text(value: Any) -> str:
+    """Flatten a message content value into plain text for trace reporting.
+
+    ``BaseMessage.content`` is allowed to be a ``list`` (multimodal), so the
+    accumulated stream text must never assume ``str`` only.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        parts: List[str] = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+def _arguments_text(value: Any) -> Any:
+    """Normalise tool-call arguments to the string form used by ``FunctionCall``."""
+    if isinstance(value, str) or value is None:
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(value)
+
+
 class _LLMRole:
     ASSISTANT = "assistant"
     FUNCTION = "function"
@@ -222,7 +253,7 @@ class LLMChatService(
         # Success reporting stays outside the model try block: a trace handler
         # failure must neither turn a completed call into an error nor trigger
         # an extra on_llm_error after the successful call.
-        outputs: Dict[str, Any] = {"content": res.get("content", "")}
+        outputs: Dict[str, Any] = {"content": _content_text(res.get("content", ""))}
         if res.get("function_call"):
             outputs["tool_calls"] = [res["function_call"]]
         await _report_trace_event(trace_manager, "on_llm_end", outputs)
@@ -263,11 +294,24 @@ class LLMChatService(
                 raise
 
             while True:
-                # Only exceptions raised while pulling the next chunk are model
-                # failures. Exceptions injected into this generator at ``yield``
-                # (consumer athrow/close/cancel) are handled in ``finally``.
+                # Both pulling the next chunk and translating it into a
+                # Message are model-side work: any exception raised there is a
+                # model failure. Exceptions injected into this generator at
+                # ``yield`` (consumer athrow/close/cancel) happen outside this
+                # block and are handled in ``finally`` as an interruption.
                 try:
                     ss = next(iterator)
+                    if ss.type != "ai":
+                        continue
+                    res = Message(role="assistant", content=ss.content)
+                    if ss.tool_calls.name:
+                        res.update({"name": ss.tool_calls.name})
+                        res.update({"arguments": ss.tool_calls.args})
+                        tool_calls.append({
+                            "name": ss.tool_calls.name,
+                            "arguments": _arguments_text(ss.tool_calls.args),
+                        })
+                    content_parts.append(_content_text(res.get("content", "")))
                 except StopIteration:
                     completed = True
                     break
@@ -275,21 +319,10 @@ class LLMChatService(
                     submitted = True
                     await _report_trace_event(trace_manager, "on_llm_error", e)
                     raise
-                if ss.type != "ai":
-                    continue
-                res = Message(role="assistant", content=ss.content)
-                if ss.tool_calls.name:
-                    res.update({"name": ss.tool_calls.name})
-                    res.update({"arguments": ss.tool_calls.args})
-                    tool_calls.append({
-                        "name": ss.tool_calls.name,
-                        "arguments": ss.tool_calls.args,
-                    })
-                content_parts.append(res.get("content", "") or "")
                 yield [res]
         finally:
             if completed or not submitted:
-                outputs: Dict[str, Any] = {"content": "".join(content_parts)}
+                outputs: Dict[str, Any] = {"content": _content_text(content_parts)}
                 if tool_calls:
                     outputs["tool_calls"] = tool_calls
                 if not completed:
