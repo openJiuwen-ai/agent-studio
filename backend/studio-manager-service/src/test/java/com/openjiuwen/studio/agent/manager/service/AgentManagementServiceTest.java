@@ -21,13 +21,17 @@ import com.openjiuwen.studio.agent.common.utils.PublishUtils;
 import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
 import com.openjiuwen.studio.agent.manager.dto.AgentInfo;
 import com.openjiuwen.studio.agent.manager.dto.AgentListRsp;
+import com.openjiuwen.studio.agent.manager.dto.AgentVariable;
 import com.openjiuwen.studio.agent.manager.dto.CommonDeleteRsp;
 import com.openjiuwen.studio.agent.manager.dto.CreateChannelReq;
+import com.openjiuwen.studio.agent.manager.dto.InputVariable;
 import com.openjiuwen.studio.agent.manager.dto.ListAgentsQo;
+import com.openjiuwen.studio.agent.manager.dto.ModelConfig;
 import com.openjiuwen.studio.agent.manager.dto.ModifyAgentReq;
 import com.openjiuwen.studio.agent.manager.dto.KnowledgeRetrievePolicy;
 import com.openjiuwen.studio.agent.manager.dto.ModifyChannelReq;
 import com.openjiuwen.studio.agent.manager.dto.VersionChannelInfo;
+import com.openjiuwen.studio.agent.manager.dto.VoiceInteraction;
 import com.openjiuwen.studio.agent.manager.entity.Agent;
 import com.openjiuwen.studio.agent.manager.entity.ReleaseChannel;
 import com.openjiuwen.studio.agent.manager.entity.ReleaseVersion;
@@ -455,6 +459,50 @@ class AgentManagementServiceTest {
 
         assertNotNull(result);
         assertEquals(agentId, result.getAgentId());
+    }
+
+    /**
+     * 用例描述：同工作空间复制智能体时，用户在编辑页可配置的内容应全部带到副本
+     */
+    @Test
+    void testCopyAgent_KeepsUserConfiguration() {
+        Agent source = new Agent();
+        source.setAgentId("agent-1");
+        source.setName("agent");
+        source.setInputVariables(List.of(new InputVariable()));
+        source.setAgentVariables(List.of(new AgentVariable()));
+        source.setVoiceInteraction(new VoiceInteraction());
+        source.setSafetyBarrier(true);
+        source.setWorkflowSwitchEnabled(true);
+        source.setModel("model");
+        source.setPlanQaIndependent(true);
+        source.setPlanModel("plan-model");
+        source.setPlanModelType("plan-type");
+        source.setPlanModelDeploymentId("plan-deployment");
+        source.setPlanModelName("plan-name");
+        source.setPlanModelConfig(new ModelConfig());
+        when(agentCommonService.getAgent("project-1", "workspace-1", "agent-1")).thenReturn(source);
+        when(agentCommonService.getAgent(eq("project-1"), any())).thenReturn(new Agent());
+
+        try (MockedStatic<RequestContextUtils> reqCtx = mockStatic(RequestContextUtils.class)) {
+            agentManagementService.copyAgent("project-1", "agent-1", "workspace-1", "workspace-1");
+        }
+
+        ArgumentCaptor<Agent> captor = ArgumentCaptor.forClass(Agent.class);
+        verify(agentMapper).insert(captor.capture());
+        Agent copy = captor.getValue();
+        assertEquals(source.getInputVariables(), copy.getInputVariables());
+        assertEquals(source.getAgentVariables(), copy.getAgentVariables());
+        assertEquals(source.getVoiceInteraction(), copy.getVoiceInteraction());
+        assertEquals(source.getSafetyBarrier(), copy.getSafetyBarrier());
+        assertEquals(source.getWorkflowSwitchEnabled(), copy.getWorkflowSwitchEnabled());
+        assertEquals(source.getModel(), copy.getModel());
+        assertEquals(source.getPlanQaIndependent(), copy.getPlanQaIndependent());
+        assertEquals(source.getPlanModel(), copy.getPlanModel());
+        assertEquals(source.getPlanModelType(), copy.getPlanModelType());
+        assertEquals(source.getPlanModelDeploymentId(), copy.getPlanModelDeploymentId());
+        assertEquals(source.getPlanModelName(), copy.getPlanModelName());
+        assertEquals(source.getPlanModelConfig(), copy.getPlanModelConfig());
     }
 
     /**

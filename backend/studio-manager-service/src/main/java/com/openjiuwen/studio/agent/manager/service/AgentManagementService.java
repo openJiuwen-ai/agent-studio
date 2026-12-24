@@ -675,6 +675,18 @@ public class AgentManagementService implements IAgentManagementService {
         newAgent.setDslPath(oldAgent.getDslPath());
         newAgent.setMemoryConfig(oldAgent.getMemoryConfig());
         newAgent.setContextCompression(oldAgent.getContextCompression());
+        newAgent.setInputVariables(oldAgent.getInputVariables());
+        newAgent.setAgentVariables(oldAgent.getAgentVariables());
+        newAgent.setVoiceInteraction(oldAgent.getVoiceInteraction());
+        newAgent.setSafetyBarrier(oldAgent.getSafetyBarrier());
+        newAgent.setWorkflowSwitchEnabled(oldAgent.getWorkflowSwitchEnabled());
+        newAgent.setModel(oldAgent.getModel());
+        newAgent.setPlanQaIndependent(oldAgent.getPlanQaIndependent());
+        newAgent.setPlanModel(oldAgent.getPlanModel());
+        newAgent.setPlanModelType(oldAgent.getPlanModelType());
+        newAgent.setPlanModelDeploymentId(oldAgent.getPlanModelDeploymentId());
+        newAgent.setPlanModelName(oldAgent.getPlanModelName());
+        newAgent.setPlanModelConfig(oldAgent.getPlanModelConfig());
         newAgent.setDeleted(false);
         AgentType agentType = AgentType.naValueOf(oldAgent.getType());
 
