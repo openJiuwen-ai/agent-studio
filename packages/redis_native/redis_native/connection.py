@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 from typing import Any, Awaitable, Callable, Optional, Union
 
 from redis.asyncio import Redis
@@ -229,6 +230,26 @@ def _ssl_params(settings: RedisProviderSettings) -> dict:
     return params
 
 
+def _socket_keepalive_options() -> dict[int, int]:
+    """订阅长连接 TCP keepalive 探测参数（Linux 生效，Windows 退化为系统默认）。
+
+    空闲 60s 开始探测、间隔 15s、连续 3 次失败判死（约 105s 发现节点不可达），
+    避免节点失联但 TCP 未关闭（半开连接）时阻塞读永久挂起、订阅重试轮换永不触发。
+    """
+    if not hasattr(socket, "SOL_TCP"):
+        return {}
+    options: dict[int, int] = {}
+    for const_name, value in (
+        ("TCP_KEEPIDLE", 60),
+        ("TCP_KEEPINTVL", 15),
+        ("TCP_KEEPCNT", 3),
+    ):
+        const = getattr(socket, const_name, None)
+        if const is not None:
+            options[const] = value
+    return options
+
+
 class ClusterPubSubSubscriber:
     """集群模式 PubSub 订阅器：按游标轮换节点创建单节点订阅连接。
 
@@ -239,8 +260,10 @@ class ClusterPubSubSubscriber:
 
     单节点连接不设 ``socket_timeout``：pubsub 为长连接阻塞读，若设 5s 默认
     读超时会周期性 TimeoutError 断连续订；``socket_connect_timeout`` 仍保留
-    以保护建连阶段。连接由 NativePubSubHandle.aclose 级联关闭，未关闭的
-    残余连接由本对象 aclose 兜底关闭。
+    以保护建连阶段。连接开启 TCP keepalive（见 ``_socket_keepalive_options``），
+    使节点失联导致的半开连接在有限时间内暴露为连接异常，触发重连轮换。
+    连接由 NativePubSubHandle.aclose 级联关闭，未关闭的残余连接由本对象
+    aclose 兜底关闭。
     """
 
     def __init__(self, settings: RedisProviderSettings) -> None:
@@ -278,7 +301,11 @@ class ClusterPubSubSubscriber:
             "max_connections": settings.max_connections,
             "socket_connect_timeout": settings.socket_connect_timeout,
             "decode_responses": settings.text_mode,
+            "socket_keepalive": True,
         }
+        keepalive_options = _socket_keepalive_options()
+        if keepalive_options:
+            kwargs["socket_keepalive_options"] = keepalive_options
         if settings.password:
             kwargs["password"] = settings.password
         if settings.ssl_enabled:

@@ -80,6 +80,8 @@ class TestClusterPubSubSubscriber:
             assert kwargs["password"] == "secret"
             assert kwargs["decode_responses"] is True
             assert kwargs["db"] == 0
+            # 半开连接探活：TCP keepalive 开启
+            assert kwargs["socket_keepalive"] is True
         assert pubsub1 is built_clients[0][0].pubsub_obj
         assert pubsub2 is built_clients[1][0].pubsub_obj
         assert pubsub3 is built_clients[2][0].pubsub_obj
@@ -92,6 +94,29 @@ class TestClusterPubSubSubscriber:
         # 幂等：再次关闭无新增调用
         asyncio.run(subscriber.aclose())
         assert [c[0].aclosed for c in built_clients] == [1, 1, 1]
+
+    @staticmethod
+    def test_socket_keepalive_options_linux_bounded(monkeypatch):
+        """Linux 下启用 60s/15s/3 次 keepalive 探测（约 105s 发现半开连接）。"""
+        from types import SimpleNamespace
+
+        fake_socket = SimpleNamespace(
+            SOL_TCP=6, TCP_KEEPIDLE=4, TCP_KEEPINTVL=5, TCP_KEEPCNT=6
+        )
+        monkeypatch.setattr(connection_module, "socket", fake_socket)
+        assert connection_module._socket_keepalive_options() == {
+            4: 60,
+            5: 15,
+            6: 3,
+        }
+
+    @staticmethod
+    def test_socket_keepalive_options_without_sol_tcp(monkeypatch):
+        """无 SOL_TCP 平台（如 Windows）不注入 TCP_KEEP* 选项，仅保留系统默认。"""
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(connection_module, "socket", SimpleNamespace())
+        assert connection_module._socket_keepalive_options() == {}
 
     @staticmethod
     def test_ssl_params_passed(built_clients):
