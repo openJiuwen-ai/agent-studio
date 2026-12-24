@@ -3010,8 +3010,11 @@ public class WorkflowManagementService implements IWorkflowManagementService {
                 workflowVo.setName(workflowEntity.getName());
                 workflowVo.setDescription(workflowEntity.getDescription());
                 workflowVo.setIcon(workflowEntity.getAvatar());
+                // 上传、返回与本地变量共用同一份刷新后的 DSL，避免仅改基础配置时
+                // 接口返回的 workflow_details 仍是旧名称/描述/图标
+                workflowJson = JSON.toJSONString(workflowVo, JSONWriter.Feature.WriteMapNullValue);
                 String flowPath = obsService.uploadObsFile(workflowId, workflowId, CommonConstant.WORKFLOW,
-                    JSON.toJSONString(workflowVo, JSONWriter.Feature.WriteMapNullValue), CommonConstant.Workflow.FLOW);
+                    workflowJson, CommonConstant.Workflow.FLOW);
                 workflowEntity.setDslPath(flowPath);
                 updateRefResources(workflowVo, null);
                 String irPath = workflowDslToIr(workflowId, workflowEntity, workflowVo);
