@@ -79,10 +79,10 @@ def _validate_a2a_auth(request: Request) -> bool:
 
 
 def _resolve_caller_id(params: dict, request: Request) -> str:
-    """解析调用方自声明身份，仅用于日志。
+    """解析调用方自声明身份：用于日志，并作为无可信身份来源时的会话命名空间兜底。
 
-    A2A 当前使用单一共享 Token 鉴权，自声明身份无法校验，不参与会话（contextId）归属判定——
-    会话归属以网关注入的已鉴权用户为准（见 resolve_conversation_id 的 owner_id）。
+    A2A 当前使用单一共享 Token 鉴权，自声明身份无法校验，仅在网关未注入用户、也没有
+    平台登录态时用作 owner_id 隔离命名空间（与基线行为一致），不作鉴权依据。
     优先级：params.metadata.callerId / caller_id / userId / user_id → 请求头 X-A2A-Caller-Id。
     未声明时返回 "anonymous"。
     """
@@ -96,6 +96,35 @@ def _resolve_caller_id(params: dict, request: Request) -> str:
     if header_value.strip():
         return header_value.strip()
     return "anonymous"
+
+
+def _resolve_owner_id(params: dict, request: Request) -> str:
+    """解析会话（contextId）归属 owner_id，只接受可归因的身份来源。
+
+    不能直接使用 _request_ctx.get().user_id：RequestContextMiddleware 对 POST 请求在
+    没有 X-Auth-Token / AGENT_SID 时会把 user_id 兜底为请求体顶层 userId 或 DEFAULT_USER
+    （testUser），二者都不是可信身份——前者调用方可控，后者让所有调用方共享同一命名空间。
+    优先级：
+      1. 网关注入的 x-user-id（网关已鉴权；降级模式下为未校验值，与共享 Token 模型等价）
+      2. X-Auth-Token / AGENT_SID cookie 中的 userId（平台登录态，格式 userId|projectId）
+      3. 调用方自声明 metadata.callerId（见 _resolve_caller_id）
+    都没有时返回 "anonymous"。
+    """
+    gateway_user = request.headers.get("x-user-id", "").strip()
+    if gateway_user:
+        return gateway_user
+    auth_token = request.headers.get("x-auth-token", "").strip()
+    if not auth_token:
+        for cookie_part in request.headers.get("cookie", "").split(";"):
+            cookie_part = cookie_part.strip()
+            if cookie_part.startswith("AGENT_SID="):
+                auth_token = cookie_part.split("=", 1)[1].strip()
+                break
+    if auth_token and "|" in auth_token:
+        user = auth_token.split("|", 1)[0].strip()
+        if user:
+            return user
+    return _resolve_caller_id(params, request)
 
 
 def _frame_artifact_text(frame: dict) -> str:
@@ -302,9 +331,10 @@ async def handle_a2a(
 
     # 7. Extract contextId → resolve conversation_id (reuse pre-fetched metadata)
     context_id = message.get("contextId", "")
-    # 会话归属以网关注入的已鉴权用户为准：映射键包含 owner_id，
-    # contextId 仅在同一用户内复用，知道他人 contextId 也映射到新会话、读不到他人历史
-    owner_id = _request_ctx.get().user_id or "anonymous"
+    # 会话归属只接受可归因身份（网关 x-user-id / 平台登录态 / 自声明 callerId），
+    # 不使用 _request_ctx.user_id——中间件会把它兜底为请求体 userId 或 testUser；
+    # 映射键包含 owner_id，contextId 仅在同一 owner 内复用，知道他人 contextId 也读不到他人历史
+    owner_id = _resolve_owner_id(params, request)
     try:
         if context_id:
             conv_id = await resolve_conversation_id(

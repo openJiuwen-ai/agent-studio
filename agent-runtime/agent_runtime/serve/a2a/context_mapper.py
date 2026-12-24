@@ -12,7 +12,8 @@ from agent_runtime.serve.apis.publish_version_cache import PublishVersionCache
 CONTEXT_KEY_PREFIX = "a2a:context:"
 CONTEXT_TTL_SECONDS = 86400  # 24h, aligned with conversation TTL
 
-# 网关未注入已鉴权用户时的兜底归属：此时所有匿名调用共享同一 contextId 命名空间
+# 网关未注入用户、无平台登录态且调用方未声明 callerId 时的兜底归属：
+# 这些调用共享同一 contextId 命名空间
 DEFAULT_OWNER_ID = "anonymous"
 
 # appType values that indicate a stateless workflow
