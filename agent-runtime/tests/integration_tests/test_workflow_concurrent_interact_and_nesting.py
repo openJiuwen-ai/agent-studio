@@ -233,6 +233,7 @@ async def test_parallel_error_routes_join_once_after_qa(failed, monkeypatch):
     monkeypatch.setattr(FlowCode, "invoke", invoke)
     wf = await (await IRConverter.async_ir_to_workflow(ir)).instantiate()
     sid = f"parallel-error-{failed}"
+
     async def drive(inputs):
         session = create_workflow_session(session_id=sid)
         return await asyncio.wait_for(_drive(wf, session, inputs), timeout=5)

@@ -209,7 +209,10 @@ def plan_parallel_outcomes(connections: list[dict], loop_body_ids: set[str]):
     # A shared failure exit can also be reached by the successful IF's default
     # arm. Counting the original error ports again would create a second AND
     # barrier there, although only one arm can be taken after the outcome gate.
-    managed = {src for join in joins for lane in join.lanes for src in lane}
+    managed = set()
+    for join in joins:
+        for lane in join.lanes:
+            managed.update(lane)
     remaining = []
     for edge in connections:
         target = edge.get("target") or {}
