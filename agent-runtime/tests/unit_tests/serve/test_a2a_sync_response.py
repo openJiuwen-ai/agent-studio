@@ -112,3 +112,45 @@ def test_sync_done_text_disjoint_from_accumulated():
 
     assert frame["result"]["status"] == "COMPLETED"
     assert _artifact_text(frame) == "ab"
+
+
+def test_sync_structured_snapshot_not_stringified():
+    """#1855：AGENT 链路的 answer 为消息对象列表时，不得把 repr 拼进最终文本。"""
+    snapshot = [{"role": "assistant", "content": "Hi Lihua!"}]
+    frame = _run([
+        {"event": "START"},
+        {"event": "MESSAGE", "data": {"text": "Hi Lihua!"}},
+        {"event": "MESSAGE", "data": {"answer": snapshot}},
+        {"event": "DONE", "data": {"answer": snapshot}},
+    ])
+
+    assert frame["id"] == REQUEST_ID
+    assert _artifact_text(frame) == "Hi Lihua!"
+    assert "[" not in _artifact_text(frame)
+
+
+def test_sync_duplicate_terminal_events_single_response():
+    """#1856：多个结束类事件携带相同文本时，终态帧只产出一次且文本不重复。"""
+    frame = _run([
+        {"event": "START"},
+        _message("final"),
+        {"event": "DONE", "data": {"text": "final"}},
+        {"event": "workflow_end", "data": {"text": "final"}},
+    ])
+
+    assert frame["id"] == REQUEST_ID
+    assert _artifact_text(frame) == "final"
+
+
+def test_sync_questioner_should_interrupt_returns_input_required():
+    """#1857：提问节点 message + should_interrupt=True → COMPLETED 终态帧带 input_required 标记。"""
+    frame = _run([
+        {"event": "START"},
+        {"event": "message", "data": {"answer": "你的名字？", "should_interrupt": True}},
+        {"event": "workflow_end", "data": {}},
+    ])
+
+    assert frame["id"] == REQUEST_ID
+    assert frame["result"]["status"] == "COMPLETED"
+    assert frame["result"]["artifact"]["metadata"] == {"input_required": True}
+    assert _artifact_text(frame).startswith("你的名字？")

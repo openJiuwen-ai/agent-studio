@@ -764,6 +764,10 @@ rdc:
   timeout-ms: ${RDC_TIMEOUT_MS:10000}
   # 心跳请求超时需 ≤ 5000：外层 orTimeout(5s) 不会取消底层 HTTP 请求
   heartbeat-timeout-ms: ${RDC_HEARTBEAT_TIMEOUT_MS:5000}
+  # runtime 存活探活地址（如 http://studio-runtime:31016/v1/health）：配置后每轮心跳前先 GET，
+  # 非 2xx/不可达则跳过本轮心跳（实例 TTL 到期后由 RDC 下线）；为空则不探活
+  runtime-health-url: ${RDC_RUNTIME_HEALTH_URL:}
+  health-timeout-ms: ${RDC_HEALTH_TIMEOUT_MS:2000}
   endpoint-path: ${RDC_ENDPOINT_PATH:/a2a}
 
 # ========== 前端配置 ==========

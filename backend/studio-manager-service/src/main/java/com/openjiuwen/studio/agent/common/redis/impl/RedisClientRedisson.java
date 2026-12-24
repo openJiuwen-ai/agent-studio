@@ -246,6 +246,16 @@ public class RedisClientRedisson implements RedisClient {
         redissonClient.getBucket(key).set(value, duration);
     }
 
+    /**
+     * 原文写入（SPI 契约）：StringCodec 绕过 JSON 编解码直接按字符串存储，
+     * 否则默认 JsonJacksonCodec 会把 String 写成 JSON 字符串字面量（多一层引号）。
+     */
+    @Override
+    public void setRaw(String key, String value, Duration duration) {
+        RBucket<String> bucket = redissonClient.getBucket(key, StringCodec.INSTANCE);
+        bucket.set(value, duration);
+    }
+
     @Override
     public void set(String key, String value) {
         redissonClient.getBucket(key).set(value);

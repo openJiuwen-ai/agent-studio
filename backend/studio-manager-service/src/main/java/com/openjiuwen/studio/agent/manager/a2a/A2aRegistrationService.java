@@ -28,6 +28,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
@@ -53,6 +57,8 @@ public class A2aRegistrationService {
     private static final long HEARTBEAT_TIMEOUT_SECONDS = 5;
     private static final int HEARTBEAT_POOL_SIZE = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
     private static final int HEARTBEAT_QUEUE_CAPACITY = 1000;
+    // runtime 探活失败告警的最小间隔：宕机期间每 10s 一轮心跳，限频避免刷屏
+    private static final long HEALTH_WARN_INTERVAL_MS = 60_000L;
 
     private final RdcProperties rdcProperties;
     private final RdcRegistrationClient rdcClient;
@@ -61,6 +67,9 @@ public class A2aRegistrationService {
     private final RedisClient redisClient;
     private final AgentMapper agentMapper;
     private final WorkflowMapper workflowMapper;
+    // runtime 探活用 HTTP 客户端（进程级复用，连接超时与 healthTimeoutMs 对齐）
+    private final HttpClient healthHttpClient;
+    private volatile long lastHealthWarnMillis = 0L;
 
     // 有界队列 + 队列满时丢弃：RDC 不可达时每个心跳会阻塞到 HTTP 超时，若使用无界队列，
     // 每 10s 提交的新批次会持续积压，心跳延迟超过 RDC TTL 后引发批量过期重注册；
@@ -102,6 +111,9 @@ public class A2aRegistrationService {
         this.redisClient = redisClient;
         this.agentMapper = agentMapper;
         this.workflowMapper = workflowMapper;
+        this.healthHttpClient = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofMillis(Math.max(1, rdcProperties.getHealthTimeoutMs())))
+            .build();
     }
 
     /**
@@ -154,7 +166,7 @@ public class A2aRegistrationService {
             // 注册成功
             upsertRegistration(agentId, instanceId, RegistrationStatus.REGISTERED, cardJson, "A1");
             // 写入 Redis 供 runtime 读取 Card
-            redisClient.set(AGENT_CARD_REDIS_PREFIX + agentId, cardJson, Duration.ofDays(AGENT_CARD_TTL_DAYS));
+            redisClient.setRaw(AGENT_CARD_REDIS_PREFIX + agentId, cardJson, Duration.ofDays(AGENT_CARD_TTL_DAYS));
             log.info("A2A registration success, agentId={}, instanceId={}", agentId, instanceId);
         } else {
             // 注册失败，不阻断发布
@@ -175,6 +187,9 @@ public class A2aRegistrationService {
         if (!rdcProperties.isEnabled()) {
             return;
         }
+        if (!isRuntimeHealthy()) {
+            return;
+        }
         List<AgentRdcRegistrationEntity> registered = registrationMapper.selectByStatus(RegistrationStatus.REGISTERED);
         if (registered == null || registered.isEmpty()) {
             return;
@@ -188,6 +203,54 @@ public class A2aRegistrationService {
                         entity.getAgentId(), entity.getInstanceId(), ex.getMessage());
                     return null;
                 }));
+    }
+
+    /**
+     * 心跳前探测 runtime 是否存活
+     *
+     * <p>runtime 宕机后 manager 仍在续期，RDC 侧实例一直显示健康，调用方持续拿到不可达的地址。
+     * 探活失败（非 2xx / 不可达 / 超时）时跳过本轮心跳，实例 TTL 到期后由 RDC 自动下线；
+     * runtime 恢复后心跳续跑，若实例已过期则返回 404 走重注册分支自愈。
+     * 未配置 {@code rdc.runtime-health-url} 时不探活，保持原有行为。</p>
+     *
+     * @return runtime 存活（或未配置探活）返回 true
+     */
+    private boolean isRuntimeHealthy() {
+        String healthUrl = rdcProperties.getRuntimeHealthUrl();
+        if (healthUrl == null || healthUrl.isBlank()) {
+            return true;
+        }
+        int timeoutMs = rdcProperties.getHealthTimeoutMs();
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(healthUrl))
+                .timeout(Duration.ofMillis(timeoutMs))
+                .GET()
+                .build();
+            HttpResponse<Void> response = healthHttpClient.send(request, HttpResponse.BodyHandlers.discarding());
+            if (response.statusCode() >= 200 && response.statusCode() < 300) {
+                return true;
+            }
+            warnRuntimeUnhealthy("HTTP " + response.statusCode());
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            warnRuntimeUnhealthy(e.toString());
+            return false;
+        } catch (Exception e) {
+            warnRuntimeUnhealthy(e.toString());
+            return false;
+        }
+    }
+
+    /**
+     * 探活失败告警限频输出
+     */
+    private void warnRuntimeUnhealthy(String reason) {
+        long now = System.currentTimeMillis();
+        if (now - lastHealthWarnMillis >= HEALTH_WARN_INTERVAL_MS) {
+            lastHealthWarnMillis = now;
+            log.warn("A2A runtime health check failed ({}), skip this heartbeat round", reason);
+        }
     }
 
     /**
@@ -240,7 +303,7 @@ public class A2aRegistrationService {
         if (!redisClient.expire(cardKey, Duration.ofDays(AGENT_CARD_TTL_DAYS))
             && entity.getAgentCardJson() != null) {
             // 卡已过期（如心跳中断超过 TTL），用库中快照重建
-            redisClient.set(cardKey, entity.getAgentCardJson(), Duration.ofDays(AGENT_CARD_TTL_DAYS));
+            redisClient.setRaw(cardKey, entity.getAgentCardJson(), Duration.ofDays(AGENT_CARD_TTL_DAYS));
         }
     }
 
@@ -326,7 +389,7 @@ public class A2aRegistrationService {
             existing.setAgentCardJson(cardJson);
             existing.setUpdatedOn(new java.util.Date());
             registrationMapper.updateStatusByAgentId(existing);
-            redisClient.set(AGENT_CARD_REDIS_PREFIX + agentId, cardJson, Duration.ofDays(AGENT_CARD_TTL_DAYS));
+            redisClient.setRaw(AGENT_CARD_REDIS_PREFIX + agentId, cardJson, Duration.ofDays(AGENT_CARD_TTL_DAYS));
             log.info("A2A retry registration success, agentId={}, instanceId={}", agentId, instanceId);
             return true;
         } else {

@@ -60,6 +60,21 @@ public interface RedisClient {
     void set(String key, String value, Duration duration);
 
     /**
+     * 原文写入：绕过值编码（如 JSON 编解码）直接按字符串存储，供跨语言读取方
+     * （如 runtime 直接 json.loads）使用；读取侧对应 {@link #getRaw(String)}。
+     * 该方法实现需要使用同步写入（重要！！！）
+     *
+     * @param key 键
+     * @param value 值
+     * @param duration 生存时间
+     */
+    default void setRaw(String key, String value, Duration duration) {
+        // default 回退 set：与 getRaw 同理保持存量实现的二进制兼容；
+        // 未覆写的实现沿用原有编码（读取侧需兼容可能的再编码）
+        set(key, value, duration);
+    }
+
+    /**
      * 将字符串值 value 关联到 key
      *
      * @param key 键
