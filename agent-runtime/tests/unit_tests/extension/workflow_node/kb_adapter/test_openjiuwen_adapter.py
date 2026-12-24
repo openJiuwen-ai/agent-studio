@@ -369,17 +369,19 @@ async def test_search_after_restart_does_not_pin_wrong_model_for_upload(monkeypa
     async def _resolve(_self, model_config):
         return model_config["model_service_id"]
 
+    def _embed_model(_self, _kb_id, config):
+        return config
+
+    def _build(_self, _kb_id, embed_model, index_type="hybrid"):
+        return _FakeKB(embed_model, index_type)
+
     monkeypatch.setattr(kb_config_providers, "get_storage_provider", _FakeStorage)
     monkeypatch.setattr(kb_config_providers, "_cache", {})
     monkeypatch.setattr(kb_config_providers, "_cache_ts", {})
     monkeypatch.setattr(OpenJiuwenKBManager, "_instance", None)
     monkeypatch.setattr(OpenJiuwenKBManager, "_resolve_embedding_config", _resolve)
-    monkeypatch.setattr(OpenJiuwenKBManager, "_get_embed_model", lambda _self, _kb_id, config: config)
-    monkeypatch.setattr(
-        OpenJiuwenKBManager,
-        "_build_kb",
-        lambda _self, _kb_id, embed_model, index_type="hybrid": _FakeKB(embed_model, index_type),
-    )
+    monkeypatch.setattr(OpenJiuwenKBManager, "_get_embed_model", _embed_model)
+    monkeypatch.setattr(OpenJiuwenKBManager, "_build_kb", _build)
 
     kb_config = await OBSKnowledgeBaseConfigProvider().get_kb_config(
         {"configs": {"connectionId": "conn", "knowledgeBaseIds": ["kb-a"]}}

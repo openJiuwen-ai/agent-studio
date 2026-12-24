@@ -17,7 +17,8 @@ import java.util.Map;
  * 知识库文件（OBS）的数据结构。
  * <p>
  * 写入 kb-connection/ir/knowledge-base/{knowledgeBaseId}.json，仅含知识库自身信息
- * （OpenJiuwen 知识库还包含其 embedding / rerank 模型配置）与 connectionId 引用。字段名通过 @JsonProperty 锁定为驼峰，与历史 Map 序列化结果一致。
+ * （OpenJiuwen 知识库还包含其 embedding / rerank 模型配置）与 connectionId 引用。
+ * 字段名通过 @JsonProperty 锁定为驼峰，与历史 Map 序列化结果一致。
  * </p>
  *
  * @since 2026-06-28
