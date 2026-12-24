@@ -30,10 +30,12 @@ for _pkg in ("common_utils", "storage", "model_service"):
     if os.path.isdir(_pkg_path) and _pkg_path not in sys.path:
         sys.path.append(_pkg_path)
 
+from jiuwen.context.history import ConversationHistory, ConversationMessage
 from jiuwen.controller.agent import agent as agent_module
 from jiuwen.controller.agent.agent import Agent
 from jiuwen.controller.common.constants import WorkflowConstants
 from jiuwen.controller.common.enum import RetCode
+from jiuwen.controller.context_manager.context_manager import ContextManager
 
 
 def _make_agent(result=None):
@@ -195,10 +197,10 @@ async def test_context_message_exception_reports_none_without_raising():
 
 @pytest.mark.asyncio
 async def test_missing_context_message_reports_none():
-    """上下文无结果消息且无 assistant 消息时上报 None。"""
+    """上下文无结果消息且本轮无 assistant 消息时上报 None。"""
     agent = _make_agent()
     agent.context_manager.get_result_message.return_value = None
-    agent.context_manager.get_latest_assistant_message.return_value = None
+    agent.context_manager.get_latest_assistant_message_in_current_turn.return_value = None
     trace_manager = _make_trace_manager()
 
     items = await _collect_stream(
@@ -209,15 +211,69 @@ async def test_missing_context_message_reports_none():
     trace_manager.on_chain_end.assert_awaited_once_with(None)
 
 
-def test_falls_back_to_latest_assistant_message():
-    """无 result_message 时回退到最新 assistant 消息的 content。"""
+def test_falls_back_to_latest_assistant_message_in_current_turn():
+    """无 result_message 时回退到本轮最新 assistant 消息的 content。"""
     agent = _make_agent()
     agent.context_manager.get_result_message.return_value = None
-    agent.context_manager.get_latest_assistant_message.return_value = SimpleNamespace(
-        role="assistant", content="assistant-latest-content"
+    agent.context_manager.get_latest_assistant_message_in_current_turn.return_value = (
+        SimpleNamespace(role="assistant", content="assistant-latest-content")
     )
 
     assert agent._collect_chain_output() == "assistant-latest-content"
+    agent.context_manager.get_latest_assistant_message.assert_not_called()
+
+
+@pytest.mark.parametrize("empty_result", ["", "   ", None])
+def test_blank_result_message_falls_back_to_current_turn_assistant(empty_result):
+    """result_message 缺省空串/空白（真实 ConversationHistory 默认）同样触发回退。"""
+    agent = _make_agent()
+    agent.context_manager.get_result_message.return_value = empty_result
+    agent.context_manager.get_latest_assistant_message_in_current_turn.return_value = (
+        SimpleNamespace(role="assistant", content="fallback-answer")
+    )
+
+    assert agent._collect_chain_output() == "fallback-answer"
+
+
+def _real_agent_with_history(messages):
+    """用真实 ConversationHistory/ContextManager 构造 Agent（result_message 默认 ""）。"""
+    history = ConversationHistory()
+    history.msgs = list(messages)
+    context_manager = ContextManager.__new__(ContextManager)
+    context_manager.engine = SimpleNamespace(
+        history=history, get_messages=lambda: history.msgs
+    )
+    agent = _make_agent()
+    agent.context_manager = context_manager
+    return agent, history
+
+
+def test_real_history_default_result_message_falls_back_to_assistant():
+    """真实 ConversationHistory 默认 result_message="" 时仍能采到本轮回答。"""
+    agent, _history = _real_agent_with_history(
+        [
+            ConversationMessage(role="user", content="Q"),
+            ConversationMessage(role="assistant", content="A"),
+        ]
+    )
+
+    assert agent.context_manager.get_result_message() == ""
+    assert agent._collect_chain_output() == "A"
+
+
+def test_real_history_does_not_reuse_previous_turn_assistant():
+    """本轮尚未产出 assistant 时不得回退到上一轮回答。"""
+    agent, history = _real_agent_with_history(
+        [
+            ConversationMessage(role="user", content="Q1"),
+            ConversationMessage(role="assistant", content="A1"),
+            ConversationMessage(role="user", content="Q2"),
+        ]
+    )
+
+    assert agent._collect_chain_output() is None
+    history.set_result_msg("explicit-result")
+    assert agent._collect_chain_output() == "explicit-result"
 
 
 @pytest.mark.parametrize("blank", ["", "   ", "\n\t ", None])
@@ -296,7 +352,7 @@ async def test_stream_handlers_still_yield_self_result(handler_name):
     """self.result 有值时，Controller/default 分支仍会把它补发到流中。"""
     agent = _make_agent(result="tail-result")
     agent.context_manager.get_result_message.return_value = None
-    agent.context_manager.get_latest_assistant_message.return_value = None
+    agent.context_manager.get_latest_assistant_message_in_current_turn.return_value = None
     trace_manager = _make_trace_manager()
 
     handler = getattr(agent, handler_name)

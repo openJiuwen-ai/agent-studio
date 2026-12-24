@@ -651,8 +651,14 @@ class Agent(BaseAgent):
             if self.result is not None:
                 return self.result
             message = self.context_manager.get_result_message()
-            if message is None:
-                message = self.context_manager.get_latest_assistant_message()
+            # 真实 result_message 缺省为空字符串（非 None），空/纯空白同样视为无结果
+            if message is None or (
+                isinstance(message, str) and not message.strip()
+            ):
+                # 仅回退到本轮（最近一条 user 之后）的 assistant，避免误采上一轮回答
+                message = (
+                    self.context_manager.get_latest_assistant_message_in_current_turn()
+                )
             if message is None:
                 return None
             content = getattr(message, "content", message)
