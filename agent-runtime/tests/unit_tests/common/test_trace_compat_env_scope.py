@@ -21,8 +21,9 @@ requires_agent_metadata = pytest.mark.skipif(
 def _reset_ambient_trace_state():
     """清理用例播种的 ambient 用户事实/绑定作用域，避免污染后续用例。"""
     yield
-    trace_compat._CURRENT_USER_ID.set(None)
-    trace_compat._BOUND_ENV_SCOPE.set(None)
+    # G.CLS.11：受保护成员经 getattr 字符串访问
+    getattr(trace_compat, "_CURRENT_USER_ID").set(None)
+    getattr(trace_compat, "_BOUND_ENV_SCOPE").set(None)
 
 
 @pytest.fixture

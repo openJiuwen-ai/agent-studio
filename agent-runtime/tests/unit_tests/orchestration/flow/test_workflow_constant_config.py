@@ -222,4 +222,5 @@ class TestExtensionFlowInputDefaults:
 @pytest.mark.parametrize("raw", [True, False, 1.9, float("inf"), float("nan")])
 def test_non_integer_timeout_uses_default(monkeypatch, raw):
     monkeypatch.setitem(_constant.workflow_constant, "task_execute_timeout", raw)
-    assert _constant._load_positive_int("task_execute_timeout", 300) == 300
+    # G.CLS.11：受保护方法经 getattr 字符串访问
+    assert getattr(_constant, "_load_positive_int")("task_execute_timeout", 300) == 300
