@@ -235,10 +235,18 @@ async def test_astream_end_reports_tool_calls(monkeypatch):
 @pytest.mark.asyncio
 async def test_astream_chunk_conversion_error_reports_model_error(monkeypatch):
     trace = AsyncMock()
-    broken = SimpleNamespace(type="ai", content="oops", tool_calls=None)
-    _patch_llm_trace(monkeypatch, trace, factory=_Factory([broken]))
 
-    with pytest.raises(AttributeError):
+    class _BrokenChunk:
+        type = "ai"
+        tool_calls = None
+
+        @property
+        def content(self):
+            raise RuntimeError("bad chunk content")
+
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([_BrokenChunk()]))
+
+    with pytest.raises(RuntimeError, match="bad chunk content"):
         _ = [item async for item in _service().astream({"query": "hi"})]
 
     trace.on_llm_start.assert_awaited_once()
@@ -286,3 +294,155 @@ async def test_tool_call_arguments_schema_is_consistent_across_paths(monkeypatch
     assert ainvoke_end["tool_calls"] == [
         {"name": "search", "arguments": '{"q": "x"}'}
     ]
+
+
+def _final_chunk(content, finish_reason="stop", tool_calls=None):
+    """Mimic qwen._stream's last frame: accumulated text + terminal finish_reason."""
+    return SimpleNamespace(
+        type="ai",
+        content=content,
+        tool_calls=tool_calls or SimpleNamespace(name=None, args=None),
+        usage_metadata=SimpleNamespace(finish_reason=finish_reason),
+    )
+
+
+@pytest.mark.asyncio
+async def test_astream_final_cumulative_frame_is_not_duplicated(monkeypatch):
+    trace = AsyncMock()
+    chunks = [_chunk("first"), _chunk("second"), _final_chunk("firstsecond")]
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory(chunks))
+
+    _ = [item async for item in _service().astream({"query": "hi"})]
+
+    trace.on_llm_error.assert_not_awaited()
+    trace.on_llm_end.assert_awaited_once_with(dict(content="firstsecond"))
+
+
+@pytest.mark.asyncio
+async def test_astream_repeated_identical_deltas_are_kept(monkeypatch):
+    trace = AsyncMock()
+    chunks = [_chunk("a"), _chunk("a"), _final_chunk("aa", finish_reason="length")]
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory(chunks))
+
+    _ = [item async for item in _service().astream({"query": "hi"})]
+
+    trace.on_llm_end.assert_awaited_once_with(dict(content="aa"))
+
+
+@pytest.mark.asyncio
+async def test_astream_break_after_final_frame_is_not_interrupted(monkeypatch):
+    trace = AsyncMock()
+    chunks = [_chunk("first"), _chunk("second"), _final_chunk("firstsecond")]
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory(chunks))
+
+    stream = _service().astream({"query": "hi"})
+    for _ in range(3):
+        await stream.__anext__()
+    # Consumer stops right after the terminal frame instead of pulling once more.
+    await stream.aclose()
+
+    trace.on_llm_error.assert_not_awaited()
+    trace.on_llm_end.assert_awaited_once_with(dict(content="firstsecond"))
+
+
+@pytest.mark.asyncio
+async def test_astream_accepts_tool_calls_list(monkeypatch):
+    trace = AsyncMock()
+    chunk = SimpleNamespace(
+        type="ai",
+        content="",
+        tool_calls=[
+            SimpleNamespace(name="search", args={"q": "x"}),
+            SimpleNamespace(name="fetch", args=None),
+        ],
+    )
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([chunk, _final_chunk("")]))
+
+    _ = [item async for item in _service().astream({"query": "hi"})]
+
+    trace.on_llm_error.assert_not_awaited()
+    end = trace.on_llm_end.await_args.args[0]
+    assert end["tool_calls"] == [
+        {"name": "search", "arguments": '{"q": "x"}'},
+        {"name": "fetch", "arguments": "null"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ainvoke_accepts_tool_calls_list(monkeypatch):
+    trace = AsyncMock()
+    chunk = SimpleNamespace(
+        type="ai",
+        content="call",
+        tool_calls=[SimpleNamespace(name="search", args={"q": "x"})],
+    )
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([chunk]))
+
+    result = await _service().ainvoke({"query": "hi"})
+
+    assert result[0]["function_call"] == {
+        "name": "search",
+        "arguments": '{"q": "x"}',
+    }
+    trace.on_llm_error.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ainvoke_accepts_assistant_message_type(monkeypatch):
+    # qwen (the only registered model type) tags assistant messages "assistant".
+    trace = AsyncMock()
+    chunk = SimpleNamespace(type="assistant", content="ok", tool_calls=None)
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([chunk]))
+
+    result = await _service().ainvoke({"query": "hi"})
+
+    assert result[0]["content"] == "ok"
+    trace.on_llm_error.assert_not_awaited()
+    trace.on_llm_end.assert_awaited_once_with(dict(content="ok"))
+
+
+@pytest.mark.asyncio
+async def test_astream_accepts_assistant_chunk_type(monkeypatch):
+    trace = AsyncMock()
+    chunks = [SimpleNamespace(type="assistant", content="ok", tool_calls=None)]
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory(chunks))
+
+    out = [item async for item in _service().astream({"query": "hi"})]
+
+    assert len(out) == 1
+    trace.on_llm_error.assert_not_awaited()
+    trace.on_llm_end.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_none_arguments_are_reported_as_json_null_on_both_paths(monkeypatch):
+    trace = AsyncMock()
+    chunk = SimpleNamespace(
+        type="ai",
+        content="call",
+        tool_calls=SimpleNamespace(name="search", args=None),
+    )
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([chunk]))
+    await _service().ainvoke({"query": "hi"})
+    ainvoke_end = trace.on_llm_end.await_args.args[0]
+
+    trace.reset_mock()
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([chunk]))
+    _ = [item async for item in _service().astream({"query": "hi"})]
+    astream_end = trace.on_llm_end.await_args.args[0]
+
+    assert ainvoke_end["tool_calls"] == [{"name": "search", "arguments": "null"}]
+    assert astream_end["tool_calls"] == ainvoke_end["tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_on_llm_start_failure_does_not_fail_completed_calls(monkeypatch):
+    trace = AsyncMock()
+    trace.on_llm_start.side_effect = ValueError("trace backend down")
+    _patch_llm_trace(monkeypatch, trace, factory=_Factory([_chunk("hello")]))
+
+    result = await _service().ainvoke({"query": "hi"})
+
+    assert result[0]["content"] == "hello"
+    trace.on_llm_error.assert_not_awaited()
+    trace.on_llm_end.assert_awaited_once_with(dict(content="hello"))

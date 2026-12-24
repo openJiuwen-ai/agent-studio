@@ -62,9 +62,74 @@ def _content_text(value: Any) -> str:
     return ""
 
 
-def _arguments_text(value: Any) -> Any:
+def _append_stream_text(parts: List[str], text: str, is_final: bool = False) -> None:
+    """Accumulate one streamed text part.
+
+    ``qwen._stream`` closes the stream with a frame whose content is the already
+    accumulated ``total_message`` and that carries the terminal ``finish_reason``;
+    appending it blindly would duplicate the whole answer in the trace payload.
+    Only such a terminal frame is de-duplicated, so ordinary repeated deltas
+    (e.g. ``"a"`` followed by ``"a"``) are still appended verbatim.
+    """
+    if not text:
+        return
+    if is_final:
+        accumulated = "".join(parts)
+        if text == accumulated:
+            return
+        if len(text) > len(accumulated) and text.startswith(accumulated):
+            # A cumulative frame carrying the full text so far: replace wholesale.
+            parts.clear()
+            parts.append(text)
+            return
+    parts.append(text)
+
+
+def _iter_tool_calls(value: Any) -> List[Any]:
+    """Normalise ``AIMessage.tool_calls`` (``ToolCall`` or list of them) to a list."""
+    if not value:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [item for item in value if item]
+    return [value]
+
+
+def _call_name(call: Any) -> Any:
+    if isinstance(call, dict):
+        return call.get("name")
+    return getattr(call, "name", None)
+
+
+def _call_args(call: Any) -> Any:
+    if isinstance(call, dict):
+        return call.get("args", call.get("arguments"))
+    return getattr(call, "args", None)
+
+
+_FINAL_FINISH_REASONS = frozenset(
+    {"stop", "length", "tool_calls", "function_call", "content_filter"}
+)
+
+# ``qwen`` is the only registered model type and it tags assistant messages as
+# ``"assistant"``; core ``AIMessage`` uses ``"ai"``. Accept both so the service
+# works with either producer instead of failing on a naming difference.
+_AI_MESSAGE_TYPES = frozenset({"ai", "assistant"})
+
+
+def _is_final_chunk(chunk: Any) -> bool:
+    """Whether a stream chunk carries a terminal ``finish_reason``."""
+    usage = getattr(chunk, "usage_metadata", None)
+    finish_reason = usage.get("finish_reason") if isinstance(usage, dict) else getattr(
+        usage, "finish_reason", None
+    )
+    if not isinstance(finish_reason, str):
+        return False
+    return finish_reason.lower() in _FINAL_FINISH_REASONS
+
+
+def _arguments_text(value: Any) -> str:
     """Normalise tool-call arguments to the string form used by ``FunctionCall``."""
-    if isinstance(value, str) or value is None:
+    if isinstance(value, str):
         return value
     try:
         return json.dumps(value, ensure_ascii=False)
@@ -230,19 +295,19 @@ class LLMChatService(
 
             ss = chat_agent.invoke(inputs)
 
-            if ss.type != "ai":
+            if ss.type not in _AI_MESSAGE_TYPES:
                 raise RuntimeError(
                     f"LLM response has unexpected message type: {ss.type!r}"
                 )
             res = Message(role="assistant", content=ss.content)
-            if ss.tool_calls.name:
+            calls = _iter_tool_calls(getattr(ss, "tool_calls", None))
+            first_name = _call_name(calls[0]) if calls else None
+            if first_name:
                 res.update(
                     {
                         "function_call": {
-                            "name": ss.tool_calls.name,
-                            "arguments": json.dumps(
-                                ss.tool_calls.args, ensure_ascii=False
-                            ),
+                            "name": first_name,
+                            "arguments": _arguments_text(_call_args(calls[0])),
                         }
                     }
                 )
@@ -269,6 +334,10 @@ class LLMChatService(
         tool_calls: List[Dict[str, Any]] = []
         submitted = False
         completed = False
+        # ``qwen._stream`` ends with a frame that carries the accumulated text and
+        # the terminal ``finish_reason``; remember it so a consumer that stops right
+        # after that frame is still reported as completed, not interrupted.
+        saw_final_frame = False
         try:
             try:
                 _, body = self._to_request_param(
@@ -301,17 +370,33 @@ class LLMChatService(
                 # block and are handled in ``finally`` as an interruption.
                 try:
                     ss = next(iterator)
-                    if ss.type != "ai":
+                    if ss.type not in _AI_MESSAGE_TYPES:
                         continue
                     res = Message(role="assistant", content=ss.content)
-                    if ss.tool_calls.name:
-                        res.update({"name": ss.tool_calls.name})
-                        res.update({"arguments": ss.tool_calls.args})
-                        tool_calls.append({
-                            "name": ss.tool_calls.name,
-                            "arguments": _arguments_text(ss.tool_calls.args),
-                        })
-                    content_parts.append(_content_text(res.get("content", "")))
+                    calls = _iter_tool_calls(getattr(ss, "tool_calls", None))
+                    if calls:
+                        first_name = _call_name(calls[0])
+                        if first_name:
+                            res.update({"name": first_name})
+                            res.update({
+                                "arguments": _arguments_text(_call_args(calls[0])),
+                            })
+                        for call in calls:
+                            name = _call_name(call)
+                            if not name:
+                                continue
+                            tool_calls.append({
+                                "name": name,
+                                "arguments": _arguments_text(_call_args(call)),
+                            })
+                    is_final = _is_final_chunk(ss)
+                    _append_stream_text(
+                        content_parts,
+                        _content_text(res.get("content", "")),
+                        is_final=is_final,
+                    )
+                    if is_final:
+                        saw_final_frame = True
                 except StopIteration:
                     completed = True
                     break
@@ -325,11 +410,12 @@ class LLMChatService(
                 outputs: Dict[str, Any] = {"content": _content_text(content_parts)}
                 if tool_calls:
                     outputs["tool_calls"] = tool_calls
-                if not completed:
-                    # Consumer stopped early (break/aclose), injected an
-                    # exception, or the task was cancelled. Close the span with
-                    # the partial output instead of recording an LLM error, so
-                    # normal early stops do not pollute error statistics.
+                if not (completed or saw_final_frame):
+                    # Consumer stopped early (break/aclose) before the model
+                    # finished, injected an exception, or the task was cancelled.
+                    # Close the span with the partial output instead of recording
+                    # an LLM error, so normal early stops do not pollute error
+                    # statistics.
                     outputs["interrupted"] = True
                 await _report_trace_event(trace_manager, "on_llm_end", outputs)
 
