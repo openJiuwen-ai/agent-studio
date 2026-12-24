@@ -113,6 +113,16 @@ def _attach_envelope_context(envelope: MessageEnvelope):
         carrier[_TRACESTATE_KEY] = tracestate
     try:
         ctx = TraceContextTextMapPropagator().extract(carrier)
+        # OTEL_SAMPLE_RATE=0 具有最高优先级：中断恢复的持久化信封可能携带
+        # 已采样 traceparent，attach 前与请求入口一致清除远端父 SAMPLED 标志。
+        try:
+            from agent_runtime.observability.otel_parent_flags import (
+                sanitize_inbound_parent_context,
+            )
+
+            ctx = sanitize_inbound_parent_context(ctx)
+        except ImportError:  # pragma: no cover - agent_runtime 缺失时保持原行为
+            pass
         envelope_span_context = otel_trace.get_current_span(ctx).get_span_context()
         if not envelope_span_context.is_valid:
             return None

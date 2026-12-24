@@ -316,6 +316,23 @@ class TestTraceStatePropagation:
         finally:
             sr._detach_context(attach_token)
 
+    @staticmethod
+    def test_attach_envelope_context_respects_zero_sample_rate():
+        """OTEL_SAMPLE_RATE=0 时恢复的持久化已采样信封也须清除 SAMPLED 标志。"""
+        from unittest.mock import patch
+
+        envelope = _send_envelope(_TRACEPARENT)
+        with patch("agent_runtime.common.config.settings") as fake_settings:
+            fake_settings.otel.sample_rate = 0.0
+            attach_token = sr._attach_envelope_context(envelope)
+        try:
+            ctx = otel_trace.get_current_span().get_span_context()
+            assert ctx.is_valid is True
+            assert ctx.trace_id == int(_TRACE_ID, 16)
+            assert (int(ctx.trace_flags) & otel_trace.TraceFlags.SAMPLED) == 0
+        finally:
+            sr._detach_context(attach_token)
+
 
 class TestProcessingTaskContext:
     """处理任务的上下文继承与清理。"""
