@@ -419,6 +419,21 @@ class OBSModelConfigProvider(ModelConfigProvider):
 
 
 
+    @staticmethod
+    async def _resolve_display_name(model_service_id: str) -> str:
+        """模型显示名（元数据 model_name，走既有缓存）；缺失返回空串。
+
+        仅供遥测展示（llm span 的 gen_ai.request.model 用真名），不影响路由；
+        查询失败静默降级为空串。
+        """
+        try:
+            from model_service import query_model_display_name
+
+            return await query_model_display_name(model_service_id)
+        except Exception:  # noqa: BLE001 - 显示名缺失不影响模型构建
+            return ""
+
+
 class IRModelConfigProvider(ModelConfigProvider):
     """从 IR 配置读取模型参数，环境变量作为默认值兜底
 

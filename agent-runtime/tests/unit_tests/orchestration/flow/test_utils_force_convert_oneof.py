@@ -17,7 +17,13 @@ Covers the fix for:
   error (consistent with upstream None handling in the sibling converters)
 """
 
-from jiuwen.orchestration.flow.utils import force_convert
+import pytest
+
+from jiuwen.orchestration.flow.utils import (
+    WorkflowMetadata,
+    force_convert,
+    force_convert_component_by_schema_raise_exception,
+)
 
 
 class TestConvertOneOfNullHandling:
@@ -142,13 +148,13 @@ class TestConvertObjectEmptyString:
 
     @staticmethod
     def test_optional_object_empty_string_returns_default_no_error():
-        """Optional object + '' → None default, no error residue (original crash fix)"""
+        """Optional object + '' → 容器默认值 {}，无错误残留（原始崩溃修复）"""
         definition = [
             {"id": "cfg", "type": "object", "required": False,
              "schema": [{"id": "k", "type": "string"}]}
         ]
         converted, errors = force_convert({"cfg": ""}, definition)
-        assert converted["cfg"] is None
+        assert converted["cfg"] == {}
         assert errors == []
 
     @staticmethod
@@ -180,13 +186,13 @@ class TestConvertArrayEmptyString:
 
     @staticmethod
     def test_optional_array_empty_string_returns_default_no_error():
-        """Optional array + '' → None default, no error residue"""
+        """Optional array + '' → 容器默认值 []，无错误残留"""
         definition = [
             {"id": "items", "type": "array", "required": False,
              "schema": {"id": "", "type": "string"}}
         ]
         converted, errors = force_convert({"items": ""}, definition)
-        assert converted["items"] is None
+        assert converted["items"] == []
         assert errors == []
 
     @staticmethod
@@ -211,3 +217,42 @@ class TestConvertArrayEmptyString:
         converted, errors = force_convert({"items": '["a", "b"]'}, definition)
         assert converted["items"] == ["a", "b"]
         assert errors == []
+
+
+@pytest.mark.parametrize("kind, value, expected", [
+    ("integer | null", 42, 42),
+    ("number | null", 1.5, 1.5),
+    ("string | boolean", False, False),
+    ("integer | number", 1.5, 1.5),
+    ("integer | number", "1.5", 1.5),
+    ("object | string", "hello", "hello"),
+    ("array", [1, "two"], [1, "two"]),
+    ("array", "[1, 2]", [1, 2]),
+])
+def test_union_and_bare_array_conversion(kind, value, expected):
+    definition = {"id": "p", "type": kind}
+    if "object" in kind:
+        definition["schema"] = [{"id": "x", "type": "string"}]
+    result, errors = force_convert({"p": value}, [definition], allow_bare_array=True)
+    assert not errors
+    assert result["p"] == expected
+    assert type(result["p"]) is type(expected)
+
+
+@pytest.mark.parametrize("kind", ["array", "integer | number"])
+def test_invalid_input_preserves_previous_errors(kind):
+    definitions = [{"id": "first", "type": "integer"}, {"id": "p", "type": kind}]
+    _, errors = force_convert({"first": "bad", "p": "bad"}, definitions, allow_bare_array=True)
+    assert len(errors) == 2
+    assert "first" in errors[0]
+    assert kind in errors[1]
+
+
+@pytest.mark.parametrize("node_type", ["jiuwen.plugin", "jiuwen.mcp", "FlowMcp", "FlowApi"])
+def test_plugin_inputs_allow_bare_arrays(node_type):
+    result = force_convert_component_by_schema_raise_exception(
+        {"userFields": {"p": [1, "two"]}},
+        {"userFields": {"inputs": [{"id": "p", "type": "array"}]}},
+        WorkflowMetadata(node_id="test", node_type=node_type, node_name="test"),
+    )
+    assert result["userFields"]["p"] == [1, "two"]

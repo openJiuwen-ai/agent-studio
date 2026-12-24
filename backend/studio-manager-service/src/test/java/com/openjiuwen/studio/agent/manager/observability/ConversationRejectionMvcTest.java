@@ -90,10 +90,16 @@ class ConversationRejectionMvcTest {
             .build();
 
         jiuWenService = mock(com.openjiuwen.studio.agent.manager.rce.service.JiuWenService.class);
+        var modelManager = mock(com.openjiuwen.studio.agent.manager.service.md.ModelServiceManager.class);
+        var model = mock(com.openjiuwen.studio.agent.manager.entity.md.ModelServiceData.class);
+        org.mockito.Mockito.when(model.getId()).thenReturn("test-model");
+        org.mockito.Mockito.when(model.isPublic()).thenReturn(true);
+        org.mockito.Mockito.when(modelManager.queryAvailableServices("p1", "ws1", null, true))
+            .thenReturn(java.util.List.of(model));
         n2lController = (JiuwenServiceProxyController) processor
             .postProcessAfterInitialization(new JiuwenServiceProxyController(
                 jiuWenService,
-                mock(com.openjiuwen.studio.agent.manager.service.md.ModelServiceManager.class),
+                modelManager,
                 mock(com.openjiuwen.studio.agent.manager.mapper.md.ProviderAuthDataMapper.class),
                 mock(com.openjiuwen.studio.agent.agentbase.service.KnowledgeBaseServiceImpl.class),
                 mock(com.openjiuwen.studio.agent.manager.service.plugin.PluginService.class),
@@ -264,7 +270,7 @@ class ConversationRejectionMvcTest {
                 anyString(), any());
 
             org.springframework.test.web.servlet.MvcResult result = n2lMvc.perform(
-                    post("/v1/p1/agent/generator/conversations/a.b:c-d/chat")
+                    post("/v1/p1/agents/generator/conversations/a.b:c-d/chat")
                         .queryParam("workspace_id", "ws1")
                         .header("X-Request-Id", "req-n2l")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -281,7 +287,7 @@ class ConversationRejectionMvcTest {
             }
 
             org.mockito.ArgumentCaptor<String> cidCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
-            verify(jiuWenService).generatorAgentOrWorkflow(eq("token"), eq("p1"), eq("agent"), cidCaptor.capture(),
+            verify(jiuWenService).generatorAgentOrWorkflow(eq("token"), eq("p1"), eq("agents"), cidCaptor.capture(),
                 eq("ws1"), any());
             assertThat(cidCaptor.getValue()).isEqualTo("a.b:c-d");
             // 业务执行期间 conversation MDC = 路径值（组合链中有效会话 scope）
@@ -304,13 +310,13 @@ class ConversationRejectionMvcTest {
             when(jiuWenService.generatorAgentOrWorkflow(anyString(), anyString(), anyString(), anyString(),
                 anyString(), any())).thenReturn(reactor.core.publisher.Flux.empty());
 
-            n2lMvc.perform(post("/v1/p1/agent/generator/conversations/" + cid + "/chat")
+            n2lMvc.perform(post("/v1/p1/agents/generator/conversations/" + cid + "/chat")
                     .queryParam("workspace_id", "ws1")
                     .contentType(MediaType.APPLICATION_JSON)
                     .content(N2L_BODY));
 
             org.mockito.ArgumentCaptor<String> cidCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
-            verify(jiuWenService).generatorAgentOrWorkflow(eq("token"), eq("p1"), eq("agent"), cidCaptor.capture(),
+            verify(jiuWenService).generatorAgentOrWorkflow(eq("token"), eq("p1"), eq("agents"), cidCaptor.capture(),
                 eq("ws1"), any());
             assertThat(cidCaptor.getValue()).isEqualTo(cid);
         }
@@ -358,7 +364,7 @@ class ConversationRejectionMvcTest {
                         .delaySubscription(java.time.Duration.ofMillis(100)));
 
             org.springframework.test.web.servlet.MvcResult result = sseMvc.perform(
-                    post("/v1/p1/agent/generator/conversations/conv-sse-1/chat")
+                    post("/v1/p1/agents/generator/conversations/conv-sse-1/chat")
                         .queryParam("workspace_id", "ws1")
                         .header("X-Request-Id", "req-sse")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -388,7 +394,7 @@ class ConversationRejectionMvcTest {
     /** 括号被拒绝——N2L profile 不允许括号。 */
     @Test
     void n2l_parens_rejectedWithConstraintViolation() throws Exception {
-        n2lMvc.perform(post("/v1/p1/agent/generator/conversations/a(b)c/chat")
+        n2lMvc.perform(post("/v1/p1/agents/generator/conversations/a(b)c/chat")
                 .queryParam("workspace_id", "ws1")
                 .header("X-Request-Id", "req-1")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -404,7 +410,7 @@ class ConversationRejectionMvcTest {
     /** 129 字符超长被拒绝。 */
     @Test
     void n2l_overLength129_rejectedWithConstraintViolation() throws Exception {
-        n2lMvc.perform(post("/v1/p1/agent/generator/conversations/" + "a".repeat(129) + "/chat")
+        n2lMvc.perform(post("/v1/p1/agents/generator/conversations/" + "a".repeat(129) + "/chat")
                 .queryParam("workspace_id", "ws1")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(N2L_BODY))

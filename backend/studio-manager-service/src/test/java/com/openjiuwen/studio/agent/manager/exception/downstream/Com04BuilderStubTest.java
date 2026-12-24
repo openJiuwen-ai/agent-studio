@@ -29,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>
  * 证明：DEF-06 八码（400/404/409/500 canonical）经 Feign adapter → parser → mapper →
  * Manager HTTP builder 后：
- * - 对外仅出现 Manager 定义（openjiuwen.02001131 / 502）；
+ * - 对外仅出现 Manager 定义（openjiuwen.02001131，可信原码返回 502，无可信原码保留下游状态）；
  * - 内部诊断字段包含 BUILDER 身份和可信原码；
  * - 下游 body / 原码不进入 HTTP 响应 JSON。
  */
@@ -96,7 +96,7 @@ class Com04BuilderStubTest {
     }
 
     /**
-     * 联调1-e: Builder 400 + 未知码 → 无可信原码，仍 502，诊断仅 BUILDER
+     * 联调1-e: Builder 400 + 未知码 → 无可信原码，保留 400，诊断仅 BUILDER
      */
     @Test
     void builder400_unknownCode_fullChain_noTrustedCode() {
@@ -105,7 +105,7 @@ class Com04BuilderStubTest {
     }
 
     /**
-     * 联调1-f: Builder 503 + HTML body → 无可信原码，仍 502
+     * 联调1-f: Builder 503 + HTML body → 无可信原码，保留 503
      */
     @Test
     void builder503_htmlBody_fullChain_noTrustedCode() {
@@ -124,7 +124,8 @@ class Com04BuilderStubTest {
         ErrorDescriptor descriptor = mapper.map(dfe.getFailure(), "req-stub-html");
         ResponseEntity<?> rsp = httpBuilder.build(descriptor, java.util.Locale.ENGLISH);
 
-        assertThat(rsp.getStatusCodeValue()).isEqualTo(502);
+        assertThat(descriptor.getHttpStatus()).isEqualTo(503);
+        assertThat(rsp.getStatusCodeValue()).isEqualTo(503);
         ErrorRsp body = (ErrorRsp) rsp.getBody();
         assertThat(body.getErrorCode()).isEqualTo("openjiuwen.02001131");
         assertThat(body.getErrorMsg()).doesNotContain("boom");
@@ -147,9 +148,10 @@ class Com04BuilderStubTest {
         // 2. Mapper 一次 → ErrorDescriptor
         ErrorDescriptor descriptor = mapper.map(dfe.getFailure(), "req-stub-" + downstreamStatus);
 
-        // 3. 对外：Manager 定义 02001131 / 502
+        // 3. 对外：Manager 定义 02001131，无可信原码时保留下游 HTTP 状态
+        int expectedStatus = expectedTrustedCode == null ? downstreamStatus : 502;
         assertThat(descriptor.getErrorCode()).isEqualTo("openjiuwen.02001131");
-        assertThat(descriptor.getHttpStatus()).isEqualTo(502);
+        assertThat(descriptor.getHttpStatus()).isEqualTo(expectedStatus);
 
         // 4. 内部诊断：service + 可信原码
         Map<String, Object> diag = ErrorDescriptorDiagnostics.toSafeLogFields(descriptor);
@@ -162,7 +164,7 @@ class Com04BuilderStubTest {
 
         // 5. HTTP builder → ResponseEntity<ErrorRsp> → 下游原码不出现
         ResponseEntity<?> rsp = httpBuilder.build(descriptor, java.util.Locale.ENGLISH);
-        assertThat(rsp.getStatusCodeValue()).isEqualTo(502);
+        assertThat(rsp.getStatusCodeValue()).isEqualTo(expectedStatus);
         ErrorRsp rspBody = (ErrorRsp) rsp.getBody();
         assertThat(rspBody.getErrorCode()).isEqualTo("openjiuwen.02001131");
         assertThat(rspBody.getRequestId()).isEqualTo("req-stub-" + downstreamStatus);

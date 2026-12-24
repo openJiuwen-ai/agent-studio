@@ -38,6 +38,7 @@ from jiuwen.orchestration.flow.constant import (
     SCHEMA,
     SIMPLE_TYPE_DICT,
     TYPE_DEFAULT_VALUE_DICT,
+    get_type_default_value,
     ERROR,
     CONSTANT_ARRAY_LOOP_VAR,
     CONSTANT_NUM_LOOP_VAR,
@@ -229,7 +230,8 @@ async def send_stream_data_by_stream_callback(
 
 
 def force_convert(
-    inputs: dict, inputs_definition: Union[list, dict], *, parse_boolean_strings: bool = False
+    inputs: dict, inputs_definition: Union[list, dict], *, parse_boolean_strings: bool = False,
+    allow_bare_array: bool = False,
 ) -> (dict, list):
     """
     Force convert the inputs to match the inputs_definition.
@@ -291,22 +293,34 @@ def force_convert(
                     )
                 )
             return None
-        for sub_expected_type in expected_types:
-            if sub_expected_type == OBJECT:
-                try:
-                    return _convert_object(data, definition, current_path)
-                except JiuWenBaseException:
+        # 优先匹配原始类型，避免 string / boolean 等宽松转换吞掉其他合法分支。
+        native_type = {str: STRING, int: INTEGER, float: NUMBER, bool: BOOLEAN,
+                       dict: OBJECT, list: ARRAY}.get(type(data))
+        if native_type in expected_types:
+            expected_types.remove(native_type)
+            expected_types.insert(0, native_type)
+
+        start = len(errors)
+        for candidate in expected_types:
+            try:
+                if candidate == OBJECT:
+                    if not definition.get(SCHEMA) and not isinstance(data, dict):
+                        continue
+                    value = _convert_object(data, definition, current_path)
+                elif candidate == ARRAY:
+                    value = _convert_array(data, definition, current_path)
+                elif candidate in SIMPLE_TYPE_DICT:
+                    value = _convert_simple(data, candidate, current_path)
+                else:
                     continue
-            if sub_expected_type == ARRAY:
-                try:
-                    return _convert_array(data, definition, current_path)
-                except JiuWenBaseException:
-                    continue
-            if sub_expected_type in [STRING, INTEGER, NUMBER, BOOLEAN]:
-                try:
-                    return _convert_simple(data, expected_type, current_path)
-                except JiuWenBaseException:
-                    continue
+            except JiuWenBaseException:
+                # 不同分支的 schema 形状可能不同，继续尝试下一候选。
+                del errors[start:]
+                continue
+            if len(errors) == start:
+                return value
+            del errors[start:]
+        errors.append(SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=expected_type))
         return None
 
     def _convert_object(inputs, definition, current_path):
@@ -325,7 +339,7 @@ def force_convert(
 
         # 尝试转换object
         if inputs is None:
-            return TYPE_DEFAULT_VALUE_DICT.get(OBJECT)
+            return get_type_default_value(OBJECT)
         if isinstance(inputs, str):
             # 空字符串视为空值（如 MCP 可选 object 参数未填写），返回默认值而非报错；
             # 必填参数保留校验错误，避免未填写被静默吞掉
@@ -334,20 +348,20 @@ def force_convert(
                     errors.append(
                         SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT)
                     )
-                    return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
-                return TYPE_DEFAULT_VALUE_DICT.get(OBJECT)
+                    return get_type_default_value(ERROR)
+                return get_type_default_value(OBJECT)
             try:
                 converted_value = json.loads(inputs)
             except (ValueError, TypeError):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
             if not isinstance(converted_value, dict):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
         elif isinstance(inputs, dict):
             converted_value = inputs
         elif isinstance(inputs, (Generator, AsyncGenerator)):
@@ -355,7 +369,7 @@ def force_convert(
             return converted_value
         else:
             errors.append(SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=OBJECT))
-            return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+            return get_type_default_value(ERROR)
 
         # 遍历转换object中的每一个属性及其definition，递归调用_convert()，并将结果存在res中
         converted_object = {}
@@ -368,22 +382,22 @@ def force_convert(
         return converted_object
 
     def _convert_array(inputs, definition, current_path):
-        # array类型的参数必须定义schema，且schema是一个list，就是其中每一个元素的definition
+        # 裸数组只校验外层类型，声明元素 schema 时再逐项转换。
         if isinstance(inputs, Generator):
             return inputs
         array_schema = definition.get(SCHEMA)
-        if not isinstance(array_schema, dict):
+        if not isinstance(array_schema, dict) and not (allow_bare_array and array_schema is None):
             raise JiuWenBaseException(
                 error_code=StatusCode.WORKFLOW_IR_VALIDATION_ERROR.code,
                 message=StatusCode.WORKFLOW_IR_VALIDATION_ERROR.errmsg.format(
                     reason=f"key: {current_path} is of array type and should have schema"
                 ),
             )
-        element_definition = array_schema
+        element_definition = array_schema or {}
 
         # 尝试转换array
         if inputs is None:
-            return TYPE_DEFAULT_VALUE_DICT.get(ARRAY)
+            return get_type_default_value(ARRAY)
         if isinstance(inputs, str):
             # 空字符串视为空值（如 MCP 可选 array 参数未填写），返回默认值而非报错；
             # 必填参数保留校验错误，避免未填写被静默吞掉
@@ -392,25 +406,25 @@ def force_convert(
                     errors.append(
                         SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY)
                     )
-                    return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
-                return TYPE_DEFAULT_VALUE_DICT.get(ARRAY)
+                    return get_type_default_value(ERROR)
+                return get_type_default_value(ARRAY)
             try:
                 converted_value = json.loads(inputs)
             except (ValueError, TypeError):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
             if not isinstance(converted_value, list):
                 errors.append(
                     SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY)
                 )
-                return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+                return get_type_default_value(ERROR)
         elif isinstance(inputs, list):
             converted_value = inputs
         else:
             errors.append(SCHEMA_VALIDATION_WRONG_TYPE.format(k=current_path, t=ARRAY))
-            return TYPE_DEFAULT_VALUE_DICT.get(ERROR)
+            return get_type_default_value(ERROR)
 
         # 使用同一个definition循环转换array中的每个元素
         converted_array = [None] * len(converted_value)
@@ -430,7 +444,7 @@ def force_convert(
         if condition:
             return actual_value
         if actual_value is None:
-            return TYPE_DEFAULT_VALUE_DICT.get(expected_type)
+            return get_type_default_value(expected_type)
         if parse_boolean_strings and expected_type == BOOLEAN and isinstance(actual_value, str):
             return actual_value.lower() in ("true", "1", "yes")
         convert_action = SIMPLE_TYPE_DICT.get(expected_type, str)
@@ -525,15 +539,24 @@ def force_convert_component_by_schema_raise_exception(
     """
     校验 cur_invokable_node_inputs 是否符合其类型定义
     """
+    # 插件和 MCP 支持未声明元素类型的入参，代码节点仍要求完整的数组 schema。
+    node_type = getattr(node_info, "node_type", "") or ""
+    allow_bare_array = structure_pos == STRUCTURE_POSITION_INPUTS and (
+        node_type in {"jiuwen.plugin", "jiuwen.api", "jiuwen.flowApi", "jiuwen.mcp",
+                      "FlowApi", "FlowMcp", "FlowCustomApi", "Api"}
+        or node_type.startswith("custom.")
+    )
     try:
         user_converted_value, user_validation_errors = force_convert(
             inputs.get(USER_FIELDS, {}),
             node_configs.get(USER_FIELDS, {}).get(structure_pos),
+            allow_bare_array=allow_bare_array,
             parse_boolean_strings=parse_boolean_strings,
         )
         sys_converted_value, sys_validation_errors = force_convert(
             inputs.get(SYSTEM_FIELDS, {}),
             node_configs.get(SYSTEM_FIELDS, {}).get(structure_pos),
+            allow_bare_array=allow_bare_array,
             parse_boolean_strings=parse_boolean_strings,
         )
     except JiuWenBaseException as e:

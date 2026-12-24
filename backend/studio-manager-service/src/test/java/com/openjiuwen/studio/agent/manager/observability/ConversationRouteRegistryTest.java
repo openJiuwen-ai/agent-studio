@@ -39,14 +39,14 @@ class ConversationRouteRegistryTest {
         assertThat(controllerRoutes).containsAll(registered);
     }
 
-    /** 每个会话参数的 Controller 注解必须与注册 profile 共享同一常量（防两份规则漂移）。 */
+    /** 每个会话参数的字符集和长度必须与注册 profile 一致。 */
     @Test
     void everyConversationParamAnnotationMatchesRegisteredProfile() throws Exception {
         ClassPathScanningCandidateComponentProvider scanner =
             new ClassPathScanningCandidateComponentProvider(false);
         scanner.addIncludeFilter(new AnnotationTypeFilter(RestController.class));
 
-        int checked = 0;
+        Set<String> checkedRoutes = new HashSet<>();
         for (BeanDefinition bd : scanner.findCandidateComponents("com.openjiuwen.studio.agent.manager.controller")) {
             Class<?> clazz = Class.forName(bd.getBeanClassName());
             // §15.3.5：Feign 出站声明（接口/非 @RestController）不得计入入口清单
@@ -76,15 +76,19 @@ class ConversationRouteRegistryTest {
                     jakarta.validation.constraints.Pattern pattern =
                         effective.getAnnotation(jakarta.validation.constraints.Pattern.class);
                     assertThat(pattern).as("route %s 的 %s 参数缺少 @Pattern", route, name).isNotNull();
-                    assertThat(pattern.regexp()).as("route %s 的注解与 profile 常量漂移", route)
+                    // 部分接口用 @Pattern 限定字符集和非空，用 @Size 单独限制最大长度。
+                    String regexp = pattern.regexp();
+                    var size = effective.getAnnotation(jakarta.validation.constraints.Size.class);
+                    if (regexp.endsWith("+$") && size != null && size.min() <= 1) {
+                        regexp = regexp.substring(0, regexp.length() - 2) + "{1," + size.max() + "}$";
+                    }
+                    assertThat(regexp).as("route %s 的注解与 profile 常量漂移", route)
                         .isEqualTo(expectedRegexp(profile));
-                    checked++;
+                    checkedRoutes.add(route);
                 }
             }
         }
-        // AgentServiceProxyController 16 个 conversation_id（feedback 两方法）
-        // + ConversationHistoryApiController history ×2 + WorkflowRuntimeApiController ×1 + N2L cid ×1
-        assertThat(checked).isEqualTo(20);
+        assertThat(checkedRoutes).containsExactlyInAnyOrderElementsOf(ConversationIdValidator.registeredPatterns());
     }
 
     private boolean hasAnnotations(java.lang.reflect.Parameter param) {

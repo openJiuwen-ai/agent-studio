@@ -4,13 +4,24 @@
 
 本测试通过直接读取源文件提取 _handle_non_sequential_workflow 方法逻辑，
 完全绕过 WorkflowHandler 的 import 链（numpy/pandas/pymilvus 等）。
+
+同时覆盖 PR #2815 Fix 2（同源码提取方式）：
+_has_workflow_checkpoint 保守策略 + _stream_execute_workflow 恢复分支的
+checkpoint 存在性校验与降级（fallback）逻辑。
 """
-import sys
-import os
-import types
+import asyncio
 import ast
+import logging
+import os
+import sys
 import textwrap
-from unittest.mock import MagicMock
+import types
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any, AsyncGenerator, Optional
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 # ============================================================
 # WorkflowStatus 枚举（从源文件提取，不 import）
@@ -37,9 +48,6 @@ class WorkflowStatus:
 # ============================================================
 # NodeExecutionInfo / WorkflowContext（最小化模拟）
 # ============================================================
-
-from dataclasses import dataclass, field
-from typing import Any, Optional
 
 @dataclass
 class NodeExecutionInfo:
@@ -103,7 +111,6 @@ if _method_source is None:
 # ============================================================
 
 # logger mock
-import logging
 _logger = logging.getLogger("test")
 
 # MessageConverter mock
@@ -342,6 +349,388 @@ def test_is_interrupted_trap():
     print("[PASS] is_interrupted() 陷阱验证通过：返回 False，== 比较返回 True")
 
 
+# ============================================================
+# PR #2815 Fix 2 单测：_has_workflow_checkpoint + 降级分支
+# （复审警告 4 补充：sentinel 命中/未命中/Redis 异常保守 True、
+#   非 FastRedis checkpointer 保守 True、fallback 后 status=COMPLETED
+#   且 workflow_input["inputs"] 保持正常 dict、正常提问器中断恢复不受影响）
+# ============================================================
+
+_CHECKPOINTER_FACTORY_PATH = (
+    "openjiuwen.core.session.checkpointer.checkpointer.CheckpointerFactory"
+)
+
+# 提取 Fix 2 相关方法源码（与上方 _handle_non_sequential_workflow 同一提取方式）
+_has_ckpt_source = _extract_method_source(
+    _HANDLER_PATH, "_has_workflow_checkpoint"
+)
+_stream_exec_source = _extract_method_source(
+    _HANDLER_PATH, "_stream_execute_workflow"
+)
+if _has_ckpt_source is None or _stream_exec_source is None:
+    print(
+        "[FAIL] 无法从源文件提取 Fix 2 方法"
+        "（_has_workflow_checkpoint / _stream_execute_workflow）"
+    )
+    sys.exit(1)
+
+
+class _FakeInteractiveInput:
+    """模拟 openjiuwen InteractiveInput（pydantic 字段：raw_inputs / user_inputs）。"""
+
+    def __init__(self, raw_inputs=None, **kwargs):
+        self.raw_inputs = raw_inputs
+
+
+class _FakeTask:
+    """占位类型，仅用于 _stream_execute_workflow 签名注解求值。"""
+
+
+class _FakeStreamData:
+    """占位类型，仅用于返回值注解求值。"""
+
+
+class _FakeMessage:
+    """占位类型，仅用于返回值注解求值。"""
+
+
+# request_json 桩：_stream_execute_workflow 中读取 userId
+_request_json_stub = MagicMock()
+_request_json_stub.get.return_value = {"userId": "test-user"}
+
+
+def _exec_method(source, extra_namespace):
+    """在受控命名空间中 exec 方法源码，返回整个命名空间。"""
+    namespace = dict(extra_namespace)
+    exec(compile(source, _HANDLER_PATH, "exec"), namespace)
+    return namespace
+
+
+_HAS_CKPT_NAMESPACE = _exec_method(_has_ckpt_source, {"logger": _logger})
+
+_STREAM_EXEC_NAMESPACE = _exec_method(
+    _stream_exec_source,
+    {
+        "Task": _FakeTask,
+        "WorkflowContext": WorkflowContext,
+        "WorkflowStatus": WorkflowStatus,
+        "NodeExecutionInfo": NodeExecutionInfo,
+        "InteractiveInput": _FakeInteractiveInput,
+        "StreamData": _FakeStreamData,
+        "Message": _FakeMessage,
+        "Any": Any,
+        "AsyncGenerator": AsyncGenerator,
+        "logger": _logger,
+        "request_json": _request_json_stub,
+    },
+)
+
+
+class _Fix2Handler:
+    """最小化 Handler，承载从源码提取的 Fix 2 两个真实方法。"""
+
+    # 从源码提取的真实方法（类体内定义，避免类外绑定受保护成员）
+    _has_workflow_checkpoint = _HAS_CKPT_NAMESPACE["_has_workflow_checkpoint"]
+    _stream_execute_workflow = _STREAM_EXEC_NAMESPACE["_stream_execute_workflow"]
+
+    def __init__(self, **dependencies):
+        self.task_id = "test-task-fix2"
+        self.context_manager = MagicMock()
+        # 打桩依赖统一在 __init__ 内注入为实例属性（G.CLS.08）
+        for name, mock in dependencies.items():
+            setattr(self, name, mock)
+
+
+def _patch_checkpointer_factory(cp=None, get_error=None):
+    """patch CheckpointerFactory：可指定 checkpointer 实例或获取异常。"""
+    factory = MagicMock()
+    if get_error is not None:
+        factory.get_checkpointer.side_effect = get_error
+    else:
+        factory.get_checkpointer.return_value = cp
+    return patch(_CHECKPOINTER_FACTORY_PATH, factory)
+
+
+# ---------- _has_workflow_checkpoint：保守策略 ----------
+
+@pytest.mark.asyncio
+async def test_has_ckpt_supported_sentinel_miss_returns_false():
+    """checkpointer 支持查询且 sentinel 未命中（checkpoint 已清理）→ False。"""
+    handler = _Fix2Handler()
+    cp = MagicMock()
+    cp.has_workflow_checkpoint = AsyncMock(return_value=False)
+    with _patch_checkpointer_factory(cp=cp):
+        result = await getattr(handler, "_has_workflow_checkpoint")(
+            "wf-1", "conv-1"
+        )
+    assert result is False, "sentinel 未命中应返回 False（触发降级）"
+    # 参数顺序：handler 传 (workflow_id, conversation_id)，方法签名 (session_id, workflow_id)
+    cp.has_workflow_checkpoint.assert_awaited_once_with("conv-1", "wf-1")
+
+
+@pytest.mark.asyncio
+async def test_has_ckpt_supported_sentinel_hit_returns_true():
+    """checkpointer 支持查询且 sentinel 命中（checkpoint 存在）→ True。"""
+    handler = _Fix2Handler()
+    cp = MagicMock()
+    cp.has_workflow_checkpoint = AsyncMock(return_value=True)
+    with _patch_checkpointer_factory(cp=cp):
+        result = await getattr(handler, "_has_workflow_checkpoint")(
+            "wf-1", "conv-1"
+        )
+    assert result is True, "sentinel 命中应返回 True（正常恢复）"
+    cp.has_workflow_checkpoint.assert_awaited_once_with("conv-1", "wf-1")
+
+
+@pytest.mark.asyncio
+async def test_has_ckpt_unsupported_checkpointer_conservative_true():
+    """非 FastRedis checkpointer（无 has_workflow_checkpoint 方法）→ 保守 True。
+
+    spec 限制属性集合，模拟不带新方法的旧实现（如默认 InMemoryCheckpointer），
+    行为与修复前一致。
+    """
+    handler = _Fix2Handler()
+    cp = MagicMock(spec=["pre_workflow_execute", "post_workflow_execute", "release"])
+    with _patch_checkpointer_factory(cp=cp):
+        result = await getattr(handler, "_has_workflow_checkpoint")(
+            "wf-1", "conv-1"
+        )
+    assert result is True, "不支持的 checkpointer 应保守返回 True"
+
+
+@pytest.mark.asyncio
+async def test_has_ckpt_factory_error_conservative_true():
+    """获取 checkpointer 异常（import/工厂失败）→ 保守 True。"""
+    handler = _Fix2Handler()
+    with _patch_checkpointer_factory(get_error=RuntimeError("no checkpointer")):
+        result = await getattr(handler, "_has_workflow_checkpoint")(
+            "wf-1", "conv-1"
+        )
+    assert result is True, "工厂异常应保守返回 True"
+
+
+@pytest.mark.asyncio
+async def test_has_ckpt_query_error_conservative_true():
+    """checkpointer 查询自身抛异常（如 Redis 宕机）→ 保守 True。"""
+    handler = _Fix2Handler()
+    cp = MagicMock()
+    cp.has_workflow_checkpoint = AsyncMock(side_effect=Exception("Redis down"))
+    with _patch_checkpointer_factory(cp=cp):
+        result = await getattr(handler, "_has_workflow_checkpoint")(
+            "wf-1", "conv-1"
+        )
+    assert result is True, "查询异常应保守返回 True"
+
+
+# ---------- _stream_execute_workflow：降级分支与正常恢复 ----------
+
+_EXEC_MARKER = object()
+
+
+class _EmptyAsyncIter:
+    """空 async 迭代器（用于 async for 打桩）。"""
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
+def _make_stream_handler(has_ckpt=True, questioner_interrupted=False):
+    """构造绑定真实 _stream_execute_workflow 源码的 Handler，依赖全部打桩。
+
+    返回 (handler, deps)：deps 持有 captured 与各桩对象的直接引用，
+    供用例断言（G.CLS.11：避免类外访问受保护成员）。
+    """
+    captured = {}
+
+    # 执行流桩：捕获入参并产出 marker
+    async def _stream_handle_workflow_execute(
+        workflow_input, workflow_context, workflow_instance,
+        workflow_status, current_node, from_pe=False,
+    ):
+        captured["workflow_input"] = workflow_input
+        captured["from_pe"] = from_pe
+        yield _EXEC_MARKER
+
+    workflow_instance = MagicMock(name="workflow_instance")
+    deps = SimpleNamespace(
+        captured=captured,
+        has_workflow_checkpoint=AsyncMock(return_value=has_ckpt),
+        create_workflow_instance=AsyncMock(return_value=workflow_instance),
+        handle_workflow_interruption=MagicMock(),
+        cleanup_workflow_instance=AsyncMock(),
+    )
+    handler = _Fix2Handler(
+        _captured=captured,
+        # 恢复消息：同步生成器桩（空迭代）
+        _generate_workflow_resume_message=MagicMock(return_value=iter([])),
+        initialize_workflow_status=MagicMock(
+            return_value={"questioner_interrupted": questioner_interrupted}
+        ),
+        # create_workflow_input 返回真实 dict（方法会原地改写其 "inputs" 键）
+        create_workflow_input=MagicMock(
+            return_value={"inputs": {"_request": "req-body", "query": "user answer"}}
+        ),
+        _has_workflow_checkpoint=deps.has_workflow_checkpoint,
+        create_workflow_instance=deps.create_workflow_instance,
+        _attach_agent_id_to_workflow_context=MagicMock(
+            side_effect=lambda ctx: ctx
+        ),
+        _stream_handle_workflow_execute=_stream_handle_workflow_execute,
+        _handle_workflow_interruption=deps.handle_workflow_interruption,
+        _generate_final_status_message=MagicMock(
+            return_value=_EmptyAsyncIter()
+        ),
+        _sync_request_variables=MagicMock(),
+        _cleanup_workflow_instance=deps.cleanup_workflow_instance,
+    )
+    return handler, deps
+
+
+def _make_stream_task():
+    return SimpleNamespace(
+        input_data={"query": "user answer", "conversation_id": "conv-1"}
+    )
+
+
+def _make_stream_ctx(status):
+    return SimpleNamespace(
+        status=status,
+        workflow_id="wf-pay",
+        workflow_name="PaymentPlatform",
+        type="workflow",
+        current_node_info=NodeExecutionInfo(
+            node_id="qa-1",
+            node_name="QA",
+            node_type="jiuwen.qa",
+            execution_id="exec-1",
+            workflow_id="wf-pay",
+            workflow_name="PaymentPlatform",
+        ),
+    )
+
+
+async def _drive_stream(handler, task, ctx):
+    """驱动 _stream_execute_workflow，收集全部产出。"""
+    items = []
+    method = getattr(handler, "_stream_execute_workflow")
+    async for chunk in method(task, ctx, {}):
+        items.append(chunk)
+    return items
+
+
+@pytest.mark.asyncio
+async def test_fallback_to_fresh_start_when_checkpoint_missing():
+    """降级分支：INTERRUPTED + checkpoint 已清理。
+
+    - status 复位为 COMPLETED
+    - workflow_input["inputs"] 保持 create_workflow_input 生成的正常 dict
+      （未被 InteractiveInput 替换，全局变量可正常注入）
+    - 全新执行正常启动
+    """
+    handler, deps = _make_stream_handler(has_ckpt=False, questioner_interrupted=False)
+    task = _make_stream_task()
+    ctx = _make_stream_ctx(WorkflowStatus.INTERRUPTED)
+
+    items = await _drive_stream(handler, task, ctx)
+
+    # checkpoint 查询参数：workflow_id + conversation_id
+    deps.has_workflow_checkpoint.assert_awaited_once_with("wf-pay", "conv-1")
+    # 降级：status 复位为 COMPLETED
+    handler.context_manager.update_workflow_status.assert_called_once_with(
+        "wf-pay", "workflow", WorkflowStatus.COMPLETED, None
+    )
+    # 入参保持正常 dict，未被 InteractiveInput 替换
+    inputs = deps.captured["workflow_input"]["inputs"]
+    assert isinstance(inputs, dict), f"降级应保持 dict 入参，实际: {type(inputs)}"
+    assert inputs == {"_request": "req-body", "query": "user answer"}
+    # 全新执行确实启动（收到执行流产出）
+    assert _EXEC_MARKER in items
+    # 工作流实例以正常参数创建（conversation_id + request_json 的 userId）
+    deps.create_workflow_instance.assert_awaited_once_with(
+        ctx, "conv-1", "test-user"
+    )
+    # 非中断轮（questioner_interrupted=False）：cleanup 不保留 checkpoint
+    deps.cleanup_workflow_instance.assert_awaited_once_with(
+        deps.create_workflow_instance.return_value, preserve_state=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_normal_resume_unaffected_when_checkpoint_exists():
+    """正常提问器中断恢复不受影响：checkpoint 存在 → 仍构建 InteractiveInput。"""
+    handler, deps = _make_stream_handler(has_ckpt=True, questioner_interrupted=False)
+    task = _make_stream_task()
+    ctx = _make_stream_ctx(WorkflowStatus.INTERRUPTED)
+
+    items = await _drive_stream(handler, task, ctx)
+
+    deps.has_workflow_checkpoint.assert_awaited_once_with("wf-pay", "conv-1")
+    # 不触发降级复位
+    handler.context_manager.update_workflow_status.assert_not_called()
+    # 入参被 InteractiveInput 替换，raw_inputs 携带原 query（含 _request）
+    inputs = deps.captured["workflow_input"]["inputs"]
+    assert isinstance(inputs, _FakeInteractiveInput), (
+        f"正常恢复应构建 InteractiveInput，实际: {type(inputs)}"
+    )
+    assert inputs.raw_inputs == {"_request": "req-body", "query": "user answer"}
+    assert _EXEC_MARKER in items
+    deps.cleanup_workflow_instance.assert_awaited_once_with(
+        deps.create_workflow_instance.return_value, preserve_state=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_interrupted_status_skips_checkpoint_query():
+    """非 INTERRUPTED 状态（首发/已完成）不查询 checkpoint，行为与修复前一致。"""
+    handler, deps = _make_stream_handler(has_ckpt=True, questioner_interrupted=False)
+    task = _make_stream_task()
+    ctx = _make_stream_ctx(WorkflowStatus.COMPLETED)
+
+    await _drive_stream(handler, task, ctx)
+
+    deps.has_workflow_checkpoint.assert_not_awaited()
+    handler.context_manager.update_workflow_status.assert_not_called()
+    # 首发执行入参保持正常 dict
+    inputs = deps.captured["workflow_input"]["inputs"]
+    assert isinstance(inputs, dict)
+
+
+@pytest.mark.asyncio
+async def test_questioner_interrupted_round_preserves_checkpoint():
+    """真实提问器中断轮（questioner_interrupted=True）：cleanup 保留 checkpoint。
+
+    保证 Fix 2 的存在性校验不破坏“中断保留状态供下一轮恢复”的既有契约。
+    """
+    handler, deps = _make_stream_handler(has_ckpt=True, questioner_interrupted=True)
+    task = _make_stream_task()
+    ctx = _make_stream_ctx(WorkflowStatus.INTERRUPTED)
+
+    await _drive_stream(handler, task, ctx)
+
+    deps.cleanup_workflow_instance.assert_awaited_once_with(
+        deps.create_workflow_instance.return_value, preserve_state=True
+    )
+    # 异常路径兜底：finally 中补设中断状态
+    assert deps.handle_workflow_interruption.call_count >= 1
+
+
+async def _run_fix2_tests():
+    """__main__ 直跑入口：逐个执行 Fix 2 异步用例。"""
+    await test_has_ckpt_supported_sentinel_miss_returns_false()
+    await test_has_ckpt_supported_sentinel_hit_returns_true()
+    await test_has_ckpt_unsupported_checkpointer_conservative_true()
+    await test_has_ckpt_factory_error_conservative_true()
+    await test_has_ckpt_query_error_conservative_true()
+    await test_fallback_to_fresh_start_when_checkpoint_missing()
+    await test_normal_resume_unaffected_when_checkpoint_exists()
+    await test_non_interrupted_status_skips_checkpoint_query()
+    await test_questioner_interrupted_round_preserves_checkpoint()
+    print("[PASS] Fix 2：checkpoint 校验 / 降级 / 正常恢复 / 保守策略全部通过")
+
+
 if __name__ == "__main__":
     test_source_contains_fix()
     test_interrupted_suppresses_question_but_keeps_extraction()
@@ -350,4 +739,7 @@ if __name__ == "__main__":
     test_pending_status_no_missing_params()
     test_completed_status_proceeds_to_missing_params()
     test_is_interrupted_trap()
+    asyncio.run(
+        _run_fix2_tests()
+    )
     print("\n========== 全部测试通过 ==========")
