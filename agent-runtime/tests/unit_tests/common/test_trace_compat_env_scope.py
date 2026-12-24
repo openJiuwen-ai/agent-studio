@@ -17,6 +17,14 @@ requires_agent_metadata = pytest.mark.skipif(
     not _AGENT_SUPPORTS_METADATA, reason="core 未提供 source_metadata 形参（旧版 Core）")
 
 
+@pytest.fixture(autouse=True)
+def _reset_ambient_trace_state():
+    """清理用例播种的 ambient 用户事实/绑定作用域，避免污染后续用例。"""
+    yield
+    trace_compat._CURRENT_USER_ID.set(None)
+    trace_compat._BOUND_ENV_SCOPE.set(None)
+
+
 @pytest.fixture
 def scope_ctx():
     token = _request_ctx.set(RequestContext(
