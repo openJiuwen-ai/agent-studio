@@ -6,11 +6,17 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+from opentelemetry import context as otel_context
+from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace.sampling import Decision, ParentBasedTraceIdRatio
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, TraceState
 from opentelemetry.trace import set_span_in_context
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from agent_runtime.observability.otel_parent_flags import resolve_injected_trace_flags
+from agent_runtime.observability.otel_parent_flags import (
+    resolve_injected_trace_flags,
+    sanitize_inbound_parent_context,
+)
 
 
 class TestResolveInjectedTraceFlags:
@@ -88,13 +94,98 @@ class TestParentBasedHonorsInjectedFlags:
         assert decision == Decision.DROP
 
 
+class TestSanitizeInboundParentContext:
+    """OTEL_SAMPLE_RATE=0 时入站远端父的 SAMPLED 标志不得绕过零采样。"""
+
+    _TRACE_ID = int("a" * 32, 16)
+    _SPAN_ID = int("b" * 16, 16)
+
+    @classmethod
+    def _remote_context(cls, flags: str = "01") -> otel_context.Context:
+        carrier = {
+            "traceparent": f"00-{'a' * 32}-{'b' * 16}-{flags}",
+            "tracestate": "vendor=value",
+        }
+        return TraceContextTextMapPropagator().extract(carrier=carrier)
+
+    def test_rate_zero_clears_sampled_but_keeps_trace_ids(self):
+        ctx = sanitize_inbound_parent_context(
+            self._remote_context("01"), sample_rate=0.0
+        )
+        span_ctx = otel_trace.get_current_span(ctx).get_span_context()
+
+        assert span_ctx.trace_id == self._TRACE_ID
+        assert span_ctx.span_id == self._SPAN_ID
+        assert span_ctx.is_remote is True
+        assert int(span_ctx.trace_flags) & TraceFlags.SAMPLED == 0
+        assert span_ctx.trace_state.get("vendor") == "value"
+
+    def test_rate_zero_sanitized_parent_drops_child_with_parent_based(self):
+        ctx = sanitize_inbound_parent_context(
+            self._remote_context("01"), sample_rate=0.0
+        )
+        decision = ParentBasedTraceIdRatio(rate=0.0).should_sample(
+            parent_context=ctx,
+            trace_id=self._TRACE_ID,
+            name="chain",
+        ).decision
+        assert decision == Decision.DROP
+
+    def test_positive_rate_keeps_upstream_sampled(self):
+        ctx = sanitize_inbound_parent_context(
+            self._remote_context("01"), sample_rate=0.5
+        )
+        span_ctx = otel_trace.get_current_span(ctx).get_span_context()
+        assert int(span_ctx.trace_flags) & TraceFlags.SAMPLED
+
+    def test_unsampled_remote_parent_unchanged(self):
+        ctx = self._remote_context("00")
+        result = sanitize_inbound_parent_context(ctx, sample_rate=0.0)
+        assert result is ctx
+
+    @staticmethod
+    def test_empty_parent_unchanged():
+        empty = otel_context.Context()
+        assert sanitize_inbound_parent_context(empty, sample_rate=0.0) is empty
+
+    def test_sampled_local_parent_clears_flag_preserving_identity(self):
+        """本地已采样 Span（ASGI server span）在零采样下同样清除 SAMPLED。"""
+        local_span = NonRecordingSpan(
+            SpanContext(
+                trace_id=self._TRACE_ID,
+                span_id=self._SPAN_ID,
+                is_remote=False,
+                trace_flags=TraceFlags(TraceFlags.SAMPLED),
+                trace_state=TraceState(),
+            )
+        )
+        local_ctx = set_span_in_context(local_span, otel_context.Context())
+        result = sanitize_inbound_parent_context(local_ctx, sample_rate=0.0)
+        span_ctx = otel_trace.get_current_span(result).get_span_context()
+        assert span_ctx.trace_id == self._TRACE_ID
+        assert span_ctx.span_id == self._SPAN_ID
+        assert span_ctx.is_remote is False
+        assert int(span_ctx.trace_flags) & TraceFlags.SAMPLED == 0
+
+    def test_reads_settings_when_rate_omitted(self):
+        with patch("agent_runtime.common.config.settings") as settings:
+            settings.otel.sample_rate = 0.0
+            ctx = sanitize_inbound_parent_context(self._remote_context("01"))
+        span_ctx = otel_trace.get_current_span(ctx).get_span_context()
+        assert int(span_ctx.trace_flags) & TraceFlags.SAMPLED == 0
+
+
 def test_middleware_rate_zero_injects_unsampled_parent():
-    """dispatch 内当前 span 在 OTEL_SAMPLE_RATE=0 时不得带 SAMPLED。"""
+    """!2689 后 middleware 不再注入虚拟父：rate=0 时 ambient 保持 INVALID。
+
+    旧实现注入 NonRecordingSpan 作 ambient 父；改为只继承真实上游
+    traceparent，无上游时不注入，真实根 Span 由 SDK 创建并走
+    ParentBased 根采样器，不会被注入父 flags 绕过（#1644/#1713）。
+    """
     import asyncio
 
     from starlette.requests import Request
     from starlette.responses import Response
-    from opentelemetry import trace as otel_trace
     from agent_runtime.context.middleware import RequestContextMiddleware
 
     middleware = RequestContextMiddleware(app=lambda scope, receive, send: None)
@@ -103,6 +194,7 @@ def test_middleware_rate_zero_injects_unsampled_parent():
     async def call_next(request):
         span = otel_trace.get_current_span()
         captured["sampled"] = span.get_span_context().trace_flags & TraceFlags.SAMPLED
+        captured["ambient_valid"] = span.get_span_context().is_valid
         return Response("ok")
 
     async def _receive():
@@ -118,12 +210,6 @@ def test_middleware_rate_zero_injects_unsampled_parent():
         receive=_receive,
     )
 
-    async def _run():
-        with patch(
-            "agent_runtime.context.middleware.resolve_injected_trace_flags",
-            side_effect=lambda tid: resolve_injected_trace_flags(tid, sample_rate=0.0),
-        ):
-            await middleware.dispatch(request, call_next)
-
-    asyncio.run(_run())
+    asyncio.run(middleware.dispatch(request, call_next))
     assert captured.get("sampled") == 0
+    assert captured.get("ambient_valid") is False
