@@ -695,7 +695,7 @@ async def get_agent_card(
             status_code=400,
             content={"error": "agent_id query parameter is required"},
         )
-    card = await _read_agent_card(agent_id)
+    card = await read_agent_card(agent_id)
     if card is None:
         return JSONResponse(
             status_code=404,
@@ -712,7 +712,7 @@ async def get_agent_card_by_id(agent_id: str, request: Request):
             status_code=401,
             content={"error": "Unauthorized: invalid or missing auth token"},
         )
-    card = await _read_agent_card(agent_id)
+    card = await read_agent_card(agent_id)
     if card is None:
         return JSONResponse(
             status_code=404,
@@ -721,7 +721,7 @@ async def get_agent_card_by_id(agent_id: str, request: Request):
     return JSONResponse(content=card)
 
 
-async def _read_agent_card(agent_id: str) -> dict | None:
+async def read_agent_card(agent_id: str) -> dict | None:
     """Read agent card JSON from Redis key 'a2a:agent-card:{agentId}'."""
     try:
         if not accessor.is_initialized():

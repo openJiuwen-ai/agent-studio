@@ -54,23 +54,23 @@ def _get_request(*headers: tuple[str, str]) -> Request:
 
 def test_read_agent_card_plain_json(fake_redis):
     fake_redis(json.dumps(CARD).encode("utf-8"))
-    assert asyncio.run(a2a._read_agent_card("agent-1")) == CARD
+    assert asyncio.run(a2a.read_agent_card("agent-1")) == CARD
 
 
 def test_read_agent_card_json_string_literal(fake_redis):
     """JsonJacksonCodec 把 String 写成 JSON 字符串字面量（多一层引号）：需再解析一层。"""
     fake_redis(json.dumps(json.dumps(CARD)).encode("utf-8"))
-    assert asyncio.run(a2a._read_agent_card("agent-1")) == CARD
+    assert asyncio.run(a2a.read_agent_card("agent-1")) == CARD
 
 
 def test_read_agent_card_non_object_is_none(fake_redis):
     fake_redis(b'42')
-    assert asyncio.run(a2a._read_agent_card("agent-1")) is None
+    assert asyncio.run(a2a.read_agent_card("agent-1")) is None
 
 
 def test_read_agent_card_corrupted_is_none(fake_redis):
     fake_redis(b'{"name": ')
-    assert asyncio.run(a2a._read_agent_card("agent-1")) is None
+    assert asyncio.run(a2a.read_agent_card("agent-1")) is None
 
 
 # ── #1861 well-known 匿名探活 ────────────────────────────────────────────

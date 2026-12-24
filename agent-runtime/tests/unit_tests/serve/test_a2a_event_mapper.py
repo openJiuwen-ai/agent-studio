@@ -117,11 +117,11 @@ def test_empty_done_marks_terminal_without_frame():
 def test_duplicate_start_events_emit_single_submitted():
     """成对出现的开始类事件（workflow_start + start）只产出一次 SUBMITTED。"""
     mapper = A2aEventMapper(task_id="task-1")
-    submitted_frames = [
-        frame
-        for event in ({"event": "workflow_start"}, {"event": "start"}, {"event": "START"})
-        if (frame := mapper.map_event(event, request_id="req-1")) is not None
-    ]
+    submitted_frames = []
+    for event in ({"event": "workflow_start"}, {"event": "start"}, {"event": "START"}):
+        frame = mapper.map_event(event, request_id="req-1")
+        if frame is not None:
+            submitted_frames.append(frame)
 
     assert len(submitted_frames) == 1
     assert submitted_frames[0]["params"]["status"] == "SUBMITTED"
@@ -131,15 +131,16 @@ def test_duplicate_terminal_events_emit_single_terminal_frame():
     """多个携带文本的结束类事件只产出一次终态帧（issue #1856 的 COMPLETED 重复）。"""
     mapper = A2aEventMapper(task_id="task-1")
     mapper.map_event({"event": "START"}, request_id="req-1")
-    frames_with_id = [
-        frame
-        for event in (
-            {"event": "DONE", "data": {"text": "final"}},
-            {"event": "workflow_end", "data": {"text": "final"}},
-            {"event": "workflow_finished", "data": {"text": "final"}},
-        )
-        if (frame := mapper.map_event(event, request_id="req-1")) is not None and "id" in frame
-    ]
+    terminal_events = (
+        {"event": "DONE", "data": {"text": "final"}},
+        {"event": "workflow_end", "data": {"text": "final"}},
+        {"event": "workflow_finished", "data": {"text": "final"}},
+    )
+    frames_with_id = []
+    for event in terminal_events:
+        frame = mapper.map_event(event, request_id="req-1")
+        if frame is not None and "id" in frame:
+            frames_with_id.append(frame)
 
     assert len(frames_with_id) == 1
     assert frames_with_id[0]["result"]["artifact"]["parts"][0]["text"] == "final"
@@ -150,12 +151,12 @@ def test_events_after_terminal_frame_are_ignored():
     mapper = A2aEventMapper(task_id="task-1")
     failed = mapper.map_event({"event": "ERROR", "data": {"message": "boom"}}, request_id="req-1")
     assert failed is not None
+    assert failed["error"]["data"]["code"] == "TASK_FAILED"
 
     assert mapper.map_event({"event": "DONE", "data": {"text": "late"}}, request_id="req-1") is None
     assert mapper.map_event({"event": "end", "data": {}}, request_id="req-1") is None
     assert mapper.map_event({"event": "MESSAGE", "data": {"text": "late"}}, request_id="req-1") is None
     assert mapper.is_terminal() is True
-    assert mapper._status == "FAILED"
 
 
 def test_empty_terminal_event_does_not_block_later_text_terminal():

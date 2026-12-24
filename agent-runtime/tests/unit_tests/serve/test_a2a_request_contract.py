@@ -204,8 +204,7 @@ def test_handle_a2a_owner_from_attributable_sources(configured_token, monkeypatc
 def test_handle_a2a_owner_never_falls_to_middleware_default(
     configured_token, monkeypatch, reset_request_ctx
 ):
-    """中间件把 ctx.user_id 兜底为 testUser / 请求体 userId 时不能作为归属：
-    回退到自声明 callerId，再回退 anonymous。"""
+    """中间件兜底的 testUser / 请求体 userId 不能作为归属：回退到自声明 callerId，再回退 anonymous。"""
     _request_ctx.set(RequestContext(user_id="testUser"))
     captured = _capture_owner(monkeypatch)
 
@@ -218,8 +217,7 @@ def test_handle_a2a_owner_never_falls_to_middleware_default(
 
 
 def test_owner_through_request_context_middleware(configured_token, monkeypatch):
-    """经过真实 RequestContextMiddleware 的 HTTP 入口：无身份头时 ctx.user_id 会被兜底为
-    请求体 userId / testUser，但会话归属仍取自声明 callerId，调用方之间不共享命名空间。"""
+    """经过真实中间件：ctx.user_id 被兜底为请求体 userId 时，会话归属仍取自声明 callerId，不共享命名空间。"""
     captured = _capture_owner(monkeypatch)
 
     async def _route(request: Request):
