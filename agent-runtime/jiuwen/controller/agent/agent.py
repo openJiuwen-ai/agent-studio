@@ -346,9 +346,11 @@ class Agent(BaseAgent):
         Returns:
             流式输出迭代器
         """
-        # 每次 astream 是一次独立执行：清理上一轮 ReAct/ToolUse 写入的 self.result，
-        # 避免 Controller/default 分支把旧结果当作本轮链级输出上报。
+        # 每次 astream 是一次独立执行：清理上一轮 ReAct/ToolUse 写入的 self.result
+        # 与上下文 result_message，避免 Controller/default 分支把旧结果当作本轮
+        # 链级输出上报（本轮失败未产出结果时应上报 None 而非上一轮回答）。
         self.result = None
+        self.context_manager.set_result_message("")
 
         # 准备执行环境
         (
