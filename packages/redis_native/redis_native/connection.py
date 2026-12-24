@@ -258,12 +258,13 @@ class ClusterPubSubSubscriber:
     pubsub 句柄推进游标，使调用方（如 runtime cancel 订阅重连重试）自动切换
     到下一节点，避免首节点下线导致订阅持续失败直到进程重启。
 
-    单节点连接不设 ``socket_timeout``：pubsub 为长连接阻塞读，若设 5s 默认
-    读超时会周期性 TimeoutError 断连续订；``socket_connect_timeout`` 仍保留
-    以保护建连阶段。连接开启 TCP keepalive（见 ``_socket_keepalive_options``），
-    使节点失联导致的半开连接在有限时间内暴露为连接异常，触发重连轮换。
-    连接由 NativePubSubHandle.aclose 级联关闭，未关闭的残余连接由本对象
-    aclose 兜底关闭。
+    单节点连接显式 ``socket_timeout=None``：pubsub 为长连接阻塞读，redis-py 8
+    的 ``Redis.__init__`` 缺省 ``socket_timeout=5``，不显式关闭会被 5s 默认读
+    超时周期性截断重连（redis-py 6 的阻塞读还会回退到连接层 socket_timeout）；
+    ``socket_connect_timeout`` 仍保留以保护建连阶段。连接开启 TCP keepalive
+    （见 ``_socket_keepalive_options``），使节点失联导致的半开连接在有限时间
+    内暴露为连接异常，触发重连轮换。连接由 NativePubSubHandle.aclose 级联关闭，
+    未关闭的残余连接由本对象 aclose 兜底关闭。
     """
 
     def __init__(self, settings: RedisProviderSettings) -> None:
@@ -299,6 +300,9 @@ class ClusterPubSubSubscriber:
             "port": port,
             "db": 0,
             "max_connections": settings.max_connections,
+            # 显式 None：redis-py 8 的 Redis.__init__ 缺省 socket_timeout=5s，
+            # 省略会按版本退化为 5s 读超时导致空闲订阅周期性超时重连丢消息
+            "socket_timeout": None,
             "socket_connect_timeout": settings.socket_connect_timeout,
             "decode_responses": settings.text_mode,
             "socket_keepalive": True,

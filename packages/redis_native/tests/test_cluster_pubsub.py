@@ -73,9 +73,9 @@ class TestClusterPubSubSubscriber:
         assert len(built_clients) == 3
         hosts_ports = [(kw["host"], kw["port"]) for _c, kw in built_clients]
         assert hosts_ports == [("h1", 7000), ("h2", 6379), ("h1", 7000)]
-        # 不设 socket_timeout（阻塞长连接不能被默认读超时截断）
+        # 显式关闭读超时（阻塞长连接不能被 redis-py 默认 5s 读超时截断）
         for _client, kwargs in built_clients:
-            assert "socket_timeout" not in kwargs
+            assert kwargs["socket_timeout"] is None
             assert kwargs["socket_connect_timeout"] == 3.0
             assert kwargs["password"] == "secret"
             assert kwargs["decode_responses"] is True
