@@ -70,6 +70,37 @@ from openjiuwen.extensions.tracer_otel.semconv import (
 )
 from opentelemetry.trace import Status, StatusCode
 
+
+def _http_execution_id() -> str:
+    """读取本次 HTTP 请求的 execution_id；QA 恢复时它可能与会话 saved_exec_id 不同。"""
+    try:
+        from agent_runtime.context.request_context import _request_ctx
+
+        return str(getattr(_request_ctx.get(), "execution_id", "") or "")
+    except Exception:  # noqa: BLE001 - 无请求上下文时退回 metadata 登记
+        return ""
+
+
+def _register_workflow_root_trace(
+    session_id: str,
+    trace_id: str,
+    span_id: str,
+    correlation_id: str,
+    metadata_execution_id: str,
+) -> None:
+    """登记工作流根 Span；HTTP execution_id 与 metadata 不一致时双写，供恢复请求命中。"""
+    from agent_runtime.common.otel_trace_context import register_session_trace
+
+    register_session_trace(
+        session_id, trace_id, span_id, correlation_id, metadata_execution_id
+    )
+    http_execution_id = _http_execution_id()
+    if http_execution_id and http_execution_id != metadata_execution_id:
+        register_session_trace(
+            session_id, trace_id, span_id, correlation_id, http_execution_id
+        )
+
+
 # 工作流插件 / MCP：component_type 为类名，上游仅按 "Tool" 子串打 execute_tool
 _WORKFLOW_TOOL_COMPONENT_TYPES = frozenset({"FlowApi", "FlowMcp"})
 _OPERATION_NAME_EXECUTE_TOOL = "execute_tool"
@@ -217,7 +248,6 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
             return
         from agent_runtime.common.otel_trace_context import (
             get_business_trace_id,
-            register_session_trace,
             set_otel_trace_context,
         )
 
@@ -225,7 +255,7 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
         trace_hex = format(span_ctx.trace_id, "032x")
         span_hex = format(span_ctx.span_id, "016x")
         set_otel_trace_context(trace_hex, span_hex, correlation_id)
-        register_session_trace(
+        _register_workflow_root_trace(
             str(kwargs.get("session_id") or ""),
             trace_hex,
             span_hex,

@@ -77,7 +77,17 @@ def clear_session_trace(session_id: str, execution_id: str = "") -> None:
         if not entries:
             return
         if execution_id:
-            entries.pop(str(execution_id), None)
+            removed = entries.pop(str(execution_id), None)
+            # QA 恢复可能把同一根 Span 登记到 saved_exec_id 与本次 HTTP
+            # execution_id 两个键上；清掉本执行时一并去掉同 trace/span 的别名。
+            if removed is not None:
+                alias_keys = [
+                    alias
+                    for alias, value in entries.items()
+                    if value[0] == removed[0] and value[1] == removed[1]
+                ]
+                for alias in alias_keys:
+                    entries.pop(alias, None)
             if not entries:
                 _session_registry.pop(key, None)
         else:

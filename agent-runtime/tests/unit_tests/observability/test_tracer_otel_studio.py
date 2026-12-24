@@ -1096,3 +1096,24 @@ async def test_knowledge_retrieval_miss_sets_document_count_zero():
     attrs = span.attributes or {}
     assert attrs.get(RETRIEVAL_DOCUMENT_COUNT) == 0
     assert attrs.get(RETRIEVAL_KNOWLEDGE_BASE) == "kb-bank-faq"
+
+
+def test_resume_registers_http_execution_id_alias():
+    """QA 恢复时 metadata 仍是 saved_exec_id，HTTP 层按本次 execution_id 读取。"""
+    from agent_runtime.common import otel_trace_context as otc
+    from agent_runtime.context.request_context import RequestContext, _request_ctx
+    from agent_runtime.observability.tracer_otel_studio import (
+        _register_workflow_root_trace,
+    )
+
+    otc.clear_session_trace("conv-resume")
+    token = _request_ctx.set(RequestContext(execution_id="http-exec"))
+    try:
+        _register_workflow_root_trace(
+            "conv-resume", "a" * 32, "b" * 16, "corr", "saved-exec"
+        )
+        assert otc.get_session_trace("conv-resume", "saved-exec") is not None
+        assert otc.get_session_trace("conv-resume", "http-exec") is not None
+    finally:
+        _request_ctx.reset(token)
+        otc.clear_session_trace("conv-resume")

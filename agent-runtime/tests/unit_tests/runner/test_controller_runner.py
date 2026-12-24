@@ -202,5 +202,27 @@ class TestControllerRunBlockingExitJoin:
         assert result == "ok"
 
 
+def test_controller_root_span_registers_session_trace():
+    from types import SimpleNamespace
+
+    from agent_runtime.common import otel_trace_context as otc
+    from agent_runtime.runner.controller_runner import _register_controller_root_trace
+
+    span = SimpleNamespace(
+        get_span_context=lambda: SimpleNamespace(
+            is_valid=True, trace_id=int("a" * 32, 16), span_id=int("b" * 16, 16)
+        )
+    )
+    otc.clear_session_trace("conv-ctrl")
+    try:
+        _register_controller_root_trace(span, "conv-ctrl", "exec-ctrl")
+        hit = otc.get_session_trace("conv-ctrl", "exec-ctrl")
+        assert hit is not None
+        assert hit[0] == "a" * 32
+        assert hit[1] == "b" * 16
+    finally:
+        otc.clear_session_trace("conv-ctrl")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

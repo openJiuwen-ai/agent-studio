@@ -25,8 +25,6 @@ from agent_runtime.common.otel_trace_context import (
     clear_session_trace,
     get_session_trace,
 )
-# 预取上限：为让响应头带上真实 trace_id，最多缓冲到根 Span 登记出现。
-_PREFETCH_MAX_EVENTS = 8
 from agent_runtime.serve.execution_events import ExecutionEventStream, copy_json_event, execution_json_default
 from agent_runtime.runner.controller_runner import ControllerRunner
 from agent_runtime.runner.react_agent_runner import ReActAgentRunner
@@ -73,6 +71,19 @@ from agent_runtime.serve.apis.run_check import (
 )
 # 注：N2L chat 端点已随 agent_builder 抽离到 studio-builder 镜像（agent_builder/serve/apis/n2l_api.py），
 # runtime 不再 import agent_builder.nl_to_agent.nl2（避免 runtime→agent_builder 耦合）。
+
+# 工作流根 Span 在首帧之后才登记；最多缓冲到登记出现。智能体路径不会登记，
+# 延长预取只会把首包压到模型首 token 之后，故保持 1 帧。
+_PREFETCH_MAX_EVENTS = 8
+_AGENT_PREFETCH_EVENTS = 1
+_AGENT_IR_MODES = frozenset({"ReAct", "Controller", "PlanExecute"})
+
+
+def _prefetch_max_events(mode: str) -> int:
+    """工作流等待根 Span 登记；ReAct/Controller 只预取首帧。"""
+    if mode in _AGENT_IR_MODES:
+        return _AGENT_PREFETCH_EVENTS
+    return _PREFETCH_MAX_EVENTS
 
 
 #  全局安全修复：body header 默认不参与可信构造
@@ -295,12 +306,13 @@ async def _execute_ir(req: ExecutionRequest, request: Request, *, structured_out
             ),
             structured_output=structured_output,
         )
-        # issue 1754：根 Span 在首个事件产出之后才建立；为让响应头带上真实 trace_id，
-        # 最多缓冲 _PREFETCH_MAX_EVENTS(=8) 帧等待登记出现（正常 1~2 帧即命中，
-        # 8 为长首 token 场景的兜底上限：期间 HTTP 头未提交，超限则按空头继续）。
+        # issue 1754：仅工作流路径延长预取，等待层根 Span 登记后再提交响应头。
+        # ReAct/Controller 不会走该登记（Controller 根 Span 在 runner 启动时自行登记），
+        # 固定 1 帧，避免把 start/chain 帧压到模型首 token 之后。
         _first_events = []
+        _prefetch_limit = _prefetch_max_events(mode)
         try:
-            for _ in range(_PREFETCH_MAX_EVENTS):
+            for _ in range(_prefetch_limit):
                 _first_events.append(await anext(gen))
                 # 根 Span 建立前的帧无法带 trace_id；登记出现即停止预取
                 if get_session_trace(req.conversation_id, execution_id):

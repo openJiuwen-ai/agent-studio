@@ -6,7 +6,11 @@ from types import SimpleNamespace
 import pytest
 
 from agent_runtime.common import otel_trace_context as otc
-from agent_runtime.serve.apis.orchestration import _inject_otel_ids, _resolve_execution_id
+from agent_runtime.serve.apis.orchestration import (
+    _inject_otel_ids,
+    _prefetch_max_events,
+    _resolve_execution_id,
+)
 
 TID = "c" * 32
 SID = "d" * 16
@@ -52,6 +56,14 @@ def _fake_request(execution_id=None):
 
 def _fake_req(headers=None):
     return SimpleNamespace(headers=headers or {})
+
+
+def test_prefetch_max_events_is_one_for_agent_modes():
+    assert _prefetch_max_events("ReAct") == 1
+    assert _prefetch_max_events("Controller") == 1
+    assert _prefetch_max_events("PlanExecute") == 1
+    assert _prefetch_max_events("workflow") == 8
+    assert _prefetch_max_events("") == 8
 
 
 def test_resolve_execution_id_prefers_middleware_state():

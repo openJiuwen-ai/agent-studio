@@ -38,6 +38,28 @@ from agent_runtime.common.background_task import (
 )
 
 
+def _register_controller_root_trace(span, session_id: str, execution_id: str) -> None:
+    """Controller 根 Span 在首帧前已建立，同步登记供 HTTP 层读取。"""
+    if span is None or not session_id:
+        return
+    span_ctx = span.get_span_context()
+    if span_ctx is None or not span_ctx.is_valid:
+        return
+    from agent_runtime.common.otel_trace_context import (
+        get_business_trace_id,
+        register_session_trace,
+        set_otel_trace_context,
+    )
+
+    trace_hex = format(span_ctx.trace_id, "032x")
+    span_hex = format(span_ctx.span_id, "016x")
+    correlation_id = get_business_trace_id()
+    set_otel_trace_context(trace_hex, span_hex, correlation_id)
+    register_session_trace(
+        str(session_id), trace_hex, span_hex, correlation_id, str(execution_id or "")
+    )
+
+
 def _bind_request_span(span, ir_json: dict) -> None:
     """把 IR 的智能体身份写到请求级根 span 上（span 名随后更新）。"""
     if span is None or not isinstance(ir_json, dict):
@@ -140,6 +162,9 @@ class ControllerRunner:
                     if _value:
                         span.set_attribute(_attr, str(_value))
                 token = otel_context.attach(otel_trace.set_span_in_context(span))
+                _register_controller_root_trace(
+                    span, req.conversation_id or "", execution_id or ""
+                )
             except Exception as exc:
                 workflow_logger.debug("Failed to start request root span: %s", exc)
                 span = None

@@ -74,6 +74,18 @@ def test_concurrent_executions_are_isolated():
     assert otc.get_session_trace("s1", "exec-b") is not None
 
 
+def test_clear_removes_resume_alias_with_same_span():
+    """QA 恢复双写 saved_exec_id 与 HTTP execution_id 后，按 HTTP 键清理应去掉别名。"""
+    otc.register_session_trace("s1", TID, SID, "corr", "saved-exec")
+    otc.register_session_trace("s1", TID, SID, "corr", "http-exec")
+    otc.register_session_trace("s1", "c" * 32, "d" * 16, "corr-b", "exec-b")
+
+    otc.clear_session_trace("s1", "http-exec")
+    assert otc.get_session_trace("s1", "http-exec") is None
+    assert otc.get_session_trace("s1", "saved-exec") is None
+    assert otc.get_session_trace("s1", "exec-b") is not None
+
+
 def test_latest_entry_when_execution_id_absent():
     otc.register_session_trace("s1", "a" * 32, "b" * 16, "corr-a", "exec-a")
     otc.register_session_trace("s1", "c" * 32, "d" * 16, "corr-b", "exec-b")
