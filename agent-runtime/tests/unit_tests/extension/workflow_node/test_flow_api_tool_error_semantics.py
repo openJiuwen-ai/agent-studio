@@ -14,6 +14,9 @@ class _FakeApi:
         self._result = result
         self.card = type("Card", (), {"name": "healthtag"})()
 
+    async def invoke(self, inputs, **kwargs):
+        return await self.ainvoke(inputs, **kwargs)
+
     async def ainvoke(self, inputs, **kwargs):
         if isinstance(self._result, Exception):
             raise self._result

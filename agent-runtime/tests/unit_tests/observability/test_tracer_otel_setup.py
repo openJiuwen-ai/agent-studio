@@ -7,11 +7,11 @@ M1 评审关注点固化：StudioOtelWorkflowHandler 子类导入失败（openji
 私有符号缺失/改名）时，回退官方 OtelWorkflowHandler，OTel 不静默停用。
 """
 import builtins
+import threading
+import time
+from unittest.mock import MagicMock
 
 import pytest
-from unittest.mock import MagicMock
-import threading
-
 from openjiuwen.core.session.tracer import TracerHandlerRegistry
 from openjiuwen.extensions.tracer_otel.handler import OtelWorkflowHandler
 
@@ -57,13 +57,13 @@ async def test_fallbacks_to_official_handler_when_studio_unavailable(monkeypatch
     otel_handler, original_parent = _snapshot_explicit_parent()
     try:
         TracerHandlerRegistry.clear()
-        tracer_otel_mod._otel_tracer = None
+        setattr(tracer_otel_mod, "_otel_tracer", None)
         tracer_otel_mod.setup_otel_tracer()
         handlers = TracerHandlerRegistry.get_workflow_handlers()
         assert isinstance(handlers.get("otel_workflow"), OtelWorkflowHandler)
     finally:
         tracer_otel_mod.settings.otel.enabled = prev_enabled
-        tracer_otel_mod._otel_tracer = None
+        setattr(tracer_otel_mod, "_otel_tracer", None)
         TracerHandlerRegistry.clear()
         _restore_explicit_parent(otel_handler, original_parent)
 
@@ -173,7 +173,7 @@ class TestSetupOtelTracerThreadSafety:
                 create_calls.append(1)
             # 放大竞态窗口：若没有锁，其余线程会在这里再次进入创建逻辑
             time.sleep(0.05)
-            tracer_otel_mod._otel_tracer = fake_tracer
+            setattr(tracer_otel_mod, "_otel_tracer", fake_tracer)
             return fake_tracer
 
         monkeypatch.setattr(tracer_otel_mod, "_create_otel_tracer", fake_create)

@@ -26,6 +26,18 @@ def scope_ctx():
     _request_ctx.reset(token)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_ambient_user_id():
+    """create_agent_session_with_trace 播种 user_id 后不清理；用例结束必须复位，
+    否则后续 identity 用例会读到本文件留下的 ambient user_id。
+    """
+    user_id_var = getattr(trace_compat, "_CURRENT_USER_ID")
+    prev = user_id_var.get()
+    user_id_var.set(None)
+    yield
+    user_id_var.set(prev)
+
+
 @requires_wf_scope
 def test_workflow_session_carries_env_scope(monkeypatch, scope_ctx):
     captured = {}

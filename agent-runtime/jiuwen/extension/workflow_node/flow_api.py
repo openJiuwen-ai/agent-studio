@@ -166,7 +166,9 @@ class _ErrorRaisingApi:
         return getattr(self._api, name)
 
     async def invoke(self, inputs, **kwargs):
-        outputs = await self._api.ainvoke(inputs, **kwargs)
+        # 保持生产调用契约：FlowApi / RestfulApiToolNew 都以 invoke 为入口，
+        # invoke 再委托 ainvoke。直调 ainvoke 会跳过工具自身的 invoke 位点。
+        outputs = await self._api.invoke(inputs, **kwargs)
         _raise_if_api_error(outputs)
         return outputs
 
