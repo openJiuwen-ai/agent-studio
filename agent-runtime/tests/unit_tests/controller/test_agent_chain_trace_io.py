@@ -276,6 +276,22 @@ def test_real_history_does_not_reuse_previous_turn_assistant():
     assert agent._collect_chain_output() == "explicit-result"
 
 
+def test_current_turn_lookup_combines_boundary_and_latest_user():
+    """start_index 边界与最近 user 边界同时生效：不返回最近 user 之前的 assistant。"""
+    agent, history = _real_agent_with_history(
+        [
+            ConversationMessage(role="user", content="Q1"),
+            ConversationMessage(role="assistant", content="A1"),
+            ConversationMessage(role="user", content="Q2"),
+        ]
+    )
+    lookup = agent.context_manager.get_latest_assistant_message_in_current_turn
+
+    assert lookup(start_index=1) is None
+    history.msgs.append(ConversationMessage(role="assistant", content="A2"))
+    assert lookup(start_index=1).content == "A2"
+
+
 @pytest.mark.asyncio
 async def test_astream_resets_previous_result_message_before_collecting_output():
     """复用 Agent 实例时，上一轮 result_message 不得被当作本轮链级输出上报。"""

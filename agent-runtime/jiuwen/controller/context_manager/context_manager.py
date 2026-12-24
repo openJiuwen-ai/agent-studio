@@ -456,16 +456,13 @@ class ContextManager:
 
         仅在最近一条 user 消息之后查找；当前轮尚未产出 assistant 回复
         （如提前失败）时返回 None，避免把上一轮回答误当作本轮输出。
-        传入 ``start_index``（执行起始历史长度）时只在该边界之后查找，
-        覆盖"本轮尚未追加 user 消息即失败"的场景，不误采上一轮回答。
+        传入 ``start_index``（执行起始历史长度）时先截取该边界之后的消息，
+        覆盖"本轮尚未追加 user 消息即失败"的场景，并同样以最近一条 user
+        消息为界，不返回其之前的 assistant 回复。
         """
         messages = self.engine.get_messages()
         if start_index is not None:
-            produced = messages[max(0, start_index):]
-            for msg in reversed(produced):
-                if msg.role == "assistant":
-                    return msg
-            return None
+            messages = messages[max(0, start_index):]
         for msg in reversed(messages):
             if msg.role == "user":
                 return None
