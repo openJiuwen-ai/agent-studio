@@ -70,6 +70,7 @@ public class A2aRegistrationService {
     // runtime 探活用 HTTP 客户端（进程级复用，连接超时与 healthTimeoutMs 对齐）
     private final HttpClient healthHttpClient;
     private volatile long lastHealthWarnMillis = 0L;
+    private volatile long lastHealthConfigWarnMillis = 0L;
 
     // 有界队列 + 队列满时丢弃：RDC 不可达时每个心跳会阻塞到 HTTP 超时，若使用无界队列，
     // 每 10s 提交的新批次会持续积压，心跳延迟超过 RDC TTL 后引发批量过期重注册；
@@ -187,6 +188,21 @@ public class A2aRegistrationService {
         if (!rdcProperties.isEnabled()) {
             return;
         }
+        // 探活是同步 HTTP 调用（最长 health-timeout-ms），与心跳派发一起放到 heartbeatExecutor，
+        // 不占用 Spring 默认单线程调度器，避免 runtime 不可达时拖延其他 @Scheduled 任务
+        CompletableFuture.runAsync(this::heartbeatIfRuntimeHealthy, heartbeatExecutor)
+            .exceptionally(ex -> {
+                log.warn("A2A heartbeat round failed: {}", ex.toString());
+                return null;
+            });
+    }
+
+    /**
+     * 探活通过后向 heartbeatExecutor 派发各实例心跳
+     *
+     * <p>同步执行，供 {@link #heartbeatAll()} 异步调用，单测也可直接调用验证。</p>
+     */
+    void heartbeatIfRuntimeHealthy() {
         if (!isRuntimeHealthy()) {
             return;
         }
@@ -209,11 +225,13 @@ public class A2aRegistrationService {
      * 心跳前探测 runtime 是否存活
      *
      * <p>runtime 宕机后 manager 仍在续期，RDC 侧实例一直显示健康，调用方持续拿到不可达的地址。
-     * 探活失败（非 2xx / 不可达 / 超时）时跳过本轮心跳，实例 TTL 到期后由 RDC 自动下线；
+     * 探活失败（连接失败 / 超时 / 非 2xx 且非 404）时跳过本轮心跳，实例 TTL 到期后由 RDC 自动下线；
      * runtime 恢复后心跳续跑，若实例已过期则返回 404 走重注册分支自愈。
+     * 404 说明主机可达但路径不存在，视为探活地址配置错误（如误配到只放行 /a2a 路径的 adapter 端口）：
+     * 告警但不阻断心跳，避免配置错误导致全部实例在 RDC 侧 TTL 过期下线。
      * 未配置 {@code rdc.runtime-health-url} 时不探活，保持原有行为。</p>
      *
-     * @return runtime 存活（或未配置探活）返回 true
+     * @return runtime 存活（或未配置探活 / 探活地址配置错误）返回 true
      */
     private boolean isRuntimeHealthy() {
         String healthUrl = rdcProperties.getRuntimeHealthUrl();
@@ -230,6 +248,10 @@ public class A2aRegistrationService {
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
                 return true;
             }
+            if (response.statusCode() == 404) {
+                warnRuntimeHealthMisconfigured();
+                return true;
+            }
             warnRuntimeUnhealthy("HTTP " + response.statusCode());
             return false;
         } catch (InterruptedException e) {
@@ -239,6 +261,19 @@ public class A2aRegistrationService {
         } catch (Exception e) {
             warnRuntimeUnhealthy(e.toString());
             return false;
+        }
+    }
+
+    /**
+     * 探活地址配置错误（404）告警限频输出
+     */
+    private void warnRuntimeHealthMisconfigured() {
+        long now = System.currentTimeMillis();
+        if (now - lastHealthConfigWarnMillis >= HEALTH_WARN_INTERVAL_MS) {
+            lastHealthConfigWarnMillis = now;
+            log.error("A2A runtime health url returned 404, treated as misconfiguration and keep heartbeat; "
+                + "rdc.runtime-health-url should point to the runtime main port, e.g. "
+                + "http://studio-runtime:31014/v1/health (31016 is the A2A adapter port, /v1/health is not served there)");
         }
     }
 
