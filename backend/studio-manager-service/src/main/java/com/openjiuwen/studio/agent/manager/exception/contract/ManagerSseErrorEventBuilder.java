@@ -113,18 +113,7 @@ public class ManagerSseErrorEventBuilder {
             throw new IllegalStateException(
                 "i18n resolution returned blank for key=" + key + " locale=" + locale);
         }
-        if (passthroughFallback != null && !passthroughFallback.isBlank()) {
-            return passthroughFallback;
-        }
-        if (result != null && !result.isBlank()) {
-            return result;
-        }
-        throw new IllegalStateException(
-            "i18n resolution returned blank for key=" + key + " locale=" + locale);
-    }
-
-    private static String firstNonBlank(String first, String fallback) {
-        return first != null && !first.isBlank() ? first : fallback;
+        return result;
     }
 
     /** 字段级回退链的第二跳：字段文案缺失时回退到 message（mapper 兜底之外的双保险）。 */

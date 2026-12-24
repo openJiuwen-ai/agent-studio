@@ -236,15 +236,16 @@ class RuntimeUserIdStreamProfileMatrixTest {
             when(agentServiceProxyService.establishExecutionScope(any(HttpHeaders.class))).thenReturn(scope);
             ServiceWorkflowRunReq body = new ServiceWorkflowRunReq();
             when(runtimeClient.runWorkflowWithConversation(any(), any(), any(), any(), any(), any(), any(), any(),
-                any())).thenReturn(ResponseEntity.ok("feign-ok"));
+                any(), any(), any())).thenReturn(ResponseEntity.ok("feign-ok"));
 
             Object result = controller.runAssetsWorkflow("p0", "ws0", "env0", "wf0", "c0", null, false, body,
                 new HttpHeaders());
 
-            assertThat(result).isEqualTo("feign-ok");
+            assertThat(((ResponseEntity<?>) result).getBody()).isEqualTo("feign-ok");
             verify(agentServiceProxyService).ensureEnvironmentCache("p0", "ws0", "env0");
             verify(runtimeClient).runWorkflowWithConversation(eq("token"), isNull(), eq("p0"), eq("wf0"), eq("c0"),
-                eq("ws0"), eq("env0"), isNull(), eq(body));
+                eq("ws0"), eq("env0"), isNull(), eq(body),
+                eq(Boolean.FALSE), isNull());
         }
     }
 
@@ -265,14 +266,15 @@ class RuntimeUserIdStreamProfileMatrixTest {
             when(agentServiceProxyService.establishExecutionScope(any(HttpHeaders.class))).thenReturn(scope);
             ServiceWorkflowRunReq body = new ServiceWorkflowRunReq();
             when(runtimeClient.runWorkflowWithConversation(any(), any(), any(), any(), any(), any(), any(), any(),
-                any())).thenReturn(ResponseEntity.ok("feign-ok"));
+                any(), any(), any())).thenReturn(ResponseEntity.ok("feign-ok"));
 
             controller.runAssetsWorkflow("p0", "ws0", null, "wf0", "c0", null, false, body, new HttpHeaders());
 
             verify(agentServiceProxyService).ensureEnvironmentCache("p0", "ws0", null);
             verify(agentServiceProxyService, never()).resolveEnvironmentId(anyString(), any(), any());
             verify(runtimeClient).runWorkflowWithConversation(eq("token"), isNull(), eq("p0"), eq("wf0"), eq("c0"),
-                eq("ws0"), isNull(), isNull(), eq(body));
+                eq("ws0"), isNull(), isNull(), eq(body),
+                eq(Boolean.FALSE), isNull());
         }
     }
 
@@ -294,15 +296,16 @@ class RuntimeUserIdStreamProfileMatrixTest {
             when(agentServiceProxyService.establishExecutionScope(any(HttpHeaders.class))).thenReturn(scope);
             ServiceRunAgentReq body = new ServiceRunAgentReq();
             when(runtimeClient.runAgentWithConversation(any(), any(), any(), any(), any(), any(), any(), any(), any(),
-                any(), any(), any())).thenReturn(ResponseEntity.ok("feign-ok"));
+                any(), any(), any(), any(), any())).thenReturn(ResponseEntity.ok("feign-ok"));
 
             Object result = controller.runAssetsAgentWithConversation("p0", "ws0", null, "ag0", "c0", null, null,
                 false, body, new HttpHeaders(), "env0");
 
-            assertThat(result).isEqualTo("feign-ok");
+            assertThat(((ResponseEntity<?>) result).getBody()).isEqualTo("feign-ok");
             verify(agentServiceProxyService).ensureEnvironmentCache("p0", "ws0", "env0");
             verify(runtimeClient).runAgentWithConversation(eq("token"), any(), isNull(), eq("p0"), eq("ag0"), eq("c0"),
-                eq("ws0"), isNull(), isNull(), isNull(), eq("env0"), eq(body));
+                eq("ws0"), isNull(), isNull(), isNull(), eq("env0"), eq(body),
+                eq(Boolean.FALSE), isNull());
         }
     }
 
@@ -323,7 +326,7 @@ class RuntimeUserIdStreamProfileMatrixTest {
             when(agentServiceProxyService.establishExecutionScope(any(HttpHeaders.class))).thenReturn(scope);
             ServiceRunAgentReq body = new ServiceRunAgentReq();
             when(runtimeClient.runAgentWithConversation(any(), any(), any(), any(), any(), any(), any(), any(), any(),
-                any(), any(), any())).thenReturn(ResponseEntity.ok("feign-ok"));
+                any(), any(), any(), any(), any())).thenReturn(ResponseEntity.ok("feign-ok"));
 
             controller.runAssetsAgentWithConversation("p0", "ws0", null, "ag0", "c0", null, null, false, body,
                 new HttpHeaders(), null);
@@ -333,7 +336,8 @@ class RuntimeUserIdStreamProfileMatrixTest {
             verify(agentServiceProxyService, never()).resolveEnvironmentIdForSingleAgent(anyString(), any(),
                 anyString(), any());
             verify(runtimeClient).runAgentWithConversation(eq("token"), any(), isNull(), eq("p0"), eq("ag0"), eq("c0"),
-                eq("ws0"), isNull(), isNull(), isNull(), isNull(), eq(body));
+                eq("ws0"), isNull(), isNull(), isNull(), isNull(), eq(body),
+                eq(Boolean.FALSE), isNull());
         }
     }
 

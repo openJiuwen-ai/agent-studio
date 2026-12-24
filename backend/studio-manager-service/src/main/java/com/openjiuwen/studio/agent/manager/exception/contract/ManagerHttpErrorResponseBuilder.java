@@ -122,16 +122,7 @@ public class ManagerHttpErrorResponseBuilder {
             throw new IllegalStateException(
                 "i18n resolution returned blank for key=" + key + " locale=" + locale);
         }
-        if (fallback != null && !fallback.isBlank()) {
-            return fallback;
-        }
-        // COM-03 §4: fail-closed——异常/空串且无回退时抛出，由调用方兜底
-        throw new IllegalStateException(
-            "i18n resolution returned blank for key=" + key + " locale=" + locale);
-    }
-
-    private static String firstNonBlank(String first, String second) {
-        return first != null && !first.isBlank() ? first : second;
+        return result;
     }
 
     /** 字段级回退链的第二跳：字段文案缺失时回退到 message（mapper 兜底之外的双保险）。 */
