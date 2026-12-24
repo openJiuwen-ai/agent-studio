@@ -572,9 +572,9 @@ class WorkflowValidationServiceTest {
     }
 
     @Test
-    void validateRefTypeMatch_stringExpectedArrayActual_shouldReport() {
-        // C2 复核确认：string 入参引用 array 上游属真实类型不匹配（上游直传 list 非 JSON 字符串），
-        // 保持严格匹配避免把可拦截的类型不匹配放行到运行时
+    void validateRefTypeMatch_stringExpectedArrayActual_shouldPass() {
+        // !2886：runtime 对期望 string 的入参统一执行 str() 隐式强转，放行任意非空类型
+        // 避免存量不兼容（见 WorkflowValidationService.isSingleExpectedTypeCompatible）
         WorkflowFieldVO startData = new WorkflowFieldVO();
         startData.setName("data");
         startData.setType("array");
@@ -608,7 +608,7 @@ class WorkflowValidationServiceTest {
         java.util.Set<WorkflowValidationVOErrors> errors = new java.util.HashSet<>();
         ReflectionTestUtils.invokeMethod(service, "validateRefTypeMatch", nodeMap, refMap, pluginNode, pluginInput,
             errors);
-        assertFalse(errors.isEmpty(), "string 入参引用 array 上游应报类型不一致（保持严格匹配）");
+        assertTrue(errors.isEmpty(), "string 入参引用 array 上游应放行（运行时 str() 隐式强转）");
     }
 
     @Test
