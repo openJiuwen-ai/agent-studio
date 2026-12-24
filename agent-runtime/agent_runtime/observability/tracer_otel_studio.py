@@ -305,12 +305,9 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
         await super().on_post_invoke(invoke_id, outputs, inputs=inputs, **kwargs)
         # 引擎结束组件时触发的 on_call_done 不带 outputs，检索结果只在此事件中可用
         state = self._span_manager.get(invoke_id)
-        if (
-            outputs is not None
-            and state is not None
-            and state.recorded
-            and _is_retrieval_component_span(state.span)
-        ):
+        if outputs is None or state is None or not state.recorded:
+            return
+        if _is_retrieval_component_span(state.span):
             _annotate_retrieval_span_done(state.span, outputs)
 
     async def on_call_done(self, invoke_id: str, outputs=None, **kwargs):
