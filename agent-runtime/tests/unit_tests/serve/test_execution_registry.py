@@ -464,6 +464,31 @@ class TestSubscriber:
         assert pubsub.aclose.await_count == pubsub.unsubscribe.await_count
 
     @pytest.mark.asyncio
+    async def test_subscriber_closes_handle_when_unsubscribe_cancelled(self):
+        """unsubscribe 被取消（CancelledError）时 aclose 仍须执行并传播取消。"""
+        client = _make_redis()
+        pubsub = MagicMock()
+        pubsub.subscribe = AsyncMock()
+        pubsub.unsubscribe = AsyncMock(side_effect=asyncio.CancelledError)
+        pubsub.aclose = AsyncMock()
+
+        async def _listen():
+            raise ConnectionError("redis gone")
+            yield  # pragma: no cover 使其成为 async generator
+
+        pubsub.listen = _listen
+        client.pubsub_cap.pubsub = MagicMock(return_value=pubsub)
+        registry = ExecutionRegistry()
+
+        with _patch_redis(client), \
+             patch("agent_runtime.serve.execution_registry.SUBSCRIBER_RETRY_SECONDS", 0):
+            with pytest.raises(asyncio.CancelledError):
+                await registry.subscribe_runtime_cancel()
+
+        assert pubsub.unsubscribe.await_count == 1
+        assert pubsub.aclose.await_count == 1
+
+    @pytest.mark.asyncio
     async def test_subscriber_uses_pubsub_client_not_redis(self):
         """订阅通过 as_capability(PubSubCapability) 获取 pubsub 句柄,
         而非直接在 Redis 客户端上调用 pubsub()（集群模式下 RedisCluster 无 pubsub()）。

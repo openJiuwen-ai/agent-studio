@@ -282,15 +282,18 @@ class ExecutionRegistry:
             finally:
                 if pubsub is not None:
                     try:
-                        await pubsub.unsubscribe(CANCEL_CHANNEL)
-                    except Exception:  # noqa: BLE001 关闭路径容错
-                        pass
-                    # aclose 独立容错：unsubscribe 失败（如订阅节点已下线）时
-                    # 仍须释放句柄，否则集群单节点订阅连接随重试持续泄漏
-                    try:
-                        await pubsub.aclose()
-                    except Exception:  # noqa: BLE001 关闭路径容错
-                        pass
+                        try:
+                            await pubsub.unsubscribe(CANCEL_CHANNEL)
+                        except Exception:  # noqa: BLE001 关闭路径容错
+                            pass
+                    finally:
+                        # aclose 置于 finally 独立容错：unsubscribe 失败（如订阅
+                        # 节点已下线）或被取消时仍须释放句柄，否则集群单节点订阅
+                        # 连接随重试持续泄漏；取消语义不被吞掉
+                        try:
+                            await pubsub.aclose()
+                        except Exception:  # noqa: BLE001 关闭路径容错
+                            pass
             await asyncio.sleep(SUBSCRIBER_RETRY_SECONDS)
 
 
