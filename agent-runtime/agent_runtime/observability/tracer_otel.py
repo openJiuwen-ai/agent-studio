@@ -111,12 +111,23 @@ def _create_otel_tracer() -> Optional[Any]:
 
     otel_tracer = init_otel_tracer(config)
 
-    TracerHandlerRegistry.register_handler(
-        "otel_agent", OtelAgentHandler(otel_tracer, config)
-    )
-    TracerHandlerRegistry.register_handler(
-        "otel_workflow", _workflow_handler_cls(otel_tracer, config)
-    )
+    registered: list[str] = []
+    try:
+        TracerHandlerRegistry.register_handler(
+            "otel_agent", OtelAgentHandler(otel_tracer, config)
+        )
+        registered.append("otel_agent")
+        TracerHandlerRegistry.register_handler(
+            "otel_workflow", _workflow_handler_cls(otel_tracer, config)
+        )
+        registered.append("otel_workflow")
+    except Exception:
+        # 回滚本次半注册：否则 otel_agent 残留会让后续调用被
+        # _handlers_already_registered 判定为"已注册"而永久返回 None，
+        # 请求根 Span 与工作流 Span 在整个进程生命周期内静默缺失。
+        for name in registered:
+            TracerHandlerRegistry.unregister_handler(name)
+        raise
 
     # 注册全部成功后再写入单例：否则注册抛异常会留下半初始化缓存，
     # 后续调用直接返回 tracer 而跳过注册，agent/workflow span 静默不再导出。
@@ -141,4 +152,6 @@ def get_otel_tracer() -> Optional[Any]:
 def _handlers_already_registered() -> bool:
     from openjiuwen.core.session.tracer import TracerHandlerRegistry
     agent_handlers = TracerHandlerRegistry.get_agent_handlers()
-    return "otel_agent" in agent_handlers
+    workflow_handlers = TracerHandlerRegistry.get_workflow_handlers()
+    # 须两个 handler 都已注册才算初始化完成：仅 otel_agent 存在时视为半注册
+    return "otel_agent" in agent_handlers and "otel_workflow" in workflow_handlers

@@ -148,9 +148,49 @@ class TestSetupOtelTracerSingleton:
             "get_agent_handlers",
             classmethod(lambda cls: {"otel_agent": object()}),
         )
+        monkeypatch.setattr(
+            TracerHandlerRegistry,
+            "get_workflow_handlers",
+            classmethod(lambda cls: {"otel_workflow": object()}),
+        )
 
         assert tracer_otel_mod.setup_otel_tracer() is None
         init_mock.assert_not_called()
+
+    @staticmethod
+    def test_partial_registration_failure_rolls_back_and_retry_succeeds(monkeypatch):
+        """第二个 handler 注册失败须回滚 otel_agent，后续调用可恢复注册。"""
+        import openjiuwen.extensions.tracer_otel as extension
+
+        fake_tracer = MagicMock(name="fake-otel-tracer")
+        init_mock = MagicMock(return_value=fake_tracer)
+        monkeypatch.setattr(extension, "init_otel_tracer", init_mock)
+        monkeypatch.setattr(tracer_otel_mod.settings.otel, "enabled", True)
+
+        real_register = TracerHandlerRegistry.register_handler.__func__
+
+        def flaky_register(cls, name, handler):
+            if name == "otel_workflow":
+                raise ValueError("simulated: otel_workflow registration failed")
+            return real_register(cls, name, handler)
+
+        monkeypatch.setattr(
+            TracerHandlerRegistry, "register_handler", classmethod(flaky_register)
+        )
+        with pytest.raises(ValueError):
+            tracer_otel_mod.setup_otel_tracer()
+
+        # 半注册已回滚、单例未写入
+        assert "otel_agent" not in TracerHandlerRegistry.get_agent_handlers()
+        assert tracer_otel_mod.get_otel_tracer() is None
+
+        # 恢复后可重新初始化成功
+        monkeypatch.setattr(
+            TracerHandlerRegistry, "register_handler", classmethod(real_register)
+        )
+        assert tracer_otel_mod.setup_otel_tracer() is fake_tracer
+        assert "otel_agent" in TracerHandlerRegistry.get_agent_handlers()
+        assert "otel_workflow" in TracerHandlerRegistry.get_workflow_handlers()
 
 
 class TestSetupOtelTracerThreadSafety:
