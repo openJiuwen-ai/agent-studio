@@ -6,7 +6,9 @@ LLMChatService module defines an interface class to handle the interaction with 
 
 __all__ = ("LLMChatService",)
 
+
 import json
+import logging
 from typing import ClassVar, List, Dict, Any, Tuple, Type, Iterator
 
 from jiuwen.common.llm_service.base import ModelFactory
@@ -27,6 +29,129 @@ from jiuwen.orchestration.model_io.utils import (
     SupportUniMsgId,
 )
 from pydantic import Field as pydantic_Field, StrictStr
+
+_logger = logging.getLogger(__name__)
+
+
+async def _report_trace_event(trace_manager: Any, method_name: str, *args: Any) -> None:
+    """Report one trace lifecycle hook without letting a handler break the call."""
+    try:
+        await getattr(trace_manager, method_name)(*args)
+    except Exception:
+        _logger.warning("LLM trace hook %s failed", method_name, exc_info=True)
+
+
+def _content_text(value: Any) -> str:
+    """Flatten a message content value into plain text for trace reporting.
+
+    ``BaseMessage.content`` is allowed to be a ``list`` (multimodal), so the
+    accumulated stream text must never assume ``str`` only.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        parts: List[str] = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+def _append_stream_text(parts: List[str], text: str, is_final: bool = False) -> str:
+    """Accumulate one streamed text part and return the delta still to be emitted.
+
+    ``qwen._stream`` closes the stream with a frame whose content is the already
+    accumulated ``total_message`` and that carries the terminal ``finish_reason``.
+    Appending it blindly would duplicate the whole answer in the trace payload and
+    in any consumer that merges chunks by string concatenation, so such a terminal
+    frame only contributes the part that was never streamed. Ordinary repeated
+    deltas (e.g. ``"a"`` followed by ``"a"``) are still appended verbatim.
+    """
+    if not text:
+        return ""
+    if is_final:
+        accumulated = "".join(parts)
+        if text == accumulated:
+            return ""
+        if len(text) > len(accumulated) and text.startswith(accumulated):
+            # A cumulative frame carrying the full text so far: keep the frame's
+            # text as the accumulated value and emit only the unseen tail.
+            parts.clear()
+            parts.append(text)
+            return text[len(accumulated):]
+    parts.append(text)
+    return text
+
+
+def _trace_tool_calls(calls: List[Any]) -> List[Dict[str, Any]]:
+    """Serialise every tool call for the trace payload, skipping unnamed ones."""
+    serialised: List[Dict[str, Any]] = []
+    for call in calls:
+        name = _call_name(call)
+        if not name:
+            continue
+        serialised.append({
+            "name": name,
+            "arguments": _arguments_text(_call_args(call)),
+        })
+    return serialised
+
+
+def _iter_tool_calls(value: Any) -> List[Any]:
+    """Normalise ``AIMessage.tool_calls`` (``ToolCall`` or list of them) to a list."""
+    if not value:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [item for item in value if item]
+    return [value]
+
+
+def _call_name(call: Any) -> Any:
+    if isinstance(call, dict):
+        return call.get("name")
+    return getattr(call, "name", None)
+
+
+def _call_args(call: Any) -> Any:
+    if isinstance(call, dict):
+        return call.get("args", call.get("arguments"))
+    return getattr(call, "args", None)
+
+
+_FINAL_FINISH_REASONS = frozenset(
+    {"stop", "length", "tool_calls", "function_call", "content_filter"}
+)
+
+# ``qwen`` is the only registered model type and it tags assistant messages as
+# ``"assistant"``; core ``AIMessage`` uses ``"ai"``. Accept both so the service
+# works with either producer instead of failing on a naming difference.
+_AI_MESSAGE_TYPES = frozenset({"ai", "assistant"})
+
+
+def _is_final_chunk(chunk: Any) -> bool:
+    """Whether a stream chunk carries a terminal ``finish_reason``."""
+    usage = getattr(chunk, "usage_metadata", None)
+    finish_reason = usage.get("finish_reason") if isinstance(usage, dict) else getattr(
+        usage, "finish_reason", None
+    )
+    if not isinstance(finish_reason, str):
+        return False
+    return finish_reason.lower() in _FINAL_FINISH_REASONS
+
+
+def _arguments_text(value: Any) -> str:
+    """Normalise tool-call arguments to the string form used by ``FunctionCall``."""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(value)
 
 
 class _LLMRole:
@@ -156,7 +281,8 @@ class LLMChatService(
     async def ainvoke(self, inputs: InputType, **kwargs) -> MessageBatch:
         """chat_agent invoke"""
         utf_str = "utf-8"
-        trace_manager = self._before_action(inputs, kwargs)
+        trace_manager = await self._before_action(inputs, kwargs)
+        trace_tool_calls: List[Dict[str, Any]] = []
         try:
             query_dialog = self._ensure_query_dialog(inputs)
 
@@ -187,62 +313,129 @@ class LLMChatService(
 
             ss = chat_agent.invoke(inputs)
 
-            if ss.type == "ai":
-                res = Message(role="assistant", content=ss.content)
-                if ss.tool_calls.name:
-                    res.update(
-                        {
-                            "function_call": {
-                                "name": ss.tool_calls.name,
-                                "arguments": json.dumps(
-                                    ss.tool_calls.args, ensure_ascii=False
-                                ),
-                            }
+            if ss.type not in _AI_MESSAGE_TYPES:
+                raise RuntimeError(
+                    f"LLM response has unexpected message type: {ss.type!r}"
+                )
+            res = Message(role="assistant", content=ss.content)
+            calls = _iter_tool_calls(getattr(ss, "tool_calls", None))
+            first_name = _call_name(calls[0]) if calls else None
+            if first_name:
+                res.update(
+                    {
+                        "function_call": {
+                            "name": first_name,
+                            "arguments": _arguments_text(_call_args(calls[0])),
                         }
-                    )
-
-            return [res]
+                    }
+                )
+            # ``Message`` can only carry one function_call, but the trace payload
+            # has no such limit: report every call the model asked for.
+            trace_tool_calls = _trace_tool_calls(calls)
         except Exception as e:
-            await trace_manager.on_llm_error(e)
-            raise e
+            await _report_trace_event(trace_manager, "on_llm_error", e)
+            raise
+
+        # Success reporting stays outside the model try block: a trace handler
+        # failure must neither turn a completed call into an error nor trigger
+        # an extra on_llm_error after the successful call.
+        outputs: Dict[str, Any] = {"content": _content_text(res.get("content", ""))}
+        if trace_tool_calls:
+            outputs["tool_calls"] = trace_tool_calls
+        await _report_trace_event(trace_manager, "on_llm_end", outputs)
+        return [res]
 
     async def astream(self, inputs: InputType, **kwargs) -> Iterator[ListChunk[MessageChunk]]:
         """
         Used to read data from the response of an HTTP request in streaming mode.
         """
         utf_str = "utf-8"
-        trace_manager = asyncio.run(self._before_action(inputs, kwargs))
+        trace_manager = await self._before_action(inputs, kwargs)
+        content_parts: List[str] = []
+        tool_calls: List[Dict[str, Any]] = []
+        submitted = False
+        completed = False
+        # ``qwen._stream`` ends with a frame that carries the accumulated text and
+        # the terminal ``finish_reason``; remember it so a consumer that stops right
+        # after that frame is still reported as completed, not interrupted.
+        saw_final_frame = False
         try:
-            _, body = self._to_request_param(
-                self._ensure_query_dialog(inputs), stream_mode=True
-            )
-            chat_agent = ModelFactory().get_model(
-                model_type=self.model_source,
-                model_name=self.model,
-                temperature=self.temperature,
-                top_p=self.top_p,
-            )
-            functions = json.loads(body.decode(utf_str)).get("functions", [])
-            inputs = LanguageModelInput(
-                messages=ModelUtil.switch_message(
-                    json.loads(body.decode(utf_str))["messages"]
-                ),
-                tools=functions if functions else None,
-            )
+            try:
+                _, body = self._to_request_param(
+                    self._ensure_query_dialog(inputs), stream_mode=True
+                )
+                chat_agent = ModelFactory().get_model(
+                    model_type=self.model_source,
+                    model_name=self.model,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                )
+                functions = json.loads(body.decode(utf_str)).get("functions", [])
+                inputs = LanguageModelInput(
+                    messages=ModelUtil.switch_message(
+                        json.loads(body.decode(utf_str))["messages"]
+                    ),
+                    tools=functions if functions else None,
+                )
+                iterator = iter(chat_agent.stream(inputs))
+            except Exception as e:
+                submitted = True
+                await _report_trace_event(trace_manager, "on_llm_error", e)
+                raise
 
-            response = chat_agent.stream(inputs)
-            for ss in response:
-                if ss.type == "ai":
+            while True:
+                # Both pulling the next chunk and translating it into a
+                # Message are model-side work: any exception raised there is a
+                # model failure. Exceptions injected into this generator at
+                # ``yield`` (consumer athrow/close/cancel) happen outside this
+                # block and are handled in ``finally`` as an interruption.
+                try:
+                    ss = next(iterator)
+                    if ss.type not in _AI_MESSAGE_TYPES:
+                        continue
                     res = Message(role="assistant", content=ss.content)
-                    if ss.tool_calls.name:
-                        res.update({"name": ss.tool_calls.name})
-                        res.update({"arguments": ss.tool_calls.args})
-
-                    yield [res]
-
-        except Exception as e:
-            await trace_manager.on_llm_error(e)
-            raise e
+                    calls = _iter_tool_calls(getattr(ss, "tool_calls", None))
+                    if calls:
+                        first_name = _call_name(calls[0])
+                        if first_name:
+                            res.update({"name": first_name})
+                            res.update({
+                                "arguments": _arguments_text(_call_args(calls[0])),
+                            })
+                        tool_calls.extend(_trace_tool_calls(calls))
+                    is_final = _is_final_chunk(ss)
+                    text = _content_text(res.get("content", ""))
+                    delta = _append_stream_text(content_parts, text, is_final=is_final)
+                    if delta != text:
+                        # The terminal frame repeated already streamed text.
+                        # Re-emitting it would double the answer for consumers
+                        # that merge chunks by string concatenation
+                        # (``MessageChunk.__add__``), so only the unseen tail
+                        # (usually nothing) is kept.
+                        res.update({"content": delta})
+                    if is_final:
+                        saw_final_frame = True
+                except StopIteration:
+                    completed = True
+                    break
+                except Exception as e:
+                    submitted = True
+                    await _report_trace_event(trace_manager, "on_llm_error", e)
+                    raise
+                yield [res]
+        finally:
+            if completed or not submitted:
+                outputs: Dict[str, Any] = {"content": _content_text(content_parts)}
+                if tool_calls:
+                    outputs["tool_calls"] = tool_calls
+                if not (completed or saw_final_frame):
+                    # Consumer stopped early (break/aclose) before the model
+                    # finished, injected an exception, or the task was cancelled.
+                    # Close the span with the partial output instead of recording
+                    # an LLM error, so normal early stops do not pollute error
+                    # statistics.
+                    outputs["interrupted"] = True
+                await _report_trace_event(trace_manager, "on_llm_end", outputs)
 
     def _to_request_param(
         self, query_dialog: Dialog, stream_mode=False

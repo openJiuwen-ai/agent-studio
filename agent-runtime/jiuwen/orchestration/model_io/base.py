@@ -4,6 +4,8 @@
 from os import environ as os_environ
 from typing import ClassVar, Dict, Union, Tuple, Any
 
+import logging
+
 from jiuwen.insight.manager import TraceManager
 from jiuwen.insight.utils import get_instance_info
 from jiuwen.memory.conversation import ConversationMemory
@@ -20,6 +22,8 @@ from pydantic import (
     Field as pydantic_Field,
     ConfigDict,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class BaseModel(Invokable[InputType, MessageBatch], pydantic_BaseModel):
@@ -124,13 +128,21 @@ class BaseModel(Invokable[InputType, MessageBatch], pydantic_BaseModel):
                 ],
             ),
         )
-        await trace_manager.on_llm_start(inputs)
+        # A trace backend failure must not break the model call: on_llm_start is
+        # guarded the same way as the lifecycle hooks reported by subclasses.
+        try:
+            await trace_manager.on_llm_start(inputs)
+        except Exception:
+            _logger.warning("LLM trace hook on_llm_start failed", exc_info=True)
 
         if not self.url:
             mie = ModelInvokeError(
                 ModelErrStatus.MISS_ARGUMENTS,
                 "Url of model service is required but get empty/None.",
             )
-            await trace_manager.on_llm_error(mie)
+            try:
+                await trace_manager.on_llm_error(mie)
+            except Exception:
+                _logger.warning("LLM trace hook on_llm_error failed", exc_info=True)
             raise mie
         return trace_manager
