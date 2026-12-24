@@ -45,6 +45,7 @@ except ImportError:  # pragma: no cover
 from jiuwen.multi_agent.core.common.message_type import EnvelopeMetadata
 
 _TRACE_CONTEXT_KEY = "traceparent"
+_TRACESTATE_KEY = "tracestate"
 
 
 def _current_traceparent() -> str:
@@ -69,15 +70,32 @@ def _current_traceparent() -> str:
 
 
 def _trace_metadata():
-    """把当前活动 span 包成信封 metadata（无有效 span 时返回 None）。"""
-    traceparent = _current_traceparent()
+    """把当前活动 span 包成信封 metadata（无有效 span 时返回 None）。
+
+    经 W3C propagator 同时序列化 traceparent 与 tracestate（仅字符串，
+    EnvelopeMetadata.extra 会参与 to_dict 状态序列化），避免多智能体消息
+    丢失上游 vendor 追踪/采样上下文。
+    """
+    if TraceContextTextMapPropagator is None:
+        return None
+    try:
+        carrier: dict[str, str] = {}
+        TraceContextTextMapPropagator().inject(carrier)
+    except Exception as exc:
+        logger.debug("Failed to serialize current span context: %s", exc)
+        return None
+    traceparent = carrier.get(_TRACE_CONTEXT_KEY)
     if not traceparent:
         return None
-    return EnvelopeMetadata(extra={_TRACE_CONTEXT_KEY: traceparent})
+    extra = {_TRACE_CONTEXT_KEY: traceparent}
+    tracestate = carrier.get(_TRACESTATE_KEY)
+    if tracestate:
+        extra[_TRACESTATE_KEY] = tracestate
+    return EnvelopeMetadata(extra=extra)
 
 
 def _attach_envelope_context(envelope: MessageEnvelope):
-    """按信封携带的 traceparent 恢复发送方上下文，返回 detach token。
+    """按信封携带的 traceparent/tracestate 恢复发送方上下文，返回 detach token。
 
     只接受与本请求同一 trace 的信封上下文：中断恢复会从 Redis 恢复上一次
     请求排队的信封，其 traceparent 指向已结束的旧 trace；直接继承会让成员
@@ -85,13 +103,16 @@ def _attach_envelope_context(envelope: MessageEnvelope):
     """
     if otel_context is None or otel_trace is None or envelope.metadata is None:
         return None
-    traceparent = (envelope.metadata.extra or {}).get(_TRACE_CONTEXT_KEY)
+    extra = envelope.metadata.extra or {}
+    traceparent = extra.get(_TRACE_CONTEXT_KEY)
     if not traceparent:
         return None
+    carrier = {_TRACE_CONTEXT_KEY: traceparent}
+    tracestate = extra.get(_TRACESTATE_KEY)
+    if tracestate:
+        carrier[_TRACESTATE_KEY] = tracestate
     try:
-        ctx = TraceContextTextMapPropagator().extract(
-            {_TRACE_CONTEXT_KEY: traceparent}
-        )
+        ctx = TraceContextTextMapPropagator().extract(carrier)
         envelope_span_context = otel_trace.get_current_span(ctx).get_span_context()
         if not envelope_span_context.is_valid:
             return None

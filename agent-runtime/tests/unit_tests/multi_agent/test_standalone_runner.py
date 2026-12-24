@@ -25,6 +25,7 @@ import re
 from unittest.mock import MagicMock
 
 import pytest
+from opentelemetry import context as otel_context
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -276,6 +277,44 @@ class TestEnvelopeMetadataRoundTrip:
         assert extracted.is_valid is True
         assert f"{extracted.trace_id:032x}" == _TRACE_ID
         assert f"{extracted.span_id:016x}" == _SPAN_ID
+
+
+class TestTraceStatePropagation:
+    """信封同时携带 traceparent/tracestate，发送方与成员 span 保持 vendor 上下文。"""
+
+    @staticmethod
+    def test_trace_metadata_and_attach_preserve_tracestate(tracer):
+        parent_ctx = TraceContextTextMapPropagator().extract(
+            {"traceparent": _TRACEPARENT, "tracestate": "vendor=value"}
+        )
+        token = otel_context.attach(parent_ctx)
+        try:
+            with tracer.start_as_current_span("sender"):
+                metadata = sr._trace_metadata()
+        finally:
+            otel_context.detach(token)
+
+        assert metadata is not None
+        assert metadata.extra["tracestate"] == "vendor=value"
+        assert re.fullmatch(
+            r"00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}",
+            metadata.extra["traceparent"],
+        )
+
+        envelope = SendMessageEnvelope(
+            message="payload",
+            sender="agent-a",
+            recipient="agent-b",
+            metadata=metadata,
+        )
+        attach_token = sr._attach_envelope_context(envelope)
+        try:
+            ctx = otel_trace.get_current_span().get_span_context()
+            assert ctx.is_valid is True
+            assert ctx.trace_id == int(_TRACE_ID, 16)
+            assert ctx.trace_state.get("vendor") == "value"
+        finally:
+            sr._detach_context(attach_token)
 
 
 class TestProcessingTaskContext:
