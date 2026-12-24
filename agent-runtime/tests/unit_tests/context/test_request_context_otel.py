@@ -131,6 +131,37 @@ class RequestContextOtelTest(unittest.IsolatedAsyncioTestCase):
         root = next(s for s in self.exporter.get_finished_spans() if s.name == "workflow")
         self.assertEqual(root.parent.span_id, server_ctx.span_id)
 
+    async def test_zero_sample_rate_drops_children_of_local_server_span(self):
+        """本地已采样 server span 存在时，OTEL_SAMPLE_RATE=0 仍须拒绝导出业务 Span。"""
+        from unittest.mock import patch
+        from opentelemetry.sdk.trace.sampling import ParentBasedTraceIdRatio
+
+        zero_provider = TracerProvider(sampler=ParentBasedTraceIdRatio(0.0))
+        zero_exporter = InMemorySpanExporter()
+        zero_provider.add_span_processor(SimpleSpanProcessor(zero_exporter))
+        zero_tracer = zero_provider.get_tracer("zero-rate")
+        seen = {}
+
+        async def downstream(_request):
+            ctx = trace.get_current_span().get_span_context()
+            seen["span_id"] = ctx.span_id
+            seen["sampled"] = int(ctx.trace_flags) & 1
+            with zero_tracer.start_as_current_span("business"):
+                await asyncio.sleep(0)
+            return Response("ok")
+
+        try:
+            with self.tracer.start_as_current_span("http.server") as server_span:
+                with patch("agent_runtime.common.config.settings") as fake_settings:
+                    fake_settings.otel.sample_rate = 0.0
+                    await self.middleware.dispatch(self.request(), downstream)
+                server_ctx = server_span.get_span_context()
+            self.assertEqual(seen["span_id"], server_ctx.span_id)
+            self.assertEqual(seen["sampled"], 0)
+            self.assertEqual(len(zero_exporter.get_finished_spans()), 0)
+        finally:
+            zero_provider.shutdown()
+
     async def test_exception_restores_incoming_context(self):
         async def failing(_request):
             raise RuntimeError("isolated-test-error")

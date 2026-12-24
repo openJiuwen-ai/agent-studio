@@ -72,10 +72,11 @@ def sanitize_inbound_parent_context(context, sample_rate: float | None = None):
     """``OTEL_SAMPLE_RATE<=0`` 时清除入站远端父 Span 的 SAMPLED 标志。
 
     W3C ``ParentBased`` 采样器跟随父 Span 的 sampled 标志：若调用方携带
-    ``traceparent: ...-01``，``OTEL_SAMPLE_RATE=0``（禁用采样）会被静默绕过
-    而导出 Span。采样率为 0 时保留 trace_id/span_id/trace_state 以维持链路
-    关联，仅清除 SAMPLED，使本地 Span 决策为 DROP；采样率 > 0 时保持
-    ParentBased 语义原样继承上游决策。
+    ``traceparent: ...-01``，或本地已有已采样的 ASGI server Span，
+    ``OTEL_SAMPLE_RATE=0``（禁用采样）会被静默绕过而导出 Span。采样率为 0 时
+    保留 trace_id/span_id/trace_state（及本地/远端属性）以维持链路关联，
+    仅清除 SAMPLED，使本地 Span 决策为 DROP；采样率 > 0 时保持 ParentBased
+    语义原样继承上游决策。
     """
     if sample_rate is None:
         from agent_runtime.common.config import settings
@@ -88,7 +89,7 @@ def sanitize_inbound_parent_context(context, sample_rate: float | None = None):
     from opentelemetry.trace import NonRecordingSpan, SpanContext
 
     span_ctx = otel_trace.get_current_span(context).get_span_context()
-    if not span_ctx.is_valid or not span_ctx.is_remote:
+    if not span_ctx.is_valid:
         return context
     sampled = int(TraceFlags.SAMPLED)
     if not (int(span_ctx.trace_flags) & sampled):
@@ -96,7 +97,7 @@ def sanitize_inbound_parent_context(context, sample_rate: float | None = None):
     sanitized = SpanContext(
         trace_id=span_ctx.trace_id,
         span_id=span_ctx.span_id,
-        is_remote=True,
+        is_remote=span_ctx.is_remote,
         trace_flags=TraceFlags(int(span_ctx.trace_flags) & ~sampled),
         trace_state=span_ctx.trace_state,
     )

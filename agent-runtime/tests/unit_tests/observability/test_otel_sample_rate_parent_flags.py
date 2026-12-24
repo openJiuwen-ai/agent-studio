@@ -143,10 +143,12 @@ class TestSanitizeInboundParentContext:
         result = sanitize_inbound_parent_context(ctx, sample_rate=0.0)
         assert result is ctx
 
-    def test_empty_or_local_parent_unchanged(self):
+    def test_empty_parent_unchanged(self):
         empty = otel_context.Context()
         assert sanitize_inbound_parent_context(empty, sample_rate=0.0) is empty
 
+    def test_sampled_local_parent_clears_flag_preserving_identity(self):
+        """本地已采样 Span（ASGI server span）在零采样下同样清除 SAMPLED。"""
         local_span = NonRecordingSpan(
             SpanContext(
                 trace_id=self._TRACE_ID,
@@ -157,7 +159,12 @@ class TestSanitizeInboundParentContext:
             )
         )
         local_ctx = set_span_in_context(local_span, otel_context.Context())
-        assert sanitize_inbound_parent_context(local_ctx, sample_rate=0.0) is local_ctx
+        result = sanitize_inbound_parent_context(local_ctx, sample_rate=0.0)
+        span_ctx = otel_trace.get_current_span(result).get_span_context()
+        assert span_ctx.trace_id == self._TRACE_ID
+        assert span_ctx.span_id == self._SPAN_ID
+        assert span_ctx.is_remote is False
+        assert int(span_ctx.trace_flags) & TraceFlags.SAMPLED == 0
 
     def test_reads_settings_when_rate_omitted(self):
         with patch("agent_runtime.common.config.settings") as settings:

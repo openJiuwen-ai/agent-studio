@@ -94,7 +94,8 @@ def _extract_inbound_otel_context(headers):
     若已有本地活动 Span（如全局 ASGI 自动埋点创建的 HTTP server span），
     保留该 Span 作为父级，不用入站头覆盖它，避免业务 Span 成为 server span
     的兄弟节点；仅在无本地活动 Span 时从请求头建立远端父上下文。
-    随后统一应用零采样策略（OTEL_SAMPLE_RATE=0 清除远端 SAMPLED 标志）。
+    随后统一应用零采样策略（OTEL_SAMPLE_RATE=0 清除活动父 Span 的 SAMPLED
+    标志，本地 server span 与远端父均适用）。
     """
     current = otel_context.get_current()
     current_span_ctx = otel_trace.get_current_span(current).get_span_context()
