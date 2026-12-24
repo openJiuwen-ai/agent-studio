@@ -321,6 +321,49 @@ async def test_astream_resets_previous_result_message_before_collecting_output()
     assert agent._collect_chain_output() is None
 
 
+@pytest.mark.asyncio
+async def test_astream_failure_before_user_message_does_not_reuse_previous_assistant():
+    """本轮在追加 user 消息前失败：不得把上一轮 assistant 当作本轮链级输出。"""
+    agent, history = _real_agent_with_history(
+        [
+            ConversationMessage(role="user", content="Q1"),
+            ConversationMessage(role="assistant", content="A1"),
+        ]
+    )
+    agent.context_manager.set_memory_request_params = MagicMock()
+    agent._initialize_chat_history = MagicMock()
+    agent.get_tools = AsyncMock(return_value=([], [], []))
+    agent._inject_skills_if_needed = AsyncMock(
+        return_value=([], MagicMock(prompt_suffix=""))
+    )
+    agent._build_stream_params = MagicMock(return_value={})
+    agent._patch_system_prompt = MagicMock(return_value="origin-prompt")
+    agent._restore_system_prompt = MagicMock()
+
+    async def _empty_mode(stream_params, trace_manager):
+        if False:  # pragma: no cover - 保证是异步生成器
+            yield None
+
+    agent._execute_stream_by_mode = _empty_mode
+    trace_manager = _make_trace_manager()
+    runtime_context = SimpleNamespace(
+        agent_workflow_context={WorkflowConstants.WORKFLOW_REQ_PARAMS_KEY: {}}
+    )
+
+    with patch.object(
+        agent_module.TraceManager, "generate_manager", return_value=trace_manager
+    ), patch.object(agent_module, "get_instance_info", return_value={}), patch.object(
+        agent_module, "get_agent_identity", return_value=None
+    ):
+        await _collect_stream(
+            agent.astream("hello", runtime_context=runtime_context)
+        )
+
+    # 历史仍以上一轮 assistant 结尾（A1 在本次执行起始边界之前）
+    assert history.msgs[-1].role == "assistant"
+    assert agent._collect_chain_output() is None
+
+
 @pytest.mark.parametrize("blank", ["", "   ", "\n\t ", None])
 def test_blank_content_returns_none(blank):
     """空白 content（含 None）视为无输出。"""

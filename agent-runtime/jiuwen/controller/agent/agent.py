@@ -351,6 +351,15 @@ class Agent(BaseAgent):
         # 链级输出上报（本轮失败未产出结果时应上报 None 而非上一轮回答）。
         self.result = None
         self.context_manager.set_result_message("")
+        # 记录执行起始历史边界：链级输出回退只允许取本次执行新产出的 assistant
+        # 消息，本轮在追加 user 消息前即失败时不会误采上一轮回答。
+        try:
+            self._chain_output_history_start = len(
+                self.context_manager.engine.get_messages()
+            )
+        except Exception as exc:  # noqa: BLE001 - 观测辅助信息缺失不影响执行
+            self._chain_output_history_start = None
+            logger.warning("Record chain output history start failed: %s", exc)
 
         # 准备执行环境
         (
@@ -657,9 +666,13 @@ class Agent(BaseAgent):
             if message is None or (
                 isinstance(message, str) and not message.strip()
             ):
-                # 仅回退到本轮（最近一条 user 之后）的 assistant，避免误采上一轮回答
+                # 仅回退到本次执行新产出的 assistant，避免误采上一轮回答
                 message = (
-                    self.context_manager.get_latest_assistant_message_in_current_turn()
+                    self.context_manager.get_latest_assistant_message_in_current_turn(
+                        start_index=getattr(
+                            self, "_chain_output_history_start", None
+                        )
+                    )
                 )
             if message is None:
                 return None
