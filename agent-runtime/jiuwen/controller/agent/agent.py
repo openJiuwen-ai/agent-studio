@@ -351,15 +351,6 @@ class Agent(BaseAgent):
         # 链级输出上报（本轮失败未产出结果时应上报 None 而非上一轮回答）。
         self.result = None
         self.context_manager.set_result_message("")
-        # 记录执行起始历史边界：链级输出回退只允许取本次执行新产出的 assistant
-        # 消息，本轮在追加 user 消息前即失败时不会误采上一轮回答。
-        try:
-            self._chain_output_history_start = len(
-                self.context_manager.engine.get_messages()
-            )
-        except Exception as exc:  # noqa: BLE001 - 观测辅助信息缺失不影响执行
-            self._chain_output_history_start = None
-            logger.warning("Record chain output history start failed: %s", exc)
 
         # 准备执行环境
         (
@@ -368,6 +359,17 @@ class Agent(BaseAgent):
             runtime_context,
             trace_manager,
         ) = await self.prepare_execution(inputs, kwargs)
+
+        # 记录执行起始历史边界（在导入请求携带的历史消息之后、生成本轮新消息之前）：
+        # 链级输出回退只允许取本次执行新产出的 assistant 消息，本轮在追加 user
+        # 消息前即失败时不会误采历史/上一轮回答。
+        try:
+            self._chain_output_history_start = len(
+                self.context_manager.engine.get_messages()
+            )
+        except Exception as exc:  # noqa: BLE001 - 观测辅助信息缺失不影响执行
+            self._chain_output_history_start = None
+            logger.warning("Record chain output history start failed: %s", exc)
 
         # 获取工具
         plugins, workflows, mcps = await self.get_tools(query, kwargs)
