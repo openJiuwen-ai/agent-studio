@@ -764,6 +764,11 @@ rdc:
   timeout-ms: ${RDC_TIMEOUT_MS:10000}
   # 心跳请求超时需 ≤ 5000：外层 orTimeout(5s) 不会取消底层 HTTP 请求
   heartbeat-timeout-ms: ${RDC_HEARTBEAT_TIMEOUT_MS:5000}
+  # runtime 存活探活地址（如 http://studio-runtime:31014/v1/health，须为 runtime 主端口：31016 是 A2A adapter 端口，
+  # 只放行 /a2a 路径，/v1/health 会 404）：配置后每轮心跳前先 GET，连接失败/超时/非 2xx 则跳过本轮心跳
+  # （404 视为配置错误仅告警；实例 TTL 到期后由 RDC 下线）；为空则不探活
+  runtime-health-url: ${RDC_RUNTIME_HEALTH_URL:}
+  health-timeout-ms: ${RDC_HEALTH_TIMEOUT_MS:2000}
   endpoint-path: ${RDC_ENDPOINT_PATH:/a2a}
 
 # ========== 前端配置 ==========

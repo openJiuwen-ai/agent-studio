@@ -25,7 +25,7 @@ from openjiuwen.core.common.logging import workflow_logger
 from redis_spi import accessor
 
 from agent_runtime.serve.a2a.error_codes import make_rpc_error, A2aErrorCode
-from agent_runtime.serve.a2a.context_mapper import DEFAULT_CALLER_ID, resolve_conversation_id
+from agent_runtime.serve.a2a.context_mapper import resolve_conversation_id
 from agent_runtime.serve.a2a.event_mapper import A2aEventMapper
 from agent_runtime.serve.apis.orchestration import execute_ir_events
 from agent_runtime.serve.apis.app_run import (
@@ -79,11 +79,12 @@ def _validate_a2a_auth(request: Request) -> bool:
 
 
 def _resolve_caller_id(params: dict, request: Request) -> str:
-    """解析调用方身份，用于把 contextId 绑定到调用方。
+    """解析调用方自声明身份：用于日志，并作为无可信身份来源时的会话命名空间兜底。
 
-    A2A 当前使用单一共享 Token 鉴权，无法从鉴权信息区分调用方，只能采用调用方自声明，
+    A2A 当前使用单一共享 Token 鉴权，自声明身份无法校验，仅在网关未注入用户、也没有
+    平台登录态时用作 owner_id 隔离命名空间（与基线行为一致），不作鉴权依据。
     优先级：params.metadata.callerId / caller_id / userId / user_id → 请求头 X-A2A-Caller-Id。
-    未声明时回退为 DEFAULT_CALLER_ID（shared），此时 contextId 命名空间在所有调用方间共享。
+    未声明时返回 "anonymous"。
     """
     meta = params.get("metadata") if isinstance(params, dict) else None
     if isinstance(meta, dict):
@@ -94,7 +95,36 @@ def _resolve_caller_id(params: dict, request: Request) -> str:
     header_value = request.headers.get("x-a2a-caller-id", "")
     if header_value.strip():
         return header_value.strip()
-    return DEFAULT_CALLER_ID
+    return "anonymous"
+
+
+def _resolve_owner_id(params: dict, request: Request) -> str:
+    """解析会话（contextId）归属 owner_id，只接受可归因的身份来源。
+
+    不能直接使用 _request_ctx.get().user_id：RequestContextMiddleware 对 POST 请求在
+    没有 X-Auth-Token / AGENT_SID 时会把 user_id 兜底为请求体顶层 userId 或 DEFAULT_USER
+    （testUser），二者都不是可信身份——前者调用方可控，后者让所有调用方共享同一命名空间。
+    优先级：
+      1. 网关注入的 x-user-id（网关已鉴权；降级模式下为未校验值，与共享 Token 模型等价）
+      2. X-Auth-Token / AGENT_SID cookie 中的 userId（平台登录态，格式 userId|projectId）
+      3. 调用方自声明 metadata.callerId（见 _resolve_caller_id）
+    都没有时返回 "anonymous"。
+    """
+    gateway_user = request.headers.get("x-user-id", "").strip()
+    if gateway_user:
+        return gateway_user
+    auth_token = request.headers.get("x-auth-token", "").strip()
+    if not auth_token:
+        for cookie_part in request.headers.get("cookie", "").split(";"):
+            cookie_part = cookie_part.strip()
+            if cookie_part.startswith("AGENT_SID="):
+                auth_token = cookie_part.split("=", 1)[1].strip()
+                break
+    if auth_token and "|" in auth_token:
+        user = auth_token.split("|", 1)[0].strip()
+        if user:
+            return user
+    return _resolve_caller_id(params, request)
 
 
 def _frame_artifact_text(frame: dict) -> str:
@@ -224,10 +254,24 @@ async def handle_a2a(
         )
 
     # 4. Resolve agent_id (query param → params.agentId → params.metadata.agentId → error)
+    #     三处声明必须一致：不一致时拒绝，避免静默按优先级取值导致路由到非预期应用
     metadata = params.get("metadata", {})
     if not isinstance(metadata, dict):
         metadata = {}
-    resolved_agent_id = agent_id or params.get("agentId") or metadata.get("agentId") or ""
+    declared_agent_ids = {
+        str(value).strip()
+        for value in (agent_id, params.get("agentId"), metadata.get("agentId"))
+        if isinstance(value, (str, int)) and str(value).strip()
+    }
+    if len(declared_agent_ids) > 1:
+        return JSONResponse(
+            make_rpc_error(
+                A2aErrorCode.INVALID_PARAMS,
+                "Conflicting agent_id across query/params/metadata",
+                request_id,
+            )
+        )
+    resolved_agent_id = next(iter(declared_agent_ids), "")
     if not resolved_agent_id:
         return JSONResponse(
             make_rpc_error(
@@ -287,12 +331,14 @@ async def handle_a2a(
 
     # 7. Extract contextId → resolve conversation_id (reuse pre-fetched metadata)
     context_id = message.get("contextId", "")
-    # 映射键包含调用方身份：contextId 仅在同一调用方内复用，避免知道他人 contextId 即可命中同一会话
-    caller_id = _resolve_caller_id(body.get("params") or {}, request)
+    # 会话归属只接受可归因身份（网关 x-user-id / 平台登录态 / 自声明 callerId），
+    # 不使用 _request_ctx.user_id——中间件会把它兜底为请求体 userId 或 testUser；
+    # 映射键包含 owner_id，contextId 仅在同一 owner 内复用，知道他人 contextId 也读不到他人历史
+    owner_id = _resolve_owner_id(params, request)
     try:
         if context_id:
             conv_id = await resolve_conversation_id(
-                context_id, resolved_agent_id, metadata, caller_id
+                context_id, resolved_agent_id, metadata, owner_id
             )
         else:
             conv_id = str(uuid.uuid4())
@@ -317,9 +363,12 @@ async def handle_a2a(
         ir_path = build_agent_ir_path(resolved_agent_id, version)
         entry_type = "agent"
 
+    # 调用方自声明身份仅用于日志排查（不可信，不参与会话归属）
+    caller_id = _resolve_caller_id(params, request)
     workflow_logger.info(
         f"A2A request: agent_id={resolved_agent_id}, method={method}, "
-        f"app_type={app_type}, ir_path={ir_path}, conv_id={conv_id}"
+        f"app_type={app_type}, ir_path={ir_path}, conv_id={conv_id}, "
+        f"owner={owner_id}, caller={caller_id}"
     )
 
     # 8. Set request.state for execution chain (same as app_run.py)
@@ -608,13 +657,35 @@ async def _handle_streaming_response(
 
 # ── Agent Card endpoints ──────────────────────────────────────────────
 
+def _runtime_agent_card(request: Request) -> dict:
+    """runtime 级最小 Agent Card：未鉴权探活（无 agent_id）时返回，证明 runtime 可提供 A2A 服务。"""
+    base_url = str(request.base_url).rstrip("/")
+    return {
+        "name": "agent-studio-runtime",
+        "url": f"{base_url}{A2A_ENDPOINT}",
+        "version": "1.0",
+        "capabilities": {"streaming": True},
+        "defaultInputModes": ["text"],
+        "defaultOutputModes": ["text"],
+        "skills": [],
+    }
+
+
 @a2a_app.get(WELL_KNOWN_PATH)
 async def get_agent_card(
     request: Request,
     agent_id: str = Query(default=None, description="智能体ID"),
 ):
-    """Agent Card endpoint — reads card JSON from Redis."""
-    if not _validate_a2a_auth(request):
+    """Agent Card endpoint — reads card JSON from Redis.
+
+    RDC 按 A2A 约定匿名 GET /.well-known/agent-card.json（无凭据、无 agent_id）做存活探活，
+    以 2xx 判定服务可用；因此该形态返回 runtime 级最小卡片（200），
+    读取指定应用的卡片仍需鉴权。
+    """
+    authorized = _validate_a2a_auth(request)
+    if not authorized and not agent_id:
+        return JSONResponse(content=_runtime_agent_card(request))
+    if not authorized:
         return JSONResponse(
             status_code=401,
             content={"error": "Unauthorized: invalid or missing auth token"},
@@ -624,7 +695,7 @@ async def get_agent_card(
             status_code=400,
             content={"error": "agent_id query parameter is required"},
         )
-    card = await _read_agent_card(agent_id)
+    card = await read_agent_card(agent_id)
     if card is None:
         return JSONResponse(
             status_code=404,
@@ -641,7 +712,7 @@ async def get_agent_card_by_id(agent_id: str, request: Request):
             status_code=401,
             content={"error": "Unauthorized: invalid or missing auth token"},
         )
-    card = await _read_agent_card(agent_id)
+    card = await read_agent_card(agent_id)
     if card is None:
         return JSONResponse(
             status_code=404,
@@ -650,7 +721,7 @@ async def get_agent_card_by_id(agent_id: str, request: Request):
     return JSONResponse(content=card)
 
 
-async def _read_agent_card(agent_id: str) -> dict | None:
+async def read_agent_card(agent_id: str) -> dict | None:
     """Read agent card JSON from Redis key 'a2a:agent-card:{agentId}'."""
     try:
         if not accessor.is_initialized():
@@ -662,7 +733,12 @@ async def _read_agent_card(agent_id: str) -> dict | None:
         if not raw:
             return None
         data = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        return json.loads(data)
+        card = json.loads(data)
+        # 兼容写入侧把卡片按 JSON 字符串字面量再编码一层的情况（非 StringCodec 的 Redis 客户端）：
+        # 解析一次得到 str 时再解析一层；非对象视为损坏数据
+        if isinstance(card, str):
+            card = json.loads(card)
+        return card if isinstance(card, dict) else None
     except Exception as e:
         workflow_logger.error(f"Failed to read agent card from Redis: {e}", exc_info=True)
         return None

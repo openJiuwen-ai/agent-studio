@@ -324,4 +324,14 @@ public abstract class RedisContractTestBase {
         assertFalse(raw.isEmpty());
         assertNull(client.getRaw(key("raw-missing")));
     }
+
+    @Test
+    void setRaw_writesVerbatimString() {
+        String key = key("raw-set");
+        String json = "{\"json\":true}";
+        // 原文写入契约：跨语言读取方（runtime 直接 json.loads）读到的必须与写入一致，
+        // 不得被值编码再包一层 JSON 字符串字面量
+        client.setRaw(key, json, Duration.ofSeconds(60));
+        assertEquals(json, client.getRaw(key));
+    }
 }

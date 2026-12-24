@@ -55,6 +55,21 @@ public class RdcProperties {
     private int heartbeatTimeoutMs = 5000;
 
     /**
+     * runtime 存活探活地址（如 http://studio-runtime:31014/v1/health）
+     *
+     * <p>须指向 runtime 主端口：31016 是 A2A adapter 端口，只放行 /a2a 路径，/v1/health 会返回 404。
+     * 配置后每轮心跳前先 GET 该地址：连接失败、超时或返回非 2xx 则跳过本轮心跳，实例 TTL 到期后由 RDC 自动下线，
+     * 避免 runtime 宕机期间 manager 仍持续续期、调用方持续拿到不可达地址；404 视为配置错误，仅告警不阻断心跳。
+     * 为空则不探活（保持原有行为）。</p>
+     */
+    private String runtimeHealthUrl;
+
+    /**
+     * runtime 探活 HTTP 超时（毫秒）
+     */
+    private int healthTimeoutMs = 2000;
+
+    /**
      * runtime 对外可达地址（用于 Agent Card 的 url 字段）
      */
     private String runtimeBaseUrl;

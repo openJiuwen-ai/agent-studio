@@ -12,15 +12,16 @@ from agent_runtime.serve.apis.publish_version_cache import PublishVersionCache
 CONTEXT_KEY_PREFIX = "a2a:context:"
 CONTEXT_TTL_SECONDS = 86400  # 24h, aligned with conversation TTL
 
-# 调用方未声明身份时的兜底身份：所有调用方共享同一 contextId 命名空间（与历史行为一致）
-DEFAULT_CALLER_ID = "shared"
+# 网关未注入用户、无平台登录态且调用方未声明 callerId 时的兜底归属：
+# 这些调用共享同一 contextId 命名空间
+DEFAULT_OWNER_ID = "anonymous"
 
 # appType values that indicate a stateless workflow
 _WORKFLOW_APP_TYPES = frozenset({"WORKFLOW", "workflow", "CHAT", "chat", "TASK", "task"})
 
 
 async def resolve_conversation_id(
-    context_id: str, agent_id: str, metadata=None, caller_id: str = DEFAULT_CALLER_ID
+    context_id: str, agent_id: str, metadata=None, owner_id: str = DEFAULT_OWNER_ID
 ) -> str:
     """Resolve contextId to conversation_id. Create new mapping if not exists.
 
@@ -30,9 +31,9 @@ async def resolve_conversation_id(
     If ``metadata`` is provided (pre-fetched PublishMeta), the internal
     ``get_publish_metadata`` query is skipped to avoid a double lookup.
 
-    The mapping key includes ``caller_id`` so a contextId is only reused by callers
-    declaring the same identity; a contextId known to another caller maps to a
-    different conversation instead of hitting the same history.
+    The mapping key includes ``owner_id`` (the gateway-authenticated user), so a contextId
+    is only resolved to the same conversation for the same user; a contextId known to
+    another user maps to a new conversation and can never hit someone else's history.
     """
     if metadata is None:
         metadata = await PublishVersionCache.get_publish_metadata(agent_id)
@@ -45,7 +46,7 @@ async def resolve_conversation_id(
         return str(uuid.uuid4())
 
     redis = accessor.get_redis()
-    key = f"{CONTEXT_KEY_PREFIX}{agent_id}|{caller_id}|{context_id}"
+    key = f"{CONTEXT_KEY_PREFIX}{agent_id}|{owner_id}|{context_id}"
     existing = await redis.get(key)
     if existing:
         return existing.decode() if isinstance(existing, bytes) else existing

@@ -360,6 +360,30 @@ class RedisClientRedissonTest {
     }
 
     /**
+     * 用例描述：setRaw(key, value, ttl) 必须用 StringCodec 原文写入，否则默认 JsonJacksonCodec
+     *            会把 String 写成 JSON 字符串字面量（多一层引号），runtime 侧 json.loads 读到的是 str 而非卡片对象
+     * 输入参数：key = k_raw_set，value = {"json":true}，duration = 60s
+     * 预期结果：通过 getBucket(key, StringCodec.INSTANCE) 写入，且不经过单参数 getBucket（JSON 编解码）
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void testSetRaw_shouldWriteWithPlainStringCodec() {
+        RedisClientConfig clientConfig = newConfig();
+        clientConfig.setRedisHost("127.0.0.1");
+        RedisClientRedisson client = new RedisClientRedisson(clientConfig);
+
+        RBucket<String> rawBucket = mock(RBucket.class);
+        when(mockRedissonClient.<String>getBucket(eq("k_raw_set"), eq(StringCodec.INSTANCE))).thenReturn(rawBucket);
+
+        String json = "{\"json\":true}";
+        Duration ttl = Duration.ofSeconds(60);
+        client.setRaw("k_raw_set", json, ttl);
+
+        verify(rawBucket).set(json, ttl);
+        verify(mockRedissonClient, never()).getBucket(eq("k_raw_set"));
+    }
+
+    /**
      * 用例描述：get(key) 主路径异常 cause 链含 StreamConstraintsException（数据溢出）时不 fallback，
      *          原异常原样向上抛出，维持溢出清理链路语义
      * 预制条件：主路径 getBucket(key) 返回的 bucket.get() 抛 RuntimeException(cause=StreamConstraintsException)

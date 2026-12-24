@@ -77,6 +77,11 @@ public class RedisClientWrapper implements RedisClient {
     }
 
     @Override
+    public void setRaw(String key, String value, Duration duration) {
+        run(() -> redisClient.setRaw(key, value, duration), "setRaw");
+    }
+
+    @Override
     public void set(String key, String value) {
         run(() -> redisClient.set(key, value), "set");
     }
