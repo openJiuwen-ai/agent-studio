@@ -127,6 +127,9 @@ def _create_otel_tracer() -> Optional[Any]:
         # 请求根 Span 与工作流 Span 在整个进程生命周期内静默缺失。
         for name in registered:
             TracerHandlerRegistry.unregister_handler(name)
+        # 释放 init_otel_tracer 已创建的 Provider/Exporter：初始化失败会被
+        # 调用方按请求重试，不关闭会持续累积 BatchSpanProcessor 导出线程与连接。
+        _shutdown_partial_tracer(otel_tracer)
         raise
 
     # 注册全部成功后再写入单例：否则注册抛异常会留下半初始化缓存，
@@ -147,6 +150,23 @@ def _create_otel_tracer() -> Optional[Any]:
 def get_otel_tracer() -> Optional[Any]:
     """Return the tracer singleton created by :func:`setup_otel_tracer`."""
     return _otel_tracer
+
+
+def _shutdown_partial_tracer(otel_tracer: Any) -> None:
+    """释放注册失败时已创建的 tracer 资源。
+
+    Core ``init_otel_tracer`` 仅返回 Tracer（不暴露私有 TracerProvider），
+    其 ``span_processor`` 即 Provider 的活动处理器聚合器，shutdown 会停止
+    BatchSpanProcessor 等导出线程；释放失败仅告警，不掩盖原始注册异常。
+    """
+    processor = getattr(otel_tracer, "span_processor", None)
+    shutdown = getattr(processor, "shutdown", None)
+    if not callable(shutdown):
+        return
+    try:
+        shutdown()
+    except Exception as exc:  # noqa: BLE001 — 清理失败不掩盖原始异常
+        logger.warning("Failed to shutdown partial OTel tracer: %s", exc)
 
 
 def _handlers_already_registered() -> bool:

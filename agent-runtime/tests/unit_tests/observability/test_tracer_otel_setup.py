@@ -180,9 +180,10 @@ class TestSetupOtelTracerSingleton:
         with pytest.raises(ValueError):
             tracer_otel_mod.setup_otel_tracer()
 
-        # 半注册已回滚、单例未写入
+        # 半注册已回滚、单例未写入，且已创建的 Provider/Exporter 资源被释放
         assert "otel_agent" not in TracerHandlerRegistry.get_agent_handlers()
         assert tracer_otel_mod.get_otel_tracer() is None
+        fake_tracer.span_processor.shutdown.assert_called_once()
 
         # 恢复后可重新初始化成功
         monkeypatch.setattr(
@@ -191,6 +192,32 @@ class TestSetupOtelTracerSingleton:
         assert tracer_otel_mod.setup_otel_tracer() is fake_tracer
         assert "otel_agent" in TracerHandlerRegistry.get_agent_handlers()
         assert "otel_workflow" in TracerHandlerRegistry.get_workflow_handlers()
+
+    @staticmethod
+    def test_partial_registration_shutdown_error_does_not_mask_registration_error(
+        monkeypatch,
+    ):
+        """释放 Provider 失败仅告警，不掩盖原始注册异常。"""
+        import openjiuwen.extensions.tracer_otel as extension
+
+        fake_tracer = MagicMock(name="fake-otel-tracer")
+        fake_tracer.span_processor.shutdown.side_effect = RuntimeError("shutdown boom")
+        monkeypatch.setattr(
+            extension, "init_otel_tracer", MagicMock(return_value=fake_tracer)
+        )
+        monkeypatch.setattr(tracer_otel_mod.settings.otel, "enabled", True)
+
+        def _always_fail(cls, name, handler):
+            raise ValueError("simulated: registration failed")
+
+        monkeypatch.setattr(
+            TracerHandlerRegistry, "register_handler", classmethod(_always_fail)
+        )
+
+        with pytest.raises(ValueError, match="simulated: registration failed"):
+            tracer_otel_mod.setup_otel_tracer()
+        fake_tracer.span_processor.shutdown.assert_called_once()
+        assert TracerHandlerRegistry.get_agent_handlers() == {}
 
 
 class TestSetupOtelTracerThreadSafety:
