@@ -4,6 +4,7 @@ package com.openjiuwen.studio.agent.manager.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.openjiuwen.studio.agent.agentbase.service.KnowledgeBaseServiceImpl;
 import com.openjiuwen.studio.agent.common.dto.TriggerConfig;
+import com.openjiuwen.studio.agent.manager.a2a.A2aRegistrationService;
 import com.openjiuwen.studio.agent.common.enums.StudioError;
 import com.openjiuwen.studio.agent.common.exception.AgentStudioException;
 import com.openjiuwen.studio.agent.common.utils.LanguageUtils;
@@ -96,6 +97,7 @@ class WorkflowManagementServiceTest {
     @Mock private YamlSerializer yamlSerializer;
     @Mock private KnowledgeBaseServiceImpl knowledgeBaseService;
     @Mock private WorkspacePermissionValidator workspacePermissionValidator;
+    @Mock private A2aRegistrationService a2aRegistrationService;
 
     @InjectMocks private WorkflowManagementService workflowManagementService;
 
