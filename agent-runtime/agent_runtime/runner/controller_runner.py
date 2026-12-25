@@ -109,7 +109,13 @@ class ControllerRunner:
         execution_id: str | None = None,
         env_scope: dict | None = None,
     ) -> AsyncGenerator[Any]:
-        """Execute Controller mode IR and yield SSE bytes.
+        """Execute Controller mode IR and yield SSE bytes (request-root span).
+
+        请求级根 span 必须在 ``_run_streaming`` 之前创建并 attach：多智能体的
+        后台消息循环在 ``IRConverter.ir_to_agent_group`` 内 ``create_task``，
+        只继承创建时的上下文；没有活动 span 时成员会各自成为新 trace 的根。
+        上游带 traceparent 时（middleware 已 attach），这里创建的 span 自动
+        挂在上游下；不带时它就是本次调用的真实根 span。
 
         Args:
             req: Execution request with conversation_id, query, ir_path, params, headers
@@ -330,7 +336,6 @@ class ControllerRunner:
                 "conversation_id": req.conversation_id,
                 "user_id": req.user_id,
             }
-            setup_otel_tracer()
             # 跨轮顺序性（检视意见 2）：与 react 侧同理——ir_execute
             # 流式/非流式（run_blocking）等直连入口不经过
             # _load_conversation_data 的 join 点，session 创建（recover）
