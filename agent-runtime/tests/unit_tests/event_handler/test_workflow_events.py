@@ -296,6 +296,29 @@ class TestProcessWorkflowEnd:
         assert trace.dialogue_end is True
         assert result.event == "workflow_finished"
 
+    @staticmethod
+    def test_engine_workflow_finished_sets_dialogue_end_and_keeps_payload():
+        """Engine success frames use workflow_finished, not workflow_end."""
+        trace = Trace(handler_type="Workflow")
+        payload = {
+            "answer": "done",
+            "userFields": {"result": "ok"},
+            "execution_id": "exec-1",
+        }
+        event = {
+            "event": "workflow_finished",
+            "data": payload,
+            "createdTime": 1784279775000,
+            "executionId": "exec-1",
+        }
+        result = WorkflowEventsProcessor.process_event(event, trace)
+        assert trace.dialogue_end is True
+        assert trace.end_time == 1784279775000
+        assert result is event
+        assert result["event"] == "workflow_finished"
+        assert result["data"]["userFields"] == {"result": "ok"}
+        assert result["data"]["execution_id"] == "exec-1"
+
 
 class TestProcessDone:
     """Workflow done event."""

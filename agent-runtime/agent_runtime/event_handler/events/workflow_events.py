@@ -51,6 +51,9 @@ class WorkflowEventsProcessor(BaseEventsProcessor):
             ConversationEvent.MESSAGE_END.value: cls.process_message_end,
             ConversationEvent.ERROR.value: cls.process_error_message,
             ConversationEvent.WORKFLOW_END.value: cls.process_workflow_end,
+            # Engine success terminal is workflow_finished; keep workflow_end for
+            # legacy/error-path frames that still use the jiuwen enum name.
+            EventMapping.WORKFLOW_END.value: cls.process_workflow_finished,
             ConversationEvent.DONE.value: cls.process_done,
             ConversationEvent.EXCEPTION.value: cls.process_exception,
         }
@@ -261,6 +264,23 @@ class WorkflowEventsProcessor(BaseEventsProcessor):
             data=workflow_end_data.model_dump(exclude_none=True, by_alias=True),
             createdTime=full_data.get("createdTime"),
         )
+
+    @classmethod
+    def process_workflow_finished(cls, full_data: Dict[str, Any], trace: Trace) -> Dict[str, Any]:
+        """Mark a successful workflow terminal without rewriting the public frame.
+
+        The runtime wrapper already emits ``workflow_finished`` with the engine
+        payload. Rewriting it through ``process_workflow_end`` would drop fields
+        the frontend still reads (for example ``execution_id``). Only the
+        dialogue counter needs the terminal marker.
+        """
+        current_time = full_data.get(
+            "createdTime", int(time.time() * 1000)
+        )
+        if trace is not None:
+            trace.dialogue_end = True
+            trace.end_time = current_time
+        return full_data
 
     @classmethod
     def process_done(cls, full_data: Dict[str, Any], trace: Trace = None) -> Any:
