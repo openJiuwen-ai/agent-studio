@@ -10,6 +10,7 @@ import com.openjiuwen.studio.agent.common.utils.LanguageUtils;
 import com.openjiuwen.studio.agent.common.utils.PublishUtils;
 import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
 import com.openjiuwen.studio.agent.common.utils.ThreadLocalUtils;
+import com.openjiuwen.studio.agent.manager.a2a.A2aRegistrationService;
 import com.openjiuwen.studio.agent.manager.constant.CommonConstant;
 import com.openjiuwen.studio.agent.manager.dto.*;
 import com.openjiuwen.studio.agent.manager.entity.*;
@@ -60,6 +61,7 @@ import static org.mockito.Mockito.*;
 @ExtendWith(MockitoExtension.class)
 class WorkflowManagementServiceTest {
 
+    @Mock private A2aRegistrationService a2aRegistrationService;
     @Mock private WorkflowMapper workflowMapper;
     @Mock private MgObsService obsService;
     @Mock private Scheduler scheduler;
