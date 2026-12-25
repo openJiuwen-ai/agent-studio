@@ -52,6 +52,9 @@ class KBReferenceConfig:
     status: str = ""
     connection_id: str = ""
     tags: List[str] = field(default_factory=list)
+    # openjiuwen 知识库自身的模型配置；旧版知识库文件无此字段时为空
+    model_config: dict[str, Any] = field(default_factory=dict)
+    reranker_config: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -356,6 +359,8 @@ class OBSKnowledgeBaseConfigProvider(KnowledgeBaseConfigProvider):
             status=kb_data.get("status", ""),
             connection_id=kb_data.get("connectionId", ""),
             tags=kb_data.get("tags", []) or [],
+            model_config=kb_data.get("modelConfig") or {},
+            reranker_config=kb_data.get("rerankerConfig") or {},
         )
 
     def _merge_auth_headers(self, connection: KBConnectionConfig) -> None:
