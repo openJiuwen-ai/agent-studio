@@ -1,7 +1,7 @@
 # Requirements for OpenJiuwen channels
 
 # HTTP client for backend API calls
-requests>=2.31.0
+requests>=2.33.0
 
 # Telegram platform
 python-telegram-bot>=20.0
@@ -18,3 +18,6 @@ uvicorn>=0.29.0
 
 # Microsoft Teams platform
 botbuilder-core>=4.14.0
+
+# 122502 CVE 残余面清理：传递依赖显式地板（与 mcp_server 清单对齐）
+certifi>=2026.11.20

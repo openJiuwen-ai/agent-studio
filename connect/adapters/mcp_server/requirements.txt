@@ -1,3 +1,6 @@
 # OpenJiuwen MCP Server dependencies
-mcp>=1.26.0
-requests>=2.31.0
+mcp>=1.30.0
+requests>=2.33.0
+# 122502 CVE 残余面清理：传递依赖显式地板（OSV 修复线）
+certifi>=2026.11.20
+python-multipart>=0.0.31

@@ -101,6 +101,10 @@
     "yn": "^5.1.0",
     "zustand": "^5.0.8"
   },
+  "overrides": {
+    "@radix-ui/react-use-escape-keydown": "1.1.8",
+    "@assistant-ui/store": "0.2.20"
+  },
   "devDependencies": {
     "@rushstack/eslint-config": "^4.4.0",
     "@shadcn/ui": "^0.0.4",
