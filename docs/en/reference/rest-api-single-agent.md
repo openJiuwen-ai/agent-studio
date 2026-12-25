@@ -467,6 +467,12 @@ This API is used to run knowledge-based agent applications, supporting both sing
 POST /v1/{project_id}/agent-manager/agents/chat/{short_code}?workspace_id={workspace_id}
 ```
 
+You can also specify `conversation_id` through a query parameter:
+
+```
+POST /v1/{project_id}/agent-manager/agents/chat/{short_code}?workspace_id={workspace_id}&conversation_id={conversation_id}
+```
+
 **Path Parameters**
 
 | Parameter | Required | Type | Description |
@@ -479,6 +485,7 @@ POST /v1/{project_id}/agent-manager/agents/chat/{short_code}?workspace_id={works
 | Parameter | Required | Type | Description |
 |------|------|------|------|
 | workspace_id | Yes | String | Workspace ID |
+| conversation_id | No | String | Unique identifier of a conversation. If omitted, each turn starts a new conversation and cannot follow up on previous turns; reuse the same value across turns for a multi-turn dialogue. Only letters, digits, underscores and hyphens are allowed, length 1-64 |
 
 **Request Header Parameters**
 
@@ -568,7 +575,7 @@ Status code: 200
 **Request Example**
 
 ```
-POST /v1/{project_id}/agent-manager/agents/chat/{short_code}?workspace_id={workspace_id} HTTP/1.1
+POST /v1/{project_id}/agent-manager/agents/chat/{short_code}?workspace_id={workspace_id}&conversation_id={conversation_id} HTTP/1.1
 Host: api.example.com
 Content-Type: application/json
 X-Auth-Token: {token}

@@ -14215,6 +14215,15 @@ paths:
           maxLength: 64
           minLength: 0
           pattern: "^[a-zA-Z0-9_()-]+$"
+      - name: conversation_id
+        in: query
+        description: conversation id
+        required: false
+        schema:
+          type: string
+          maxLength: 64
+          minLength: 0
+          pattern: "^[a-zA-Z0-9_-]+$"
       - name: stream
         in: header
         required: false
