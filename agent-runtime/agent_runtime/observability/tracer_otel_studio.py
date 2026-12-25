@@ -162,10 +162,10 @@ def _annotate_retrieval_span_start(span, metadata: Optional[dict]) -> None:
         ids = [str(i) for i in data_source_ids if i is not None and str(i)]
         if not ids:
             return
-        span.set_attribute(GEN_AI_DATA_SOURCE_ID, ids)
-        span.set_attribute(
-            RETRIEVAL_KNOWLEDGE_BASE, ids[0] if len(ids) == 1 else "multi"
-        )
+        # 单库写纯字符串：数组入库后与 retrieval.knowledge_base 永不相等，会被判为多库
+        single = len(ids) == 1
+        span.set_attribute(GEN_AI_DATA_SOURCE_ID, ids[0] if single else ids)
+        span.set_attribute(RETRIEVAL_KNOWLEDGE_BASE, ids[0] if single else "multi")
     elif isinstance(data_source_ids, str) and data_source_ids:
         span.set_attribute(GEN_AI_DATA_SOURCE_ID, data_source_ids)
         span.set_attribute(RETRIEVAL_KNOWLEDGE_BASE, data_source_ids)
@@ -303,6 +303,12 @@ class StudioOtelWorkflowHandler(OtelWorkflowHandler):
         # 重试成功）：清除该组件在各层的未处理异常标记，避免根 Span 被误标为终止失败。
         self._clear_unhandled_error(invoke_id)
         await super().on_post_invoke(invoke_id, outputs, inputs=inputs, **kwargs)
+        # 引擎结束组件时触发的 on_call_done 不带 outputs，检索结果只在此事件中可用
+        state = self._span_manager.get(invoke_id)
+        if outputs is None or state is None or not state.recorded:
+            return
+        if _is_retrieval_component_span(state.span):
+            _annotate_retrieval_span_done(state.span, outputs)
 
     async def on_call_done(self, invoke_id: str, outputs=None, **kwargs):
         try:
