@@ -872,6 +872,44 @@ def test_convergence_node_keeps_or_membership():
     assert _fire_count(resolved, ["T1", "loop_exit", "T2"]) == 1
 
 
+def test_conditional_arm_is_not_upstream_for_convergence_node():
+    """经下游分支未确定条件臂的可达不构成"上游"，不得据此给汇聚节点加闩锁。
+
+    branch-direct -> loop_exit；branch-default -> T1, T2；T1/T2 先经下游
+    分支 gate，再由 gate 的 if 条件臂到 loop_exit（另一臂去 other）。
+    loop_exit 不是 T1/T2 的必然下游，不能按汇聚直通保留 OR 成员身份。
+    """
+    g = _make_graph(
+        ["branch", "loop_exit", "T1", "T2", "gate", "other", "ROUND_END"],
+        wait_for_all_ids={"ROUND_END"},
+    )
+    _add_router(g, "branch", {"direct": "loop_exit", "default": ["T1", "T2"]})
+    _add_router(g, "gate", {"if": "loop_exit", "default": "other"})
+    for src, tgt in [
+        ("T1", "gate"),
+        ("T2", "gate"),
+        ("loop_exit", "ROUND_END"),
+        ("T1", "ROUND_END"),
+        ("T2", "ROUND_END"),
+    ]:
+        g.add_edge(src, tgt)
+
+    # T1/T2 -> gate 是普通边；gate -> loop_exit 是条件边，不得继续扩展
+    assert nested_patch._is_upstream_without_cycles(g, "T1", "gate", "ROUND_END")
+    assert not nested_patch._is_upstream_without_cycles(
+        g, "T1", "loop_exit", "ROUND_END"
+    )
+    assert not nested_patch._is_upstream_without_cycles(
+        g, "T2", "loop_exit", "ROUND_END"
+    )
+
+    resolved = g._resolve_barrier_groups("ROUND_END", [{"loop_exit"}, {"T1"}, {"T2"}])
+    assert resolved
+    assert not nested_patch._is_convergence_pass_through(
+        g, "loop_exit", [{"loop_exit", "T1", "T2"}], "ROUND_END"
+    )
+
+
 def test_coexecuting_chain_is_not_a_convergence_node():
     """Review follow-up to the convergence-node rule.
 
