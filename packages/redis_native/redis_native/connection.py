@@ -12,18 +12,22 @@
   - ``decode_responses`` 由 SPI ``text_mode`` 驱动（旧代码恒 False，行为不变）。
 
 独立池（设计文档 §4.3）：订阅与阻塞命令各建独立客户端（独立连接池）。
-集群模式的独立池暂不拆分（redis-py cluster 自带节点级连接管理，另建实例
-代价是重复拓扑发现）——single/sentinel 拆、cluster 共享主池，Phase 4 复评。
+集群模式阻塞命令仍共享主池（redis-py cluster 自带节点级连接管理）；
+订阅经 ClusterPubSubSubscriber 按节点轮换建单节点连接：规避 redis-py
+< 8.0.0 异步 RedisCluster 无 pubsub() 且 PUBLISH 广播到全部节点。
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional, Union
+import socket
+from typing import Any, Awaitable, Callable, Optional, Union
 
 from redis.asyncio import Redis
 from redis.asyncio.cluster import ClusterNode, RedisCluster
 from redis.asyncio.sentinel import Sentinel
+
+from redis_native.error_mapping import REDIS_PY_ERRORS
 
 from redis_spi.config import RedisMode, RedisProviderSettings
 from redis_spi.exceptions import RedisConfigError
@@ -224,3 +228,104 @@ def _ssl_params(settings: RedisProviderSettings) -> dict:
     if settings.ssl_key_file:
         params["ssl_keyfile"] = settings.ssl_key_file
     return params
+
+
+def _socket_keepalive_options() -> dict[int, int]:
+    """订阅长连接 TCP keepalive 探测参数（Linux 生效，Windows 退化为系统默认）。
+
+    空闲 60s 开始探测、间隔 15s、连续 3 次失败判死（约 105s 发现节点不可达），
+    避免节点失联但 TCP 未关闭（半开连接）时阻塞读永久挂起、订阅重试轮换永不触发。
+    """
+    if not hasattr(socket, "SOL_TCP"):
+        return {}
+    options: dict[int, int] = {}
+    for const_name, value in (
+        ("TCP_KEEPIDLE", 60),
+        ("TCP_KEEPINTVL", 15),
+        ("TCP_KEEPCNT", 3),
+    ):
+        const = getattr(socket, const_name, None)
+        if const is not None:
+            options[const] = value
+    return options
+
+
+class ClusterPubSubSubscriber:
+    """集群模式 PubSub 订阅器：按游标轮换节点创建单节点订阅连接。
+
+    redis-py < 8.0.0 的异步 RedisCluster 未实现 ``pubsub()``；Redis Cluster 的
+    PUBLISH 会广播到所有节点，任一节点 SUBSCRIBE 即可收到消息。每次创建
+    pubsub 句柄推进游标，使调用方（如 runtime cancel 订阅重连重试）自动切换
+    到下一节点，避免首节点下线导致订阅持续失败直到进程重启。
+
+    单节点连接显式 ``socket_timeout=None``：pubsub 为长连接阻塞读，redis-py 8
+    的 ``Redis.__init__`` 缺省 ``socket_timeout=5``，不显式关闭会被 5s 默认读
+    超时周期性截断重连（redis-py 6 的阻塞读还会回退到连接层 socket_timeout）；
+    ``socket_connect_timeout`` 仍保留以保护建连阶段。连接开启 TCP keepalive
+    （见 ``_socket_keepalive_options``），使节点失联导致的半开连接在有限时间
+    内暴露为连接异常，触发重连轮换。连接由 NativePubSubHandle.aclose 级联关闭，
+    未关闭的残余连接由本对象 aclose 兜底关闭。
+    """
+
+    def __init__(self, settings: RedisProviderSettings) -> None:
+        self._settings = settings
+        self._node_index = 0
+        self._open_clients: set[Redis] = set()
+
+    def create_pubsub(self) -> tuple[Any, Callable[[], Awaitable[None]]]:
+        """创建单节点 pubsub 句柄及其连接关闭回调。"""
+        nodes = _parse_cluster_nodes(self._settings.cluster_nodes)
+        idx = self._node_index % len(nodes)
+        self._node_index += 1
+        node = nodes[idx]
+        client = self._build_client(node.host, node.port)
+        self._open_clients.add(client)
+        logger.info(
+            "Creating cluster pubsub client: node=%s:%s (index=%s/%s)",
+            node.host, node.port, idx, len(nodes),
+        )
+        pubsub = client.pubsub()
+
+        async def _close_client() -> None:
+            self._open_clients.discard(client)
+            await client.aclose()
+
+        return pubsub, _close_client
+
+    def _build_client(self, host: str, port: int) -> Redis:
+        """创建连接到指定集群节点的普通异步 Redis 客户端。"""
+        settings = self._settings
+        kwargs: dict = {
+            "host": host,
+            "port": port,
+            "db": 0,
+            "max_connections": settings.max_connections,
+            # 显式 None：redis-py 8 的 Redis.__init__ 缺省 socket_timeout=5s，
+            # 省略会按版本退化为 5s 读超时导致空闲订阅周期性超时重连丢消息
+            "socket_timeout": None,
+            "socket_connect_timeout": settings.socket_connect_timeout,
+            "decode_responses": settings.text_mode,
+            "socket_keepalive": True,
+        }
+        keepalive_options = _socket_keepalive_options()
+        if keepalive_options:
+            kwargs["socket_keepalive_options"] = keepalive_options
+        if settings.password:
+            kwargs["password"] = settings.password
+        if settings.ssl_enabled:
+            kwargs.update(_ssl_params(settings))
+        return Redis(**kwargs)
+
+    async def aclose(self) -> None:
+        """关闭所有尚未释放的订阅连接（幂等；全部尝试后抛首个错误）。"""
+        clients = list(self._open_clients)
+        self._open_clients.clear()
+        first: BaseException | None = None
+        for client in clients:
+            try:
+                await client.aclose()
+            except REDIS_PY_ERRORS as exc:
+                if first is None:
+                    first = exc
+        if first is not None:
+            raise first
