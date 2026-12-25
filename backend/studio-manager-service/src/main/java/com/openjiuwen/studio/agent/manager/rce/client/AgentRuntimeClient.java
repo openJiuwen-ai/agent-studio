@@ -249,6 +249,7 @@ public interface AgentRuntimeClient {
         @RequestHeader(CommonConstant.X_AUTH_TOKEN) String authToken,
         @RequestHeader(value = CommonConstant.CustomModel.CUSTOM_USER_ID, required = false) String custUserId,
         @PathVariable("short_code") String shortCode,
+        @RequestParam(value = "conversation_id", required = false) String conversationId,
         @RequestParam("workspace_id") String workspaceId, @RequestHeader("stream") Boolean stream,
         @RequestParam(value = "environment_id", required = false) String environmentId,
         @RequestBody AgentRunReq body);

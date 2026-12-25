@@ -468,10 +468,10 @@ X-Auth-Token: {token}
 POST /v1/{project_id}/agent-manager/agents/chat/{short_code}?workspace_id={workspace_id}
 ```
 
-也可指定 `conversation_id`：
+也可通过 Query 参数指定 `conversation_id`：
 
 ```
-POST /v1/{project_id}/agent-manager/agents/chat/{short_code}/conversations/{conversation_id}?workspace_id={workspace_id}
+POST /v1/{project_id}/agent-manager/agents/chat/{short_code}?workspace_id={workspace_id}&conversation_id={conversation_id}
 ```
 
 > **注意**：`short_code` 是智能体发布版本号（非 agent_id）。未发布的智能体调用会返回 404，错误码为 `OpenJiuwen.02201022`。
@@ -482,13 +482,13 @@ POST /v1/{project_id}/agent-manager/agents/chat/{short_code}/conversations/{conv
 |------|------|------|------|
 | project_id | 是 | String | 当前租户项目 ID |
 | short_code | 是 | String | 智能体发布版本号（short_code），非 agent_id |
-| conversation_id | 否 | String | 会话 ID，每个会话的唯一标识符 |
 
 **Query 参数**
 
 | 参数 | 必选 | 类型 | 描述 |
 |------|------|------|------|
 | workspace_id | 是 | String | 工作空间 ID |
+| conversation_id | 否 | String | 会话 ID，每个会话的唯一标识符。不传时每轮对话都会新建会话，无法承接上文；多轮对话需沿用同一个值。仅支持字母、数字、下划线和连字符，长度 1～64 |
 
 **请求 Header 参数**
 
@@ -578,7 +578,7 @@ POST /v1/{project_id}/agent-manager/agents/chat/{short_code}/conversations/{conv
 **请求示例**
 
 ```
-POST /v1/{project_id}/agent-manager/agents/chat/{short_code}/conversations/{conversation_id}?workspace_id={workspace_id} HTTP/1.1
+POST /v1/{project_id}/agent-manager/agents/chat/{short_code}?workspace_id={workspace_id}&conversation_id={conversation_id} HTTP/1.1
 Host: api.example.com
 Content-Type: application/json
 X-Auth-Token: {token}

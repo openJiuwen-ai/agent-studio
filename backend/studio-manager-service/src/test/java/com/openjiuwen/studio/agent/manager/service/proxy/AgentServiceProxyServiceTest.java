@@ -940,7 +940,7 @@ class AgentServiceProxyServiceTest {
         AgentServiceProxyService spied = spy(proxyService);
         doReturn(new Object()).when(spied).stream(anyString(), any(HttpHeaders.class), anyString());
 
-        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", true, new AgentRunReq());
+        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, true, new AgentRunReq());
 
         ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
         verify(spied).stream(urlCaptor.capture(), any(HttpHeaders.class), anyString());
@@ -962,7 +962,7 @@ class AgentServiceProxyServiceTest {
         AgentServiceProxyService spied = spy(proxyService);
         doReturn(new Object()).when(spied).stream(anyString(), any(HttpHeaders.class), anyString());
 
-        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, new AgentRunReq());
+        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, null, new AgentRunReq());
 
         ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
         verify(spied).stream(urlCaptor.capture(), any(HttpHeaders.class), anyString());
@@ -985,11 +985,11 @@ class AgentServiceProxyServiceTest {
 
             AgentRunReq body = new AgentRunReq().setQuery("hello");
             ResponseEntity<Object> expected = ResponseEntity.ok("ok");
-            when(runtimeClient.runWebAgent(eq("token"), any(), eq("code-1"), eq("ws-owner"), eq(false),
+            when(runtimeClient.runWebAgent(eq("token"), any(), eq("code-1"), isNull(), eq("ws-owner"), eq(false),
                 eq("env-default"), eq(body)))
                 .thenReturn(expected);
 
-            Object result = proxyService.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", false, body);
+            Object result = proxyService.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, false, body);
 
             assertEquals("ok", result);
         }
@@ -1009,11 +1009,11 @@ class AgentServiceProxyServiceTest {
 
             AgentRunReq body = new AgentRunReq().setQuery("hello");
             ResponseEntity<Object> expected = ResponseEntity.ok("ok");
-            when(runtimeClient.runWebAgent(eq("token"), any(), eq("code-1"), eq("ws-1"), eq(false), isNull(),
+            when(runtimeClient.runWebAgent(eq("token"), any(), eq("code-1"), isNull(), eq("ws-1"), eq(false), isNull(),
                 eq(body)))
                 .thenReturn(expected);
 
-            Object result = proxyService.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", false, body);
+            Object result = proxyService.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, false, body);
 
             assertEquals("ok", result);
         }
@@ -1033,7 +1033,7 @@ class AgentServiceProxyServiceTest {
         AgentServiceProxyService spied = spy(proxyService);
         doReturn(new Object()).when(spied).stream(anyString(), any(HttpHeaders.class), anyString());
 
-        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", true, new AgentRunReq());
+        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, true, new AgentRunReq());
 
         ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
         verify(spied).stream(urlCaptor.capture(), any(HttpHeaders.class), anyString());
@@ -1057,7 +1057,7 @@ class AgentServiceProxyServiceTest {
         AgentServiceProxyService spied = spy(proxyService);
         doReturn(new Object()).when(spied).stream(anyString(), any(HttpHeaders.class), anyString());
 
-        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", true, new AgentRunReq());
+        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, true, new AgentRunReq());
 
         ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
         verify(spied).stream(urlCaptor.capture(), any(HttpHeaders.class), anyString());
@@ -1076,7 +1076,7 @@ class AgentServiceProxyServiceTest {
         AgentServiceProxyService spied = spy(proxyService);
         doReturn(new Object()).when(spied).stream(anyString(), any(HttpHeaders.class), anyString());
 
-        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", true, new AgentRunReq());
+        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, true, new AgentRunReq());
 
         ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
         verify(spied).stream(urlCaptor.capture(), any(HttpHeaders.class), anyString());
@@ -1094,7 +1094,7 @@ class AgentServiceProxyServiceTest {
         AgentServiceProxyService spied = spy(proxyService);
         doReturn(new Object()).when(spied).stream(anyString(), any(HttpHeaders.class), anyString());
 
-        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", true, new AgentRunReq());
+        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, true, new AgentRunReq());
 
         ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
         verify(spied).stream(urlCaptor.capture(), any(HttpHeaders.class), anyString());
@@ -1114,7 +1114,7 @@ class AgentServiceProxyServiceTest {
         AgentServiceProxyService spied = spy(proxyService);
         doReturn(new Object()).when(spied).stream(anyString(), any(HttpHeaders.class), anyString());
 
-        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", true, new AgentRunReq());
+        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, true, new AgentRunReq());
 
         ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
         verify(spied).stream(urlCaptor.capture(), any(HttpHeaders.class), anyString());
@@ -1140,12 +1140,71 @@ class AgentServiceProxyServiceTest {
         AgentServiceProxyService spied = spy(proxyService);
         doReturn(new Object()).when(spied).stream(anyString(), any(HttpHeaders.class), anyString());
 
-        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", true, new AgentRunReq());
+        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", null, true, new AgentRunReq());
 
         ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
         verify(spied).stream(urlCaptor.capture(), any(HttpHeaders.class), anyString());
         assertEquals("http://runtime:8080/v1/agents/chat/code-1?workspace_id=ws-1", urlCaptor.getValue());
         verify(environmentManagerMapper, never()).findByProjectIdAndIsDefaultTrue(anyString());
+    }
+
+    @Test
+    void testRunWebAgent_StreamWithConversationId() {
+        when(releaseChannelMapper.selectByChannelIdOrShortCode(isNull(), isNull(), eq("code-1"),
+            eq(CommonConstant.WEB_PAGE_CHANNEL))).thenReturn(webChannel("proj-owner"));
+        EnvironmentManagerEntity env = new EnvironmentManagerEntity();
+        env.setId("env-default");
+        when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-owner")).thenReturn(List.of(env));
+
+        AgentServiceProxyService spied = spy(proxyService);
+        doReturn(new Object()).when(spied).stream(anyString(), any(HttpHeaders.class), anyString());
+
+        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", "conv-1", true, new AgentRunReq());
+
+        ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+        verify(spied).stream(urlCaptor.capture(), any(HttpHeaders.class), anyString());
+        assertEquals("http://runtime:8080/v1/agents/chat/code-1?workspace_id=ws-owner&environment_id=env-default"
+            + "&conversation_id=conv-1", urlCaptor.getValue());
+    }
+
+    @Test
+    void testRunWebAgent_StreamBlankConversationIdOmitted() {
+        when(releaseChannelMapper.selectByChannelIdOrShortCode(isNull(), isNull(), eq("code-1"),
+            eq(CommonConstant.WEB_PAGE_CHANNEL))).thenReturn(webChannel("proj-owner"));
+        when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-owner"))
+            .thenReturn(Collections.emptyList());
+
+        AgentServiceProxyService spied = spy(proxyService);
+        doReturn(new Object()).when(spied).stream(anyString(), any(HttpHeaders.class), anyString());
+
+        spied.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", " ", true, new AgentRunReq());
+
+        ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
+        verify(spied).stream(urlCaptor.capture(), any(HttpHeaders.class), anyString());
+        assertEquals("http://runtime:8080/v1/agents/chat/code-1?workspace_id=ws-1", urlCaptor.getValue());
+    }
+
+    @Test
+    void testRunWebAgent_NonStreamWithConversationId() {
+        try (MockedStatic<RequestContextUtils> mockedStatic = mockStatic(RequestContextUtils.class)) {
+            mockedStatic.when(RequestContextUtils::getRequestAuthToken).thenReturn("token");
+            mockedStatic.when(RequestContextUtils::getRequestIamCtxOptional).thenReturn(Optional.empty());
+            when(releaseChannelMapper.selectByChannelIdOrShortCode(isNull(), isNull(), eq("code-1"),
+                eq(CommonConstant.WEB_PAGE_CHANNEL))).thenReturn(webChannel("proj-owner"));
+            when(environmentManagerMapper.findByProjectIdAndIsDefaultTrue("proj-owner"))
+                .thenReturn(Collections.emptyList());
+
+            AgentRunReq body = new AgentRunReq().setQuery("hello");
+            ResponseEntity<Object> expected = ResponseEntity.ok("ok");
+            when(runtimeClient.runWebAgent(eq("token"), any(), eq("code-1"), eq("conv-1"), eq("ws-1"), eq(false),
+                isNull(), eq(body)))
+                .thenReturn(expected);
+
+            Object result = proxyService.runWebAgent("code-1", "proj-1", new HttpHeaders(), "ws-1", "conv-1", false,
+                body);
+
+            assertEquals("ok", result);
+        }
     }
 
     /**
