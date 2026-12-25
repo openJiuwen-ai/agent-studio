@@ -440,6 +440,10 @@ class ContextManager:
         self.controller_context = None
         self.agent_config = None
 
+    def clear_result_message(self):
+        """Clear the previous result without resuming history compression."""
+        self.engine.history.set_result_msg("")
+
     def set_result_message(self, content: str):
         """设置结果消息"""
         self.engine.history.set_result_msg(content)
@@ -453,6 +457,27 @@ class ContextManager:
     def get_latest_assistant_message(self) -> Optional[ConversationMessage]:
         """获取最新的assistant消息"""
         for msg in reversed(self.engine.get_messages()):
+            if msg.role == "assistant":
+                return msg
+        return None
+
+    def get_latest_assistant_message_in_current_turn(
+        self, start_index: Optional[int] = None
+    ) -> Optional[ConversationMessage]:
+        """获取本轮（最近一条 user 消息之后）的最新 assistant 消息。
+
+        仅在最近一条 user 消息之后查找；当前轮尚未产出 assistant 回复
+        （如提前失败）时返回 None，避免把上一轮回答误当作本轮输出。
+        传入 ``start_index``（执行起始历史长度）时先截取该边界之后的消息，
+        覆盖"本轮尚未追加 user 消息即失败"的场景，并同样以最近一条 user
+        消息为界，不返回其之前的 assistant 回复。
+        """
+        messages = self.engine.get_messages()
+        if start_index is not None:
+            messages = messages[max(0, start_index):]
+        for msg in reversed(messages):
+            if msg.role == "user":
+                return None
             if msg.role == "assistant":
                 return msg
         return None
