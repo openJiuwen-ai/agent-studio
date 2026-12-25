@@ -10,6 +10,7 @@ import com.openjiuwen.studio.agent.common.utils.LanguageUtils;
 import com.openjiuwen.studio.agent.common.utils.PublishUtils;
 import com.openjiuwen.studio.agent.common.utils.RequestContextUtils;
 import com.openjiuwen.studio.agent.common.utils.ThreadLocalUtils;
+import com.openjiuwen.studio.agent.manager.a2a.A2aRegistrationService;
 import com.openjiuwen.studio.agent.manager.constant.CommonConstant;
 import com.openjiuwen.studio.agent.manager.dto.*;
 import com.openjiuwen.studio.agent.manager.entity.*;
@@ -60,6 +61,7 @@ import static org.mockito.Mockito.*;
 @ExtendWith(MockitoExtension.class)
 class WorkflowManagementServiceTest {
 
+    @Mock private A2aRegistrationService a2aRegistrationService;
     @Mock private WorkflowMapper workflowMapper;
     @Mock private MgObsService obsService;
     @Mock private Scheduler scheduler;
@@ -2173,6 +2175,48 @@ class WorkflowManagementServiceTest {
 
         assertThrows(AgentStudioException.class, () ->
             workflowManagementService.updateWorkflow("p1", "wf-1", "w1", body));
+    }
+
+    @Test
+    void testUpdateWorkflow_NameOnlyRefreshReturnsUpdatedWorkflowDetails() {
+        WorkflowEntity entity = new WorkflowEntity();
+        entity.setId("wf-1");
+        entity.setProjectId("op-project-id");
+        entity.setWorkspaceId("w1");
+        entity.setName("旧名称");
+        entity.setCode("old-code");
+        entity.setDescription("旧描述");
+        entity.setWorkflowType("chat");
+        entity.setDslPath("dsl/path");
+        when(workflowMapper.getWorkflowEntityByWorkspaceId("op-project-id", "w1", "wf-1")).thenReturn(entity);
+        String originDsl = "{\"id\":\"wf-1\",\"name\":\"旧名称\",\"code\":\"old-code\","
+            + "\"description\":\"旧描述\",\"nodes\":[],\"configs\":{}}";
+        when(obsService.downloadObsFile("dsl/path")).thenReturn(originDsl);
+        when(obsService.uploadObsFile(eq("wf-1"), eq("wf-1"), anyString(), anyString(), anyString()))
+            .thenReturn("flow/path");
+        when(workflowCommonService.workflowDslToIr(eq("wf-1"), any(), any(), isNull())).thenReturn("ir/path");
+
+        WorkflowInfo body = new WorkflowInfo();
+        body.setName("新名称");
+        body.setDescription("新描述");
+        body.setUpdateTime(System.currentTimeMillis());
+
+        WorkflowInfo result;
+        try (MockedStatic<RequestContextUtils> ctx = mockStatic(RequestContextUtils.class)) {
+            ctx.when(RequestContextUtils::getRequestProjectId).thenReturn("op-project-id");
+            ctx.when(RequestContextUtils::getRequestWorkspaceId).thenReturn("w1");
+            result = workflowManagementService.updateWorkflow("op-project-id", "wf-1", "w1", body);
+        }
+
+        ArgumentCaptor<String> dslCaptor = ArgumentCaptor.forClass(String.class);
+        verify(obsService).uploadObsFile(eq("wf-1"), eq("wf-1"), anyString(), dslCaptor.capture(), anyString());
+        assertTrue(dslCaptor.getValue().contains("新名称"));
+        assertTrue(dslCaptor.getValue().contains("新描述"));
+        assertFalse(dslCaptor.getValue().contains("旧名称"));
+        assertEquals("新名称", result.getName());
+        assertNotNull(result.getWorkflowDetails());
+        assertEquals("新名称", result.getWorkflowDetails().get("name"));
+        assertEquals("新描述", result.getWorkflowDetails().get("description"));
     }
 
     // ==================== getWorkflowEnvs ====================

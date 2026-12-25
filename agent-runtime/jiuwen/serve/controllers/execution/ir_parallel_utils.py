@@ -183,6 +183,110 @@ def _shortest_distance(
     return None
 
 
+@dataclass(frozen=True)
+class ParallelOutcomeJoin:
+    success: str
+    failure: str
+    # Each lane lists its error-capable nodes in execution order.
+    lanes: tuple[tuple[str, ...], ...]
+
+
+def collect_parallel_outcome_joins(connections: list[dict]) -> list[ParallelOutcomeJoin]:
+    """Find linear parallel lanes with a shared success join and failure exit.
+
+    Only combine lanes entered exclusively by the same fork arm. Stop at the
+    marked success join, even if a downstream edge loops back to the fork.
+    """
+    forks = defaultdict(list)
+    incoming = defaultdict(list)
+    outgoing = defaultdict(list)
+    for edge in connections:
+        source = edge.get("source") or {}
+        src = _component_id(source)
+        dst = _component_id(edge.get("target") or {})
+        if not src or not dst:
+            continue
+        port = source.get("branchId")
+        incoming[dst].append(src)
+        outgoing[src].append(edge)
+        group = source.get("parallelBranchId")
+        if isinstance(group, str) and group and "," not in group:
+            forks[src, port, group].append(dst)
+
+    def trace_lane(fork: str, start: str, group: str) -> tuple[str, str, tuple[str, ...]] | None:
+        previous, current = fork, start
+        nodes = []
+        failure = None
+        while incoming[current] == [previous]:
+            edges = outgoing[current]
+            if len(edges) == 1 and not edges[0]["source"].get("branchId"):
+                target = edges[0]["target"]
+            elif len(edges) == 2:
+                ports = {e["source"].get("branchId"): e["target"] for e in edges}
+                target = ports.get(f"{current}@@branch_0")
+                error = ports.get(f"{current}@@branch_1")
+                if not target or not error or error.get("parallelBranchId") != group:
+                    return None
+                if failure and failure != _component_id(error):
+                    return None
+                failure = _component_id(error)
+                nodes.append(current)
+            else:
+                return None
+            if target.get("parallelBranchId"):
+                if target["parallelBranchId"] == group and nodes and nodes[-1] == current:
+                    return _component_id(target), failure, tuple(nodes)
+                return None
+            previous, current = current, _component_id(target)
+            if current == fork:
+                break
+        return None
+
+    joins = []
+    for (fork, _, group), starts in forks.items():
+        if len(starts) < 2:
+            continue
+        paths = []
+        for start in starts:
+            path = trace_lane(fork, start, group)
+            if path:
+                paths.append(path)
+        if len(paths) != len(starts):
+            continue
+        success, failure, _ = paths[0]
+        if not failure or success == failure or any(p[:2] != (success, failure) for p in paths):
+            continue
+        lanes = tuple(p[2] for p in paths)
+        if set(incoming[success]) == {lane[-1] for lane in lanes}:
+            joins.append(ParallelOutcomeJoin(success, failure, lanes))
+    return joins
+
+
+def plan_parallel_outcomes(connections: list[dict], loop_body_ids: set[str]):
+    """Keep topology for reachability but consume each managed join marker once."""
+    joins = [
+        join for join in collect_parallel_outcome_joins(connections)
+        if not any(src in loop_body_ids for lane in join.lanes for src in lane)
+    ]
+    if not joins:
+        return joins, connections
+
+    # A shared failure exit can also be reached by the successful IF's default
+    # arm. Counting the original error ports again would create a second AND
+    # barrier there, although only one arm can be taken after the outcome gate.
+    managed = set()
+    for join in joins:
+        for lane in join.lanes:
+            managed.update(lane)
+    remaining = []
+    for edge in connections:
+        target = edge.get("target") or {}
+        if target.get("parallelBranchId") and _component_id(edge.get("source") or {}) in managed:
+            edge = {**edge, "target": {**target, "parallelBranchId": ""}}
+        remaining.append(edge)
+    return joins, remaining
+
+
 def build_parallel_join_plan(
     connections: list[dict],
     node_by_id: dict[str, dict] | None = None,

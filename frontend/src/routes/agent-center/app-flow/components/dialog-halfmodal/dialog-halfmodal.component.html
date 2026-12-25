@@ -840,7 +840,7 @@
     </ng-template>
   </ng-container>
 
-  <!-- Controller 系统参数弹窗：activeWorkflows/workflowSequence（入口按钮仅多智能体模式显示） -->
+  <!-- Controller 系统参数弹窗：activeWorkflows/workflowSequence/intent（入口按钮仅多智能体模式显示） -->
   <nz-modal
     [(nzVisible)]="isSystemParamsModalVisible"
     (nzOnCancel)="closeSystemParamsModal()"
@@ -875,6 +875,18 @@
             [(ngModel)]="systemParamsDraft.workflowSequence"
             [placeholder]="'controller_system_params_workflow_sequence_placeholder' | i18nextEager"
           ></textarea>
+        </nz-form-control>
+      </nz-form-item>
+      <nz-form-item class="sys-params-form-item">
+        <nz-form-label nzFor="controllerIntent" [nzSpan]="24">
+          intent
+        </nz-form-label>
+        <nz-form-control [nzSpan]="24">
+          <input
+            nz-input
+            [(ngModel)]="systemParamsDraft.intent"
+            [placeholder]="'controller_system_params_intent_placeholder' | i18nextEager"
+          />
         </nz-form-control>
       </nz-form-item>
     </div>

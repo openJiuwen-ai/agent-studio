@@ -22,6 +22,12 @@ class NativePubSubCapability:
         self._subscriber = subscriber
 
     def pubsub(self) -> NativePubSubHandle:
+        # 集群订阅器按节点轮换建单节点连接并返回关闭回调；普通订阅池
+        # 客户端无 create_pubsub，保持 redis-py 原生 pubsub() 路径。
+        creator = getattr(type(self._subscriber), "create_pubsub", None)
+        if callable(creator):
+            pubsub, close_owner = creator(self._subscriber)
+            return NativePubSubHandle(pubsub, close_owner=close_owner)
         return NativePubSubHandle(self._subscriber.pubsub())
 
     @spi_command("publish")

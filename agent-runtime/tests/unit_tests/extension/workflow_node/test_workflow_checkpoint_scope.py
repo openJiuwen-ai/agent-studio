@@ -77,6 +77,36 @@ class _FakeCompiledGraph:
         return self._pregel
 
 
+@pytest.mark.asyncio
+async def test_compiled_invoke_reads_session_config_and_inherits_deadline():
+    import time
+
+    from openjiuwen.core.session.internal.workflow import WorkflowSession
+    from jiuwen.extension.patches.workflow_sub_stream_patch import WORKFLOW_EXECUTE_TIMEOUT, workflow_deadline
+
+    parent = Mock(spec=WorkflowSession)
+    parent.config().get_env.return_value = 30
+    child = _sub_workflow_session()
+    child.config().get_env.return_value = 90
+    initial = workflow_deadline.get()
+
+    async def capture_deadline(config):
+        return {"deadline": workflow_deadline.get()}
+
+    async def run_child(config):
+        deadline = workflow_deadline.get()
+        result = await _patched_compiled_invoke(_FakeCompiledGraph(capture_deadline), {}, child)
+        assert result["deadline"] == deadline == workflow_deadline.get()
+        return result
+
+    before = time.monotonic()
+    result = await _patched_compiled_invoke(_FakeCompiledGraph(run_child), {}, parent)
+    assert before + 27 <= result["deadline"] <= time.monotonic() + 27
+    parent.config().get_env.assert_any_call(WORKFLOW_EXECUTE_TIMEOUT)
+    child.config().get_env.assert_any_call(WORKFLOW_EXECUTE_TIMEOUT)
+    assert workflow_deadline.get() == initial
+
+
 def test_shared_child_has_deterministic_parent_specific_checkpoint_scopes():
     transfer = _sub_workflow_session()
     collection = _sub_workflow_session(

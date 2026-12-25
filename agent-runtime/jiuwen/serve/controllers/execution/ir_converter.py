@@ -36,6 +36,7 @@ from jiuwen.common.llm_service.base import ModelFactory
 from jiuwen.common.llm_service.model_util import ModelUtil
 from jiuwen.common.log.base import logger, get_x_execution_id
 from openjiuwen.core.common.logging import performance_logger, workflow_logger
+from openjiuwen.core.session.utils import split_nested_path
 from jiuwen.common.utils.utils import safe_json_loads_raise_exception, timed_cache_op
 from jiuwen.context.memory_engine.config.memory_ir_config import MemoryIrConfig
 from jiuwen.controller.agent.agent import Agent
@@ -63,7 +64,12 @@ from jiuwen.extension.patches.parallel_branch_grouping_patch import (
 )
 from jiuwen.extension.workflow_node.flow_agent import FlowAgent, FlowAgentConfig
 from jiuwen.extension.workflow_node.flow_aggregate import Aggregate
-from jiuwen.extension.workflow_node.flow_api import FlowApi
+from jiuwen.extension.workflow_node.flow_api import (
+    OLD_IR_PLUGIN_RESPONSE,
+    RAW_OUTPUT_DELTA,
+    FlowApi,
+    has_legacy_raw_output,
+)
 from jiuwen.extension.workflow_node.flow_custom_api import FlowCustomApi
 from jiuwen.extension.workflow_node.flow_card import FlowCard, FlowCardConfig
 from jiuwen.extension.workflow_node.flow_exception import ExceptionInfo
@@ -143,6 +149,7 @@ from jiuwen.serve.controllers.execution.ir_parallel_utils import (
     build_dead_lane_skip_plan,
     build_parallel_join_plan,
     collect_parallel_join_nodes,
+    plan_parallel_outcomes,
 )
 from agent_runtime.common.ir_exceptions import IRBuildException
 
@@ -1996,8 +2003,9 @@ class IRConverter:
                     "the loop node."
                 )
             root_connections.append(_conn)
-        parallel_join_nodes = collect_parallel_join_nodes(root_connections, node_by_id)
-        parallel_join_plan = build_parallel_join_plan(root_connections, node_by_id)
+        outcome_joins, plan_connections = plan_parallel_outcomes(root_connections, _loop_body_ids)
+        parallel_join_nodes = collect_parallel_join_nodes(plan_connections, node_by_id)
+        parallel_join_plan = build_parallel_join_plan(plan_connections, node_by_id)
         # Cross-branch lane reuse: an outer branch arm may activate only a
         # strict subset of a parallel join's lanes (e.g. nested 判断 whose
         # if/elseIf arms each reuse one lane of an outer default fork). The
@@ -2006,7 +2014,7 @@ class IRConverter:
         # no-op skip nodes appended to those arms that fire the dead lanes'
         # done markers instead.
         dead_lane_skip_plan = build_dead_lane_skip_plan(
-            root_connections, parallel_join_plan
+            plan_connections, parallel_join_plan
         )
         # lane 机制接管的汇聚点不再叠加 wait_for_all：join 由 [done 列表] ->
         # join_target 的列表边 barrier 完成 AND 等待。若叠加 wait_for_all，
@@ -2283,6 +2291,7 @@ class IRConverter:
             component_by_id, node_by_id, branch_connections + routed_error_connections
         )
         IRConverter._register_pending_branch_nodes(workflow, pending_branch_nodes)
+        _wire_parallel_outcomes(workflow, outcome_joins, node_by_id, error_branch_groups)
 
         # Phase 2: batch/stream edges and non-branch connections
         # 收集带 @@ 异常分支的普通节点的正常批出边（已完成空端点/锚点过滤与并行 lane 改写），
@@ -3403,6 +3412,10 @@ class IRConverter:
 
         if resolved_type in {"jiuwen.message", "jiuwen.card", "jiuwen.flowCard"}:
             if stream_inputs_schema is not None:
+                if resolved_type == "jiuwen.message":
+                    stream_inputs_schema = _bind_message_plugin_deltas(
+                        stream_inputs_schema, node_by_id or {}
+                    )
                 _add_workflow_comp_with_exception(
                     workflow,
                     node_id,
@@ -5296,6 +5309,34 @@ def _parse_exception_config(node: dict) -> ExceptionConfig | None:
     )
 
 
+def _wire_parallel_outcomes(workflow, outcome_joins, node_by_id, error_branch_groups):
+    # A successful lane must not independently dispatch the shared IF.
+    # Complete each lane on either outcome, including an early failure,
+    # so no pending success token can leak into the next iteration.
+    for join in outcome_joins:
+        gate_id = f"_parallel_outcome__{join.success}"
+        gate = _ExecutionScopedBranchComponent()
+        done_ids = []
+        for lane in join.lanes:
+            done_id = f"{gate_id}__{lane[-1]}"
+            done_ids.append(done_id)
+            workflow.add_workflow_comp(done_id, _ParallelInvokeLaneDoneComponent(), inputs_schema={})
+            for source in lane:
+                failure_port = f"{source}@@branch_1"
+                gate.add_branch(
+                    _resolve_branch_condition(node_by_id[source], node_by_id[source]["type"], failure_port),
+                    join.failure,
+                    branch_id=failure_port,
+                )
+                error_branch_groups[source] = [
+                    (done_id if target in (join.success, join.failure) else target, port)
+                    for target, port in error_branch_groups[source]
+                ]
+        gate.add_branch("True", join.success)
+        workflow.add_workflow_comp(gate_id, gate, inputs_schema={})
+        workflow.add_connection(done_ids, gate_id)
+
+
 def _resolve_branch_condition(
     source_node: dict, source_type: str, branch_id: str
 ) -> str:
@@ -5373,6 +5414,53 @@ def _extract_ref_source_id(value: Any) -> str | None:
     if not inner or "." not in inner:
         return None
     return inner.split(".")[0]
+
+
+def _legacy_raw_output_ref_source(value: Any) -> str | None:
+    """Return the source component ID when value references <source>.userFields.raw_output.
+
+    Path segments follow agent-core ``split_nested_path`` semantics, so both
+    ``${plugin.userFields.raw_output}`` and ``${plugin.userFields['raw_output']}``
+    are recognised. Aliases (``rawOutput`` / ``user_fields``) are deliberately not
+    matched: the runtime resolves stream frames by literal key, so those forms
+    never resolve there.
+    """
+    if (
+        not isinstance(value, str)
+        or not value.startswith("${")
+        or not value.endswith("}")
+    ):
+        return None
+    inner = value[2:-1]
+    # 引用边界：内部不能再嵌套引用（agent-core 不会把 ${a.b[${c}]} 当作单一路径）
+    if "{" in inner or "}" in inner:
+        return None
+    segments = split_nested_path(inner)
+    if len(segments) != 3:
+        return None
+    source_id, container, field = segments
+    if container != "userFields" or field != OLD_IR_PLUGIN_RESPONSE:
+        return None
+    return source_id if isinstance(source_id, str) else None
+
+
+def _bind_message_plugin_deltas(schema: Any, node_by_id: dict[str, dict]) -> Any:
+    """Keep legacy plugin completion frames out of a Message's streaming inputs."""
+    if isinstance(schema, dict):
+        return {key: _bind_message_plugin_deltas(value, node_by_id) for key, value in schema.items()}
+    if isinstance(schema, list):
+        return [_bind_message_plugin_deltas(value, node_by_id) for value in schema]
+
+    source_id = _legacy_raw_output_ref_source(schema)
+    if source_id is None:
+        return schema
+    source = node_by_id.get(source_id, {})
+    configs = source.get("configs") or {}
+    if source.get("type") in {"jiuwen.plugin", "jiuwen.api", "jiuwen.flowApi"} and configs.get("streaming"):
+        outputs = (configs.get("userFields") or {}).get("outputs") or []
+        if has_legacy_raw_output(outputs):
+            return f"${{{source_id}.{RAW_OUTPUT_DELTA}}}"
+    return schema
 
 
 def _split_inputs_schema_by_source(

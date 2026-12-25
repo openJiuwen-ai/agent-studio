@@ -29,12 +29,14 @@ from jiuwen.extension.workflow_node.flow_api import (
     EXCEPTIONSUPPRESSION,
     FlowApiStatusCode,
     OLD_IR_PLUGIN_RESPONSE,
+    RAW_OUTPUT_DELTA,
     USER_FIELDS,
     MessageSubType,
     _build_flow_api_error,
     _err_ignore,
     _inner_error_text,
     _load_json,
+    has_legacy_raw_output,
 )
 from jiuwen.extension.workflow_node.utils import (
     JiuWenBaseException,
@@ -540,6 +542,7 @@ class FlowCustomApi(WorkflowComponent):
         final_output_dict = {"final_output": ""}
         execution_id = session.get_session_id() if session else ""
         output_definition_list = self._get_outputs_list_from_conf()
+        legacy_raw_output = has_legacy_raw_output(output_definition_list)
 
         inner_session = getattr(session, "_inner", None)
         stream_node_id = (
@@ -569,19 +572,25 @@ class FlowCustomApi(WorkflowComponent):
                         isinstance(answer, dict)
                         and OLD_IR_PLUGIN_RESPONSE not in answer
                     ):
-                        formatted_res = {
+                        user_fields = {
                             output.get("id"): answer.get(output.get("id"))
                             for output in output_definition_list
                         }
-                        yield {
-                            "userFields": formatted_res,
-                            "__stream_metadata__": streaming_meta,
-                        }
                     else:
-                        yield {
-                            "userFields": answer,
-                            "__stream_metadata__": streaming_meta,
-                        }
+                        user_fields = answer
+                    frame = {
+                        USER_FIELDS: user_fields,
+                        "__stream_metadata__": streaming_meta,
+                    }
+                    if legacy_raw_output:
+                        # Message binds to this field on partial frames only. Keep the
+                        # existing userFields shape for other consumers of the stream.
+                        frame[RAW_OUTPUT_DELTA] = (
+                            answer.get(OLD_IR_PLUGIN_RESPONSE, answer)
+                            if isinstance(answer, dict)
+                            else answer
+                        )
+                    yield frame
 
         finish_meta = {
             "node_id": stream_node_id,
