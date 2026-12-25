@@ -8,6 +8,7 @@ time.sleep cancellation, and a task-local os.system shim (no global patching).
 import builtins
 import copy
 import io
+import json
 import math
 import os
 import sys
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 
-from .base_code_runner import CodeRunner
+from .base_code_runner import CodeRunner, make_guarded_json_loads
 from .threadpool_manager import get_pool
 
 DEFAULT_LOG_BYTES: int = 65536
@@ -96,19 +97,18 @@ def _execute(
                 return
             stop.wait(min(wake_at, deadline) - now)
 
-    time_proxy = _ModuleProxy(time, {"sleep": cancellable_sleep})
-    os_proxy = _ModuleProxy(os, {"system": _disabled_os_system})
+    proxies = {
+        "json": _ModuleProxy(json, {"loads": make_guarded_json_loads(json.loads)}),
+        "time": _ModuleProxy(time, {"sleep": cancellable_sleep}),
+        "os": _ModuleProxy(os, {"system": _disabled_os_system}),
+    }
 
     def wrapped_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+        module = builtins.__import__(name, globals_, locals_, fromlist, level)
+        # Plain dotted imports bind the root module, e.g. import json.decoder.
         if level == 0:
-            if name == "time":
-                return time_proxy
-            if name == "os":
-                return os_proxy
-            if name.startswith("os.") and not fromlist:
-                builtins.__import__(name, globals_, locals_, fromlist, level)
-                return os_proxy
-        return builtins.__import__(name, globals_, locals_, fromlist, level)
+            return proxies.get(name if fromlist else name.partition(".")[0], module)
+        return module
 
     private_builtins = dict(vars(builtins))
     private_builtins["print"] = capture
@@ -152,11 +152,7 @@ class ThreadPoolCodeRunner(CodeRunner):
         from jiuwen.extension.patches.workflow_sub_stream_patch import workflow_deadline
 
         pool = get_pool()
-        limit = (
-            settings.security_sandbox.timeout_seconds
-            if timeout is None
-            else timeout
-        )
+        limit = settings.code_execution.local_exec_timeout if timeout is None else timeout
         if limit <= 0:
             raise TimeoutError("CODE_RUN_TIMEOUT")
 

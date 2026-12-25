@@ -281,7 +281,7 @@ async def lifespan(_app: FastAPI):
 
     # 注册 flow_code 专用的 SysOperation（local mode）
     # 注意：默认 LOCAL_CODE_EXEC_MODE=threadpool 时，代码节点使用专用线程池执行，
-    # 不依赖此 sys_operation。仅 LOCAL_CODE_EXEC_MODE=subprocess 及 sandbox 本地回退时才会使用。
+    # 不依赖此 sys_operation。仅 LOCAL_CODE_EXEC_MODE=subprocess 使用此本地执行器。
     sys_op_id = "flow_code_sys_op"
     if Runner.resource_mgr.get_sys_operation(sys_op_id) is None:
         card = SysOperationCard(id=sys_op_id, mode=OperationMode.LOCAL)

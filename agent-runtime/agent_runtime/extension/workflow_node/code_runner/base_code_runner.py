@@ -9,6 +9,30 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 
 
+def make_guarded_json_loads(orig):
+    """保留 JSONDecodeError 类型，便于代码节点对空输入和非法 JSON 做兜底。"""
+    def _guarded(s, *args, **kwargs):
+        # 仍抛 JSONDecodeError，保证 `except json.JSONDecodeError` soft-fail 可用。
+        if s is None or (isinstance(s, str) and not str(s).strip()):
+            raise json.JSONDecodeError(
+                "json.loads received empty input; "
+                "check upstream QA/Code input is non-empty JSON",
+                doc="" if s is None else str(s),
+                pos=0,
+            )
+        try:
+            return orig(s, *args, **kwargs)
+        except json.JSONDecodeError as e:
+            preview = repr(s[:120]) if isinstance(s, str) else repr(s)
+            raise json.JSONDecodeError(
+                f"json.loads received non-JSON input {preview}: {e.msg}",
+                e.doc,
+                e.pos,
+            ) from e
+
+    return _guarded
+
+
 @dataclass
 class CodeRunResult:
     """代码执行结果（含 function_log），避免依赖实例级共享状态。

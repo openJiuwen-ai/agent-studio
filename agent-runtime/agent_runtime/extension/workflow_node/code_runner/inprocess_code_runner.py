@@ -23,7 +23,9 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from unittest import mock
 
-from agent_runtime.extension.workflow_node.code_runner.base_code_runner import CodeRunner, CodeRunResult
+from agent_runtime.extension.workflow_node.code_runner.base_code_runner import (
+    CodeRunner, CodeRunResult, make_guarded_json_loads,
+)
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 
@@ -32,26 +34,7 @@ def _install_guarded_json_loads() -> Any:
     """进程内加固 json.loads，返回原 loads 供 finally / _force_cleanup 恢复。"""
     orig = json.loads
 
-    def _guarded(s, *args, **kwargs):
-        # 仍抛 JSONDecodeError，保证 `except json.JSONDecodeError` soft-fail 可用。
-        if s is None or (isinstance(s, str) and not str(s).strip()):
-            raise json.JSONDecodeError(
-                "json.loads received empty input; "
-                "check upstream QA/Code input is non-empty JSON",
-                doc="" if s is None else str(s),
-                pos=0,
-            )
-        try:
-            return orig(s, *args, **kwargs)
-        except json.JSONDecodeError as e:
-            preview = repr(s[:120]) if isinstance(s, str) else repr(s)
-            raise json.JSONDecodeError(
-                f"json.loads received non-JSON input {preview}: {e.msg}",
-                e.doc,
-                e.pos,
-            ) from e
-
-    json.loads = _guarded  # type: ignore[method-assign]
+    json.loads = make_guarded_json_loads(orig)  # type: ignore[method-assign]
     return orig
 
 

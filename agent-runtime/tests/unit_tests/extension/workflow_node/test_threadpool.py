@@ -318,6 +318,44 @@ def main(args):
     assert os.system is orig_system
 
 
+async def test_threadpool_json_guard_is_task_local(pool):
+    import json
+
+    original = json.loads
+    result = await ThreadPoolCodeRunner().run(
+        """
+import json.decoder
+from json import loads
+
+def main(args):
+    errors = []
+    for parse, value in [(json.loads, None), (loads, '  '), (loads, 'invalid')]:
+        try:
+            parse(value)
+        except json.JSONDecodeError as exc:
+            errors.append(exc.msg)
+    return {'errors': errors, 'value': loads('42', parse_int=str)}
+""",
+        {},
+    )
+    empty, blank, invalid = result["errors"]
+    assert "empty input" in empty and "empty input" in blank
+    assert "non-JSON" in invalid
+    assert result["value"] == "42"
+    assert json.loads is original
+
+
+async def test_direct_runner_defaults_to_local_timeout(pool, monkeypatch):
+    monkeypatch.setattr(settings.code_execution, "local_exec_timeout", 12)
+    monkeypatch.setattr(settings.security_sandbox, "timeout_seconds", 30)
+    with patch.object(pool, "submit", new_callable=AsyncMock) as submit:
+        runner = ThreadPoolCodeRunner()
+        await runner.run_with_result("def main(args): return {}", {})
+        assert submit.await_args.args[1] == 12
+        await runner.run_with_result("def main(args): return {}", {}, timeout=3)
+        assert submit.await_args.args[1] == 3
+
+
 async def test_exec_timeout_uses_local_timeout(pool, monkeypatch):
     monkeypatch.setattr(settings.code_execution, "local_exec_timeout", 0.1)
     node = FlowCode(
