@@ -854,13 +854,35 @@ export class PreviewDebugComponent {
     );
   }
 
+  /** URL 路径是否带图片扩展名（与后端 process_file_urls 识别口径一致） */
+  private isImageUrlWithExtension(url: string): boolean {
+    const cleanPath = (url || "").split("?")[0].split("#")[0];
+    const fileName = cleanPath.slice(cleanPath.lastIndexOf("/") + 1);
+    const dotIndex = fileName.lastIndexOf(".");
+    if (dotIndex < 0) {
+      return false;
+    }
+    return [
+      ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg", ".tiff"
+    ].includes(fileName.slice(dotIndex).toLowerCase());
+  }
+
   /** 获取预览调试的run接口入参 */
   private getDebugRunParam(currentIndex: number, isUserInput: boolean = false) {
     const { content, uploadData } = this.dialogHistory[currentIndex][0] || {};
     let query = content;
     let files = [];
     if (uploadData?.[0]?.url && isUserInput) {
-      query = `${JSON.stringify(uploadData.map((item) => item.url))} ${query}`;
+      // 图片通过 files 作为多模态输入传递，不再把内网临时签名 URL 拼进 query，
+      // 避免模型把地址当正文去访问；非图片附件保留原有 URL 透传行为。
+      // 无扩展名的图片 URL 后端无法按路径识别为图片，仍放回 query 兜底，
+      // 避免在 files 与 query 两条路径都被静默丢弃。
+      const textFileUrls = uploadData
+        .filter((item) => !item.isImage || !this.isImageUrlWithExtension(item.url))
+        .map((item) => item.url);
+      if (textFileUrls.length) {
+        query = `${JSON.stringify(textFileUrls)} ${query}`;
+      }
       files = uploadData.map((item) => item.url);
     }
     let inputs: Record<string, AgentVal> = null;

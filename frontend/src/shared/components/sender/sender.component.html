@@ -15,14 +15,33 @@
         }
       </div>
     }
-    <div class="sender-container" [ngClass]="{ 'sender-disabled': disabled, 'is-sending': sending, 'sender-container-full': isRuntime }">
+    <div
+      class="sender-container"
+      [ngClass]="{ 'sender-disabled': disabled, 'is-sending': sending, 'sender-container-full': isRuntime }"
+      (dragover)="onDragOver($event)"
+      (drop)="onDrop($event)"
+    >
       @if (!isSingleRow) {
         @if (uploadData.length) {
-          <div class="mb-[4px] flex justify-end">
+          <div class="mb-[4px] flex items-start gap-[8px]">
+            <div class="flex flex-1 flex-wrap gap-x-[9px] gap-y-[8px] overflow-y-auto">
+              @for (item of uploadData; track item.fileId; let i = $index) {
+                <div class="uploaded-file">
+                  @if (item.progress !== 'loading') {
+                    <meta-upload-file-icon [fileName]="item.name" />
+                  }
+                  @if (item.progress === 'loading') {
+                    <nz-icon nzType="loading" nzTheme="outline" class="!text-[16px]" />
+                  }
+                  <span class="w-[calc(100%-44px)] truncate" nz-tooltip [nzTooltipTitle]="item.name" nzTooltipPlacement="top">{{ item.name }}</span>
+                  <nz-icon nzType="delete" nzTheme="outline" class="delete-file-icon !text-[16px]" (click)="removeFile(i)" />
+                </div>
+              }
+            </div>
             <button
               nz-button
               nzSize="small"
-              class="flex !w-[96px] justify-center"
+              class="flex shrink-0 !w-[96px] justify-center"
               nzDanger
               [disabled]="uploading"
               nz-popconfirm
@@ -36,20 +55,6 @@
             </button>
           </div>
         }
-        <div class="mb-[4px] flex flex-wrap gap-x-[9px] gap-y-[8px] overflow-y-auto">
-          @for (item of uploadData; track item.fileId; let i = $index) {
-            <div class="uploaded-file">
-              @if (item.progress !== 'loading') {
-                <meta-upload-file-icon [fileName]="item.name" />
-              }
-              @if (item.progress === 'loading') {
-                <nz-icon nzType="loading" nzTheme="outline" class="!text-[16px]" />
-              }
-              <span class="w-[calc(100%-44px)] truncate" nz-tooltip [nzTooltipTitle]="item.name" nzTooltipPlacement="top">{{ item.name }}</span>
-              <nz-icon nzType="delete" nzTheme="outline" class="delete-file-icon !text-[16px]" (click)="removeFile(i)" />
-            </div>
-          }
-        </div>
         <textarea
           class="textarea-content"
           [class]="{ 'placeholder': placeholder }"
@@ -66,6 +71,7 @@
           "
           (ngModelChange)="checkContentWidth()"
           (blur)="onBlur()"
+          (paste)="onPaste($event)"
           nz-input
         >
         </textarea>
@@ -83,6 +89,7 @@
               placeholder ? placeholder : ((isShowFileUpload ? (recording ? 'chat_placeholder2' : 'chat_placeholder1') : 'chat_placeholder3') | i18nextEager)
             "
             (focus)="onFocus()"
+            (paste)="onPaste($event)"
           />
         }
         @if (!isSingleRow) {

@@ -587,5 +587,48 @@ class TestRunBlockingExitJoin:
         assert "ok" in result
 
 
+class TestCreateLlmModelCapabilities:
+    """单智能体附件注入与 Controller 同口径读取模型视觉能力。"""
+
+    class _PlainModel:
+        def __init__(self, **_kwargs):
+            pass
+
+    async def _create(self, model_config):
+        runner = ReActAgentRunner(api_key="test")
+        ir_json = {"configs": {"modelConfig": model_config}}
+        llm_comp_config = SimpleNamespace(
+            model_client_config=SimpleNamespace(),
+            model_config=SimpleNamespace(),
+        )
+        provider = SimpleNamespace(
+            get_llm_config=AsyncMock(return_value=llm_comp_config)
+        )
+        with patch(
+            "jiuwen.serve.controllers.execution.ir_converter."
+            "_get_model_config_provider",
+            return_value=provider,
+        ), patch(
+            "agent_runtime.runner.react_agent_runner.Model",
+            new=self._PlainModel,
+        ):
+            llm, _ = await getattr(runner, "_create_llm")(ir_json)
+            return llm
+
+    @pytest.mark.asyncio
+    async def test_vl_enable_attached_from_ir_extension(self):
+        llm = await self._create(
+            {"modelName": "vl-model", "extension": {"vl_enable": True}}
+        )
+
+        assert llm.vl_enable is True
+
+    @pytest.mark.asyncio
+    async def test_non_vision_model_has_no_flag(self):
+        llm = await self._create({"modelName": "text-model"})
+
+        assert getattr(llm, "vl_enable", False) is False
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
