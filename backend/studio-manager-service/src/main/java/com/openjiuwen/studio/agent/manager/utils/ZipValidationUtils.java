@@ -7,6 +7,9 @@ package com.openjiuwen.studio.agent.manager.utils;
 import com.openjiuwen.studio.agent.common.enums.StudioError;
 import com.openjiuwen.studio.agent.common.exception.AgentStudioException;
 import lombok.extern.slf4j.Slf4j;
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -15,6 +18,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -38,8 +43,11 @@ import java.util.zip.ZipOutputStream;
 
 /**
  * ZIP包校验工具类
- * 用于严格校验skill-creator.zip文件的格式、大小、安全性以及SKILL.md文件的内容
+ * 用于校验skill制品包（ZIP）的安全性、大小以及SKILL.md文件的内容。
  *
+ * <p>结构限制对齐 Claude Agent Skills 规范：只需存在 SKILL.md 且 frontmatter 必填 name、description，
+ * 不强制目录名与 name 一致，也不因顶层额外文件/目录或更深层级而拒绝；
+ * 大小、条目数、路径深度、路径穿越、嵌套 ZIP、符号链接等安全类校验保持不变。</p>
  */
 @Slf4j
 public class ZipValidationUtils {
@@ -63,6 +71,72 @@ public class ZipValidationUtils {
     private static final Pattern NAME_PATTERN = Pattern.compile("^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$");
 
     private static final Pattern DESCRIPTION_PATTERN = Pattern.compile("^[^<]+$");
+
+    private static final String SKILL_MD_FILE_NAME = "SKILL.md";
+
+    private static final String FIELD_NAME = "name";
+
+    private static final String FIELD_DESCRIPTION = "description";
+
+    private static final String FIELD_COMPATIBILITY = "compatibility";
+
+    /**
+     * Unix 文件类型位（S_IFMT）与符号链接类型（S_IFLNK），位于 ZIP 中央目录条目 external attributes 的高 16 位
+     */
+    private static final int UNIX_FILE_TYPE_MASK = 0170000;
+
+    private static final int UNIX_SYMLINK_FILE_TYPE = 0120000;
+
+    /**
+     * ZIP 中央目录结构常量（PKWARE APPNOTE）。JDK 的 {@link java.util.zip.ZipEntry} 不暴露 external attributes，
+     * 符号链接检测需直接解析中央目录：End of Central Directory 记录位于文件尾部，其前方是 Central Directory File Header 列表。
+     */
+    private static final long END_OF_CENTRAL_DIR_SIGNATURE = 0x06054b50L;
+
+    private static final long CENTRAL_DIR_HEADER_SIGNATURE = 0x02014b50L;
+
+    private static final long ZIP64_END_OF_CENTRAL_DIR_SIGNATURE = 0x06064b50L;
+
+    private static final int END_OF_CENTRAL_DIR_MIN_LENGTH = 22;
+
+    private static final int END_OF_CENTRAL_DIR_MAX_COMMENT_LENGTH = 0xFFFF;
+
+    private static final int END_OF_CENTRAL_DIR_OFFSET_ENTRY_COUNT = 10;
+
+    private static final int END_OF_CENTRAL_DIR_OFFSET_CEN_SIZE = 12;
+
+    private static final int END_OF_CENTRAL_DIR_OFFSET_CEN_OFFSET = 16;
+
+    private static final int END_OF_CENTRAL_DIR_OFFSET_COMMENT_LENGTH = 20;
+
+    private static final int ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH = 56;
+
+    private static final int ZIP64_END_OF_CENTRAL_DIR_OFFSET_ENTRY_COUNT = 32;
+
+    private static final int ZIP64_END_OF_CENTRAL_DIR_OFFSET_CEN_SIZE = 40;
+
+    private static final int ZIP64_END_OF_CENTRAL_DIR_OFFSET_CEN_OFFSET = 48;
+
+    private static final int ZIP64_END_OF_CENTRAL_DIR_LOCATOR_LENGTH = 20;
+
+    private static final int CENTRAL_DIR_HEADER_FIXED_LENGTH = 46;
+
+    private static final int CEN_OFFSET_NAME_LENGTH = 28;
+
+    private static final int CEN_OFFSET_EXTRA_LENGTH = 30;
+
+    private static final int CEN_OFFSET_COMMENT_LENGTH = 32;
+
+    private static final int CEN_OFFSET_EXTERNAL_ATTRIBUTES = 38;
+
+    /**
+     * macOS 打包元数据：资源分叉目录 __MACOSX/、AppleDouble 文件 ._xxx、Finder 信息文件 .DS_Store
+     */
+    private static final String MACOSX_RESOURCE_FORK_DIR = "__MACOSX";
+
+    private static final String MACOSX_APPLE_DOUBLE_PREFIX = "._";
+
+    private static final String MACOSX_FINDER_INFO_FILE = ".DS_Store";
 
 
     /**
@@ -176,12 +250,6 @@ public class ZipValidationUtils {
                     throw new AgentStudioException(StudioError.INSECURE_PATH);
                 }
 
-                // 符号链接检查
-                if (isSymbolicLink(entry)) {
-                    log.error("The ZIP file contains symbolic links, unsafe paths: {}", entry.getName());
-                    throw new AgentStudioException(StudioError.UNSAFE_PATH);
-                }
-
                 totalSize += entry.getSize();
                 pathDepthMap.put(entry.getName(), depth);
 
@@ -192,6 +260,9 @@ public class ZipValidationUtils {
                 log.error("The extracted size exceeds the limit, the maximum size is 100 MB: {}", formatFileSize(totalSize));
                 throw new AgentStudioException(StudioError.SKILL_SIZE_EXCEED_LIMIT);
             }
+
+            // 符号链接检查：依据中央目录中各条目的 Unix 模式（ZipEntry 不暴露 external attributes）
+            validateNoSymbolicLink(zipFile);
 
         } catch (IOException e) {
             log.error("ZIP verification failed: {}", e.getMessage(), e);
@@ -251,38 +322,125 @@ public class ZipValidationUtils {
     }
 
     /**
-     * 检查是否为符号链接
+     * 校验 ZIP 中不含符号链接：解析中央目录，逐条检查 external attributes 高 16 位中的 Unix 文件类型位。
+     *
+     * <p>仅依据条目属性判断，不再按文件名关键字（.lnk / .url / desktop.ini / ._* / .link / .symlink）推断：
+     * external attributes 高 16 位为 Unix 模式（文件类型位 + 权限位），文件类型位等于 S_IFLNK（0120000）即为符号链接。
+     * 无论 zip 由哪个平台生成，Windows 生成的条目该字段通常为 0，不会误判；
+     * macOS 打包产生的 {@code ._xxx} AppleDouble 文件是普通文件（S_IFREG），同样不会误判。</p>
+     *
+     * <p>JDK 的 {@link ZipEntry} 不暴露 external attributes，因此按 ZIP 规范直接解析中央目录。
+     * 调用前文件已通过 {@link #validateFileSize}（不超过 {@link #MAX_ZIP_SIZE}），可整体读入内存。</p>
+     *
+     * @throws IOException 中央目录结构不符合 ZIP 规范时抛出，由调用方按 ILLEGAL_FILE 拒绝（失败关闭）
      */
-    private static boolean isSymbolicLink(ZipEntry entry) {
-        return isWindowsSymlink(entry) || isUnixSymlink(entry);
+    private static void validateNoSymbolicLink(File zipFile) throws IOException {
+        ByteBuffer buffer = ByteBuffer.wrap(Files.readAllBytes(zipFile.toPath())).order(ByteOrder.LITTLE_ENDIAN);
+
+        int endOfCentralDir = findEndOfCentralDirectory(buffer);
+        if (endOfCentralDir < 0) {
+            throw new ZipException("End of central directory record not found");
+        }
+        int entryCount = Short.toUnsignedInt(buffer.getShort(endOfCentralDir + END_OF_CENTRAL_DIR_OFFSET_ENTRY_COUNT));
+        long centralDirSize = Integer.toUnsignedLong(buffer.getInt(endOfCentralDir + END_OF_CENTRAL_DIR_OFFSET_CEN_SIZE));
+        long centralDirOffset = Integer.toUnsignedLong(buffer.getInt(endOfCentralDir + END_OF_CENTRAL_DIR_OFFSET_CEN_OFFSET));
+
+        // ZIP64：经典 EOCD 中对应字段以 0xFFFF / 0xFFFFFFFF 占位，真实值位于其前方的 Zip64 EOCD 记录。
+        // 中央目录之后依次是 Zip64 EOCD（56 字节）和 locator（20 字节），再才是经典 EOCD，
+        // 因此中央目录结束于 Zip64 EOCD 起始，不能按经典 EOCD 回退定位。
+        int centralDirectoryEnd = endOfCentralDir;
+        if (entryCount == 0xFFFF || centralDirSize == 0xFFFFFFFFL || centralDirOffset == 0xFFFFFFFFL) {
+            int zip64End = endOfCentralDir - ZIP64_END_OF_CENTRAL_DIR_LOCATOR_LENGTH
+                    - ZIP64_END_OF_CENTRAL_DIR_FIXED_LENGTH;
+            if (zip64End < 0 || Integer.toUnsignedLong(buffer.getInt(zip64End)) != ZIP64_END_OF_CENTRAL_DIR_SIGNATURE) {
+                throw new ZipException("Zip64 end of central directory record not found");
+            }
+            long zip64EntryCount = buffer.getLong(zip64End + ZIP64_END_OF_CENTRAL_DIR_OFFSET_ENTRY_COUNT);
+            if (zip64EntryCount < 0 || zip64EntryCount > MAX_ENTRY_COUNT) {
+                throw new ZipException("Invalid zip64 entry count: " + zip64EntryCount);
+            }
+            entryCount = (int) zip64EntryCount;
+            centralDirSize = buffer.getLong(zip64End + ZIP64_END_OF_CENTRAL_DIR_OFFSET_CEN_SIZE);
+            centralDirOffset = buffer.getLong(zip64End + ZIP64_END_OF_CENTRAL_DIR_OFFSET_CEN_OFFSET);
+            centralDirectoryEnd = zip64End;
+        }
+
+        // 常规情况直接使用记录的偏移；若 zip 前带有附加数据（如自解压头）导致记录的偏移不正确，按中央目录结束位置回退
+        int pos = (int) centralDirOffset;
+        if (pos + centralDirSize != centralDirectoryEnd) {
+            pos = centralDirectoryEnd - (int) centralDirSize;
+        }
+        if (pos < 0) {
+            throw new ZipException("Invalid central directory offset: " + centralDirOffset);
+        }
+
+        for (int i = 0; i < entryCount; i++) {
+            if (pos + CENTRAL_DIR_HEADER_FIXED_LENGTH > centralDirectoryEnd
+                    || Integer.toUnsignedLong(buffer.getInt(pos)) != CENTRAL_DIR_HEADER_SIGNATURE) {
+                throw new ZipException("Invalid central directory header at offset " + pos);
+            }
+            long externalAttributes = Integer.toUnsignedLong(buffer.getInt(pos + CEN_OFFSET_EXTERNAL_ATTRIBUTES));
+            if (isSymbolicLink(externalAttributes)) {
+                log.error("The ZIP file contains symbolic links, unsafe paths: {}",
+                        decodeEntryName(buffer, pos + CENTRAL_DIR_HEADER_FIXED_LENGTH,
+                                Short.toUnsignedInt(buffer.getShort(pos + CEN_OFFSET_NAME_LENGTH))));
+                throw new AgentStudioException(StudioError.UNSAFE_PATH);
+            }
+            pos += CENTRAL_DIR_HEADER_FIXED_LENGTH
+                    + Short.toUnsignedInt(buffer.getShort(pos + CEN_OFFSET_NAME_LENGTH))
+                    + Short.toUnsignedInt(buffer.getShort(pos + CEN_OFFSET_EXTRA_LENGTH))
+                    + Short.toUnsignedInt(buffer.getShort(pos + CEN_OFFSET_COMMENT_LENGTH));
+        }
     }
 
     /**
-     * 检查Windows符号链接特征
+     * 从文件尾部向前查找 End of Central Directory 记录（签名 0x06054b50），允许其后存在最长 64KB 的注释；未找到返回 -1。
+     *
+     * <p>合法 EOCD 必须恰好结束于文件末尾（pos + 22 + commentLength == 文件长度）：按 ZIP 规范，EOCD 之后的归档注释是文件中
+     * 最后一段数据，JDK {@link ZipFile} 定位 EOCD 时同样优先取结束于文件末尾的那条。若只要求 {@code <=}，攻击者可在真实 EOCD
+     * 的注释里嵌入一个带较小 commentLength 的伪造 EOCD，反向扫描会先命中它，随后按攻击者控制的中央目录解析，漏掉真实符号链接
+     * 条目；因此不满足该条件的签名一律视为注释内容跳过。EOCD 之后另有额外数据的包（规范外）由此按 ILLEGAL_FILE 拒绝（失败关闭）。</p>
      */
-    private static boolean isWindowsSymlink(ZipEntry entry) {
-        String name = entry.getName().toLowerCase(Locale.ROOT);
-        String fileName = name.substring(name.lastIndexOf('/') + 1);
-        return fileName.endsWith(".lnk") || fileName.endsWith(".url") ||
-                fileName.equals("desktop.ini");
+    private static int findEndOfCentralDirectory(ByteBuffer buffer) {
+        int lastPos = buffer.limit() - END_OF_CENTRAL_DIR_MIN_LENGTH;
+        int firstPos = Math.max(0, lastPos - END_OF_CENTRAL_DIR_MAX_COMMENT_LENGTH);
+        for (int pos = lastPos; pos >= firstPos; pos--) {
+            if (Integer.toUnsignedLong(buffer.getInt(pos)) == END_OF_CENTRAL_DIR_SIGNATURE) {
+                int commentLength = Short.toUnsignedInt(buffer.getShort(pos + END_OF_CENTRAL_DIR_OFFSET_COMMENT_LENGTH));
+                if (pos + END_OF_CENTRAL_DIR_MIN_LENGTH + commentLength == buffer.limit()) {
+                    return pos;
+                }
+            }
+        }
+        return -1;
     }
 
     /**
-     * 检查Unix符号链接特征
+     * 解码中央目录条目名（仅用于日志）
      */
-    private static boolean isUnixSymlink(ZipEntry entry) {
-        String name = entry.getName();
-        String fileName = name.substring(name.lastIndexOf('/') + 1);
-        return fileName.startsWith("._") || fileName.endsWith(".symlink") ||
-                fileName.endsWith(".link");
+    private static String decodeEntryName(ByteBuffer buffer, int offset, int length) {
+        if (offset < 0 || length < 0 || offset + length > buffer.limit()) {
+            return "<unknown>";
+        }
+        byte[] name = new byte[length];
+        buffer.duplicate().position(offset).get(name);
+        return new String(name, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * 检查 external attributes 高 16 位的 Unix 文件类型位是否为符号链接（S_IFLNK）
+     */
+    private static boolean isSymbolicLink(long externalAttributes) {
+        int unixMode = (int) ((externalAttributes >>> 16) & 0xFFFF);
+        return (unixMode & UNIX_FILE_TYPE_MASK) == UNIX_SYMLINK_FILE_TYPE;
     }
 
     /**
      * 验证解压后的内容。
      *
      * <p>解压到临时目录的根级（不再拼接 zipFileName 子层），使平铺包的 SKILL.md 真正位于根级，
-     * 单文件夹包的 {name}/SKILL.md 也位于根级下。tempDir 即为 extractionRoot，向下游透传，
-     * 供 isValidDirectoryName() 判断平铺结构使用。</p>
+     * 单文件夹包的 {name}/SKILL.md 也位于根级下。tempDir 即为 extractionRoot，
+     * 由 {@link #validateDirectoryStructure(Path)} 递归定位 SKILL.md（根级优先）。</p>
      *
      * @return 从 SKILL.md 解析得到的 frontmatter
      */
@@ -293,11 +451,11 @@ public class ZipValidationUtils {
             tempDir = Files.createTempDirectory("skill-validate");
             unzip(zipFile, tempDir);
 
-            // 验证目录结构
-            validateDirectoryStructure(tempDir);
+            // 验证目录结构并定位 SKILL.md
+            Path skillMdFile = validateDirectoryStructure(tempDir);
 
             // 验证SKILL.md文件并返回 frontmatter
-            return validateSkillMdFile(tempDir);
+            return validateSkillMdFile(skillMdFile);
 
         } catch (IOException e) {
             log.error("Failed to verify the decompressed content: {}", e.getMessage(), e);
@@ -342,184 +500,135 @@ public class ZipValidationUtils {
     }
 
     /**
-     * 验证目录结构。
+     * 验证目录结构并定位 SKILL.md。
      *
-     * <p>平铺结构优先判定：根级有 SKILL.md 即视为平铺包（即使不带 frontmatter，
-     * 交给 validateFrontmatter 报正确错误码）。但如果根级 SKILL.md 不带 frontmatter
-     * 而子目录有带 frontmatter 的 SKILL.md，则回落到情况2（根级是普通文档、真正 skill 在子目录）。
-     * 根级带 frontmatter 时，显式禁止子目录再出现带 frontmatter 的 SKILL.md，避免查找歧义。
-     * 子目录中不带 frontmatter 的同名普通文档不影响判定。</p>
+     * <p>结构限制对齐 Claude Agent Skills 规范：只需存在 SKILL.md 且 frontmatter 必填 name、description。
+     * 不再要求 SKILL.md 位于平铺根级或唯一的直接子目录根级，不再比对目录名与 name，
+     * 也不再限制根级额外文件/目录的数量（如 {@code assets/ + my-skill/SKILL.md}、{@code a/b/SKILL.md} 均合法）。
+     * macOS 打包元数据（{@code __MACOSX/}、{@code .DS_Store}、{@code ._*}）不参与结构判定。</p>
      *
-     * <p><b>单文件夹结构的根级约束</b>：仅认可直接位于子目录根级的带 frontmatter 的 SKILL.md
-     * （即 {@code baseDir/<name>/SKILL.md}）。</p>
-     * <ul>
-     *   <li>禁止 {@code a/b/SKILL.md}：即带 frontmatter 的 SKILL.md 嵌套在二级及更深子目录，
-     *       即使 name=b 也无法通过——否则会以原始结构上传，生成不符合
-     *       {@code {name}/SKILL.md} 规范的制品，下游消费方可能解析失败；
-     *       不带 frontmatter 的同名普通文档不受此约束；</li>
-     *   <li>skillDirs.size() != 1 拒绝：含带 frontmatter 的 SKILL.md 的直接子目录数量必须恰为 1；</li>
-     *   <li><b>根级非空目录唯一性</b>：根级非空目录总数也必须恰为 1（即 skillDirs 那个）。
-     *       否则如 {@code assets/ + my-skill/SKILL.md} 会通过校验并按原结构上传，
-     *       详情页解压后 innerData[0] 按 sortTree 字母序取到 assets/ 而非 my-skill/，
-     *       导致 openSkillMd 在 assets/SKILL.md 找不到文件、无法自动打开 SKILL.md
-     *       （详见检视意见 Medium Priority #415）。</li>
-     * </ul>
+     * <p>定位规则：</p>
+     * <ol>
+     *   <li>优先根级 SKILL.md（文件名大小写不敏感）：
+     *     <ul>
+     *       <li>根级带 frontmatter → 直接选用；但子目录不能再出现带 frontmatter 的 SKILL.md，
+     *           否则无法确定 skill 入口，按歧义拒绝；</li>
+     *       <li>根级不带 frontmatter 且子目录也没有带 frontmatter 的 SKILL.md → 仍选根级，
+     *           交给 validateFrontmatter 报 NAME_FIELD_MISSING 等精确错误码；</li>
+     *       <li>根级不带 frontmatter 而子目录有带 frontmatter 的 → 根级视为普通文档，回落到第 2 步；</li>
+     *     </ul>
+     *   </li>
+     *   <li>在全部候选中取带 frontmatter 的、路径最浅的唯一 SKILL.md；最浅层有多份带 frontmatter 的
+     *       （如 {@code dir1/SKILL.md} 与 {@code dir2/SKILL.md}）→ 歧义拒绝。
+     *       若全部候选都不带 frontmatter，则在全部候选中按同样规则选取，
+     *       交给 validateFrontmatter 报精确错误码（SKILL.md 缺字段时仍能定位到文件）。</li>
+     * </ol>
+     *
+     * @param baseDir 解压根目录（即 tempDir）
+     * @return 定位到的 SKILL.md 文件路径
+     * @throws AgentStudioException 不存在任何 SKILL.md 或存在歧义时抛出 FILES_NUMBER_DOES_NOT_MATCH
      */
-    private static void validateDirectoryStructure(Path baseDir) throws IOException {
-        // 情况1：根目录有 SKILL.md（平铺结构），允许任意数量的附属文件夹/文件
-        // 根级 SKILL.md 存在即进入平铺分支（即使不带 frontmatter，交给 validateFrontmatter 报正确错误码）
-        // 但如果子目录有带 frontmatter 的 SKILL.md 而根级的不带，说明根级是普通文档、真正 skill 在子目录 → 回落到情况2
-        Path rootSkillMd = baseDir.resolve("SKILL.md");
-        if (Files.exists(rootSkillMd)) {
+    private static Path validateDirectoryStructure(Path baseDir) throws IOException {
+        // 收集全部 SKILL.md 候选（跳过 macOS 元数据），按（深度, 路径）升序：根级最前，同层按路径字典序稳定排序
+        List<Path> candidates = new ArrayList<>();
+        try (Stream<Path> paths = Files.walk(baseDir)) {
+            paths.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName() != null
+                            && SKILL_MD_FILE_NAME.equalsIgnoreCase(p.getFileName().toString()))
+                    .filter(p -> !isMacOsMetadata(baseDir.relativize(p)))
+                    .sorted(Comparator.comparingInt((Path p) -> relativeDepth(baseDir, p))
+                            .thenComparing(Path::toString))
+                    .forEach(candidates::add);
+        }
+
+        if (candidates.isEmpty()) {
+            log.error("Directory check failed - no SKILL.md found under: {}", baseDir);
+            throw new AgentStudioException(StudioError.FILES_NUMBER_DOES_NOT_MATCH);
+        }
+
+        // 情况1：根级 SKILL.md 优先（平铺结构），允许任意数量的附属文件/目录
+        Path rootSkillMd = relativeDepth(baseDir, candidates.get(0)) == 1 ? candidates.get(0) : null;
+        if (rootSkillMd != null) {
             boolean rootHasFrontmatter = isSkillMdWithFrontmatter(rootSkillMd);
-            // 检查子目录是否有带 frontmatter 的 SKILL.md
-            long childSkillMdWithFrontmatter = 0;
-            try (Stream<Path> paths = Files.walk(baseDir)) {
-                childSkillMdWithFrontmatter = paths
-                        .filter(p -> !p.equals(rootSkillMd))
-                        .filter(p -> p.getFileName() != null
-                                && "SKILL.md".equalsIgnoreCase(p.getFileName().toString()))
-                        .filter(ZipValidationUtils::isSkillMdWithFrontmatter)
-                        .count();
-            }
+            long childWithFrontmatter = candidates.stream()
+                    .skip(1)
+                    .filter(ZipValidationUtils::isSkillMdWithFrontmatter)
+                    .count();
             if (rootHasFrontmatter) {
-                // 根级带 frontmatter：不允许子目录再出现带 frontmatter 的 SKILL.md
-                if (childSkillMdWithFrontmatter > 0) {
-                    log.error("Multiple SKILL.md with frontmatter detected: root + {} child", childSkillMdWithFrontmatter);
+                // 根级带 frontmatter：不允许子目录再出现带 frontmatter 的 SKILL.md（歧义）
+                if (childWithFrontmatter > 0) {
+                    log.error("Multiple SKILL.md with frontmatter detected: root + {} child", childWithFrontmatter);
                     throw new AgentStudioException(StudioError.FILES_NUMBER_DOES_NOT_MATCH);
                 }
-                return; // 有效结构（平铺）
-            } else if (childSkillMdWithFrontmatter == 0) {
+                return rootSkillMd; // 有效结构（平铺）
+            } else if (childWithFrontmatter == 0) {
                 // 根级不带 frontmatter，子目录也没有带 frontmatter 的 SKILL.md
-                // 仍按平铺处理，交给 validateFrontmatter 报 NAME_FIELD_MISSING 等正确错误码
-                return;
+                // 仍按平铺处理，交给 validateFrontmatter 报 NAME_FIELD_MISSING 等精确错误码
+                return rootSkillMd;
             }
-            // 根级不带 frontmatter 但子目录有带 frontmatter 的 → 回落到情况2
+            // 根级不带 frontmatter 但子目录有带 frontmatter 的 → 根级是普通文档，回落到情况2
         }
 
-        // 情况2：根目录无 SKILL.md，需恰有 1 个直接子目录含 SKILL.md（单文件夹结构）
-        // 仅认可 baseDir/<name>/SKILL.md，禁止 a/b/SKILL.md 嵌套结构。
-        List<Path> skillDirs = new ArrayList<>();
-        try (Stream<Path> allPaths = Files.walk(baseDir)) {
-            List<Path> allDirs = allPaths.filter(Files::isDirectory).filter(p -> !p.equals(baseDir)).toList();
+        // 情况2：递归定位——优先用带 frontmatter 的候选消歧；若全部不带 frontmatter，用全部候选
+        List<Path> frontmatterCandidates = candidates.stream()
+                .filter(ZipValidationUtils::isSkillMdWithFrontmatter)
+                .toList();
+        List<Path> pool = frontmatterCandidates.isEmpty() ? candidates : frontmatterCandidates;
 
-            // 过滤掉空目录，仅保留非空目录
-            List<Path> nonEmptyDirs = new ArrayList<>();
-            for (Path dir : allDirs) {
-                try (Stream<Path> dirContents = Files.list(dir)) {
-                    if (dirContents.findAny().isPresent()) {
-                        nonEmptyDirs.add(dir);
-                    }
-                }
-            }
-
-            // 仅取直接位于 baseDir 下且自身根级含 SKILL.md 的子目录
-            // 与前端策略2对齐：优先看带 frontmatter 的候选来消歧
-            List<Path> allSkillDirs = new ArrayList<>();
-            List<Path> frontmatterSkillDirs = new ArrayList<>();
-            for (Path dir : nonEmptyDirs) {
-                Path skillMdAtRoot = dir.resolve("SKILL.md");
-                if (Files.exists(skillMdAtRoot)) {
-                    boolean hasFrontmatter = isSkillMdWithFrontmatter(skillMdAtRoot);
-                    // 嵌套检查只对带 frontmatter 的 SKILL.md 生效
-                    // 不带 frontmatter 的同名普通文档（如 my-skill/docs/SKILL.md）不参与结构判定
-                    if (hasFrontmatter) {
-                        Path rel = baseDir.relativize(dir);
-                        if (rel.getNameCount() != 1) {
-                            log.error("Nested SKILL.md directory must be a direct child of base, got: {}", rel);
-                            throw new AgentStudioException(StudioError.FILES_NUMBER_DOES_NOT_MATCH);
-                        }
-                        frontmatterSkillDirs.add(dir);
-                    }
-                    allSkillDirs.add(dir);
-                }
-            }
-
-            // 优先用带 frontmatter 的候选消歧；若全部不带 frontmatter，用全部候选
-            // 这样单文件夹结构下 SKILL.md 缺字段时仍能选中并交给 validateFrontmatter 报正确错误码
-            skillDirs = frontmatterSkillDirs.size() > 0 ? frontmatterSkillDirs : allSkillDirs;
-
-            if (skillDirs.size() != 1) {
-                log.error("Directory check failed - skillDirs: {}, frontmatterDirs: {}, allDirs: {}, nonEmpty: {}",
-                        skillDirs.size(), frontmatterSkillDirs.size(), allSkillDirs.size(), nonEmptyDirs.size());
-                throw new AgentStudioException(StudioError.FILES_NUMBER_DOES_NOT_MATCH);
-            }
-
-            // 根级非空目录唯一性：含 SKILL.md 的目录必须是根级唯一的非空目录。
-            // 否则如 assets/ + my-skill/SKILL.md 会通过校验，详情页 sortTree 按字母序
-            // 取 innerData[0] = assets/，openSkillMd 在 assets/SKILL.md 找不到文件。
-            Path skillDir = skillDirs.get(0);
-            for (Path dir : nonEmptyDirs) {
-                // 仅看 baseDir 的直接子目录（深度=1），子目录内部的非空目录不算
-                Path rel = baseDir.relativize(dir);
-                if (rel.getNameCount() == 1 && !dir.equals(skillDir)) {
-                    log.error("Root-level has extra non-empty directory besides skill dir: {}", rel);
-                    throw new AgentStudioException(StudioError.FILES_NUMBER_DOES_NOT_MATCH);
-                }
-            }
-
-            return; // 有效结构（单文件夹）
+        // pool 继承 candidates 的升序，第一个即最浅；最浅层必须唯一
+        int shallowestDepth = relativeDepth(baseDir, pool.get(0));
+        List<Path> shallowest = pool.stream()
+                .filter(p -> relativeDepth(baseDir, p) == shallowestDepth)
+                .toList();
+        if (shallowest.size() != 1) {
+            log.error("Directory check failed - ambiguous SKILL.md at depth {}: {}",
+                    shallowestDepth, shallowest);
+            throw new AgentStudioException(StudioError.FILES_NUMBER_DOES_NOT_MATCH);
         }
+
+        return shallowest.get(0); // 有效结构
+    }
+
+    /**
+     * 相对解压根目录的路径段数：根级文件为 1，{@code a/SKILL.md} 为 2，{@code a/b/SKILL.md} 为 3
+     */
+    private static int relativeDepth(Path baseDir, Path path) {
+        return baseDir.relativize(path).getNameCount();
+    }
+
+    /**
+     * 是否为 macOS 打包元数据：{@code __MACOSX/} 资源分叉目录、AppleDouble {@code ._*} 文件、{@code .DS_Store}
+     */
+    private static boolean isMacOsMetadata(Path relativePath) {
+        for (Path segment : relativePath) {
+            String name = segment.toString();
+            if (name.equalsIgnoreCase(MACOSX_RESOURCE_FORK_DIR)
+                    || name.startsWith(MACOSX_APPLE_DOUBLE_PREFIX)
+                    || name.equalsIgnoreCase(MACOSX_FINDER_INFO_FILE)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
      * 验证SKILL.md文件，并返回解析得到的 frontmatter。
      *
-     * <p>三级查找策略（与 validateDirectoryStructure 对齐）：
-     * <ol>
-     *   <li>根级带 frontmatter 的 SKILL.md → 直接选用</li>
-     *   <li>任意位置带 frontmatter 的 SKILL.md → 用兜底结果（避免选中子目录普通文档）</li>
-     *   <li>任意位置 SKILL.md（可能缺字段）→ 选中让 validateFrontmatter 报正确错误码</li>
-     * </ol>
-     * 同时将 baseDir 作为 extractionRoot 透传给 validateFrontmatter / isValidDirectoryName。</p>
+     * <p>SKILL.md 的定位由 {@link #validateDirectoryStructure(Path)} 完成（根级优先，否则取带 frontmatter 的最浅一份），
+     * 本方法只负责读取指定文件、解析 frontmatter 并校验必填字段。</p>
      *
-     * @param baseDir 解压根目录（即 tempDir）
+     * @param skillMdFile 已定位到的 SKILL.md 文件
      * @return 解析得到的 frontmatter
      */
-    private static Map<String, Object> validateSkillMdFile(Path baseDir) throws IOException {
-        // 优先取根级带 frontmatter 的 SKILL.md（与 validateDirectoryStructure 情况1 对齐）
-        // 根级 SKILL.md 不带 frontmatter 时，回落到兜底查找子目录中带 frontmatter 的 SKILL.md
-        Path skillMdFile = baseDir.resolve("SKILL.md");
-        if (!Files.exists(skillMdFile) || !isSkillMdWithFrontmatter(skillMdFile)) {
-            // 兜底：查找第一个带 frontmatter 的 SKILL.md（单文件夹结构下命中 {name}/SKILL.md）
-            // 不带 frontmatter 的同名文件（如子目录普通文档）不会被选中
-            Path found = null;
-            try (Stream<Path> paths = Files.walk(baseDir)) {
-                found = paths
-                        .filter(p -> p.getFileName() != null
-                                && "SKILL.md".equalsIgnoreCase(p.getFileName().toString()))
-                        .filter(ZipValidationUtils::isSkillMdWithFrontmatter)
-                        .findFirst().orElse(null);
-            }
-            // 如果兜底找到了带 frontmatter 的，用兜底结果；
-            // 如果兜底没找到但根级 SKILL.md 存在（缺 frontmatter），仍选根级文件让 validateFrontmatter 报正确错误码
-            if (found != null) {
-                skillMdFile = found;
-            } else if (!Files.exists(skillMdFile)) {
-                // 既没有根级 SKILL.md，也没找到带 frontmatter 的 SKILL.md
-                // 尝试找任意 SKILL.md（可能缺字段，交给 validateFrontmatter 报正确错误码）
-                try (Stream<Path> paths = Files.walk(baseDir)) {
-                    skillMdFile = paths.filter(p ->
-                            p.getFileName() != null &&
-                                    "SKILL.md".equalsIgnoreCase(p.getFileName().toString())
-                    ).findFirst().orElse(null);
-                }
-            }
-        }
-
-        if (skillMdFile == null) {
-            log.error("The ZIP file does not contain a SKILL.md file.");
-            throw new AgentStudioException(StudioError.SKILL_MD_IS_MISSING);
-        }
-
+    private static Map<String, Object> validateSkillMdFile(Path skillMdFile) throws IOException {
         // 读取文件内容
         String content = Files.readString(skillMdFile);
 
         // 解析YAML
         Map<String, Object> frontmatterYaml = parseYamlFrontmatter(content);
 
-        // 验证frontmatterYaml字段，并将 baseDir 作为 extractionRoot 透传
-        validateFrontmatter(frontmatterYaml, skillMdFile, baseDir);
+        // 验证frontmatter字段
+        validateFrontmatter(frontmatterYaml);
 
         return frontmatterYaml;
     }
@@ -529,15 +638,15 @@ public class ZipValidationUtils {
      *
      * <p>用于区分真正的 skill 定义文件与碰巧命名为 SKILL.md 的普通文档。
      * 多模块聚合包（如 ima-skills）的子目录中可能存在同名的普通 md 文档，
-     * 它们没有 frontmatter，不应被当作 skill 入口参与结构校验。
+     * 它们没有 frontmatter，不应被当作 skill 入口参与结构判定。
      * 与前端 parseSkillMd 判据对齐：同时检查 name 和 description 非空。</p>
      */
     private static boolean isSkillMdWithFrontmatter(Path skillMdPath) {
         try {
             String content = Files.readString(skillMdPath);
             Map<String, Object> fm = parseYamlFrontmatter(content);
-            Object name = fm.get("name");
-            Object description = fm.get("description");
+            Object name = fm.get(FIELD_NAME);
+            Object description = fm.get(FIELD_DESCRIPTION);
             return name != null && !name.toString().trim().isEmpty()
                     && description != null && !description.toString().trim().isEmpty();
         } catch (IOException e) {
@@ -552,126 +661,196 @@ public class ZipValidationUtils {
      * <p>本方法仅返回解析结果，不再写入静态变量，避免并发导入时的线程安全问题。
      * 历史问题：原实现同时写入 ZipValidationUtils.frontmatter 静态变量，
      * 在多线程并发导入时会互相覆盖，导致 frontmatter 数据不一致。</p>
+     *
+     * <p>使用 SnakeYAML 的 {@link SafeConstructor} 解析（仅允许基础类型，禁止任意反序列化 tag），
+     * 以正确支持列表、嵌套对象等写法：如 {@code allowed-tools:} 下的 {@code - https://...} 列表项、
+     * {@code metadata:} 下的嵌套字段，不会再因行内冒号被误当成字段名。解析后 name/description/compatibility
+     * 统一转为字符串（非字符串类型按 toString 处理，空值仍算缺失）。</p>
+     *
+     * <p>若 frontmatter 不是严格合法的 YAML（如未加引号的普通字符串中含 {@code ": "}、使用 Tab 缩进），
+     * 则回退到逐行解析，只保证顶层 {@code key: value} 与 block scalar 可用，避免格式放宽后反而新增拒绝。</p>
+     *
+     * @param content SKILL.md 文件内容
+     * @return 解析得到的 frontmatter（无 frontmatter 时为空 Map）
      */
     private static Map<String, Object> parseYamlFrontmatter(String content) {
-        Map<String, Object> result = new LinkedHashMap<>();
-
-        // YAML frontmatter解析
-        if (content.startsWith("---")) {
-            // 查找 frontmatter 结束标记 ---（必须是行首，前面是换行符，避免匹配 block scalar 内容中的缩进 ---）
-            int endFront = -1;
-            int searchFrom = 3;
-            while (true) {
-                int pos = content.indexOf("---", searchFrom);
-                if (pos == -1) {
-                    break;
-                }
-                // 必须在行首：pos==0（不可能，前面有起始---）或前一个字符是换行
-                if (pos > 0 && content.charAt(pos - 1) == '\n') {
-                    endFront = pos;
-                    break;
-                }
-                searchFrom = pos + 3;
-            }
-            if (endFront != -1) {
-                String frontmatterText = content.substring(3, endFront).trim();
-
-                // 解析key: value格式
-                String[] lines = frontmatterText.split("\n");
-                int idx = 0;
-                while (idx < lines.length) {
-                    String rawLine = lines[idx];
-                    if (!rawLine.isEmpty() && (rawLine.charAt(0) == ' ' || rawLine.charAt(0) == '\t')) {
-                        idx++;
-                        continue;
-                    }
-
-                    String line = rawLine.trim();
-                    if (line.isEmpty() || line.startsWith("#")) {
-                        idx++;
-                        continue;
-                    }
-
-                    int colonIndex = line.indexOf(':');
-                    if (colonIndex > 0) {
-                        String key = line.substring(0, colonIndex).trim();
-                        String value = line.substring(colonIndex + 1).trim();
-
-                        // YAML block scalar: | (literal) 或 > (folded)，支持 chomping indicator (- +)
-                        // 如 |- (strip)、|+ (keep)、>- (strip)、>+ (keep)
-                        boolean isBlockScalar = value.equals("|") || value.equals(">")
-                                || value.equals("|-") || value.equals("|+")
-                                || value.equals(">-") || value.equals(">+");
-                        if (isBlockScalar) {
-                            boolean isFolded = value.startsWith(">");
-                            // chomping indicator (- +) 对 description 用途无实质影响（末尾 trim）
-                            StringBuilder blockValue = new StringBuilder();
-                            idx++;
-                            boolean firstLine = true;
-                            boolean lastWasBlankLine = false;
-                            while (idx < lines.length) {
-                                String bl = lines[idx];
-                                // 去除行尾 \r 以兼容 Windows CRLF 换行
-                                String blTrimmed = bl.replace("\r", "");
-                                // 空行属于 block 内容（段落分隔）
-                                if (blTrimmed.isEmpty()) {
-                                    idx++;
-                                    if (blockValue.length() > 0) {
-                                        blockValue.append("\n");
-                                    }
-                                    lastWasBlankLine = true;
-                                    continue;
-                                }
-                                // 缩进行属于 block scalar
-                                if (bl.charAt(0) == ' ' || bl.charAt(0) == '\t') {
-                                    if (!firstLine && !lastWasBlankLine) {
-                                        // folded 模式换行合并为空格，但空行后不再追加空格（YAML folded 语义）
-                                        blockValue.append(isFolded ? " " : "\n");
-                                    }
-                                    blockValue.append(bl.trim());
-                                    firstLine = false;
-                                    lastWasBlankLine = false;
-                                    idx++;
-                                } else {
-                                    // 非缩进行且非空行 → block 结束
-                                    break;
-                                }
-                            }
-                            value = blockValue.toString().trim();
-                            result.put(key, value);
-                            continue;
-                        }
-
-                        // 处理布尔值
-                        if ("true".equalsIgnoreCase(value)) {
-                            value = "true";
-                        } else if ("false".equalsIgnoreCase(value)) {
-                            value = "false";
-                        }
-
-                        result.put(key, value);
-                    }
-                    idx++;
-                }
-            }
+        String frontmatterText = extractFrontmatterText(content);
+        if (frontmatterText == null) {
+            return new LinkedHashMap<>();
         }
 
+        Map<String, Object> result = new LinkedHashMap<>();
+        Object loaded;
+        try {
+            loaded = newFrontmatterYaml().load(frontmatterText);
+        } catch (RuntimeException e) {
+            // YAMLException 等运行时异常：frontmatter 不是严格合法的 YAML，回退到逐行解析
+            log.warn("Failed to parse YAML frontmatter, fall back to line-based parsing: {}", e.getMessage());
+            return parseFrontmatterByLines(frontmatterText);
+        }
+        if (loaded instanceof Map) {
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) loaded).entrySet()) {
+                result.put(String.valueOf(entry.getKey()), entry.getValue());
+            }
+        }
+        normalizeTextField(result, FIELD_NAME);
+        normalizeTextField(result, FIELD_DESCRIPTION);
+        normalizeTextField(result, FIELD_COMPATIBILITY);
         return result;
     }
 
     /**
-     * 验证frontmatter字段，并校验 SKILL.md 所在目录名是否与 name 字段一致。
+     * 创建 frontmatter 解析器：SafeConstructor 仅允许基础类型，禁止任意反序列化 tag。
+     *
+     * <p>Yaml 实例非线程安全，每次调用新建（无状态、开销很小）；重复 key 不视为错误（后者覆盖前者），
+     * 与原逐行解析的行为一致。</p>
+     */
+    private static Yaml newFrontmatterYaml() {
+        LoaderOptions loaderOptions = new LoaderOptions();
+        loaderOptions.setAllowDuplicateKeys(true);
+        return new Yaml(new SafeConstructor(loaderOptions));
+    }
+
+    /**
+     * 提取 frontmatter 文本：起始 --- 在文件开头，结束 --- 必须在行首（前面是换行符），
+     * 避免匹配 block scalar 内容中的缩进 ---。无 frontmatter 时返回 null。
+     */
+    private static String extractFrontmatterText(String content) {
+        if (!content.startsWith("---")) {
+            return null;
+        }
+        int endFront = -1;
+        int searchFrom = 3;
+        while (true) {
+            int pos = content.indexOf("---", searchFrom);
+            if (pos == -1) {
+                break;
+            }
+            // 必须在行首：pos==0（不可能，前面有起始---）或前一个字符是换行
+            if (pos > 0 && content.charAt(pos - 1) == '\n') {
+                endFront = pos;
+                break;
+            }
+            searchFrom = pos + 3;
+        }
+        return endFront == -1 ? null : content.substring(3, endFront).trim();
+    }
+
+    /**
+     * 将 name/description/compatibility 统一转为去除首尾空白的字符串（null 保持缺失）。
+     * 非 String 类型（如数字、布尔、列表）按 toString 处理。
+     */
+    private static void normalizeTextField(Map<String, Object> frontmatter, String key) {
+        Object value = frontmatter.get(key);
+        if (value != null) {
+            frontmatter.put(key, String.valueOf(value).trim());
+        }
+    }
+
+    /**
+     * 逐行解析 frontmatter（SnakeYAML 解析失败时的回退方案）。
+     *
+     * <p>只解析顶层 {@code key: value}，跳过缩进行（列表项/嵌套字段）与注释行；
+     * 支持 {@code |} / {@code >} block scalar（含 chomping indicator），兼容 CRLF 换行。</p>
+     */
+    private static Map<String, Object> parseFrontmatterByLines(String frontmatterText) {
+        Map<String, Object> result = new LinkedHashMap<>();
+
+        String[] lines = frontmatterText.split("\n");
+        int idx = 0;
+        while (idx < lines.length) {
+            String rawLine = lines[idx];
+            if (!rawLine.isEmpty() && (rawLine.charAt(0) == ' ' || rawLine.charAt(0) == '\t')) {
+                idx++;
+                continue;
+            }
+
+            String line = rawLine.trim();
+            if (line.isEmpty() || line.startsWith("#")) {
+                idx++;
+                continue;
+            }
+
+            int colonIndex = line.indexOf(':');
+            if (colonIndex > 0) {
+                String key = line.substring(0, colonIndex).trim();
+                String value = line.substring(colonIndex + 1).trim();
+
+                // YAML block scalar: | (literal) 或 > (folded)，支持 chomping indicator (- +)
+                // 如 |- (strip)、|+ (keep)、>- (strip)、>+ (keep)
+                boolean isBlockScalar = value.equals("|") || value.equals(">")
+                        || value.equals("|-") || value.equals("|+")
+                        || value.equals(">-") || value.equals(">+");
+                if (isBlockScalar) {
+                    boolean isFolded = value.startsWith(">");
+                    // chomping indicator (- +) 对 description 用途无实质影响（末尾 trim）
+                    StringBuilder blockValue = new StringBuilder();
+                    idx++;
+                    boolean firstLine = true;
+                    boolean lastWasBlankLine = false;
+                    while (idx < lines.length) {
+                        String bl = lines[idx];
+                        // 去除行尾 \r 以兼容 Windows CRLF 换行
+                        String blTrimmed = bl.replace("\r", "");
+                        // 空行属于 block 内容（段落分隔）
+                        if (blTrimmed.isEmpty()) {
+                            idx++;
+                            if (blockValue.length() > 0) {
+                                blockValue.append("\n");
+                            }
+                            lastWasBlankLine = true;
+                            continue;
+                        }
+                        // 缩进行属于 block scalar
+                        if (bl.charAt(0) == ' ' || bl.charAt(0) == '\t') {
+                            if (!firstLine && !lastWasBlankLine) {
+                                // folded 模式换行合并为空格，但空行后不再追加空格（YAML folded 语义）
+                                blockValue.append(isFolded ? " " : "\n");
+                            }
+                            blockValue.append(bl.trim());
+                            firstLine = false;
+                            lastWasBlankLine = false;
+                            idx++;
+                        } else {
+                            // 非缩进行且非空行 → block 结束
+                            break;
+                        }
+                    }
+                    value = blockValue.toString().trim();
+                    result.put(key, value);
+                    continue;
+                }
+
+                // 处理布尔值
+                if ("true".equalsIgnoreCase(value)) {
+                    value = "true";
+                } else if ("false".equalsIgnoreCase(value)) {
+                    value = "false";
+                }
+
+                result.put(key, value);
+            }
+            idx++;
+        }
+
+        normalizeTextField(result, FIELD_NAME);
+        normalizeTextField(result, FIELD_DESCRIPTION);
+        normalizeTextField(result, FIELD_COMPATIBILITY);
+        return result;
+    }
+
+    /**
+     * 验证frontmatter字段。
+     *
+     * <p>只校验必填的 name、description（非空 + 现有长度/格式），以及 compatibility 的长度上限；
+     * 其余字段忽略。不再比对 SKILL.md 所在目录名与 name 是否一致。</p>
      *
      * @param frontmatterYaml 从 SKILL.md 解析得到的 frontmatter
-     * @param skillMdFile SKILL.md 文件路径
-     * @param extractionRoot 解压根目录（即 tempDir），用于判断平铺结构
      */
-    private static void validateFrontmatter(Map<String, Object> frontmatterYaml,
-                                            Path skillMdFile,
-                                            Path extractionRoot) {
+    private static void validateFrontmatter(Map<String, Object> frontmatterYaml) {
 
         // 检查必填字段
-        Object name = frontmatterYaml.get("name");
+        Object name = frontmatterYaml.get(FIELD_NAME);
         if (name == null || name.toString().trim().isEmpty()) {
             log.error("The name cannot be empty.");
             throw new AgentStudioException(StudioError.NAME_FIELD_MISSING);
@@ -679,7 +858,7 @@ public class ZipValidationUtils {
             validateName(name.toString());
         }
 
-        Object description = frontmatterYaml.get("description");
+        Object description = frontmatterYaml.get(FIELD_DESCRIPTION);
         if (description == null || description.toString().trim().isEmpty()) {
             log.error("The description cannot be empty.");
             throw new AgentStudioException(StudioError.DESCRIPTION_FIELD_MISSING);
@@ -688,15 +867,9 @@ public class ZipValidationUtils {
         }
 
         // 检查compatibility字段
-        Object compatibility = frontmatterYaml.get("compatibility");
+        Object compatibility = frontmatterYaml.get(FIELD_COMPATIBILITY);
         if (compatibility != null) {
             validateCompatibility(compatibility.toString());
-        }
-
-        // 验证目录名与name字段一致，透传 extractionRoot 用于平铺结构判定
-        if (!isValidDirectoryName(skillMdFile, extractionRoot, name.toString())) {
-            log.error("The directory name and the name field in the SKILL.md file do not match.");
-            throw new AgentStudioException(StudioError.NAME_FORMAT_MISMATCH);
         }
     }
 
@@ -738,39 +911,6 @@ public class ZipValidationUtils {
             log.error("The length must be between 1 and 500 characters.");
             throw new AgentStudioException(StudioError.COMPATIBILITY_LENGTH_EXCEED);
         }
-    }
-
-    /**
-     * 验证目录名是否与 SKILL.md frontmatter 中的 name 字段一致。
-     *
-     * <p>平铺结构判定：parentDir.equals(extractionRoot) 表示 SKILL.md 位于解压根目录，
-     * 此时不比对目录名（因为解压根目录名是系统生成的临时目录名，与 skill name 无关）。
-     * 单文件夹结构：取父目录最后一段（如 "my-skill"）与 name 比对。</p>
-     *
-     * <p>注意：原实现用 !parentDir.isAbsolute() 判断平铺结构是无效的——
-     * Files.createTempDirectory() 返回的路径始终是绝对路径，该分支恒为 false，
-     * 平铺包实际会走到 equalsIgnoreCase(nameField) 比对并几乎必然失败。</p>
-     */
-    private static boolean isValidDirectoryName(Path skillMdFile, Path extractionRoot, String nameField) {
-        Path parentDir = skillMdFile.getParent();
-
-        // 父目录就是解压根 → SKILL.md 在根级（平铺结构），无需比对目录名
-        if (parentDir == null || parentDir.equals(extractionRoot)) {
-            return true;
-        }
-
-        // 单文件夹结构：取父目录最后一段（如 "my-skill"）与 name 比对
-        try {
-            Path dirNamePart = parentDir.getFileName();
-            if (dirNamePart != null) {
-                return dirNamePart.toString().equalsIgnoreCase(nameField);
-            }
-        } catch (Exception e) {
-            log.error("Unexpected error while validating directory name: {}", e.getMessage());
-            throw new AgentStudioException(StudioError.ILLEGAL_FILE_NAME);
-        }
-
-        return true;
     }
 
     /**
