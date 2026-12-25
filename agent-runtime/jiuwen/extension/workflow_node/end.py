@@ -25,6 +25,7 @@ from jiuwen.extension.workflow.execution_session_ctx import (
     get_stream_final_output,
     set_stream_final_output,
 )
+from jiuwen.extension.workflow_node.flow_api import strip_internal_delta
 
 _TEMPLATE_SPLIT_PATTERN = re.compile(r"(\{\{[^{}]*?\}\})")
 
@@ -377,6 +378,17 @@ async def _skip_last_generator(gen: AsyncGenerator, meta_count: int) -> AsyncGen
         yield item
 
 
+async def _public_frame_generator(gen: AsyncGenerator) -> AsyncGenerator:
+    """逐帧去掉 FlowApi 的内部增量字段，保持 End 修复前看到的帧形状。
+
+    内部字段只为 Message 的流式引用而存在；End 整帧读取（``${node.[whole]}``）
+    会把它渲染进 answer 并累加到 message_end/workflow_end，故在进入渲染前过滤。
+    非 FlowApi 帧形状的字典原样透传。
+    """
+    async for item in gen:
+        yield strip_internal_delta(item)
+
+
 async def _interruptible_generator(
     gen: AsyncGenerator,
     session: Session,
@@ -423,6 +435,7 @@ def get_output_data_with_metadata(
     outputs: dict = None,
     output_mode: Optional[str] = None,
     struct_answer: str = "",
+    delta_session: Optional[Session] = None,
 ) -> dict:
     """
     封装流式输出的结果，包括原始输出、节点ID、节点类型
@@ -464,6 +477,12 @@ def get_output_data_with_metadata(
         node_type=node_type,
         should_interrupt=should_interrupt,
     )
+    # Subgraph transport strips OutputSchema.type. Mark only internal delta
+    # payloads so the parent can forward them without replaying the final answer.
+    if delta_session is not None:
+        parent_id = getattr(getattr(delta_session, "_inner", None), "parent_id", None)
+        if callable(parent_id) and parent_id():
+            base["__sub_end_delta"] = True
     if struct_answer:
         base[ORIGIN_ANSWER] = struct_answer
     if final_think:
@@ -764,7 +783,7 @@ class End(BaseEnd):
         if hasattr(inputs, "__aiter__") and not isinstance(inputs, dict):
             collected_inputs = []
             async for input_chunk in inputs:
-                collected_inputs.append(input_chunk)
+                collected_inputs.append(strip_internal_delta(input_chunk))
             if len(collected_inputs) == 1:
                 final_inputs = collected_inputs[0]
             elif len(collected_inputs) > 1:
@@ -1293,7 +1312,7 @@ class End(BaseEnd):
                     should_interrupt=self.end_interrupt,
                     outputs=user_fields,
                     output_mode=self.output_mode.value if self.output_mode else None,
-                    struct_answer="",
+                    delta_session=session,
                 )
                 if first_end_node_stream:
                     # 当模板以 {{...}} 开头时，旧框架 split 首元素为空字符串，
@@ -1309,7 +1328,7 @@ class End(BaseEnd):
                             output_mode=self.output_mode.value
                             if self.output_mode
                             else None,
-                            struct_answer="",
+                            delta_session=session,
                         )
                         yield OutputSchema(
                             type="end node stream", index=0, payload=empty_result
@@ -1348,7 +1367,7 @@ class End(BaseEnd):
                 should_interrupt=self.end_interrupt,
                 outputs=user_fields,
                 output_mode=self.output_mode.value if self.output_mode else None,
-                struct_answer="",
+                delta_session=session,
             )
             yield OutputSchema(
                 type="end node stream",
@@ -1466,6 +1485,20 @@ class End(BaseEnd):
         # 聚合流式输入（必须先于 _extract_user_fields，见 _coerce_collect_inputs）
         outputs = {}
         final_inputs = await self._coerce_collect_inputs(inputs)
+
+        # 聚合后统一过滤：整帧与生成器帧都不能把 FlowApi 内部增量字段带进回答、
+        # user_fields 与结束事件（与 transform 路径一致）。就地替换，保持本方法
+        # 原有的对输入字典的写入语义；同一源生成器复用同一个包装实例，保住
+        # build_output_to_input / flow_record 依赖的别名身份（#end_ 去重）。
+        if isinstance(final_inputs, dict):
+            wrapped_by_source: dict[int, AsyncGenerator] = {}
+            for key, value in list(final_inputs.items()):
+                if isinstance(value, AsyncGenerator):
+                    wrapped = wrapped_by_source.get(id(value))
+                    if wrapped is None:
+                        wrapped = _public_frame_generator(value)
+                        wrapped_by_source[id(value)] = wrapped
+                    final_inputs[key] = wrapped
 
         # 处理输入中的生成器值（与 invoke 一致）
         final_inputs = self._normalize_inputs_dict(final_inputs)
@@ -1739,12 +1772,12 @@ class End(BaseEnd):
                 is_reasoning = primary_key == "reasoning_content" or any("reasoning_content" in ek for ek in end_keys)
                 _on_complete = make_callback(primary_key, end_keys, is_reasoning)
                 wrapped = _interruptible_generator(
-                    gen, session, self._is_workflow_interrupted,
+                    _public_frame_generator(gen), session, self._is_workflow_interrupted,
                     on_complete=_on_complete,
                 )
-                inputs[primary_key] = wrapped
-                for ek in end_keys:
-                    inputs[ek] = wrapped
+                # 回写到组内所有键：任何仍指向原生成器的键都会绕过过滤与中断检查
+                for key in keys:
+                    inputs[key] = wrapped
 
             # 提取 outputs 中的非生成器值（输出字段以 #end_ 前缀标识）
             outputs = {
@@ -1895,7 +1928,7 @@ class End(BaseEnd):
                     should_interrupt=self.end_interrupt,
                     outputs=user_fields,
                     output_mode=self.output_mode.value if self.output_mode else None,
-                    struct_answer="",
+                    delta_session=session,
                 )
                 if first_end_node_stream:
                     first_end_node_stream = False
@@ -1912,7 +1945,7 @@ class End(BaseEnd):
                             output_mode=self.output_mode.value
                             if self.output_mode
                             else None,
-                            struct_answer="",
+                            delta_session=session,
                         )
                         yield OutputSchema(
                             type="end node stream", index=0, payload=empty_result
@@ -1995,7 +2028,7 @@ class End(BaseEnd):
                 should_interrupt=self.end_interrupt,
                 outputs=user_fields,
                 output_mode=self.output_mode.value if self.output_mode else None,
-                struct_answer="",
+                delta_session=session,
             )
             yield OutputSchema(
                 type="end node stream",

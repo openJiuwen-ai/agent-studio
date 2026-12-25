@@ -15,7 +15,7 @@ import itertools
 import threading
 
 from collections import defaultdict, deque
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -23,6 +23,9 @@ from openjiuwen.core.common.logging import workflow_logger as logger
 from openjiuwen.core.graph.pregel.base import BarrierMessage
 from openjiuwen.core.graph.pregel.channels import BarrierChannel
 from openjiuwen.core.workflow.components.component import WorkflowComponent
+
+if TYPE_CHECKING:
+    from openjiuwen.core.graph.graph import PregelGraph
 
 _NESTED_PATCH_APPLIED = False
 
@@ -432,6 +435,8 @@ def _classify_coexec(
     返回:
     - "latch": 移除后同 root 某条件仅剩 1 个成员（互斥备选退化为单元素
       AND-group）→ 必须追加单例闩锁并保留 OR 成员身份（case C）。
+      p 是所在 OR-group 其余全部成员的下游（汇聚节点）时同样按 latch 处理，
+      见 ``_is_convergence_pass_through``。
     - "standalone": 移除后所有条件仍剩 ≥2 成员 → 共行前驱独立成 AND-group
       并从 OR-group 中移除（意见1：避免冗余覆盖导致 join 提前触发）。
     - "noop": p 不在任何 OR-group 中（纯共行，如客户6车道的每个 done
@@ -680,6 +685,97 @@ def _resolve_barrier_groups_hybrid(
     return result if result else base
 
 
+def _is_upstream_without_cycles(
+    graph: "PregelGraph", start: str, p: str, barrier: str
+) -> bool:
+    """判断 p 是否为 start 的下游，路径不经过环上节点，也不经过 barrier。
+
+    ``_forward_reachable`` 会遍历回边和条件边，经回边或经 barrier 下游的
+    连线得到的可达是假可达。这里把环上节点和 barrier 当作叶子，不再向外
+    扩展。
+    """
+    adj = getattr(graph, "_adj_cache", None)
+    if adj is None:
+        adj = _build_adjacency_list(graph)
+        graph._adj_cache = adj  # type: ignore[attr-defined]
+    cyclic_nodes = _get_cyclic_nodes(graph)
+    visited: set[str] = {start}
+    queue: deque[str] = deque([start])
+    while queue:
+        for nxt in adj.get(queue.popleft(), []):
+            if nxt == p:
+                return True
+            if nxt in visited or nxt == barrier or nxt in cyclic_nodes:
+                continue
+            visited.add(nxt)
+            queue.append(nxt)
+    return False
+
+
+def _is_convergence_pass_through(
+    graph: "PregelGraph", p: str, or_groups: list[set[str]], barrier: str
+) -> bool:
+    """判断共行前驱 p 是否为其所在 OR-group 的汇聚节点。
+
+    典型场景：循环的轮末节点同时等待 ``_loop_exit`` 和若干业务末端，而业务
+    末端本身也连到 ``_loop_exit``；直达循环出口的条件连线只经过
+    ``_loop_exit``。``_loop_exit`` 因而从各分支的全部条件可达，会被判为共行
+    前驱，但它并不是与业务末端并行的兄弟节点：业务末端到达后它随后才到，
+    直达出口路径上它又单独到达。若把它按 standalone 移出 OR-group，直达出口
+    路径下剩余的 OR-group 永不满足，轮末节点不触发，break 判断被整体跳过。
+
+    只要求“是任一其他前驱的下游”并不够：共行链路 ``done_a -> done_b`` 中
+    ``done_b`` 也是 ``done_a`` 的下游，但同组的互斥兄弟并不是它的上游。给它
+    加闩锁后，它能单独满足 OR-group，join 会在互斥分支结束前触发。因此要求
+    p 所在的每个 OR-group 中，其余成员全部位于 p 的上游：这些成员到达后 p
+    随后才到，直达路径上 p 又单独到达，“p 到达”足以代表该组。
+    """
+    owner_groups = [group for group in or_groups if p in group]
+    if not owner_groups:
+        return False
+    for group in owner_groups:
+        for q in group:
+            if q != p and not _is_upstream_without_cycles(graph, q, p, barrier):
+                return False
+    return True
+
+
+def _build_or_groups(
+    cond_bucket: dict[tuple[str, str], set[str]],
+    remove_preds: set[str],
+) -> list[set[str]]:
+    """按分支节点组装 OR-group（互斥备选：任一到达即满足该组）。
+
+    只有**同一分支节点**的不同条件才互斥，其条件桶下的前驱合并为一个
+    OR-group。不能把 root 名下所有分支节点的条件桶一并合并：root 下还会
+    hoist 上下游串联的其他分支节点的条件（一条路径上依次经过），这些条件
+    对前驱没有区分度、并不互斥，按 root 合并会把共行的前驱（如并行车道的
+    done 节点）变成"任一到达即放行"，导致汇聚节点提前触发。
+    嵌套分支与其父分支的条件桶有公共成员时并为一组，保留嵌套互斥备选的
+    OR 语义（只走一条分支路径时汇聚节点才能触发）。
+    """
+    buckets_by_bn: dict[str, list[set[str]]] = defaultdict(list)
+    for (bn, _cond_id), preds in cond_bucket.items():
+        bucket = preds - remove_preds
+        if bucket:
+            buckets_by_bn[bn].append(bucket)
+    or_groups: list[set[str]] = []
+    for bn in sorted(buckets_by_bn):
+        buckets = buckets_by_bn[bn]
+        if len(buckets) < 2:
+            continue
+        merged = set().union(*buckets)
+        disjoint_groups: list[set[str]] = []
+        for group in or_groups:
+            if group & merged:
+                merged |= group
+            else:
+                disjoint_groups.append(group)
+        or_groups = disjoint_groups
+        or_groups.append(merged)
+    return or_groups
+
+
 def _resolve_barrier_groups_nested_patched(
     self, target_id: str, source_list: list[set[str]]
 ) -> list[set[str]]:
@@ -703,6 +799,22 @@ def _resolve_barrier_groups_nested_patched(
       as exclusive (OR-group only), avoiding spurious latches that deadlock
       single-path executions. Serial branches in a DAG do not trigger this
       guard merely because they are reachable from upstream condition targets.
+    - Nested-branch pruning: a predecessor reachable from ALL conditions of a
+      nested branch runs whichever condition is taken, so its ownership of
+      that branch's conditions is dropped before hoisting. Otherwise the
+      root's condition count is inflated and co-executing predecessors merge
+      into one OR-group, letting the join fire after only one lane finished.
+      Root branches keep their ownership (case C latch semantics unchanged),
+      and a nested branch on a cycle keeps its ownership too: a back edge can
+      make a predecessor look reachable from every condition while only one
+      path runs it, and pruning would bypass the cycle guard in
+      ``_always_executes`` (latch on an exclusive predecessor => deadlock).
+    - OR-group scope: only condition buckets of the SAME branch node are
+      merged (see ``_build_or_groups``). The root also owns conditions of
+      serially stacked branch nodes lying on one path; they do not
+      distinguish the predecessors, so merging by root turned co-executing
+      lane-done nodes into one OR-group and the join fired after the first
+      lane finished.
     """
     if not self.branch_targets or not source_list:
         return source_list
@@ -739,8 +851,42 @@ def _resolve_barrier_groups_nested_patched(
     branch_all_conds: dict[str, set[str]] = {
         bn: set(cond_map.keys()) for bn, cond_map in cond_targets.items()
     }
+    # 嵌套分支剪枝：前驱若被某个嵌套分支的全部条件覆盖，说明无论该分支走哪个
+    # 条件前驱都会执行，该分支的条件对前驱没有区分度。若保留，hoist 到 root 后
+    # 会使 root 名下的条件数虚增为多个（与条件名是否重名无关），进而把本应
+    # 各自成 AND-group 的共行前驱误合并为 OR-group。
+    # 仅剪枝嵌套分支（根分支保持不变，兼容 case C 闩锁语义），且剪枝后必须仍有归属。
+    # 环上的嵌套分支不参与剪枝：回边会让前驱看起来从该分支的全部条件可达，实际
+    # 只有一条路径会执行它。剪掉归属后 _always_executes 看不到环上的分支，环保护
+    # 失效，互斥前驱会被误判为共行前驱并追加闩锁，导致 join 永不触发。
+    branch_parent = _build_branch_parent_patched(self)
+    cyclic_nodes: set[str] | None = None  # 仅在出现剪枝候选时按需计算
+    for p in all_predecessors:
+        co = cond_owned.get(p, set())
+        conds_by_bn: dict[str, set[str]] = defaultdict(set)
+        for bn, cond_id in co:
+            conds_by_bn[bn].add(cond_id)
+        pruned: set[str] = set()
+        for bn, conds in conds_by_bn.items():
+            # G.EXP.04：判断条件较多，用显式循环代替推导式
+            if self._branch_root(bn, branch_parent) == bn:
+                continue
+            if not branch_all_conds.get(bn, set()) <= conds:
+                continue
+            pruned.add(bn)
+        if not pruned:
+            continue
+        if cyclic_nodes is None:
+            cyclic_nodes = _get_cyclic_nodes(self)
+        pruned -= cyclic_nodes
+        if not pruned:
+            continue
+        keep = {(bn, cond_id) for bn, cond_id in co if bn not in pruned}
+        if keep:
+            cond_owned[p] = keep
     # Level 2 fix: len(co) >= 1 (not just == 1)
     cond_bucket: dict[tuple[str, str], set[str]] = defaultdict(set)
+    cond_preds: set[str] = set()
     legacy_bucket: dict[str, set[str]] = defaultdict(set)
     standalone: list[set[str]] = []
     coexec_candidates: set[str] = set()  # 共行前驱候选，待 root_cond 合并后分类
@@ -750,6 +896,7 @@ def _resolve_barrier_groups_nested_patched(
         if co and not lo:
             if _always_executes(self, co, branch_all_conds):
                 coexec_candidates.add(p)
+            cond_preds.add(p)
             for (bn, cond_id) in co:
                 cond_bucket[(bn, cond_id)].add(p)
         elif lo and not co:
@@ -758,8 +905,8 @@ def _resolve_barrier_groups_nested_patched(
         else:
             standalone.append({p})
 
-    # Level 3 fix: hoist nested branches to root via reachability
-    branch_parent = _build_branch_parent_patched(self)
+    # Level 3 fix: hoist nested branches to root via reachability.
+    # root_cond 只用于共行前驱分类；OR-group 的合并范围见 _build_or_groups。
     root_cond: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     for (bn, cond_id), preds in cond_bucket.items():
         root = self._branch_root(bn, branch_parent)
@@ -772,29 +919,43 @@ def _resolve_barrier_groups_nested_patched(
     # 分类共行前驱：决定从 OR-group 移除 / 追加闩锁 / 不操作
     latch_preds: set[str] = set()      # 保留 OR 成员 + 追加单例闩锁
     remove_preds: set[str] = set()    # 从 OR-group 移除，独立成 AND-group
+    # 未移除任何前驱时的 OR-group：判断共行前驱是否为其所在组的汇聚节点
+    # A direct conditional edge bypasses that branch's regular predecessors.
+    # Preserve the dev selector filter's root-level alternatives for these
+    # mixed joins, or a bypassed predecessor becomes a mandatory singleton.
+    mixed_roots = {
+        self._branch_root(bn, branch_parent)
+        for bn, targets in self.branch_targets.items() if target_id in targets
+    }
+    group_buckets = cond_bucket
+    if mixed_roots:
+        group_buckets = defaultdict(set)
+        for (bn, cond_id), preds in cond_bucket.items():
+            root = self._branch_root(bn, branch_parent)
+            group_buckets[(root if root in mixed_roots else bn, cond_id)].update(preds)
+    or_groups = _build_or_groups(group_buckets, set())
     for p in coexec_candidates:
         kind = _classify_coexec(p, root_cond)
+        # 汇聚节点（所在 OR-group 其余成员的下游，如循环的 _loop_exit）不是
+        # 并行的共行兄弟：保留 OR 成员身份，否则直达汇聚节点的路径下
+        # OR-group 永不满足。
+        if kind == "standalone" and _is_convergence_pass_through(
+            self, p, or_groups, target_id
+        ):
+            kind = "latch"
         if kind == "latch":
             latch_preds.add(p)
         elif kind == "standalone":
             remove_preds.add(p)
 
     result: list[set[str]] = []
-    for _root, cond_map in root_cond.items():
-        if len(cond_map) == 1:
-            # Single condition: co-executing siblings stay as separate AND-groups
-            for p in next(iter(cond_map.values())):
-                result.append({p})
-        else:
-            # Multiple conditions of same branch: merge into one OR-group,
-            # excluding standalone-classified co-executing predecessors.
-            merged: set[str] = set()
-            for preds in cond_map.values():
-                for p in preds:
-                    if p not in remove_preds:
-                        merged.add(p)
-            if merged:
-                result.append(merged)
+    in_or_group: set[str] = set()
+    for group in _build_or_groups(group_buckets, remove_preds):
+        result.append(group)
+        in_or_group |= group
+    # 未落入任何 OR-group 的条件前驱（含共行兄弟）：各自成 AND-group
+    for p in sorted(cond_preds - in_or_group - remove_preds):
+        result.append({p})
     for _root, preds in root_legacy.items():
         if preds:
             result.append(preds)
@@ -1211,7 +1372,6 @@ class _ConditionAwareBarrierChannel:
         # 该"分支在环外、join 在环上"拓扑的 defer 重建需 consume 粒度按 (bn,cond) 保留
         # 本轮条件——本版未实现，记录为已知局限（Medium 911）。
         self.received.clear()
-        return None
 
     def snapshot(self):
         # sorted 保证 checkpoint 序列化可复现（set 迭代受 PYTHONHASHSEED 影响，
@@ -1234,7 +1394,7 @@ def _make_reporter_augmented_selector(
     """
     is_async = asyncio.iscoroutinefunction(original_selector) or (
         callable(original_selector)
-        and asyncio.iscoroutinefunction(getattr(original_selector, "__call__", None))
+        and asyncio.iscoroutinefunction(original_selector.__call__)
     )
 
     def _augment(targets):
@@ -1277,7 +1437,7 @@ def _make_filtered_selector(original_selector, skip_targets: set[str]):
     """
     is_async = asyncio.iscoroutinefunction(original_selector) or (
         callable(original_selector)
-        and asyncio.iscoroutinefunction(getattr(original_selector, "__call__", None))
+        and asyncio.iscoroutinefunction(original_selector.__call__)
     )
 
     if is_async:
@@ -1470,12 +1630,12 @@ def _compile_nested_patched(self, graph_store=None, step_callback=None, nodes=No
               fires after J — causing a barrier deadlock.
             """
             p_conds: set[tuple[str, str]] = set()
-            for (bn, cond_id, _t), nodes in reachable_cond.items():
-                if p in nodes:
+            for (bn, cond_id, _t), reachable_nodes in reachable_cond.items():
+                if p in reachable_nodes:
                     p_conds.add((bn, cond_id))
             p_legacy: set[str] = set()
-            for (bn, _t), nodes in reachable_legacy.items():
-                if p in nodes:
+            for (bn, _t), reachable_nodes in reachable_legacy.items():
+                if p in reachable_nodes:
                     p_legacy.add(bn)
             if not p_conds and not p_legacy:
                 return True
