@@ -3,11 +3,37 @@
 ReActAgent File Reader Adapter — 从 URL 下载并读取文件内容的 Tool
 """
 
+import logging
 import os
+import socket
 import tempfile
-from typing import Any
+from urllib.parse import urljoin, urlparse
 
+from jiuwen.common.configs.env_constants import URL_MAX_LEN_KEY
+from jiuwen.common.utils.utils import pinned_https_resolution
 from openjiuwen.core.foundation.tool import Tool, ToolCard
+
+logger = logging.getLogger(__name__)
+
+_MAX_REDIRECTS = 5
+
+
+def _validate_fetch_url(url: str) -> str:
+    """Validate URL syntax and return its hostname.
+
+    DNS resolution, private-address rejection and connection pinning are done
+    by ``pinned_https_resolution`` immediately around the actual request.
+    """
+    if (
+        not url
+        or len(url) > int(os.getenv(URL_MAX_LEN_KEY, 2048))
+        or not url.startswith(("http://", "https://"))
+    ):
+        raise ValueError("非法URL或重定向地址")
+    hostname = urlparse(url).hostname
+    if not hostname:
+        raise ValueError("非法URL或重定向地址")
+    return hostname
 
 
 class ReactFileReaderAdapter(Tool):
@@ -49,9 +75,8 @@ class ReactFileReaderAdapter(Tool):
         yield result
 
     async def _fetch_file_content(self, url: str) -> str:
-        """从 URL 获取文件内容"""
+        """从 URL 获取文件内容（逐跳 SSRF 校验，默认校验 TLS 证书）"""
         import aiohttp
-        from urllib.parse import urlparse
 
         # 解析 URL 获取路径部分（去掉查询参数）
         parsed = urlparse(url)
@@ -70,16 +95,51 @@ class ReactFileReaderAdapter(Tool):
             tmp_path = tmp.name
 
         try:
-            # FILE_READER_SSL_VERIFY=true 启用 TLS 证书与主机名校验（默认 false，
-            # 对齐旧版不校验行为，兼容任意 URL 拉取场景）。
-            ssl_verify = os.getenv("FILE_READER_SSL_VERIFY", "false").lower() == "true"
+            # 默认启用 TLS 证书与主机名校验；仅显式配置 false 等值才关闭并告警。
+            ssl_verify = os.getenv("FILE_READER_SSL_VERIFY", "true").strip().lower() not in (
+                "0", "false", "no", "off",
+            )
+            if not ssl_verify:
+                logger.warning(
+                    "FILE_READER_SSL_VERIFY disables TLS certificate verification for read_file_from_url"
+                )
             connector = aiohttp.TCPConnector(ssl=ssl_verify)
             async with aiohttp.ClientSession(connector=connector) as session:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
-                    resp.raise_for_status()
-                    with open(tmp_path, 'wb') as f:
-                        async for chunk in resp.content.iter_chunked(8192):
-                            f.write(chunk)
+                current_url = url
+                for redirect_count in range(_MAX_REDIRECTS + 1):
+                    hostname = _validate_fetch_url(current_url)
+                    try:
+                        # 校验、钉死与连接使用同一份解析结果，消除 DNS rebinding TOCTOU。
+                        with pinned_https_resolution(hostname):
+                            async with session.get(
+                                current_url,
+                                timeout=aiohttp.ClientTimeout(total=60),
+                                allow_redirects=False,
+                            ) as resp:
+                                if 300 <= resp.status < 400:
+                                    location = (resp.headers.get("Location") or "").strip()
+                                    if not location:
+                                        raise ValueError("重定向缺少 Location")
+                                    if redirect_count >= _MAX_REDIRECTS:
+                                        raise ValueError("重定向次数过多")
+                                    current_url = urljoin(current_url, location)
+                                    continue
+                                try:
+                                    resp.raise_for_status()
+                                except Exception as exc:
+                                    raise RuntimeError(f"HTTP {resp.status}") from exc
+                                with open(tmp_path, 'wb') as f:
+                                    async for chunk in resp.content.iter_chunked(8192):
+                                        f.write(chunk)
+                                break
+                    except (socket.gaierror, UnicodeError) as exc:
+                        raise ValueError("非法URL或重定向地址") from exc
+                    except ValueError as exc:
+                        if str(exc) == "illegal ip address":
+                            raise ValueError("非法URL或重定向地址") from exc
+                        raise
+                else:
+                    raise ValueError("重定向次数过多")
 
             if is_docx:
                 return self._read_docx(tmp_path)
