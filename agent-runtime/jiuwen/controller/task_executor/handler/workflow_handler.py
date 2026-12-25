@@ -330,6 +330,30 @@ class WorkflowHandler(BaseHandler):
                 # 兼容不支持 preserve_state 参数的旧实现
                 await cleanup()
 
+    async def _has_workflow_checkpoint(
+        self, workflow_id: str, conversation_id: str
+    ) -> bool:
+        """检查工作流是否有存活的 checkpoint（仅 FastRedisCheckpointer 支持）。
+
+        利用 sentinel SET 机制：pre_workflow_execute 时 SADD workflow_id，
+        _clear_checkpoint_and_sentinel 时 SREM。SISMEMBER 即可判断 checkpoint 是否存在。
+        """
+        try:
+            from openjiuwen.core.session.checkpointer.checkpointer import (
+                CheckpointerFactory,
+            )
+
+            checkpointer = CheckpointerFactory.get_checkpointer()
+            has_ckpt = getattr(checkpointer, "has_workflow_checkpoint", None)
+            if has_ckpt is not None:
+                return await has_ckpt(conversation_id, workflow_id)
+        except Exception as e:
+            logger.warning(
+                "task_id: %s| check checkpoint existence failed: %s",
+                self.task_id, e,
+            )
+        return True  # 无法确认时保守认为有，不破坏正常恢复
+
     @staticmethod
     def _get_workflow_execute_status(workflow_instance):
         get_status = getattr(workflow_instance, "get_workflow_execute_status", None)
@@ -945,18 +969,37 @@ class WorkflowHandler(BaseHandler):
             workflow_input.setdefault("params", {})["execution_id"] = _otel_execution_id
         # 注入中断恢复信息：构建 InteractiveInput 替代原始 query
         if workflow_context.status == WorkflowStatus.INTERRUPTED:
-            user_query = workflow_input.get("inputs", query)
-            # 始终使用 raw_inputs 路由，原因与 SubWorkflow 场景一致：
-            # user_inputs 路由依赖 node_id 匹配 executable_id，但当 QA 节点位于
-            # Loop 内部时，executable_id 含 Loop 前缀（如 "Loop_xxx.node_id"），
-            # 而 current_node_info.node_id 仅为基础 node_id（不含前缀），导致
-            # comp_state key 不匹配，QA 节点恢复时读不到用户回复。
-            # raw_inputs 写入 workflow_state（全局共享），QA 节点的
-            # WorkflowInteraction 通过 get_workflow_state 读取，不依赖
-            # executable_id 匹配。工作流一次只有一个节点处于 USER_INTERACT
-            # （pregel 引擎保证），因此 raw_inputs 广播不会导致误投递。
-            interactive_input = InteractiveInput(raw_inputs=user_query)
-            workflow_input["inputs"] = interactive_input
+            conversation_id = task.input_data.get("conversation_id", "")
+            has_ckpt = await self._has_workflow_checkpoint(
+                workflow_context.workflow_id, conversation_id
+            )
+            if has_ckpt:
+                user_query = workflow_input.get("inputs", query)
+                # 始终使用 raw_inputs 路由，原因与 SubWorkflow 场景一致：
+                # user_inputs 路由依赖 node_id 匹配 executable_id，但当 QA 节点位于
+                # Loop 内部时，executable_id 含 Loop 前缀（如 "Loop_xxx.node_id"），
+                # 而 current_node_info.node_id 仅为基础 node_id（不含前缀），导致
+                # comp_state key 不匹配，QA 节点恢复时读不到用户回复。
+                # raw_inputs 写入 workflow_state（全局共享），QA 节点的
+                # WorkflowInteraction 通过 get_workflow_state 读取，不依赖
+                # executable_id 匹配。工作流一次只有一个节点处于 USER_INTERACT
+                # （pregel 引擎保证），因此 raw_inputs 广播不会导致误投递。
+                interactive_input = InteractiveInput(raw_inputs=user_query)
+                workflow_input["inputs"] = interactive_input
+            else:
+                # checkpoint 已丢失：降级为全新执行，保证全局变量正常注入
+                logger.warning(
+                    "task_id: %s| workflow %s status=INTERRUPTED but no checkpoint, "
+                    "fallback to fresh start, conversation_id: %s",
+                    self.task_id, workflow_context.workflow_name, conversation_id,
+                )
+                self.context_manager.update_workflow_status(
+                    workflow_context.workflow_id,
+                    workflow_context.type,
+                    WorkflowStatus.COMPLETED,
+                    None,
+                )
+                # workflow_input["inputs"] 保持 create_workflow_input 生成的正常 dict
         current_node = NodeExecutionInfo(
             node_id="",
             node_name="",
