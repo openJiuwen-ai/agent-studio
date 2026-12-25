@@ -15,6 +15,7 @@ from typing import AsyncIterator, Optional, Union
 from agent_runtime.extension.workflow_node.code_blacklist import load_code_blacklist
 from agent_runtime.extension.workflow_node.code_runner import (
     CodeRunner,
+    ThreadPoolCodeRunner,
 )
 from jiuwen.common.exception.base import JiuWenBaseException
 from jiuwen.orchestration.flow.utils import force_convert
@@ -384,6 +385,8 @@ class FlowCode(WorkflowComponent):
         Returns:
             超时秒数；未配置异常处理时返回 None。
         """
+        if session is None:
+            return None
         try:
             node_config = session.get_node_config()
         except Exception as e:
@@ -411,10 +414,10 @@ class FlowCode(WorkflowComponent):
         return None
 
     def _get_local_runner(self) -> "CodeRunner":
-        """Helper to create a local runner. Used by fallback logic.
+        """Helper to create a local runner. Used by local exec_env creation.
 
         Returns:
-            A new InprocessCodeRunner 或 LocalCodeRunner instance.
+            A new ThreadPoolCodeRunner、InprocessCodeRunner 或 LocalCodeRunner 实例.
 
         Raises:
             BuildError: If ALLOW_LOCAL_CODE_EXEC is false or SysOperation not found.
@@ -436,6 +439,10 @@ class FlowCode(WorkflowComponent):
                 workflow="n/a",
             )
 
+        if settings.code_execution.local_exec_mode == "threadpool":
+            return ThreadPoolCodeRunner()
+
+        # inprocess 模式不需要 sys_operation
         if settings.code_execution.local_exec_mode == "inprocess":
             from agent_runtime.extension.workflow_node.code_runner.inprocess_code_runner import InprocessCodeRunner
             return InprocessCodeRunner()
@@ -457,7 +464,14 @@ class FlowCode(WorkflowComponent):
         return local_runner.create(code_op)
 
     def _ensure_code_runner(self):
-        """懒初始化 CodeRunner：双检加锁，并发（含跨线程）只创建一次。"""
+        """懒初始化 CodeRunner：双检加锁，并发（含跨线程）只创建一次。
+
+        Selects the appropriate CodeRunner based on exec_env configuration and LOCAL_CODE_EXEC_MODE:
+        - 'local' + threadpool（默认）: ThreadPoolCodeRunner（需 ALLOW_LOCAL_CODE_EXEC=true）
+        - 'local' + inprocess: InprocessCodeRunner（需 ALLOW_LOCAL_CODE_EXEC=true）
+        - 'local' + subprocess: LocalCodeRunner（需 ALLOW_LOCAL_CODE_EXEC=true）
+        - 'sandbox': SandboxCodeRunner
+        """
         if self._code_runner is not None:
             return
         with self._code_runner_lock:
@@ -470,8 +484,7 @@ class FlowCode(WorkflowComponent):
 
         Selects the appropriate CodeRunner based on exec_env configuration:
         - 'sandbox'（默认）: SandboxCodeRunner，需配置 SECURITY_SANDBOX_SERVER
-        - 'local' + inprocess: InprocessCodeRunner（需 ALLOW_LOCAL_CODE_EXEC=true）
-        - 'local' + subprocess: LocalCodeRunner（需 ALLOW_LOCAL_CODE_EXEC=true）
+        - 'local' + threadpool/inprocess/subprocess: 需 ALLOW_LOCAL_CODE_EXEC=true
 
         Raises:
             BuildError: SysOperation not found, sandbox not configured, or local exec disabled.
@@ -481,43 +494,34 @@ class FlowCode(WorkflowComponent):
         exec_env = self._conf.exec_env or "sandbox"
 
         if exec_env == "local":
-            if not settings.code_execution.allow_local_exec:
+            self._code_runner = self._get_local_runner()
+            return
+
+        from agent_runtime.extension.workflow_node.code_runner.runner import CodeRunnerFactory
+
+        strategy = CodeRunnerFactory.get_runner(exec_env)
+        if settings.code_execution.local_exec_mode == "threadpool" and (
+            strategy is None or strategy.name() != exec_env
+        ):
+            raise ValueError("CODE_POLICY_DENIED: unknown execution environment")
+
+        # SandboxRunner resolves its own SysOperation. Only local subprocess
+        # fallback and custom runners need the local code operation.
+        code_op = None
+        if exec_env != "sandbox":
+            from openjiuwen.core.runner import Runner
+
+            sys_op = Runner.resource_mgr.get_sys_operation("flow_code_sys_op")
+            if sys_op is None:
                 raise build_error(
                     StatusCode.WORKFLOW_COMPONENT_EXECUTION_ERROR,
                     comp_id="flow_code",
-                    reason=(
-                        "Local code execution is disabled (ALLOW_LOCAL_CODE_EXEC=false). "
-                        "Configure SECURITY_SANDBOX_SERVER to use sandbox mode, "
-                        "or set ALLOW_LOCAL_CODE_EXEC=true for trusted internal networks only."
-                    ),
+                    reason="SysOperation 'flow_code_sys_op' not found. Must be registered at startup.",
                     workflow="n/a",
                 )
-            if settings.code_execution.local_exec_mode == "inprocess":
-                from agent_runtime.extension.workflow_node.code_runner.inprocess_code_runner import InprocessCodeRunner
-                self._code_runner = InprocessCodeRunner()
-                return
-
-        # 原有逻辑：subprocess/sandbox 需要依赖 sys_operation
-        from openjiuwen.core.runner import Runner
-        from agent_runtime.extension.workflow_node.code_runner.runner import (
-            CodeRunnerFactory,
-        )
-
-        sys_op_id = "flow_code_sys_op"
-        sys_op = Runner.resource_mgr.get_sys_operation(sys_op_id)
-        if sys_op is None:
-            raise build_error(
-                StatusCode.WORKFLOW_COMPONENT_EXECUTION_ERROR,
-                comp_id="flow_code",
-                reason=f"SysOperation '{sys_op_id}' not found. Must be registered at startup.",
-                workflow="n/a",
-            )
-
-        code_op = sys_op.code()
-
+            code_op = sys_op.code()
         try:
-            runner_strategy = CodeRunnerFactory.get_runner(exec_env)
-            self._code_runner = runner_strategy.create(code_op)
+            self._code_runner = strategy.create(code_op)
         except Exception as e:
             raise build_error(
                 StatusCode.WORKFLOW_COMPONENT_EXECUTION_ERROR,
@@ -530,6 +534,92 @@ class FlowCode(WorkflowComponent):
                 ),
                 workflow="n/a",
             ) from e
+
+    async def _run_once(self, runner, user_fields, exec_timeout, timeout_source="SECURITY_SANDBOX_TIMEOUT"):
+        if isinstance(runner, ThreadPoolCodeRunner):
+            try:
+                result = await runner.run_with_result(
+                    self._conf.code, user_fields, timeout=exec_timeout
+                )
+            except (RuntimeError, TimeoutError) as exc:
+                messages = {
+                    "CODE_POOL_BUSY": "代码线程池和等待队列已满，请降低并发或稍后重试",
+                    "CODE_POOL_UNAVAILABLE": "代码线程池未启动，请检查 Runtime 生命周期和 LOCAL_CODE_EXEC_MODE 配置",
+                    "CODE_QUEUE_TIMEOUT": "代码节点排队超时，请检查工作流时限和 CODE_THREADPOOL_QUEUE_TIMEOUT",
+                    "CODE_RUN_TIMEOUT": "代码执行超时，请检查工作流时限和超时配置",
+                }
+                message = messages.get(str(exc))
+                if message is None:
+                    raise
+                error = TimeoutError if isinstance(exc, TimeoutError) else RuntimeError
+                raise error(f"{exc}: {message}") from exc
+            if result.log_truncated:
+                workflow_logger.warning("Code node output log truncated")
+            return result.outputs, result.function_log
+
+        workflow_logger.info(
+            "[FlowCode] exec_timeout=%s (from %s)",
+            exec_timeout,
+            timeout_source,
+        )
+        run_ret = await runner.run(
+            user_code=self._conf.code, inputs=user_fields, timeout=exec_timeout,
+        )
+        if hasattr(run_ret, "result"):
+            return run_ret.result, getattr(run_ret, "function_log", "")
+        return run_ret, getattr(runner, "function_log", "")
+
+    def _resolve_exec_timeout(self, session: Optional[Session]) -> tuple[float, str]:
+        """按 v0.2.2 分层超时口径解析内层执行超时与来源。"""
+        from agent_runtime.common.config import settings
+
+        exec_env = self._conf.exec_env or "sandbox"
+        exec_timeout = self._get_exception_timeout(session)
+        timeout_source = "exceptionProcess.timeout"
+        if exec_timeout is None:
+            if exec_env == "sandbox":
+                exec_timeout = settings.security_sandbox.timeout_seconds
+                timeout_source = "SECURITY_SANDBOX_TIMEOUT"
+            else:
+                exec_timeout = settings.code_execution.local_exec_timeout
+                timeout_source = "LOCAL_CODE_EXEC_TIMEOUT"
+        return exec_timeout, timeout_source
+
+    async def _execute_with_log(self, user_fields, session: Optional[Session] = None):
+        """执行代码并收集 function_log；沙箱失败时拒绝执行，不自动回退到本地。"""
+        exec_env = self._conf.exec_env or "sandbox"
+        exec_timeout, timeout_source = self._resolve_exec_timeout(session)
+        workflow_logger.info(
+            "[FlowCode] exec_env=%s, exec_timeout=%s",
+            exec_env,
+            exec_timeout,
+        )
+        try:
+            return await self._run_once(
+                self._code_runner,
+                user_fields,
+                exec_timeout,
+                timeout_source=timeout_source,
+            )
+        except Exception as e:
+            if exec_env == "sandbox":
+                if "timeout" in str(e).lower():
+                    raise RuntimeError(
+                        f"代码执行超时（已超过 {exec_timeout} 秒限制，来源 {timeout_source}），"
+                        f"请优化代码或调整超时配置"
+                    ) from e
+                raise build_error(
+                    StatusCode.WORKFLOW_COMPONENT_EXECUTION_ERROR,
+                    comp_id="flow_code",
+                    reason=(
+                        f"Sandbox execution failed: {e}. "
+                        "Local fallback is disabled for security. "
+                        "Check SECURITY_SANDBOX_SERVER configuration or "
+                        "set ALLOW_LOCAL_CODE_EXEC=true for trusted networks."
+                    ),
+                    workflow="n/a",
+                ) from e
+            raise
 
     async def invoke(
         self, inputs: Input, session: Session, context: ModelContext
@@ -568,65 +658,9 @@ class FlowCode(WorkflowComponent):
             input_definitions = (self._conf.user_fields or {}).get("inputs") or []
             user_fields = _fill_null_inputs(user_fields, input_definitions)
 
-            # 4. 执行代码（沙箱失败时拒绝执行，不自动回退到本地）
-            from agent_runtime.common.config import settings
-
-            exec_env = self._conf.exec_env or "sandbox"
-            # 内层超时优先取异常处理配置的 exceptionProcess.timeout（与外层 asyncio.wait_for 同值），
-            # 与沙箱超时（SECURITY_SANDBOX_TIMEOUT）/本地兜底超时取小生效：
-            # - 两层取小，先到者触发，异常汇入 _do_invoke_with_exception_handle 按 handleType 兜底。
-            # - local 路径下内层负责中断 exec 线程并释放锁，避免重试死锁。
-            # 读不到 exceptionProcess.timeout 时按执行环境回退：
-            #   sandbox 用 SECURITY_SANDBOX_TIMEOUT，local 用 LOCAL_CODE_EXEC_TIMEOUT。
-            exec_timeout = self._get_exception_timeout(session)
-            timeout_source = "exceptionProcess.timeout"
-            if exec_timeout is None:
-                if exec_env == "sandbox":
-                    exec_timeout = settings.security_sandbox.timeout_seconds
-                    timeout_source = "SECURITY_SANDBOX_TIMEOUT"
-                else:
-                    exec_timeout = settings.code_execution.local_exec_timeout
-                    timeout_source = "LOCAL_CODE_EXEC_TIMEOUT"
-            workflow_logger.info(
-                "[FlowCode] exec_env=%s, exec_timeout=%s",
-                exec_env,
-                exec_timeout,
+            result_dict, function_log = await self._execute_with_log(
+                user_fields, session=session
             )
-            run_function_log = ""
-            try:
-                run_ret = await self._code_runner.run(
-                    user_code=self._conf.code,
-                    inputs=user_fields,
-                    timeout=exec_timeout,
-                )
-            except Exception as e:
-                if exec_env == "sandbox":
-                    if "timeout" in str(e).lower():
-                        raise RuntimeError(
-                            f"代码执行超时（已超过 {exec_timeout} 秒限制，来源 {timeout_source}），"
-                            f"请优化代码或调整超时配置"
-                        ) from e
-                    raise build_error(
-                        StatusCode.WORKFLOW_COMPONENT_EXECUTION_ERROR,
-                        comp_id="flow_code",
-                        reason=(
-                            f"Sandbox execution failed: {e}. "
-                            "Local fallback is disabled for security. "
-                            "Check SECURITY_SANDBOX_SERVER configuration or "
-                            "set ALLOW_LOCAL_CODE_EXEC=true for trusted networks."
-                        ),
-                        workflow="n/a",
-                    ) from e
-                else:
-                    raise
-
-            # 所有 runner 的 run() 统一返回 CodeRunResult（含 result + function_log），
-            # 从返回值获取 function_log，避免并发调用下实例属性被覆盖。
-            result_dict = run_ret.result
-            run_function_log = run_ret.function_log
-
-            # 4.5 将 function_log（用户 print 输出）通过 tracer 发送到 onInvokeData
-            function_log = run_function_log
             if function_log:
                 try:
                     await session.trace(data={"function_log": function_log})

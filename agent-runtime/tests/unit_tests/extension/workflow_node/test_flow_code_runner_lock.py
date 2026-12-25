@@ -36,6 +36,10 @@ def test_ensure_code_runner_concurrent_threads_create_once(monkeypatch):
 
     class _Strategy:
         @staticmethod
+        def name():
+            return "sandbox"
+
+        @staticmethod
         def create(code_op):
             created.append(code_op)
             create_entered.set()

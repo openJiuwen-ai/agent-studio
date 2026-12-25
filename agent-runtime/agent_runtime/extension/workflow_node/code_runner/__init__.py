@@ -20,7 +20,12 @@ from agent_runtime.extension.workflow_node.code_runner.sandbox_code_runner impor
     SandboxCodeRunner,
 )
 
+from agent_runtime.extension.workflow_node.code_runner.threadpool_code_runner import (
+    ThreadPoolCodeRunner,
+)
+
 __all__ = [
+    "ThreadPoolCodeRunner",
     "CodeRunner",
     "build_wrapped_code",
     "parse_execution_result",
