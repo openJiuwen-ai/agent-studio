@@ -57,6 +57,8 @@ class EnvVarModelConfigProvider(ModelConfigProvider):
             api_key=api_key,
             api_base=api_base,
             timeout=settings.llm.timeout,
+            stream_first_chunk_timeout=settings.llm.stream_first_chunk_timeout,
+            stream_idle_timeout=settings.llm.stream_idle_timeout,
             verify_ssl=verify_ssl,
         )
 
@@ -139,6 +141,8 @@ class IRModelConfigProvider(ModelConfigProvider):
             api_key=api_key,
             api_base=api_base,
             timeout=settings.llm.timeout,
+            stream_first_chunk_timeout=settings.llm.stream_first_chunk_timeout,
+            stream_idle_timeout=settings.llm.stream_idle_timeout,
             verify_ssl=verify_ssl,
             custom_headers=custom_headers,
         )

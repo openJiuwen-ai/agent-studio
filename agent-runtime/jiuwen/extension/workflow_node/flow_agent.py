@@ -242,6 +242,12 @@ class FlowAgent(WorkflowComponent):
                 api_key=mc.get("api_key", ""),
                 api_base=mc.get("api_base", ""),
                 timeout=mc.get("timeout", settings.llm.timeout),
+                stream_first_chunk_timeout=mc.get(
+                    "stream_first_chunk_timeout", settings.llm.stream_first_chunk_timeout
+                ),
+                stream_idle_timeout=mc.get(
+                    "stream_idle_timeout", settings.llm.stream_idle_timeout
+                ),
             )
 
         # 构建模型请求配置
