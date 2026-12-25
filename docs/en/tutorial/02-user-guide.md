@@ -1066,7 +1066,7 @@ A knowledge base is the core component in an Agent for storing, managing, and re
 | Category | Description |
 |------|------|
 | Maximum Knowledge Base Quantity | Supports associating 3 knowledge bases by default, expandable to 10 |
-| Knowledge Base Size | Single document upload limit of 60MB maximum |
+| Knowledge Base Size | Single document upload limit of 20MB maximum |
 
 #### Add a Knowledge Base
 
@@ -4063,8 +4063,8 @@ The knowledge base supports importing local documents as shown in Table 7-23:
 
 | Document Type | Document Format | Size Requirements |
 |---------|---------|---------|
-| Knowledge Documents | Supports uploading common text formats, including: psd, tiff, bmp, gif, csv, tif, ico, md, jpeg, jpg, xlsx, pcx, dps, png, webp, ofd, docx, et, pptx, txt, pdf, ppt, doc, wps, xls formats | Single document upload limited to 60MB max |
-| FAQ | Supports uploading text according to template, template file types are Word and Excel | Only supports xlsx, xls, docx, doc format files, single file max 60MB; Excel single file max 100,000 records, empty rows in the file are not allowed, data after empty rows will be ignored |
+| Knowledge Documents | Supports uploading common text formats, including: psd, tiff, bmp, gif, csv, tif, ico, md, jpeg, jpg, xlsx, pcx, dps, png, webp, ofd, docx, et, pptx, txt, pdf, ppt, doc, wps, xls formats | Single document upload limited to 20MB max |
+| FAQ | Supports uploading text according to template, template file types are Word and Excel | Only supports xlsx, xls, docx, doc format files, single file max 20MB; Excel single file max 100,000 records, empty rows in the file are not allowed, data after empty rows will be ignored |
 
 **Note**
 
@@ -4118,7 +4118,7 @@ When using knowledge bases, note the following limits.
 | Resource | Description |
 |-----|------|
 | **Knowledge Base Quantity** | - Single tenant can create up to 5 knowledge bases<br>- Single agent can add 3 (expandable to 10) knowledge bases by default<br>- Single workflow can add 3 (expandable to 10) knowledge bases by default<br>- Single tenant can connect up to 5 third-party knowledge base platforms<br>- Single tenant can create up to 50 third-party knowledge bases |
-| **Knowledge Base Files** | **Knowledge Documents**<br>- Total number of knowledge documents or FAQ documents uploaded to a single knowledge base shall not exceed 500<br>- Each file size shall not exceed 60MB<br>- Total file size shall not exceed 1GB<br>- When using OBS to upload knowledge documents, single file shall not exceed 128MB<br>**FAQ Documents**<br>- Total number of knowledge documents or FAQ documents uploaded to a single knowledge base shall not exceed 500<br>- Each file size shall not exceed 60MB<br>- Total file size shall not exceed 1GB<br>- When uploading Excel files, single file max 100,000 records, empty rows in the file are not allowed, data after empty rows will be ignored |
+| **Knowledge Base Files** | **Knowledge Documents**<br>- Total number of knowledge documents or FAQ documents uploaded to a single knowledge base shall not exceed 500<br>- Each file size shall not exceed 20MB<br>- Total file size shall not exceed 1GB<br>- When using OBS to upload knowledge documents, single file shall not exceed 128MB<br>**FAQ Documents**<br>- Total number of knowledge documents or FAQ documents uploaded to a single knowledge base shall not exceed 500<br>- Each file size shall not exceed 20MB<br>- Total file size shall not exceed 1GB<br>- When uploading Excel files, single file max 100,000 records, empty rows in the file are not allowed, data after empty rows will be ignored |
 | **Knowledge Base Capacity** | The total capacity of all knowledge bases under a single tenant is max 1GB |
 | **Recall Quantity** | Supports a maximum of 50 recalled text chunks |
 
@@ -4230,7 +4230,7 @@ After creating a knowledge base, you need to upload documents to it. The platfor
 **Note**
 
 - Supports multiple documents in formats: psd, tiff, bmp, gif, csv, tif, ico, md, jpeg, jpg, xlsx, pcx, dps, png, webp, ofd, docx, et, pptx, txt, pdf, ppt, doc, wps, xls
-- Single document cannot be larger than 60MB
+- Single document cannot be larger than 20MB
 - Total number of knowledge documents and FAQ documents uploadable to a single knowledge base shall not exceed 500
 - If the connected LakeSearch version is lower than 3.6.0, parsing md format files is not supported
 - If the connected LakeSearch has not deployed an OCR model, parsing png, jpg, jpeg, bmp, gif format files is not supported
@@ -4299,7 +4299,7 @@ The "Advanced Settings" option is only available when the current knowledge base
 **Note**
 
 - Supports xlsx, xls, docx, doc file type formats
-- Single file cannot be larger than 60MB
+- Single file cannot be larger than 20MB
 - Excel single file max 100,000 records, empty rows in the file are not allowed, data after empty rows will be ignored
 
 **Step 3** Click "OK". When the file appears in the file list, the file upload is complete.
