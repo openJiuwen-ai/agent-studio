@@ -210,10 +210,10 @@ class Plugin:
         params = []
         level_key = "level"
         for p in arguments:
-            if "name" not in p or "description" not in p:
+            if "name" not in p:
                 raise PluginCommonException(
                     code=StatusCode.PLUGIN_PARAMS_CHECK_FAILED,
-                    message="name and description needed",
+                    message="name needed",
                 )
             if isinstance(p.get(level_key), str) and p.get(level_key).isdigit():
                 p[level_key] = int(p.get(level_key))
@@ -356,7 +356,8 @@ class Params(BaseModel):
     """Params Validator"""
 
     name: str
-    description: str
+    # Field-level description is optional metadata; Param already maps None to "".
+    description: Optional[str] = ""
     type: str
     method: Optional[str] = ""
     required: bool
