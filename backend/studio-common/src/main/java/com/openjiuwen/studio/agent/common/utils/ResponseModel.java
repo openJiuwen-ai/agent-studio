@@ -86,11 +86,12 @@ public class ResponseModel {
      * failed msg
      *
      * @param msg response msg
-     * @param <T> data type
      * @return response model
      */
-    public static <T> ResponseEntity<T> failMsg(String msg) {
-        return new ResponseEntity<>(HttpStatus.INTERNAL_SERVER_ERROR);
+    public static ResponseEntity<Map<String, String>> failMsg(String msg) {
+        Map<String, String> failedMsg = new HashMap<>();
+        failedMsg.put("message", msg);
+        return new ResponseEntity<>(failedMsg, HttpStatus.INTERNAL_SERVER_ERROR);
     }
 
     /**
