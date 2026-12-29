@@ -3,6 +3,7 @@
 package com.openjiuwen.studio.agent.common.filter;
 
 import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
@@ -21,8 +22,10 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -153,5 +156,27 @@ class SnakeToCamelCompatibleConfigTest {
         HttpServletRequest wrapped = captor.getValue();
 
         assertNull(wrapped.getParameter("nonExistent"));
+    }
+
+    @Test
+    void testDoFilter_RuntimeException_ReturnsInternalServerError() throws Exception {
+        when(request.getParameterMap()).thenReturn(Map.of());
+        doThrow(new IllegalStateException("boom")).when(chain).doFilter(any(), any());
+        SnakeToCamelCompatibleConfig.SnakeToCamelCompatibleFilter filter =
+                new SnakeToCamelCompatibleConfig.SnakeToCamelCompatibleFilter();
+
+        filter.doFilter(request, response, chain);
+
+        verify(response).setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+    }
+
+    @Test
+    void testDoFilter_ServletException_Propagates() throws Exception {
+        when(request.getParameterMap()).thenReturn(Map.of());
+        doThrow(new ServletException("downstream failed")).when(chain).doFilter(any(), any());
+        SnakeToCamelCompatibleConfig.SnakeToCamelCompatibleFilter filter =
+                new SnakeToCamelCompatibleConfig.SnakeToCamelCompatibleFilter();
+
+        assertThrows(ServletException.class, () -> filter.doFilter(request, response, chain));
     }
 }
