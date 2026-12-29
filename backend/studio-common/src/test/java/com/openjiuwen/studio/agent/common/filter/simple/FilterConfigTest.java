@@ -25,7 +25,7 @@ public class FilterConfigTest {
         assertNotNull(result);
         assertNotNull(result.getFilter());
         assertTrue(result.getFilter() instanceof SimpleAuthFilter);
-        assertEquals(Integer.MIN_VALUE, result.getOrder());
+        assertEquals(Integer.MIN_VALUE + 10, result.getOrder());
         assertTrue(result.getUrlPatterns().contains("/*"));
     }
 
@@ -36,7 +36,7 @@ public class FilterConfigTest {
         assertNotNull(result);
         assertNotNull(result.getFilter());
         assertTrue(result.getFilter() instanceof SidToTokenFilter);
-        assertEquals(Integer.MIN_VALUE, result.getOrder());
+        assertEquals(Integer.MIN_VALUE + 11, result.getOrder());
         assertTrue(result.getUrlPatterns().contains("/*"));
     }
 
@@ -47,8 +47,18 @@ public class FilterConfigTest {
         assertNotNull(result);
         assertNotNull(result.getFilter());
         assertTrue(result.getFilter() instanceof SimpleUserContextFilter);
-        assertEquals(Integer.MIN_VALUE + 1, result.getOrder());
+        assertEquals(Integer.MIN_VALUE + 12, result.getOrder());
         assertTrue(result.getUrlPatterns().contains("/*"));
+    }
+
+    @Test
+    void testFilters_OrderStrictlyIncreasing() {
+        int authOrder = filterConfig.simpleAuthFilter().getOrder();
+        int sidToTokenOrder = filterConfig.filter().getOrder();
+        int userContextOrder = filterConfig.simpleUserContextFilter().getOrder();
+
+        assertTrue(authOrder < sidToTokenOrder);
+        assertTrue(sidToTokenOrder < userContextOrder);
     }
 
     @Test

@@ -28,7 +28,8 @@ import java.io.IOException;
 /**
  * 外部网元身份认证filter
  */
-@Order(Ordered.HIGHEST_PRECEDENCE + 1)
+// SidToTokenFilter 在 +1 注入 X-Auth-Token，本过滤器要读到该头（IamTokenAuthItem.java:77），必须排在它后面
+@Order(Ordered.HIGHEST_PRECEDENCE + 2)
 @Slf4j
 @WebFilter(filterName = "openApiAuthFilter", urlPatterns = {"/*"}, asyncSupported = true)
 public class OpenApiAuthFilter implements Filter {
