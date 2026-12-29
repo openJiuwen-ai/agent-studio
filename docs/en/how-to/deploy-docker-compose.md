@@ -68,7 +68,13 @@ Download the deployment package from the [Release page](https://atomgit.com/open
 ```bash
 # Create .env from template
 cp .env.template .env
+# Fill in the database and object storage passwords (empty in the template;
+# deploy.sh refuses to start without them); generate one per line:
+#   openssl rand -base64 24
+vi .env
 ```
+
+Required: `SPRING_DATASOURCE_PASSWORD` (MySQL root password), `OBS_AK` / `OBS_SK` (MinIO account and secret key). Leaving them empty or keeping weak values such as `123456`, `admin`, `minioadmin` makes `deploy.sh` exit before startup.
 
 ### Step 2: Configure Image Source
 
@@ -283,10 +289,19 @@ bash deploy.sh start          # First ensure application services are running (l
 bash deploy.sh logging        # Start log stack (victoria-logs/vector/grafana)
 ```
 
-After startup, access Grafana: `http://<IP>:3000/` (default admin/admin), Explore → VictoriaLogs query:
+After startup, access Grafana at `http://<IP>:3000/` with user `admin` and the `GRAFANA_ADMIN_PASSWORD` from `deploy/.env`, then Explore → VictoriaLogs query:
 ```text
 _stream:{service=~"manager|runtime|builder|console"} ERROR
 ```
+
+**An existing `grafana_data` volume does not pick up the new password**: `GRAFANA_ADMIN_PASSWORD` (`GF_SECURITY_ADMIN_PASSWORD`) is written as the admin password only when the data volume is first initialized. Fresh deployments log in with it directly; an environment that already ran the logging stack before upgrading, or rotated the password later, keeps the previous password in the old volume (the old default was `admin`). Reset it once while the Grafana container is running (from the `deploy` directory through `deploy.sh`, which exports the online image variables):
+
+```bash
+bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password '<strong-password>'
+```
+
+The old password stops working immediately and no restart is needed. Alternatively, back up and remove the `grafana_data` volume so it re-initializes from `.env`, at the cost of existing Grafana users, custom dashboards and other data in the volume.
+
 Stop: `bash deploy.sh logging stop`.
 
 ### 7.2 L2 Cross-Node Mode
@@ -307,6 +322,14 @@ bash deploy.sh logging-remote # 2) Then start remote vector (push to monitor nod
 Monitor node and application nodes all use `observability/.env`. Application nodes need a unique
 `NODE_NAME`, and `LOGS_GATEWAY_HOST` configured to the monitor node address. Config in old `.env.vector`
 needs to be merged into `.env`; that file is no longer used separately.
+
+**Existing `grafana_data` volume on the monitor node**: as in single-machine mode, `GRAFANA_ADMIN_PASSWORD` only applies when the monitor node's data volume is first initialized. A monitor node already in use before the upgrade keeps its previous admin password in the old volume (the old default was `admin`); after setting a strong password, reset it once on the monitor node. Run from `deploy/observability` (the project name is `MONITOR_PROJECT_NAME` from `.env`, default `observability-monitor`):
+
+```bash
+docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password '<strong-password>'
+```
+
+Fresh monitor nodes do not need this step. Backing up and recreating the old `grafana_data` volume also works, but existing Grafana users, custom dashboards and other data in the volume are lost.
 
 **Prerequisites**: Monitor node ↔ application node network reachable; all nodes clock-synced (chrony/NTP).
 

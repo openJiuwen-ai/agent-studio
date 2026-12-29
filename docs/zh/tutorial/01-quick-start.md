@@ -52,7 +52,7 @@ docker compose version || docker-compose version
 cp deploy/.env.template deploy/.env
 ```
 
-默认配置使用内置 MySQL、Redis 和 MinIO。若端口、密码或镜像仓库需要调整，请在构建和部署前修改 `deploy/.env`。
+默认配置使用内置 MySQL、Redis 和 MinIO。`deploy/.env` 里的数据库密码与 MinIO 密钥留空，部署前必须填写（`openssl rand -base64 24`），留空或写成 123456 / admin 这类弱口令会被 `deploy.sh` 拒绝启动。端口、镜像仓库等按需调整。
 
 ### 2. 编译源码并准备 Docker 制品
 
@@ -174,10 +174,12 @@ Angular 开发服务器默认监听 `4200`，`.staging/proxy.json` 默认连接�
 
 ```bash
 cp deploy/.env.template deploy/.env
+# 填入口令（模板里留空）：数据库密码与 MinIO 密钥，弱口令会被 deploy.sh 拒绝
+vi deploy/.env
 bash deploy/deploy.sh infra
 ```
 
-如果 `deploy/.env` 已存在，不要再次覆盖。基础设施默认监听 MySQL `3306`、Redis `6379`、MinIO API `9000` 和 MinIO Console `9001`。
+如果 `deploy/.env` 已存在，不要再次覆盖。口令生成：`openssl rand -base64 24`。基础设施默认监听 MySQL `3306`、Redis `6379`、MinIO API `9000` 和 MinIO Console `9001`。
 
 ### 2. 准备本地进程环境变量
 
@@ -189,10 +191,25 @@ cat > .vscode/local-dev.env <<'EOF'
 # Java 数据源；同时导出小写变量以匹配现有 Spring 占位符
 export SPRING_DATASOURCE_URL='jdbc:mariadb://127.0.0.1:3306/agent-builder?allowMultiQueries=true&useUnicode=true&characterEncoding=UTF-8&autoReconnect=true&allowPublicKeyRetrieval=true'
 export SPRING_DATASOURCE_USERNAME=root
-export SPRING_DATASOURCE_PASSWORD=123456
+# 口令取自 deploy/.env（deploy.sh 会拒绝 123456 / minioadmin 这类弱口令），需在仓库根目录 source
+# 从 deploy/.env 取值：与 deploy.sh 的 strip_secret 同规则——去首尾空白、剥成对引号、
+# 引号外的「空白 + #」算行内注释、$$ 还原成 $、重复键取最后一条
+env_value() {
+  awk -F= -v key="$1" '
+    $1 == key { v = substr($0, index($0, "=") + 1) }
+    END {
+      sub(/\r$/, "", v); sub(/^[ \t]+/, "", v)
+      if (v ~ /^"/) { sub(/^"/, "", v); sub(/".*$/, "", v); gsub(/\$\$/, "$", v) }
+      else if (v ~ /^'\''/) { sub(/^'\''/, "", v); sub(/'\''.*$/, "", v) }
+      else { sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v); gsub(/\$\$/, "$", v) }
+      printf "%s", v
+    }' deploy/.env
+}
+
+export SPRING_DATASOURCE_PASSWORD="$(env_value SPRING_DATASOURCE_PASSWORD)"
 export spring_datasource_url='jdbc:mariadb://127.0.0.1:3306/agent-builder?allowMultiQueries=true&useUnicode=true&characterEncoding=UTF-8&autoReconnect=true&allowPublicKeyRetrieval=true'
 export spring_datasource_username=root
-export spring_datasource_password=123456
+export spring_datasource_password="${SPRING_DATASOURCE_PASSWORD}"
 
 export REDIS_HOST=127.0.0.1
 export REDIS_PORT=6379
@@ -205,16 +222,16 @@ export redis_password=
 
 export OBS_URL=http://127.0.0.1:9000
 export OBS_BUCKET=agent-builder
-export OBS_AK=minioadmin
-export OBS_SK=minioadmin
+export OBS_AK="$(env_value OBS_AK)"
+export OBS_SK="$(env_value OBS_SK)"
 export obs_url=http://127.0.0.1:9000
 export obs_bucket=agent-builder
-export obs_ak=minioadmin
-export obs_sk=minioadmin
+export obs_ak="${OBS_AK}"
+export obs_sk="${OBS_SK}"
 export DATASOURCE_OBS_SERVER=http://127.0.0.1:9000
 export DATASOURCE_OBS_BUCKET=agent-builder
-export DATASOURCE_OBS_AK=minioadmin
-export DATASOURCE_OBS_SK=minioadmin
+export DATASOURCE_OBS_AK="${OBS_AK}"
+export DATASOURCE_OBS_SK="${OBS_SK}"
 export DATASOURCE_OBS_ENABLE_SSL=false
 export DATASOURCE_OBS_PATH_STYLE=path
 
@@ -222,7 +239,7 @@ export STORE_DB_TYPE=mysql
 export STORE_DB_HOST=127.0.0.1
 export STORE_DB_PORT=3306
 export STORE_DB_USER=root
-export STORE_DB_PASSWORD=123456
+export STORE_DB_PASSWORD="${SPRING_DATASOURCE_PASSWORD}"
 export STORE_DB_DATABASE=agent-builder
 export STORE_DB_SSLMODE=disable
 

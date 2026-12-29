@@ -89,12 +89,27 @@ services:
       - "${GRAFANA_PORT:-3000}:3000"
     environment:
       - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      # 不用 ${VAR:?}：stop / status / 证书子命令不校验口令，空值由 deploy-monitor.sh
+      # 的 validate_grafana_password 在 start 前拦；下面的 entrypoint 兜住直接 compose up 的路径
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-}
       - GF_USERS_ALLOW_SIGN_UP=false
       - GF_ANALYTICS_CHECK_FOR_UPDATES=false
       - GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false
       - GF_PLUGINS_PREINSTALL_DISABLED=true
       - GF_PLUGINS_PLUGIN_ADMIN_ENABLED=false
+    # Grafana 把空口令当未设置、回落到内置 admin：监控节点直接 compose up 时
+    # validate_grafana_password 不会执行，这里 fail-closed。末尾的 grafana-guard 是 $0 占位，
+    # 镜像 CMD 作为 "$@" 原样交给 /run.sh，与不覆盖 entrypoint 时一致
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$GF_SECURITY_ADMIN_PASSWORD" ]; then
+          echo "GRAFANA_ADMIN_PASSWORD must be set in deploy/observability/.env" >&2
+          exit 1
+        fi
+        exec /run.sh "$$@"
+      - grafana-guard
     volumes:
       - grafana_data:/var/lib/grafana
       - ./config/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro

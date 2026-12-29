@@ -146,21 +146,58 @@ kubectl rollout status deployment/studio-runtime
 
 ### 3.2 Docker Compose 部署升级
 
+> Beta5 起 `deploy.sh` 在 `infra` / `start` / `restart` / `update` 前校验 `SPRING_DATASOURCE_PASSWORD`、`OBS_AK`、`OBS_SK`（启用日志栈还校验 `GRAFANA_ADMIN_PASSWORD`），空值与弱口令直接退出。存量部署的 `.env` 还是 Beta4 的默认值，MySQL 数据卷里的 root 口令也仍是 `123456`：要先改数据卷里的口令，再改 `.env`，顺序不能反。
+
+升级前备份数据库与 `.env`。从改密到新容器起来前，旧应用可能连不上 MySQL，安排在维护窗口内操作。
+
+下文维护命令统一经 `bash deploy.sh compose ...` 透传：在线模式下 `STUDIO_*_IMAGE` 由 `deploy.sh` 根据 `.env` 导出，直接执行 `docker compose exec` 会报 `studio-console has neither an image nor a build context specified`。
+
 ```bash
 cd <项目根目录>/deploy
 
-# 1) 拉取/加载 Beta5 镜像（含新增 studio-builder，不再有 studio-service）
+# 1) 先在 MySQL 还在运行时改掉数据卷里的 root 口令（此时 .env 可以还是旧值）
+#    旧口令是 Beta4 默认的 123456，改过就换成实际值；<强口令> 用 openssl rand -base64 24 生成。
+#    exec 经容器内 socket 认证的是 'root'@'localhost'；应用从 3306 连进来用的是 'root'@'%'，两个都要改。
+#    第一条先把 localhost 改成新口令；第二条必须用这个新口令登录，再用旧口令会 1045 Access denied。
+bash deploy.sh compose -- exec mysql mysql -uroot -p'123456' \
+  -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '<强口令>';"
+bash deploy.sh compose -- exec mysql mysql -uroot -p'<强口令>' \
+  -e "ALTER USER 'root'@'%' IDENTIFIED BY '<强口令>';"
+#    第二条报 1396 / Operation ALTER USER failed 说明库里没有 'root'@'%'，跳过即可。
+
+# 2) 编辑 .env：
+#    - SPRING_DATASOURCE_PASSWORD 改成上面设的 <强口令>，必须与数据卷里的口令一致
+#    - OBS_AK / OBS_SK 改成强口令（不能是 minioadmin）；启用日志栈时同时填 GRAFANA_ADMIN_PASSWORD
+#    - 按本文二节清理旧 studio-service 变量
+vi .env
+
+# 3) 拉取/加载 Beta5 镜像并更新（含新增 studio-builder，不再有 studio-service）
 bash deploy.sh update
 
-# 2) 确认 .env 已按本文二节更新（见 3.3）
-
-# 3) 重启使编排生效
+# 4) 重启使编排生效
 bash deploy.sh restart
 
-# 4) 验证
+# 5) 验证
 bash deploy.sh verify
 bash deploy.sh status
 ```
+
+> 如果先直接执行了 `bash deploy.sh update`：它会在拉取镜像前报 `still uses the default value` 退出，镜像与容器都没有变化；补做上面的 1)、2) 后从 3) 继续即可。若 `.env` 已改成强口令才执行 `update`，`init_database` 会报 `Access denied` 并给出同样两条 `ALTER USER` 命令，按 1) 改完数据卷口令后重跑 `bash deploy.sh update`。
+
+> **沿用旧 `grafana_data` 卷**：`GF_SECURITY_ADMIN_PASSWORD` 只在数据卷首次初始化时生效，把 `GRAFANA_ADMIN_PASSWORD` 改成强口令不会改掉旧卷里的管理员口令（旧卷仍是之前的值，没改过就是 `admin`）。启用了日志栈的环境，在 `deploy` 目录启动新版日志栈后再重置一次：
+>
+> ```bash
+> # L1 单机日志栈
+> bash deploy.sh logging
+> bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password '<强口令>'
+>
+> # L2 监控节点：在 deploy 目录启动后，进入 deploy/observability 执行
+> bash deploy.sh monitor
+> cd observability
+> docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password '<强口令>'
+> ```
+>
+> L2 的 `-p` 取 `.env` 里的 `MONITOR_PROJECT_NAME`，默认 `observability-monitor`。新部署首次创建的 `grafana_data` 卷直接使用 `GRAFANA_ADMIN_PASSWORD`，无需重置；也可以备份后删除旧卷让它重新初始化，但卷内原有的 Grafana 用户、自定义仪表板等数据会一起丢失。
 
 > `deploy.sh update` 会读取新版 `docker-compose.yml`：旧 `studio-service` 服务块已移除，新增 `studio-builder` 服务块。应从 `.env` 清理 `STUDIO_SERVICE_IMAGE`、`SERVICE_PORT`、`JIUWEN_BASE_URL`、`JIUWEN_BUILDER_URL` 以及指向 `studio-service:31113` 的 `MODEL_ROUTER_API`；如需外部模型网关，再以新的外部 HTTPS 地址单独配置 `MODEL_ROUTER_API`。
 
@@ -172,7 +209,21 @@ bash deploy.sh status
 
 1. `.env` 恢复 `STUDIO_SERVICE_IMAGE`、`MODEL_ROUTER_API`、`JIUWEN_BUILDER_URL`、旧 `AGENT_RUNTIME_ENDPOINT=http://studio-service:31113` 等旧值，删除 `STUDIO_BUILDER_IMAGE` 与 `STORE_DB_*`（如为本次新增）。
 2. K8s：`kubectl delete -f studio-builder.yaml`，重新 `kubectl apply` 旧版 `studio-service.yaml`、`studio-manager.yaml`、`studio-runtime.yaml`、`studio-console.yaml`。
-3. Compose：用 Beta4 的 `docker-compose.yml` 与镜像 tag，`bash deploy.sh stop && bash deploy.sh all`。
+3. Compose：先在 MySQL 还在运行时把两个 root 账号的口令改成强口令，并同步 `deploy/.env` 的 `SPRING_DATASOURCE_PASSWORD`，再换回 Beta4 的 `docker-compose.yml` 与镜像 tag 重启：
+
+   ```bash
+   # 数据卷里还是 Beta4 的 123456 时，不先改密会让后面的 deploy.sh all 直接拒绝启动；旧口令不是 123456 就换成实际值。
+   # exec 经容器内 socket 认证的是 'root'@'localhost'；应用从 3306 连进来用的是 'root'@'%'，两个都要改。
+   # 第一条先把 localhost 改成新口令；第二条必须用这个新口令登录，再用旧口令会 1045 Access denied
+   bash deploy.sh compose -- exec mysql mysql -uroot -p'123456' \
+     -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '<强口令>';"
+   bash deploy.sh compose -- exec mysql mysql -uroot -p'<强口令>' \
+     -e "ALTER USER 'root'@'%' IDENTIFIED BY '<强口令>';"
+
+   bash deploy.sh stop && bash deploy.sh all
+   ```
+
+   Beta5 起该值必填且会拒绝空值与弱口令，所以改密必须在 `stop` 之前做：容器停掉后 `exec` 无从执行。若已经停掉，先 `bash deploy.sh compose -- up -d mysql` 再改。第二条用第 1 条设好的 `<强口令>` 登录：报 1045 是口令填错；报 1396 / Operation ALTER USER failed 说明库里没有 `'root'@'%'`，跳过即可。
 
 > ⚠️ 跨版本回滚属破坏性操作，执行前务必备份数据库与对象存储。
 

@@ -57,6 +57,117 @@ migrate_legacy_env() {
   fi
 }
 
+# 监控节点与主部署是两个独立的安装包，这里保留一份与 deploy/deploy.sh 逐条一致的取值逻辑，改规则时两处同步：
+# 按 compose 解析 .env 的规则剥首尾空白、双引号转义、单引号字面量、无引号值的「空白 + #」行内注释。
+# 不剥行内注释，`"admin" # 改了` 这类写法就能绕过弱口令表，而 compose 给 Grafana 的仍是 admin。
+_parse_dotenv_value() {
+  local raw="$1" out="" ch next i n
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  case "$raw" in
+    \"*)
+      n=${#raw}
+      i=1
+      while [ "$i" -lt "$n" ]; do
+        ch="${raw:$i:1}"
+        if [ "$ch" = "\\" ] && [ $((i + 1)) -lt "$n" ]; then
+          i=$((i + 1))
+          next="${raw:$i:1}"
+          case "$next" in
+            n) out+=$'\n' ;;
+            t) out+=$'\t' ;;
+            r) out+=$'\r' ;;
+            '"') out+='"' ;;
+            '\') out+='\' ;;
+            *) out+="\\$next" ;;
+          esac
+        elif [ "$ch" = '"' ]; then
+          break
+        else
+          out+="$ch"
+        fi
+        i=$((i + 1))
+      done
+      ;;
+    \'*)
+      n=${#raw}
+      i=1
+      while [ "$i" -lt "$n" ]; do
+        ch="${raw:$i:1}"
+        [ "$ch" = "'" ] && break
+        out+="$ch"
+        i=$((i + 1))
+      done
+      ;;
+    *)
+      out=$(printf '%s' "$raw" | sed -E 's/[[:space:]]+#.*$//')
+      out="${out%"${out##*[![:space:]]}"}"
+      ;;
+  esac
+  printf "%s" "$out"
+}
+
+# 单引号值 compose 不插值、$$ 也是字面量；无引号与双引号值里 $$ 是转义，落成单个 $
+strip_secret() {
+  local raw="$1" value
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  value=$(_parse_dotenv_value "$raw")
+  case "$raw" in
+    \'*) ;;
+    *) value=${value//\$\$/\$} ;;
+  esac
+  printf "%s" "$value"
+}
+
+# 仅用于弱口令比对：转小写后再去掉引号内首尾空白，" ADMIN " / "admin" # 注释 与 admin 视为同一个
+normalize_secret() {
+  local value
+  value=$(strip_secret "$1" | tr "[:upper:]" "[:lower:]")
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf "%s" "$value"
+}
+
+# compose 会对无引号与双引号值里的 $VAR / ${VAR} 插值，Grafana 拿到的值与脚本读到的原文不同；
+# 未转义的 $ 直接拒绝（$$ 表示字面量 $），单引号值不插值、放行
+require_no_compose_interpolation() {
+  local key="$1" raw value i n ch unsafe=0 double_quoted=0
+  raw=$(get_env "$key")
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  case "$raw" in
+    \'*) return 0 ;;
+    \"*) double_quoted=1 ;;
+  esac
+  value=$(_parse_dotenv_value "$raw")
+  n=${#value}
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    ch="${value:$i:1}"
+    # 双引号里的反斜杠+$ 各版本 compose 处理不一，直接拒绝；逐字符判断，不靠 glob
+    if [ "$double_quoted" = "1" ] && [ "$ch" = '\' ] && [ "${value:$((i + 1)):1}" = '$' ]; then
+      unsafe=1
+      break
+    fi
+    if [ "$ch" = '$' ]; then
+      if [ "${value:$((i + 1)):1}" = '$' ]; then
+        i=$((i + 2))
+        continue
+      fi
+      unsafe=2
+      break
+    fi
+    i=$((i + 1))
+  done
+  if [ "$unsafe" = "1" ]; then
+    log_error "$key 的双引号值里出现「反斜杠 + \$」，compose 与脚本的解析可能不一致"
+    log_error "单个字面 \$ 请写 \$\$；确实要「反斜杠 + \$」请改用单引号，或重新生成口令"
+    exit 1
+  fi
+  if [ "$unsafe" = "2" ]; then
+    log_error "$key 含有未转义的 \$：compose 会把它当变量插值，与脚本读到的值不一致；口令里确实要 \$ 请写成 \$\$"
+    exit 1
+  fi
+}
+
 validate_config() {
   local host write_user write_pw query_user query_pw max_disk_usage min_free_disk
   host=$(get_env LOGS_GATEWAY_HOST)
@@ -87,9 +198,46 @@ validate_config() {
   if ! [[ "$min_free_disk" =~ ^[1-9][0-9]*$ ]]; then
     log_error "VICTORIA_LOGS_MIN_FREE_DISK_BYTES 必须是大于 0 的字节数"; exit 1
   fi
-  if [ "$(get_env GRAFANA_ADMIN_PASSWORD admin)" = "admin" ]; then
-    log_warn "Grafana 管理员口令仍为 admin，正式环境应立即修改"
+}
+
+# Grafana 口令只在拉起监控栈时校验：prepare-cert 这类证书轮换命令不需要它，
+# 放进 validate_config 会让空口令连证书都换不了
+validate_grafana_password() {
+  local grafana_pw from_shell=0
+  if [ -n "${GRAFANA_ADMIN_PASSWORD+x}" ]; then
+    # compose 的优先级：导出的 shell 环境变量高于 --env-file，Grafana 拿到的就是环境里的原值。
+    # 只看 .env 会放行「.env 强口令 + 环境里 admin」的组合
+    from_shell=1
+    grafana_pw=$(printf "%s" "${GRAFANA_ADMIN_PASSWORD}" | tr "[:upper:]" "[:lower:]")
+    grafana_pw="${grafana_pw#"${grafana_pw%%[![:space:]]*}"}"
+    grafana_pw="${grafana_pw%"${grafana_pw##*[![:space:]]}"}"
+    if [ -z "$grafana_pw" ]; then
+      log_error "GRAFANA_ADMIN_PASSWORD 在 shell 环境里为空，会覆盖 deploy/observability/.env；请先 unset GRAFANA_ADMIN_PASSWORD"
+      exit 1
+    fi
+  else
+    require_no_compose_interpolation GRAFANA_ADMIN_PASSWORD
+    # 与 deploy/deploy.sh 同一套归一化：.env 写 GRAFANA_ADMIN_PASSWORD="admin" 时
+    # compose 剥掉引号给 Grafana 的仍是 admin，不剥就绕过了这道校验
+    grafana_pw=$(normalize_secret "$(get_env GRAFANA_ADMIN_PASSWORD)")
+    if [ -z "$grafana_pw" ]; then
+      log_error "GRAFANA_ADMIN_PASSWORD 未设置，请在 deploy/observability/.env 中填写"
+      log_error "生成一个：openssl rand -base64 24"
+      exit 1
+    fi
   fi
+  # 与 deploy/deploy.sh 的 WEAK_PASSWORDS 独立维护（监控节点是单独安装包），增删词条时两处同步
+  case "$grafana_pw" in
+    admin|123456|12345678|password|passw0rd|minioadmin|root|changeme)
+      if [ "$from_shell" = "1" ]; then
+        log_error "GRAFANA_ADMIN_PASSWORD 在 shell 环境里仍是默认弱口令，会覆盖 deploy/observability/.env；请先 unset 再使用 .env 里的强口令"
+      else
+        log_error "GRAFANA_ADMIN_PASSWORD 仍是默认弱口令，请改为强口令"
+      fi
+      log_error "生成一个：openssl rand -base64 24"
+      exit 1
+      ;;
+  esac
 }
 
 resolve_grafana_image() {
@@ -252,14 +400,17 @@ do_finalize_credentials() {
 }
 
 do_start() {
-  init_env; migrate_legacy_env; validate_config; resolve_grafana_image; gen_htpasswd; gen_tls
+  init_env; migrate_legacy_env; validate_config; validate_grafana_password
+  resolve_grafana_image; gen_htpasswd; gen_tls
   local project
   project=$(get_env MONITOR_PROJECT_NAME observability-monitor)
   log_info "启动 VictoriaLogs、TLS 网关、监控节点 Vector 和 Grafana..."
   "${DC[@]}" -p "$project" --env-file .env -f docker-compose.monitor.yml up -d --wait
   local host port grafana_port
   host=$(get_env LOGS_GATEWAY_HOST); port=$(get_env LOGS_GATEWAY_HTTPS_PORT 3100); grafana_port=$(get_env GRAFANA_PORT 3000)
-  log_info "Grafana: http://${host}:${grafana_port}/"
+  log_info "Grafana: http://${host}:${grafana_port}/（新 grafana_data 卷使用 observability/.env 的 GRAFANA_ADMIN_PASSWORD）"
+  log_info "已有 grafana_data 卷保留原来的管理员口令；升级或轮换口令后需重置一次："
+  log_info "  docker compose -p ${project} --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password '<新口令>'"
   log_info "日志 HTTPS 网关: https://${host}:${port}/"
   log_info "将 config/gateway-ca.crt 安全复制到每个 app 节点同一路径，再执行 bash ../deploy.sh logging-remote"
 }

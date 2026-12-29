@@ -68,7 +68,12 @@ sudo usermod -aG docker $USER
 ```bash
 # 从模板创建环境变量文件
 cp .env.template .env
+# 填写数据库与对象存储口令（模板里是空值，deploy.sh 会拒绝启动）
+# 每行用 openssl rand -base64 24 生成一个强口令
+vi .env
 ```
+
+必须填写的项：`SPRING_DATASOURCE_PASSWORD`（MySQL root 口令）、`OBS_AK` / `OBS_SK`（MinIO 账号与密钥）。留空或沿用 `123456`、`admin`、`minioadmin` 这类弱口令时，`deploy.sh` 会在启动前报错退出。
 
 ### 步骤 2：配置镜像来源
 
@@ -283,10 +288,19 @@ bash deploy.sh start          # 先确保应用服务在运行（日志才会写
 bash deploy.sh logging        # 启动日志栈（victoria-logs/vector/grafana）
 ```
 
-启动后访问 Grafana：`http://<IP>:3000/`（默认 admin/admin），Explore → VictoriaLogs 查询：
+启动后访问 Grafana：`http://<IP>:3000/`，账号 `admin`、口令是 `deploy/.env` 里的 `GRAFANA_ADMIN_PASSWORD`，Explore → VictoriaLogs 查询：
 ```text
 _stream:{service=~"manager|runtime|builder|console"} ERROR
 ```
+
+**已有 `grafana_data` 卷不会自动应用新口令**：`GRAFANA_ADMIN_PASSWORD`（`GF_SECURITY_ADMIN_PASSWORD`）只在数据卷首次初始化时写入管理员口令。新部署直接用它登录；升级前已经用日志栈跑过、或之后轮换了口令的环境，旧卷仍保留原来的口令（旧版默认是 `admin`）。在 Grafana 容器运行时重置一次（在 `deploy` 目录用 `deploy.sh` 透传执行，脚本会导出在线镜像变量）：
+
+```bash
+bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password '<强口令>'
+```
+
+重置后旧口令立即失效，无需重启。也可以备份后删除 `grafana_data` 卷让它按 `.env` 重新初始化，但卷内原有的 Grafana 用户、自定义仪表板等数据会一起丢失。
+
 停止：`bash deploy.sh logging stop`。
 
 ### 7.2 L2 跨节点模式
@@ -307,6 +321,14 @@ bash deploy.sh logging-remote # 2) 再启动远程 vector（push 到监控节点
 监控节点和应用节点统一使用 `observability/.env`。应用节点需设置唯一的
 `NODE_NAME`，并把 `LOGS_GATEWAY_HOST` 配置为监控节点地址。旧版 `.env.vector`
 中的配置需要合并到 `.env`，该文件已不再单独使用。
+
+**监控节点沿用旧 `grafana_data` 卷**：与单机模式相同，`GRAFANA_ADMIN_PASSWORD` 只在监控节点首次初始化数据卷时生效。升级前已经在用的监控节点，旧卷仍保留原来的管理员口令（旧版默认是 `admin`），改成强口令后需在监控节点重置一次。在 `deploy/observability` 目录执行（项目名取 `.env` 的 `MONITOR_PROJECT_NAME`，默认 `observability-monitor`）：
+
+```bash
+docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password '<强口令>'
+```
+
+新部署的监控节点无需此步；同样可以备份后删除旧 `grafana_data` 卷重建，但卷内已有的 Grafana 用户、自定义仪表板等数据会一起丢失。
 
 **前提**：监控节点 ↔ 应用节点网络可达；所有节点时钟同步（chrony/NTP）。
 

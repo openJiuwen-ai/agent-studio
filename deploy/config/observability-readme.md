@@ -37,7 +37,15 @@ cd deploy
 ./deploy.sh logging stop   # 停止
 ./deploy.sh logging status
 ```
-Grafana：`http://<宿主机IP>:3000/`（admin / admin）
+Grafana：`http://<宿主机IP>:3000/`，账号 `admin`、口令为 `deploy/.env` 的 `GRAFANA_ADMIN_PASSWORD`（启动日志栈前必填）。
+
+**已有 `grafana_data` 卷不会自动应用新口令**：`GF_SECURITY_ADMIN_PASSWORD` 只在数据卷首次初始化时生效。新部署的卷直接使用 `GRAFANA_ADMIN_PASSWORD`；升级前已启用日志栈、或之后轮换过口令的环境，旧卷仍保留原口令（旧版默认是 `admin`），需在 Grafana 容器运行时重置一次（在 `deploy` 目录用 `deploy.sh` 透传执行）：
+
+```bash
+bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password '<强口令>'
+```
+
+重置立即生效，旧口令随即失效。也可以备份后删除 `grafana_data` 卷让它按 `.env` 重新初始化，代价是卷内已有的 Grafana 用户、自建仪表板等数据一并丢失。
 
 ---
 
@@ -84,6 +92,14 @@ cd deploy
 安全复制到 app 节点。旧版本的 `.env.promtail` 已取消，升级时请把其中的节点和 Gateway 配置合并进 `.env`。
 
 **③ 查询**：浏览器开监控节点 `http://<监控节点IP>:3000/`，Explore → VictoriaLogs。
+
+**监控节点已有 `grafana_data` 卷不会自动应用新口令**：同上，`GRAFANA_ADMIN_PASSWORD` 只在监控节点首次初始化数据卷时生效，旧卷（旧版默认是 `admin`）在升级或轮换口令后需在监控节点重置一次。在 `deploy/observability` 目录执行（`-p` 取 `.env` 的 `MONITOR_PROJECT_NAME`，默认 `observability-monitor`）：
+
+```bash
+docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password '<强口令>'
+```
+
+新部署无需此步；备份后删除旧卷重建也可以，但卷内已有的 Grafana 用户、自建仪表板等数据会一并丢失。
 
 ### 前提条件（跨节点必须满足）
 - **网络可达**：app 节点 → 监控节点 gateway 端口

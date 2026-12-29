@@ -18,7 +18,10 @@ services:
     pull_policy: if_not_present
     restart: always
     environment:
-      MYSQL_ROOT_PASSWORD: ${SPRING_DATASOURCE_PASSWORD:-123456}
+      # 不用 ${VAR:?}：compose 在读文件时就求值，stop / logs / clean 这些不校验口令的命令
+      # 也会跟着报错（uninstall.sh 还会把错误吞掉）。空值由 deploy.sh 的
+      # require_strong_env_value 在启动路径上拦，这里只保证不回落成弱口令
+      MYSQL_ROOT_PASSWORD: ${SPRING_DATASOURCE_PASSWORD:-}
       MYSQL_DATABASE: "agent-builder"
       MYSQL_CHARACTER_SET_SERVER: utf8mb4
       MYSQL_COLLATION_SERVER: utf8mb4_general_ci
@@ -59,9 +62,27 @@ services:
       - "${MINIO_API_PORT:-9000}:9000"
       - "${MINIO_CONSOLE_PORT:-9001}:9001"
     environment:
-      MINIO_ROOT_USER: ${OBS_AK:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${OBS_SK:-minioadmin}
+      # 同样不用 ${VAR:?}：stop / logs / clean 不校验口令，空值由 deploy.sh 拦
+      MINIO_ROOT_USER: ${OBS_AK:-}
+      MINIO_ROOT_PASSWORD: ${OBS_SK:-}
       MINIO_DOMAIN: minio
+    # MinIO 把空凭据当作未设置、回落到内置 minioadmin：直接 compose up（不走 deploy.sh）
+    # 时脚本校验根本不会执行，这里 fail-closed。$@ 是下面的 command。
+    # 默认镜像 pgsty/silo 标准版（UBI9-micro）带 /bin/sh、/usr/bin/docker-entrypoint.sh
+    # 与 /usr/bin/silo；换镜像时按实际路径走，两处都不在就直接起 silo 二进制
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$MINIO_ROOT_USER" ] || [ -z "$$MINIO_ROOT_PASSWORD" ]; then
+          echo "OBS_AK / OBS_SK must be set in deploy/.env" >&2
+          exit 1
+        fi
+        if [ -x /usr/bin/docker-entrypoint.sh ]; then
+          exec /usr/bin/docker-entrypoint.sh "$$@"
+        fi
+        exec /usr/bin/silo "$$@"
+      - minio-guard
     volumes:
       - minio_data:/data
     command: server /data --console-address ":9001"
@@ -89,15 +110,19 @@ services:
         condition: service_healthy
     restart: "no"
     environment:
-      OBS_AK: ${OBS_AK:-minioadmin}
-      OBS_SK: ${OBS_SK:-minioadmin}
+      OBS_AK: ${OBS_AK:-}
+      OBS_SK: ${OBS_SK:-}
       OBS_BUCKET: ${OBS_BUCKET:-agent-builder}
-    entrypoint: >
-      /bin/sh -c "
-      mc alias set local http://minio:9000 $${OBS_AK} $${OBS_SK};
-      mc mb --ignore-existing local/$${OBS_BUCKET};
-      echo 'MinIO bucket created';
-      "
+    # 口令可能含空格、$、; 等字符：变量必须加引号，且不能把值展开进 sh -c 的脚本文本
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$$OBS_AK" "$$OBS_SK" || exit 1
+        # 建桶失败必须反映到退出码：minio-init 以 0 退出时 wait_for_services 会判成就绪，
+        # 后面 studio-runtime / builder 访问对象存储才报 NoSuchBucket
+        mc mb --ignore-existing "local/$$OBS_BUCKET" || exit 1
+        echo 'MinIO bucket created'
     networks:
       - agent-net
 
@@ -346,8 +371,11 @@ services:
       # 本地代码执行兜底超时（秒）
       LOCAL_CODE_EXEC_TIMEOUT: ${LOCAL_CODE_EXEC_TIMEOUT:-900}
       OPENSEARCH_HOSTS: ${OPENSEARCH_HOSTS:-}
-      OPENSEARCH_USERNAME: ${OPENSEARCH_USERNAME:-admin}
-      OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:-admin}
+      # 不给 admin 兜底：没有配置就是空，连接外部 OpenSearch 时鉴权失败会直接暴露问题。
+      # 这里不用 ${VAR:?} 是因为 compose 在按 profile 过滤前就解析整个文件，
+      # 会让未启用记忆库的部署也起不来
+      OPENSEARCH_USERNAME: ${OPENSEARCH_USERNAME:-}
+      OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:-}
       OPENSEARCH_USE_SSL: ${OPENSEARCH_USE_SSL:-false}
       OPENSEARCH_SSL_VERIFY: ${OPENSEARCH_SSL_VERIFY:-false}
       MEMORY_ENABLED: ${MEMORY_ENABLED:-false}
@@ -585,12 +613,27 @@ services:
       - "${GRAFANA_PORT:-3000}:3000"
     environment:
       - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      # 同上：不用 ${VAR:?}，由 deploy.sh logging 在启动前校验非空且非弱口令；
+      # 下面的 entrypoint 兜住「直接 compose up」的路径
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-}
       - GF_USERS_ALLOW_SIGN_UP=false
       - GF_ANALYTICS_CHECK_FOR_UPDATES=false
       - GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false
       - GF_PLUGINS_PREINSTALL_DISABLED=true
       - GF_PLUGINS_PLUGIN_ADMIN_ENABLED=false
+    # Grafana 把空口令当未设置、回落到内置 admin：不走 deploy.sh logging 直接 compose up
+    # 时脚本校验不会执行，这里 fail-closed。末尾的 grafana-guard 是 $0 占位，
+    # 镜像 CMD 作为 "$@" 原样交给 /run.sh，与不覆盖 entrypoint 时一致
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$GF_SECURITY_ADMIN_PASSWORD" ]; then
+          echo "GRAFANA_ADMIN_PASSWORD must be set in deploy/.env" >&2
+          exit 1
+        fi
+        exec /run.sh "$$@"
+      - grafana-guard
     volumes:
       - grafana_data:/var/lib/grafana
       # 启动时自动 provisioning VictoriaLogs 数据源和日志 dashboard
