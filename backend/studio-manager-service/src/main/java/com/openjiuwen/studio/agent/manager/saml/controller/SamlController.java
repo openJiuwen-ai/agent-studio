@@ -92,7 +92,7 @@ public class SamlController {
             // 设置会话cookie
             setSessionCookie(response, SimpleConstants.AGENT_SID, uid + "|" + projectId);
             setSessionCookie(response, "AUTH_SESSION", session.getSessionId());
-            ServletUtils.setSidToCookie(response, uid + "|" + projectId);
+            ServletUtils.setSidToCookie(request, response, uid + "|" + projectId);
 
             // 验证重定向URL
             String finalRedirectUrl = (redirectUrl != null && !redirectUrl.trim().isEmpty()) ? redirectUrl : "/";

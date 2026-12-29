@@ -76,6 +76,8 @@ spec:
             # 启用时设server_ssl_enabled=true，并填写证书Base64编码
             - name: server_ssl_enabled
               value: 'false'
+            - name: cookie_session_max_age_seconds
+              value: '28800'
             - name: CB_CF_SERVER_KEYSTORE
               value: ''
             - name: CB_CF_TRUST_KEYSTORE

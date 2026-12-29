@@ -81,7 +81,7 @@ public class SimpleAuthFilterTest {
         filter.doFilter(request, response, filterChain);
 
         verify(request).setAttribute(SimpleConstants.AGENT_SID, "user1|proj1");
-        servletUtilsMock.verify(() -> ServletUtils.setSidToCookie(response, "user1|proj1"), times(1));
+        servletUtilsMock.verify(() -> ServletUtils.setSidToCookie(request, response, "user1|proj1"), times(1));
         verify(filterChain, times(1)).doFilter(request, response);
     }
 
@@ -94,7 +94,7 @@ public class SimpleAuthFilterTest {
         filter.doFilter(request, response, filterChain);
 
         verify(request, never()).setAttribute(eq(SimpleConstants.AGENT_SID), anyString());
-        servletUtilsMock.verify(() -> ServletUtils.setSidToCookie(eq(response), anyString()), never());
+        servletUtilsMock.verify(() -> ServletUtils.setSidToCookie(eq(request), eq(response), anyString()), never());
         verify(filterChain, times(1)).doFilter(request, response);
     }
 
@@ -144,7 +144,7 @@ public class SimpleAuthFilterTest {
         filter.doFilter(request, response, filterChain);
 
         verify(request).setAttribute(SimpleConstants.AGENT_SID, "newUser|newProj");
-        servletUtilsMock.verify(() -> ServletUtils.setSidToCookie(response, "newUser|newProj"), times(1));
+        servletUtilsMock.verify(() -> ServletUtils.setSidToCookie(request, response, "newUser|newProj"), times(1));
         verify(filterChain, times(1)).doFilter(request, response);
     }
 
