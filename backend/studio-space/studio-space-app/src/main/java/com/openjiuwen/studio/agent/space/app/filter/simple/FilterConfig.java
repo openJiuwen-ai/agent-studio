@@ -11,6 +11,12 @@ import org.springframework.context.annotation.Configuration;
  */
 @Configuration
 public class FilterConfig {
+    // SidToTokenFilter 依赖 SimpleAuthFilter 解析出的身份，order 必须错开；数值越小越先执行。
+    // 紧随其后的 OpenApiAuthFilter 要读 SidToTokenFilter 注入的 X-Auth-Token，故它排在本组之后。
+    private static final int ORDER_SIMPLE_AUTH_FILTER = Integer.MIN_VALUE;
+
+    private static final int ORDER_SID_TO_TOKEN_FILTER = ORDER_SIMPLE_AUTH_FILTER + 1;
+
     @Bean
     @ConditionalOnProperty(name = "env.type", havingValue = "simple")
     public FilterRegistrationBean<SimpleAuthFilter> simpleAuthFilter() {
@@ -18,7 +24,7 @@ public class FilterConfig {
             new FilterRegistrationBean<>();
         filterRegistrationBean.setFilter(new SimpleAuthFilter());
         filterRegistrationBean.addUrlPatterns("/*");
-        filterRegistrationBean.setOrder(Integer.MIN_VALUE); // order的数值越小 则优先级越高
+        filterRegistrationBean.setOrder(ORDER_SIMPLE_AUTH_FILTER);
         return filterRegistrationBean;
     }
 
@@ -29,7 +35,7 @@ public class FilterConfig {
             new FilterRegistrationBean<>();
         filterRegistrationBean.setFilter(new SidToTokenFilter());
         filterRegistrationBean.addUrlPatterns("/*");
-        filterRegistrationBean.setOrder(Integer.MIN_VALUE); // order的数值越小 则优先级越高
+        filterRegistrationBean.setOrder(ORDER_SID_TO_TOKEN_FILTER);
         return filterRegistrationBean;
     }
 }

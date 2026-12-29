@@ -28,6 +28,15 @@ import org.springframework.security.web.SecurityFilterChain;
 @Configuration
 @ConditionalOnExpression("'simple'.equals('${env.type:}') && ''.equals('${auth.sso.validate-url:}')")
 public class FilterConfig {
+    // 顺序有依赖：先由 SimpleAuthFilter 解析身份写入 request，SidToTokenFilter 才能消费它，
+    // SimpleUserContextFilter 最后换用户上下文；order 数值越小越先执行，三者必须严格递增。
+    // 起始值避开 HIGHEST_PRECEDENCE 段：关联上下文与性能日志占用了 +0/+1，SAML 鉴权也占用 +0/+1。
+    private static final int ORDER_SIMPLE_AUTH_FILTER = Integer.MIN_VALUE + 10;
+
+    private static final int ORDER_SID_TO_TOKEN_FILTER = ORDER_SIMPLE_AUTH_FILTER + 1;
+
+    private static final int ORDER_SIMPLE_USER_CONTEXT_FILTER = ORDER_SID_TO_TOKEN_FILTER + 1;
+
     @Autowired
     private PocConfig pocConfig;
 
@@ -47,7 +56,7 @@ public class FilterConfig {
             new FilterRegistrationBean<SimpleAuthFilter>();
         filterRegistrationBean.setFilter(new SimpleAuthFilter());
         filterRegistrationBean.addUrlPatterns("/*");
-        filterRegistrationBean.setOrder(Integer.MIN_VALUE); // order的数值越小 则优先级越高
+        filterRegistrationBean.setOrder(ORDER_SIMPLE_AUTH_FILTER);
         return filterRegistrationBean;
     }
 
@@ -57,7 +66,7 @@ public class FilterConfig {
             new FilterRegistrationBean<SidToTokenFilter>();
         filterRegistrationBean.setFilter(new SidToTokenFilter());
         filterRegistrationBean.addUrlPatterns("/*");
-        filterRegistrationBean.setOrder(Integer.MIN_VALUE); // order的数值越小 则优先级越高
+        filterRegistrationBean.setOrder(ORDER_SID_TO_TOKEN_FILTER);
         return filterRegistrationBean;
     }
 
@@ -67,7 +76,7 @@ public class FilterConfig {
             new FilterRegistrationBean<SimpleUserContextFilter>();
         filterRegistrationBean.setFilter(new SimpleUserContextFilter());
         filterRegistrationBean.addUrlPatterns("/*");
-        filterRegistrationBean.setOrder(Integer.MIN_VALUE + 1); // 在SidToTokenFilter之后执行
+        filterRegistrationBean.setOrder(ORDER_SIMPLE_USER_CONTEXT_FILTER);
         return filterRegistrationBean;
     }
 
