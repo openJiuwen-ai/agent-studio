@@ -22,6 +22,7 @@
 """
 
 import asyncio
+import hashlib
 import inspect
 import os
 import threading
@@ -393,6 +394,14 @@ class S3StorageProvider(ObjectStorageProvider):
                 cls._singleton = None
 
 
+_local_asset_digests: dict[str, str | None] | None = None
+
+
+def set_local_asset_digests(digests: dict[str, str | None] | None) -> None:
+    global _local_asset_digests
+    _local_asset_digests = digests
+
+
 class LocalStorageProvider(ObjectStorageProvider):
     """本地文件系统存储提供者
 
@@ -418,6 +427,15 @@ class LocalStorageProvider(ObjectStorageProvider):
             StorageNotFoundError: 文件不存在（StorageReadError 子类，与 S3 实现契约一致）
             StorageReadError: 读取失败
         """
+
+        if _local_asset_digests is not None and object_key in _local_asset_digests:
+            digest = _local_asset_digests[object_key]
+            if digest is None:
+                raise StorageNotFoundError(f"Asset absent from local release: {object_key}")
+            content = await self.get_object_bytes(object_key)
+            if hashlib.sha256(content).hexdigest() != digest:
+                raise StorageReadError(f"Local asset changed since Runtime startup: {object_key}")
+            return content.decode("utf-8")
 
         file_path = self._resolve(object_key)
         if not os.path.exists(file_path):

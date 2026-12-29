@@ -22,6 +22,7 @@ from redis_spi.types import Duration
 
 from storage import get_storage_provider
 from agent_runtime.common.config import settings
+from agent_runtime.serve.local_asset_cache import cache_key
 from jiuwen.common.exception.base import JiuWenBaseException
 from jiuwen.common.exception.status_code import StatusCode
 from jiuwen.common.log.base import logger
@@ -119,6 +120,11 @@ class CacheUtils:
             if ttl is not None:
                 effective_ttl = None if ttl == -1 else ttl
             unique_key = self._generate_unique_key(key)
+            if unique_key is None:
+                return
+            # Digest-scoped entries are no longer overwritten on the next release.
+            if effective_ttl is None and unique_key != f"agent_runtime:{self.cache_name}:{key}":
+                effective_ttl = self.redis_ttl
             self._update_memory_cache(unique_key, value)
             if self.should_serialize:
                 await self.async_redis_cache.set(
@@ -158,6 +164,11 @@ class CacheUtils:
             if ttl is not None:
                 effective_ttl = None if ttl == -1 else ttl
             unique_key = self._generate_unique_key(key)
+            if unique_key is None:
+                return
+            # Digest-scoped entries are no longer overwritten on the next release.
+            if effective_ttl is None and unique_key != f"agent_runtime:{self.cache_name}:{key}":
+                effective_ttl = self.redis_ttl
             self._update_memory_cache(unique_key, value)
             if self.should_serialize:
                 self.redis_cache.set(
@@ -187,6 +198,8 @@ class CacheUtils:
         """根据key读元素，顺序memory->redis"""
         try:
             unique_key = self._generate_unique_key(key)
+            if unique_key is None:
+                return
             value = self._get_from_memory_cache(unique_key)
             if value is not None:
                 logger.info(f"memory hit {key} in {self.cache_name} memory")
@@ -250,6 +263,8 @@ class CacheUtils:
         """根据key读元素，顺序memory->redis"""
         try:
             unique_key = self._generate_unique_key(key)
+            if unique_key is None:
+                return
             value = self._get_from_memory_cache(unique_key)
             if value is not None:
                 logger.info(f"memory hit {key} in {self.cache_name} memory")
@@ -297,6 +312,8 @@ class CacheUtils:
         """删除元素"""
         try:
             unique_key = self._generate_unique_key(key)
+            if unique_key is None:
+                return
             with self._mem_lock:
                 if self.memory_cache.get(unique_key) is not None:
                     self.memory_cache.pop(unique_key)
@@ -311,6 +328,8 @@ class CacheUtils:
         """删除元素"""
         try:
             unique_key = self._generate_unique_key(key)
+            if unique_key is None:
+                return
             with self._mem_lock:
                 if self.memory_cache.get(unique_key) is not None:
                     self.memory_cache.pop(unique_key)
@@ -474,9 +493,8 @@ class CacheUtils:
                     return cached_value["data"]
         return None
 
-    def _generate_unique_key(self, key: str) -> str:
-        """生成key"""
-        return f"agent_runtime:{self.cache_name}:{key}"
+    def _generate_unique_key(self, key: str) -> str | None:
+        return cache_key(f"agent_runtime:{self.cache_name}:{key}", self.cache_name, key)
 
     async def aget_with_source(
         self, key: str, should_refresh_ttl: bool = False
@@ -488,6 +506,8 @@ class CacheUtils:
         should_refresh_ttl=True 时 Redis 命中会续期 TTL（expire 失败仅告警）。
         """
         unique_key = self._generate_unique_key(key)
+        if unique_key is None:
+            return None, ""
 
         # memory 缓存
         value = self._get_from_memory_cache(unique_key)

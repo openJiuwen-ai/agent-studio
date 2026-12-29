@@ -20,6 +20,8 @@ from pydantic import BaseModel, Field, ConfigDict
 from redis_spi import accessor
 from redis_spi.types import Duration
 
+from agent_runtime.serve.local_asset_cache import cache_key
+
 
 # Redis key 格式
 _REDIS_KEY_TEMPLATE = "agent-builder:agent:metadata:%s:%s"
@@ -61,6 +63,10 @@ class PublishVersionCache:
         return _OBS_KEY_TEMPLATE % (agent_id, agent_id)
 
     @classmethod
+    def _asset_cache_key(cls, agent_id: str) -> str | None:
+        return cache_key(cls._build_redis_key(agent_id), "metadata", cls._build_obs_key(agent_id))
+
+    @classmethod
     async def get_publish_metadata(cls, agent_id: str) -> Optional[AgentMetadata]:
         """查询 latest 发布版本元数据，优先 Redis，回退 OBS。
 
@@ -70,6 +76,8 @@ class PublishVersionCache:
         Returns:
             AgentMetadata 实例；查询失败时返回 None
         """
+        if cls._asset_cache_key(agent_id) is None:
+            return None
         metadata = await cls._read_from_redis(agent_id)
         if metadata is not None:
             return metadata
@@ -93,8 +101,10 @@ class PublishVersionCache:
                 workflow_logger.debug("Redis not initialized, skip Redis read")
                 return None
 
+            key = cls._asset_cache_key(agent_id)
+            if key is None:
+                return None
             redis_client = accessor.get_redis()
-            key = cls._build_redis_key(agent_id)
             raw = await redis_client.get(key)
 
             if not raw:
@@ -165,8 +175,10 @@ class PublishVersionCache:
             if not accessor.is_initialized():
                 return
 
+            key = cls._asset_cache_key(agent_id)
+            if key is None:
+                return
             redis_client = accessor.get_redis()
-            key = cls._build_redis_key(agent_id)
             value = json.dumps(
                 metadata.model_dump(by_alias=True), ensure_ascii=False
             )

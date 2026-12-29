@@ -42,6 +42,12 @@ from agent_runtime.common.logging_context import COMMON_LOG_FORMAT
 from common_utils.redis_manager import RedisClientManager
 from agent_runtime.serve.execution_registry import get_execution_registry
 from agent_runtime.serve.redis_bootstrap import init_redis_provider
+from agent_runtime.serve.local_asset_cache import (
+    check_local_asset_cache,
+    clear_local_asset_cache,
+    prepare_local_asset_cache,
+)
+from redis_spi.exceptions import RedisError
 from agent_runtime.context.middleware import RequestContextMiddleware
 from agent_runtime.observability import setup_otel_tracer
 from agent_runtime.memory.adapter.ltm_manager import init_ltm
@@ -204,21 +210,29 @@ async def lifespan(_app: FastAPI):
     _load_customer_header_profile()
     _register_customer_header_provider()
 
-    # 初始化 Redis 客户端（Redis Provider 适配层，Phase 2 过渡接线；
-    # 缺省 native = redis-py 直连，返回主池 redis-py 客户端供既有注入点消费）
-    redis_client = await init_redis_provider()
-
-    # 检查 Redis 连接是否正常
-    if redis_client is None:
-        raise RuntimeError(
-            "Redis client initialization failed, please check REDIS_* configuration"
-        )
-
-    try:
-        await redis_client.ping()
-        logger.info("Redis connection check passed")
-    except Exception as exc:
-        raise RuntimeError(f"Redis connection check failed: {exc}") from exc
+    local_asset_cache = await prepare_local_asset_cache()
+    if local_asset_cache:
+        while True:
+            try:
+                redis_client = await init_redis_provider()
+                if redis_client is None:
+                    raise RuntimeError("Redis client initialization failed")
+                await check_local_asset_cache()
+                break
+            except (RedisError, RuntimeError):
+                logger.warning("Redis unavailable for local asset cache startup; retrying")
+                await asyncio.sleep(2)
+    else:
+        redis_client = await init_redis_provider()
+        if redis_client is None:
+            raise RuntimeError(
+                "Redis client initialization failed, please check REDIS_* configuration"
+            )
+        try:
+            await redis_client.ping()
+            logger.info("Redis connection check passed")
+        except Exception as exc:
+            raise RuntimeError(f"Redis connection check failed: {exc}") from exc
 
     # 启动终止广播订阅（终止接口：多实例取消信令，持有实例本地 task.cancel 尽力即时取消）
     cancel_subscriber_task = asyncio.create_task(
@@ -340,6 +354,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        clear_local_asset_cache()
         # 停止终止广播订阅（先于 Redis 关闭）
         cancel_subscriber_task.cancel()
         try:
