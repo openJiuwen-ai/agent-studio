@@ -39,8 +39,13 @@ public class RequestHeaderHolderUtils implements Filter {
         String language =
             Optional.ofNullable(httpRequest.getHeader(Constants.Header.X_LANGUAGE)).orElse(Constants.ZH_CN);
         THREAD_LOCAL_LANGUAGE_HOLDER.set(language);
-        chain.doFilter(request, response);
-        THREAD_LOCAL_LANGUAGE_HOLDER.remove();
+        try {
+            chain.doFilter(request, response);
+        } finally {
+            // 请求级 ThreadLocal 必须在出口无条件清理，异常路径同样要清干净
+            THREAD_LOCAL_LANGUAGE_HOLDER.remove();
+            ResponseUtils.clear();
+        }
     }
 
 
