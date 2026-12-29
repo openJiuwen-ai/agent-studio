@@ -244,7 +244,14 @@ class LLMChain(WorkflowComponent):
             language_model_inputs = self._get_model_input(inputs=inputs_data)
 
             try:
-                llm_output = await self._llm.invoke(messages=language_model_inputs)
+                # JSON 输出格式：response_format 随请求体下发给模型 API，实现 API 级语法约束
+                # （与 _apply_format_instructions 的提示词级 schema 注入叠加，两者不冲突）
+                llm_invoke_kwargs = {}
+                if self._get_response_format().get("type") == "json":
+                    llm_invoke_kwargs["response_format"] = {"type": "json_object"}
+                llm_output = await self._llm.invoke(
+                    messages=language_model_inputs, **llm_invoke_kwargs
+                )
                 # issue #1756：非流式同样校验空结果（含 responseFormat=json 路径）
                 _validate_llm_output(
                     received=1,
