@@ -53,7 +53,6 @@ public class ResponseModel {
         HttpStatus httpStatus = HttpStatus.OK;
         if (ResponseUtils.getResponseCode() != null) {
             httpStatus = ResponseUtils.getResponseCode();
-            ResponseUtils.clear();
         }
         return new ResponseEntity<>(data, httpStatus);
     }

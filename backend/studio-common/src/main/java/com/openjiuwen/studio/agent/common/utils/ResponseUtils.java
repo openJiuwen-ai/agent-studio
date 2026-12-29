@@ -12,9 +12,9 @@ import org.springframework.http.HttpStatus;
  */
 
 public class ResponseUtils {
-    private static ThreadLocal<HttpHeaders> THREAD_LOCAL_HEADER = new InheritableThreadLocal<>();
+    private static final ThreadLocal<HttpHeaders> THREAD_LOCAL_HEADER = new ThreadLocal<>();
 
-    private static ThreadLocal<HttpStatus> THREAD_LOCAL_STATUS = new InheritableThreadLocal<>();
+    private static final ThreadLocal<HttpStatus> THREAD_LOCAL_STATUS = new ThreadLocal<>();
 
     /**
      * stores a header parameter.
@@ -61,12 +61,7 @@ public class ResponseUtils {
      * clear current thread header parameter
      */
     public static void clear() {
-        if (THREAD_LOCAL_HEADER.get() != null) {
-            THREAD_LOCAL_HEADER.remove();
-        }
-
-        if (THREAD_LOCAL_STATUS.get() != null) {
-            THREAD_LOCAL_STATUS.remove();
-        }
+        THREAD_LOCAL_HEADER.remove();
+        THREAD_LOCAL_STATUS.remove();
     }
 }
