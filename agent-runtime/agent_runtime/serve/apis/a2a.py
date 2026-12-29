@@ -28,6 +28,7 @@ from agent_runtime.serve.a2a.error_codes import make_rpc_error, A2aErrorCode
 from agent_runtime.serve.a2a.context_mapper import resolve_conversation_id
 from agent_runtime.serve.a2a.event_mapper import A2aEventMapper
 from agent_runtime.serve.apis.orchestration import execute_ir_events
+from agent_runtime.serve.sse_framing import sse_headers, with_event_ids
 from agent_runtime.serve.apis.app_run import (
     _load_conversation_data,
     _resolve_env_scope,
@@ -173,6 +174,8 @@ def _parse_stream_event(chunk) -> dict | None:
     runner 可能产出 dict（结构化事件/错误流），也可能产出 SSE bytes/str
     （ControllerRunner 多智能体路径经 structured_output 透传的是 SSE 帧），
     后者需解码并剥去 SSE 帧头后按 JSON 解析；无法解析的帧返回 None（跳过）。
+    按行取值：id:/event:/retry: 字段与 ":" 注释帧（HTTP 出口的心跳）跳过，
+    多行 data 按规范拼接，这样上游加了帧编号或心跳不会让事件被整帧丢弃。
     """
     if isinstance(chunk, dict):
         return chunk
@@ -185,8 +188,14 @@ def _parse_stream_event(chunk) -> dict | None:
         text = chunk
     else:
         return None
-    if text.startswith("data:"):
-        text = text[5:].lstrip()
+    payload_lines = []
+    # 同 parse_sse_line：不用 splitlines()，避免 payload 里的 U+2028 等字符被当行分隔
+    for line in text.split("\n"):
+        line = line.rstrip("\r")
+        if line.startswith("data:"):
+            payload_lines.append(line[5:].lstrip())
+    if payload_lines:
+        text = "\n".join(payload_lines)
     try:
         event = json.loads(text.strip())
     except json.JSONDecodeError:
@@ -485,9 +494,12 @@ async def handle_a2a(
     if method == "SendMessage":
         return await _handle_sync_response(response, mapper, request_id)
     else:
+        # 与其它 SSE 出口同规格：关掉 nginx 对这条响应的缓冲，空闲时发心跳，
+        # 否则长工具调用期间这条流会被 proxy_read_timeout 掐断
         return StreamingResponse(
-            _handle_streaming_response(response, mapper, request_id),
+            with_event_ids(_handle_streaming_response(response, mapper, request_id)),
             media_type="text/event-stream",
+            headers=sse_headers(),
         )
 
 
@@ -539,23 +551,16 @@ async def _handle_sync_response(
         elif isinstance(response, StreamingResponse):
             # Moderation block or other streaming response — consume bytes
             async for chunk in response.body_iterator:
-                text = (
-                    chunk.decode("utf-8")
-                    if isinstance(chunk, (bytes, bytearray))
-                    else str(chunk)
-                )
-                if text.startswith("data: "):
-                    try:
-                        event_data = json.loads(text[6:].strip())
-                        frame = mapper.map_event(event_data, request_id)
-                        if frame:
-                            if "id" in frame:
-                                frame = _reconcile_terminal_frame(frame, last_artifact_text)
-                            else:
-                                last_artifact_text += _frame_artifact_text(frame)
-                            final_frame = frame
-                    except json.JSONDecodeError:
-                        pass
+                event_data = _parse_stream_event(chunk)
+                if event_data is None:
+                    continue
+                frame = mapper.map_event(event_data, request_id)
+                if frame:
+                    if "id" in frame:
+                        frame = _reconcile_terminal_frame(frame, last_artifact_text)
+                    else:
+                        last_artifact_text += _frame_artifact_text(frame)
+                    final_frame = frame
     except Exception as e:
         workflow_logger.error(f"A2A sync event consumption failed: {e}", exc_info=True)
         return JSONResponse(
@@ -618,24 +623,17 @@ async def _handle_streaming_response(
         elif isinstance(response, StreamingResponse):
             # Moderation block — consume bytes and map
             async for chunk in response.body_iterator:
-                text = (
-                    chunk.decode("utf-8")
-                    if isinstance(chunk, (bytes, bytearray))
-                    else str(chunk)
-                )
-                if text.startswith("data: "):
-                    try:
-                        event_data = json.loads(text[6:].strip())
-                        frame = mapper.map_event(event_data, request_id)
-                        if frame:
-                            if "id" in frame:
-                                frame = _reconcile_terminal_frame(frame, last_artifact_text)
-                                terminal_frame_yielded = True
-                            else:
-                                last_artifact_text += _frame_artifact_text(frame)
-                            yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
-                    except json.JSONDecodeError:
-                        pass
+                event_data = _parse_stream_event(chunk)
+                if event_data is None:
+                    continue
+                frame = mapper.map_event(event_data, request_id)
+                if frame:
+                    if "id" in frame:
+                        frame = _reconcile_terminal_frame(frame, last_artifact_text)
+                        terminal_frame_yielded = True
+                    else:
+                        last_artifact_text += _frame_artifact_text(frame)
+                    yield f"event:jsonrpc\ndata:{json.dumps(frame, ensure_ascii=False)}\n\n"
 
         # If no terminal frame was produced, synthesize one
         if not mapper.is_terminal():
