@@ -256,7 +256,12 @@ data:
                 proxy_set_header Connection "";
             }
     
-            location ~/v1/.*/agent-manager/.* {
+            # releases 只读：正则 location 按出现顺序匹配，必须排在下面的 agent-manager 规则之前，
+            # 否则 /v1/{project_id}/agent-manager/releases/{release_id} 会先被那条规则命中，只读限制失效
+            location ~^/v1/[^/]+/(agent-manager/)?releases/[^/]+ {
+                limit_except GET {
+                  deny all;
+                }
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$manager_backend:31111;
                 proxy_set_header Host $host;
@@ -265,6 +270,7 @@ data:
                 proxy_set_header X-Forwarded-Proto $scheme;
                 proxy_http_version 1.1;
                 proxy_set_header Connection "";
+                break;
             }
     
             # /v1/{project_id}/agents/{agent_id}/conversations/{conversation_id}/history
@@ -279,24 +285,10 @@ data:
                 proxy_http_version 1.1;
                 proxy_set_header Connection "";
             }
-            # /v1/{project_id}/releases/{release_id}
-            location ~^/v1/.*/releases/.* {
-                limit_except GET {
-                  deny all;
-                }
+            # /v1/{project_id}/agent-manager/{...}
+            location ~^/v1/[^/]+/agent-manager/.+ {
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$manager_backend:31111;
-                proxy_set_header Host $host;
-                proxy_set_header X-Real-IP $remote_addr;
-                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                proxy_set_header X-Forwarded-Proto $scheme;
-                proxy_http_version 1.1;
-                proxy_set_header Connection "";
-                break;
-            }
-            location ~^/v1/.*/releases/.* {
-                include /home/conf/backend.conf;
-                proxy_pass  $server_scheme://$runtime_backend:31014;
                 proxy_set_header Host $host;
                 proxy_set_header X-Real-IP $remote_addr;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
