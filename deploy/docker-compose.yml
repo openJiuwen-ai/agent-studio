@@ -184,6 +184,8 @@ services:
       storage_local_staging_bucket: ${STORAGE_LOCAL_STAGING_BUCKET:-}
       storage_local_server_url: ${STORAGE_LOCAL_SERVER_URL:-}
       server_ssl_enabled: ${SERVER_SSL_ENABLED:-false}
+      # 会话 cookie（agent_sid）有效期，单位秒，默认 8 小时；上限 30 天，越界会被限幅
+      cookie_session_max_age_seconds: ${COOKIE_SESSION_MAX_AGE_SECONDS:-28800}
       CB_CF_SERVER_KEYSTORE: ${CB_CF_SERVER_KEYSTORE:-}
       CB_CF_TRUST_KEYSTORE: ${CB_CF_TRUST_KEYSTORE:-}
       server_ssl_trust_store_password: ${SERVER_SSL_TRUST_STORE_PASSWORD:-}

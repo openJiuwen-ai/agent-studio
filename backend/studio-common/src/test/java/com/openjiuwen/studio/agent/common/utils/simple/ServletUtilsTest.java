@@ -119,14 +119,89 @@ public class ServletUtilsTest {
         springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("server.ssl.enabled"), anyString()))
             .thenReturn("true");
 
-        ServletUtils.setSidToCookie(response, "test-sid");
+        ServletUtils.setSidToCookie(request, response, "test-sid");
 
         verify(response).addCookie(org.mockito.ArgumentMatchers.argThat(cookie ->
             cookie.getName().equals(SimpleConstants.AGENT_SID)
                 && cookie.getValue().equals("test-sid")
                 && cookie.getPath().equals("/")
-                && cookie.getMaxAge() == Integer.MAX_VALUE
+                && cookie.getMaxAge() == 28800
                 && cookie.getSecure()
+        ));
+    }
+
+    @Test
+    void testSetSidToCookie_HttpsRequest_SecureEnabled() {
+        when(request.isSecure()).thenReturn(true);
+
+        ServletUtils.setSidToCookie(request, response, "test-sid");
+
+        verify(response).addCookie(org.mockito.ArgumentMatchers.argThat(cookie ->
+            cookie.getName().equals(SimpleConstants.AGENT_SID)
+                && cookie.getSecure()
+        ));
+    }
+
+    @Test
+    void testSetSidToCookie_ForwardedProtoList_SecureEnabled() {
+        when(request.getHeader("X-Forwarded-Proto")).thenReturn("https, http");
+
+        ServletUtils.setSidToCookie(request, response, "test-sid");
+
+        verify(response).addCookie(org.mockito.ArgumentMatchers.argThat(cookie ->
+            cookie.getName().equals(SimpleConstants.AGENT_SID)
+                && cookie.getSecure()
+        ));
+    }
+
+    @Test
+    void testSetSidToCookie_CommaOnlyForwardedProto_SecureDisabled() {
+        when(request.getHeader("X-Forwarded-Proto")).thenReturn(",");
+
+        ServletUtils.setSidToCookie(request, response, "test-sid");
+
+        verify(response).addCookie(org.mockito.ArgumentMatchers.argThat(cookie ->
+            cookie.getName().equals(SimpleConstants.AGENT_SID)
+                && !cookie.getSecure()
+        ));
+    }
+
+    @Test
+    void testSetSidToCookie_MaxAgeFromConfig() {
+        springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("cookie_session_max_age_seconds"), anyString()))
+            .thenReturn("3600");
+
+        ServletUtils.setSidToCookie(request, response, "test-sid");
+
+        verify(response).addCookie(org.mockito.ArgumentMatchers.argThat(cookie ->
+            cookie.getName().equals(SimpleConstants.AGENT_SID)
+                && cookie.getMaxAge() == 3600
+        ));
+    }
+
+    @Test
+    void testSetSidToCookie_InvalidMaxAge_FallsBackToDefault() {
+        springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("cookie_session_max_age_seconds"), anyString()))
+            .thenReturn("abc");
+
+        ServletUtils.setSidToCookie(request, response, "test-sid");
+
+        verify(response).addCookie(org.mockito.ArgumentMatchers.argThat(cookie ->
+            cookie.getName().equals(SimpleConstants.AGENT_SID)
+                && cookie.getMaxAge() == 28800
+        ));
+    }
+
+    @Test
+    void testSetSidToCookie_OversizedMaxAge_ClampsToUpperBound() {
+        springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("cookie_session_max_age_seconds"), anyString()))
+            .thenReturn("2147483647");
+
+        ServletUtils.setSidToCookie(request, response, "test-sid");
+
+        verify(response).addCookie(org.mockito.ArgumentMatchers.argThat(cookie ->
+            cookie.getName().equals(SimpleConstants.AGENT_SID)
+                && cookie.getMaxAge() == 2592000
         ));
     }
 
@@ -134,10 +209,8 @@ public class ServletUtilsTest {
     void testSetSidToCookie_SecureDisabled() {
         springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("cookie_security_enable"), anyString()))
             .thenReturn("false");
-        springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("server.ssl.enabled"), anyString()))
-            .thenReturn("true");
 
-        ServletUtils.setSidToCookie(response, "test-sid");
+        ServletUtils.setSidToCookie(request, response, "test-sid");
 
         verify(response).addCookie(org.mockito.ArgumentMatchers.argThat(cookie ->
             cookie.getName().equals(SimpleConstants.AGENT_SID)
@@ -153,12 +226,12 @@ public class ServletUtilsTest {
         springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("server.ssl.enabled"), anyString()))
             .thenReturn("true");
 
-        Cookie cookie = ServletUtils.buildAgentSidCookie("my-sid");
+        Cookie cookie = ServletUtils.buildAgentSidCookie(request, "my-sid");
 
         assertEquals(SimpleConstants.AGENT_SID, cookie.getName());
         assertEquals("my-sid", cookie.getValue());
         assertEquals("/", cookie.getPath());
-        assertEquals(Integer.MAX_VALUE, cookie.getMaxAge());
+        assertEquals(28800, cookie.getMaxAge());
         assertTrue(cookie.getSecure());
     }
 
@@ -169,12 +242,12 @@ public class ServletUtilsTest {
         springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("server.ssl.enabled"), anyString()))
             .thenReturn("false");
 
-        Cookie cookie = ServletUtils.buildAgentSidCookie("my-sid");
+        Cookie cookie = ServletUtils.buildAgentSidCookie(request, "my-sid");
 
         assertEquals(SimpleConstants.AGENT_SID, cookie.getName());
         assertEquals("my-sid", cookie.getValue());
         assertEquals("/", cookie.getPath());
-        assertEquals(Integer.MAX_VALUE, cookie.getMaxAge());
+        assertEquals(28800, cookie.getMaxAge());
         assertEquals(false, cookie.getSecure());
     }
 
@@ -182,10 +255,8 @@ public class ServletUtilsTest {
     void testDeleteSidCookie() {
         springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("cookie_security_enable"), anyString()))
             .thenReturn("false");
-        springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("server.ssl.enabled"), anyString()))
-            .thenReturn("false");
 
-        ServletUtils.deleteSidCookie(response);
+        ServletUtils.deleteSidCookie(request, response);
 
         verify(response).addCookie(org.mockito.ArgumentMatchers.argThat(cookie ->
             cookie.getName().equals(SimpleConstants.AGENT_SID)
@@ -202,7 +273,7 @@ public class ServletUtilsTest {
         springBeanUtilsMock.when(() -> SpringBeanUtils.getProperty(eq("server.ssl.enabled"), anyString()))
             .thenReturn("true");
 
-        ServletUtils.deleteSidCookie(response);
+        ServletUtils.deleteSidCookie(request, response);
 
         verify(response).addCookie(org.mockito.ArgumentMatchers.argThat(cookie ->
             cookie.getName().equals(SimpleConstants.AGENT_SID)

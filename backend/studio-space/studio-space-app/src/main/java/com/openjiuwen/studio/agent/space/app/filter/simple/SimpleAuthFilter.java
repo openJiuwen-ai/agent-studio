@@ -41,7 +41,7 @@ public class SimpleAuthFilter implements Filter {
             httpRequest.setAttribute(SimpleConstants.AGENT_SID, token);
 
             // 如果token构建成功设置到cookie，前端调用时带入
-            ServletUtils.setSidToCookie((HttpServletResponse) response, token);
+            ServletUtils.setSidToCookie(httpRequest, (HttpServletResponse) response, token);
         }
 
         chain.doFilter(request, response);

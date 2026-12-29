@@ -126,7 +126,7 @@ public class SsoAuthenticationFilter extends OncePerRequestFilter {
                 String projectId = userInfo.getProjectId();
                 if (StringUtils.isNotEmpty(projectId)
                         && !AuthProperties.UserInfoConfig.DefaultsConfig.PLACEHOLDER_PROJECT_ID.equals(projectId)) {
-                    ServletUtils.setSidToCookie(response,
+                    ServletUtils.setSidToCookie(request, response,
                         userInfo.getUserId() + "|" + projectId);
                 } else {
                     log.warn("Skip AGENT_SID write-back: projectId is blank or placeholder, "
