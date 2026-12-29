@@ -6,16 +6,21 @@ package com.openjiuwen.studio.agent.common.filter;
 
 import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
+import jakarta.servlet.http.HttpServletResponse;
+
+import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
@@ -35,15 +40,17 @@ public class SnakeToCamelCompatibleConfig {
         registration.addUrlPatterns("/*");
         registration.setName("snakeToCamelCompatibleFilter");
 
-        // 🔥 最低优先级，最后执行
+        // 最低优先级，最后执行
         registration.setOrder(Ordered.LOWEST_PRECEDENCE);
         return registration;
     }
 
+    @Slf4j
     public static class SnakeToCamelCompatibleFilter implements Filter {
 
         @Override
-        public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain) {
+        public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
+            throws IOException, ServletException {
             HttpServletRequest req = (HttpServletRequest) request;
 
             // 包装请求：保留原有参数 + 额外添加驼峰参数
@@ -88,7 +95,14 @@ public class SnakeToCamelCompatibleConfig {
 
             try {
                 chain.doFilter(wrapper, response);
-            } catch (Exception ignored) {}
+            } catch (RuntimeException e) {
+                // 兜底也要留痕：吞掉异常会让调用方拿到 200 空响应，排障无从下手
+                log.error("Unhandled exception in request chain, uri={}", req.getRequestURI(), e);
+                HttpServletResponse httpResponse = (HttpServletResponse) response;
+                if (!httpResponse.isCommitted()) {
+                    httpResponse.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+                }
+            }
         }
 
         // 下划线转驼峰
