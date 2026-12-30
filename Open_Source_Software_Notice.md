@@ -1415,53 +1415,6 @@ SchemaAttributeGroupImpl (c) SchemaAnnotationImpl
 Please see above.
 
 
-**Software :** org.apache.zookeeper:zookeeper-jute 3.9.5
-
-**Copyright notice :** Copyright 2009-2025 The Apache Software Foundation
-Copyright 2022 The Apache Software Foundation
-Copyright (c) 2004 Oren Ben-Kiki
-Copyright (c) 1994, 1995, 1996, 1999, 2000, 2001, 2002, 2004, 2005, 2006 Free Software Foundation, Inc.
-Copyright (c) 1998-2019 The OpenSSL Project
-Copyright (c) 1995-1998 Eric Young (eay@cryptsoft.com)
-holder is Tim Hudson (tjh@cryptsoft.com)  
-Copyright (c) 1998-2003 Carnegie Mellon University
-Copyright 2009-2023 The Apache Software Foundation
-Copyright (c) 2006-2008 Alexander Chemeris
-Copyright (c) 2002 Todd C. Miller <Todd.Miller@courtesan.com>
-Copyright (c) 2000 The NetBSD Foundation, Inc.
-Copyright (c) 2004 Christopher Clark <firstname.lastname@cl.cam.ac.uk>
-Copyright (c) 2002, Christopher Clark
-Copyright (c) 2002 Christopher Clark <firstname.lastname@cl.cam.ac.uk>
-Copyright (c) 2002, 2004 Christopher Clark <firstname.lastname@cl.cam.ac.uk>
-Copyright (c) 2002, 2004, Christopher Clark
-(c) 2007-2009 Steven Levithan <stevenlevithan.com>
-Copyright (c) 2009 Dmitry Baranovskiy (http://g.raphaeljs.com)
-Copyright (c) 2009 Dmitry Baranovskiy (http://raphaeljs.com)
-Copyright (c) 2010, Yahoo! Inc.
-Copyright 2009-2020 The Apache Software Foundation
-copyright by Daniele Piras 
-Copyright 2002-2004 The Apache Software Foundation
-Copyright 2002-2023 The Apache Software Foundation
-Copyright 2002-2022 The Apache Software Foundation
-Copyright 2002-2021 The Apache Software Foundation
-Copyright (c) http://www.apache.org/licenses/ The Apache Software Foundation 
-(c) 2005-2010 Sam Stephenson
-Copyright 2013 jQuery Foundation, Inc. and other contributors
-Copyright 2009-2024 The Apache Software Foundation
-Copyright 2011 The Netty Project
-Copyright (c) 2002-2012, the original author or authors
-Copyright (c) 1999-2015, QOS.ch
-Copyright (c) 1991, 1999 Free Software Foundation, Inc.
-copyrighted by the Free Software Foundation 
-Copyright 2010-2012 Coda Hale and Yammer, Inc.
-Copyright 1999-2005 The Apache Software Foundation
-Copyright (c) 2004-2025 QOS.ch
-
-**License :** Apache License V2.0
-
-Please see above.
-
-
 **Software :** org.bitbucket.b_c:jose4j 0.9.6
 
 **Copyright notice :** Copyright 2012-2017 Brian Campbell
@@ -4073,53 +4026,6 @@ Please see above.
 **Software :** org.apache.tomcat:tomcat-annotations-api 10.1.55
 
 **Copyright notice :** Copyright 1999-2026 The Apache Software Foundation
-
-**License :** Apache License V2.0
-
-Please see above.
-
-
-**Software :** org.apache.zookeeper:zookeeper-jute 3.9.5
-
-**Copyright notice :** Copyright 2009-2025 The Apache Software Foundation
-Copyright 2022 The Apache Software Foundation
-Copyright (c) 2004 Oren Ben-Kiki
-Copyright (c) 1994, 1995, 1996, 1999, 2000, 2001, 2002, 2004, 2005, 2006 Free Software Foundation, Inc.
-Copyright (c) 1998-2019 The OpenSSL Project
-Copyright (c) 1995-1998 Eric Young (eay@cryptsoft.com)
-holder is Tim Hudson (tjh@cryptsoft.com)  
-Copyright (c) 1998-2003 Carnegie Mellon University
-Copyright 2009-2023 The Apache Software Foundation
-Copyright (c) 2006-2008 Alexander Chemeris
-Copyright (c) 2002 Todd C. Miller <Todd.Miller@courtesan.com>
-Copyright (c) 2000 The NetBSD Foundation, Inc.
-Copyright (c) 2004 Christopher Clark <firstname.lastname@cl.cam.ac.uk>
-Copyright (c) 2002, Christopher Clark
-Copyright (c) 2002 Christopher Clark <firstname.lastname@cl.cam.ac.uk>
-Copyright (c) 2002, 2004 Christopher Clark <firstname.lastname@cl.cam.ac.uk>
-Copyright (c) 2002, 2004, Christopher Clark
-(c) 2007-2009 Steven Levithan <stevenlevithan.com>
-Copyright (c) 2009 Dmitry Baranovskiy (http://g.raphaeljs.com)
-Copyright (c) 2009 Dmitry Baranovskiy (http://raphaeljs.com)
-Copyright (c) 2010, Yahoo! Inc.
-Copyright 2009-2020 The Apache Software Foundation
-copyright by Daniele Piras
-Copyright 2002-2004 The Apache Software Foundation
-Copyright 2002-2023 The Apache Software Foundation
-Copyright 2002-2022 The Apache Software Foundation
-Copyright 2002-2021 The Apache Software Foundation
-Copyright (c) http://www.apache.org/licenses/ The Apache Software Foundation
-(c) 2005-2010 Sam Stephenson
-Copyright 2013 jQuery Foundation, Inc. and other contributors
-Copyright 2009-2024 The Apache Software Foundation
-Copyright 2011 The Netty Project
-Copyright (c) 2002-2012, the original author or authors
-Copyright (c) 1999-2015, QOS.ch
-Copyright (c) 1991, 1999 Free Software Foundation, Inc.
-copyrighted by the Free Software Foundation
-Copyright 2010-2012 Coda Hale and Yammer, Inc.
-Copyright 1999-2005 The Apache Software Foundation
-Copyright (c) 2004-2025 QOS.ch
 
 **License :** Apache License V2.0
 
