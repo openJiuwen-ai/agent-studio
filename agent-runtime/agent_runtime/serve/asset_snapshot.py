@@ -6,13 +6,16 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from model_service.resolver import MODEL_PATH, PLATFORM_PROJECT_IDS
+from model_service.resolver import AUTH_PATH, MODEL_PATH, PLATFORM_PROJECT_IDS, parse_auth_info
 from storage import StorageNotFoundError
 
+from agent_runtime.common.config import ModelConfigStrategyType, settings
 from agent_runtime.serve.asset_hash import AssetHashEntry, runtime_cache_key
 
 
 _IR_TYPES = {"workflow_ir", "agent_ir"}
+_SUB_WORKFLOW_TYPES = ("jiuwen.subWorkflow", "jiuwen.workflowComposite")
+_LLM_CHAIN_TYPES = ("jiuwen.llm", "jiuwen.llm_chain", "jiuwen.llmChain", "jiuwen.LLMComponent")
 _QUEUES = {
     "workflow_ir": ("ir", "workflow"),
     "agent_ir": ("ir", "agent", "agent_group"),
@@ -66,7 +69,7 @@ def _references(document: dict):
             path = node.get("ir_path")
             if isinstance(path, str) and path:
                 yield path
-            if node.get("type") in ("jiuwen.subWorkflow", "jiuwen.workflowComposite"):
+            if node.get("type") in _SUB_WORKFLOW_TYPES:
                 config = node.get("configs") or {}
                 path = (config.get("reference") or {}).get("path")
                 if isinstance(path, str) and path:
@@ -161,20 +164,126 @@ class AssetSnapshot:
                 yield AssetHashEntry(logical_key, digest or "absent")
 
 
-def _validate_root_irs(resources, documents, assets) -> None:
+def _workflow_components(document: dict):
+    stack = list(document.get("components") or [])
+    while stack:
+        component = stack.pop()
+        yield component
+        if component.get("type") == "jiuwen.loop":
+            body = (component.get("configs") or {}).get("loopBody") or []
+            stack.extend(node for node in body if isinstance(node, dict))
+
+
+def _required_ir_paths(document: dict):
+    for node in _workflow_components(document):
+        if node.get("type") in _SUB_WORKFLOW_TYPES:
+            reference = (node.get("configs") or {}).get("reference") or {}
+            yield reference.get("path"), "workflow_ir"
+    if "agentId" in document:
+        configs = document.get("configs") or {}
+        for key, kind in (("agents", "agent_ir"), ("workflows", "workflow_ir")):
+            for child in configs.get(key) or []:
+                yield child.get("ir_path"), kind
+
+
+def _validate_explicit_credentials(document, project, documents, assets) -> None:
+    if settings.llm.model_config_strategy != ModelConfigStrategyType.OBS:
+        return
+    global_model = (document.get("configs") or {}).get("model")
+    for node in _workflow_components(document):
+        if node.get("type") not in _LLM_CHAIN_TYPES:
+            continue
+        configs = node.get("configs") or {}
+        model = configs.get("model", global_model or configs)
+        if not isinstance(model, dict):
+            continue
+        model_id = model.get("modelName") or model.get("model_name")
+        auth_id = (model.get("extension") or {}).get("authId")
+        if not isinstance(model_id, str) or not isinstance(auth_id, str) or not auth_id:
+            continue
+        service = documents.get(MODEL_PATH % model_id.split("|", 1)[0]) or {}
+        if service.get("type") == "router":
+            continue
+        data = service.get("data") or {}
+        owner, provider = data.get("project_id"), data.get("provider_id")
+        auth_project = project if owner in PLATFORM_PROJECT_IDS else owner
+        if not auth_project or not provider:
+            continue
+        path = AUTH_PATH % (auth_project, provider, auth_id)
+        if path not in documents or assets[path].kind != "model_auth":
+            raise _invalid(path, "required credential missing")
+        try:
+            parse_auth_info(documents[path])
+        except (ValueError, TypeError, RecursionError):
+            raise _invalid(path, "invalid credential format") from None
+
+
+def _validate_release_irs(resources, documents, assets) -> None:
     from jiuwen.common.exception.base import JiuWenBaseException
+    from jiuwen.serve.controllers.execution.enum import IRType
     from jiuwen.serve.controllers.execution.ir_converter import IRConverter
 
     if not isinstance(resources, list):
         raise _invalid("manifest.json", "invalid resources list")
+    stack = []
     for resource in resources:
         path = resource.get("ir_path") if isinstance(resource, dict) else None
         if not isinstance(path, str) or path not in documents or assets[path].kind not in _IR_TYPES:
             raise _invalid("manifest.json", "root resource IR missing")
+        project = resource.get("project_id")
+        stack.append((path, project if isinstance(project, str) else None))
+    root_paths = {path for path, _ in stack}
+    stack.extend((path, None) for path in _latest_ir_paths(assets, documents) if path not in root_paths)
+    visited = set()
+    while stack:
+        path, project = stack.pop()
+        if (path, project) in visited:
+            continue
+        visited.add((path, project))
+        kind = assets[path].kind
         try:
-            IRConverter.identify_ir(documents[path])
+            document = documents[path]
+            ir_type = IRConverter.identify_ir(document)
+            children = list(_required_ir_paths(document))
+            if ir_type == IRType.Workflow:
+                _validate_explicit_credentials(document, project, documents, assets)
         except (JiuWenBaseException, TypeError, AttributeError):
-            raise _invalid(path, "invalid root resource IR") from None
+            raise _invalid(path, "invalid root resource IR or required dependency") from None
+        if (ir_type == IRType.Workflow) != (kind == "workflow_ir"):
+            raise _invalid(path, "IR type does not match the asset type")
+        for child, child_kind in children:
+            if not isinstance(child, str) or not child:
+                raise _invalid(path, "required child IR path missing")
+            if child not in documents or assets[child].kind != child_kind:
+                raise _invalid(child, "required child IR missing or has the wrong type")
+            stack.append((child, project))
+
+
+def _latest_ir_paths(assets, documents):
+    from agent_runtime.serve.apis.app_run import build_agent_ir_path, build_workflow_ir_path
+    from agent_runtime.serve.apis.publish_version_cache import AgentMetadata, PublishVersionCache
+
+    for path, asset in assets.items():
+        if asset.kind != "metadata":
+            continue
+        resource_id = PurePosixPath(path).parent.name
+        if path != PublishVersionCache._build_obs_key(resource_id):
+            continue
+        if path not in documents:
+            raise _invalid(path, "latest metadata missing")
+        try:
+            version = AgentMetadata.model_validate(documents[path]).version_id
+        except ValueError:
+            raise _invalid(path, "invalid latest metadata") from None
+        if not version.strip():
+            raise _invalid(path, "latest version is empty")
+        for kind, build_path in (("workflow_ir", build_workflow_ir_path), ("agent_ir", build_agent_ir_path)):
+            ir_path = build_path(resource_id, version)
+            if ir_path in documents and assets[ir_path].kind == kind:
+                yield ir_path
+                break
+        else:
+            raise _invalid(path, "latest version IR missing")
 
 
 def load_snapshot(root: Path) -> AssetSnapshot:
@@ -218,11 +327,10 @@ def load_snapshot(root: Path) -> AssetSnapshot:
         if kind in _QUEUES:
             parsed = _json_object(content, key, nested=kind == "metadata")
             text = content.decode("utf-8")
-            if kind in _IR_TYPES or kind == "model_service":
-                documents[key] = parsed
+            documents[key] = parsed
         assets[key] = LocalAsset(kind, actual, text)
 
-    _validate_root_irs(data.get("resources", []), documents, assets)
+    _validate_release_irs(data.get("resources", []), documents, assets)
     try:
         fields = _dependency_fields(assets, documents)
     except (TypeError, AttributeError):

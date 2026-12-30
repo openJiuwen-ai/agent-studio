@@ -20,7 +20,7 @@ _MODEL = "model-service/ir/model.json"
 _AUTH = "model-auth/auth/caller/provider/auth.json"
 
 
-def _manifest(root, documents, *, missing=()):
+def _manifest(root, documents, *, missing=(), resources=()):
     assets = []
     for path, (kind, value) in documents.items():
         file = root / path
@@ -29,7 +29,7 @@ def _manifest(root, documents, *, missing=()):
         file.write_bytes(payload)
         assets.append(dict(key=path, type=kind, status="ok", sha256=hashlib.sha256(payload).hexdigest()))
     assets.extend(dict(key=path, type=kind, status="missing") for path, kind in missing)
-    (root / "manifest.json").write_text(json.dumps(dict(manifest_version="1.0", assets=assets)))
+    (root / "manifest.json").write_text(json.dumps(dict(manifest_version="1.0", assets=assets, resources=resources)))
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +66,68 @@ def test_root_ir_schema_is_validated(tmp_path):
     path.write_text(json.dumps(manifest))
     with pytest.raises(asset_snapshot.InvalidAssetSnapshot, match="invalid root resource IR"):
         asset_snapshot.load_snapshot(tmp_path)
+
+
+@pytest.mark.parametrize("metadata", [{}, {"versionId": "1700000000099"}])
+def test_snapshot_rejects_unresolvable_latest(tmp_path, metadata):
+    _manifest(tmp_path, {
+        _ROOT: ("workflow_ir", {"workflowId": "root", "workflowVersion": "0.6.0"}),
+        _LATEST: ("metadata", metadata),
+    }, resources=[{"ir_path": _ROOT}])
+    with pytest.raises(asset_snapshot.InvalidAssetSnapshot, match=r"root_latest\.json.*latest version"):
+        asset_snapshot.load_snapshot(tmp_path)
+
+
+def test_snapshot_accepts_double_encoded_latest(tmp_path):
+    _manifest(tmp_path, {
+        _ROOT: ("workflow_ir", {"workflowId": "root", "workflowVersion": "0.6.0"}),
+        _LATEST: ("metadata", json.dumps({"versionId": "1700000000001"})),
+    }, resources=[{"ir_path": _ROOT}])
+    assert asset_snapshot.load_snapshot(tmp_path).digest("metadata", _LATEST)
+
+
+@pytest.mark.parametrize("listed_missing", [False, True])
+def test_snapshot_rejects_missing_transitive_sub_workflow(tmp_path, listed_missing):
+    leaf = "workflow/ir/leaf/leaf_1700000000001.json"
+
+    def workflow(name, child):
+        return {
+            "workflowId": name, "workflowVersion": "0.6.0",
+            "components": [{"type": "jiuwen.subWorkflow", "configs": {"reference": {"path": child}}}],
+        }
+
+    _manifest(tmp_path, {
+        _ROOT: ("workflow_ir", workflow("root", _CHILD)),
+        _CHILD: ("workflow_ir", workflow("child", leaf)),
+    }, resources=[{"ir_path": _ROOT}], missing=[(leaf, "workflow_ir")] if listed_missing else [])
+    with pytest.raises(asset_snapshot.InvalidAssetSnapshot, match=r"leaf_1700000000001\.json.*required"):
+        asset_snapshot.load_snapshot(tmp_path)
+
+
+@pytest.mark.parametrize("auth_field", ["auth_info", "authInfo"])
+def test_snapshot_validates_only_the_explicit_model_credential(tmp_path, auth_field):
+    other_auth = "model-auth/auth/other/provider/auth.json"
+    model = {"modelName": "model", "extension": {"authId": "auth"}}
+    workflow = {
+        "workflowId": "root", "workflowVersion": "0.6.0",
+        "components": [{"type": "jiuwen.LLMComponent", "configs": {"model": model}}],
+    }
+    bad_auth = {"authType": "API_KEY", auth_field: "{invalid"}
+    docs = {
+        _ROOT: ("workflow_ir", workflow),
+        _MODEL: ("model_service", {"data": {"project_id": "SYSTEM", "provider_id": "provider"}}),
+        _AUTH: ("model_auth", {"authType": "API_KEY", auth_field: '{"API Key":"fixture"}'}),
+        other_auth: ("model_auth", bad_auth),
+    }
+    resources = [{"ir_path": _ROOT, "project_id": "caller"}]
+    _manifest(tmp_path, docs, resources=resources)
+    assert asset_snapshot.load_snapshot(tmp_path).digest("model_auth", _AUTH)
+
+    docs[_AUTH] = ("model_auth", bad_auth)
+    _manifest(tmp_path, docs, resources=resources)
+    with pytest.raises(asset_snapshot.InvalidAssetSnapshot, match=r"caller/provider/auth\.json.*invalid credential format") as exc:
+        asset_snapshot.load_snapshot(tmp_path)
+    assert "{invalid" not in str(exc.value)
 
 
 @pytest.mark.parametrize("path", ["../other.json", "a/../b", "/tmp/outside.json"])

@@ -468,6 +468,20 @@ def _decrypt_auth_value(value: str) -> str:
         return value
 
 
+def parse_auth_info(auth_data: dict) -> tuple[str, dict]:
+    def _get(snake: str, camel: str):
+        return auth_data.get(snake) if auth_data.get(snake) is not None else auth_data.get(camel)
+
+    auth_type = _get("auth_type", "authType") or ""
+    if auth_type not in ("API_KEY", "CUSTOM_APIKEY"):
+        return auth_type, {}
+    raw = _get("auth_info", "authInfo") or ""
+    info = json.loads(raw) if raw else {}
+    if not isinstance(info, dict):
+        raise ValueError("expected credential JSON object")
+    return auth_type, info
+
+
 def _auth_from_data(auth_data: dict) -> Optional[ProviderAuth]:
     """由 auth JSON 构造 ``ProviderAuth``（对应 Java ``getProviderAuth``）。
 
@@ -478,19 +492,12 @@ def _auth_from_data(auth_data: dict) -> Optional[ProviderAuth]:
     - ``CUSTOM_APIKEY``：``auth_info`` 各项解密后作为自定义 header，**原样保留键**（含 ``cust-`` 前缀）；
       ``cust-`` 前缀剥离 + request-over-config 由调用点 ``resolve_outbound_headers`` 处理，非此处。
     """
-    def _get(snake: str, camel: str):
-        return auth_data.get(snake) if auth_data.get(snake) is not None else auth_data.get(camel)
-
     auth_id = str(auth_data.get("id", ""))
-    auth_type = _get("auth_type", "authType") or ""
-    raw = _get("auth_info", "authInfo") or ""
-    _logger.debug("[decrypt] _auth_from_data: auth_id=%s, auth_type=%s, raw_len=%d", auth_id, auth_type, len(raw))
+    auth_type, info = parse_auth_info(auth_data)
     if auth_type == "API_KEY":
-        info = json.loads(raw) if raw else {}
         return ProviderAuth(auth_id=auth_id, auth_type="API_KEY",
                             auth_info={"api_key": _decrypt_auth_value(info.get("API Key", ""))})
     if auth_type == "CUSTOM_APIKEY":
-        info = json.loads(raw) if raw else {}
         return ProviderAuth(auth_id=auth_id, auth_type="CUSTOM_APIKEY",
                             auth_info={k: _decrypt_auth_value(v) for k, v in info.items()})
     return ProviderAuth(auth_id=auth_id, auth_type=auth_type, auth_info={})
