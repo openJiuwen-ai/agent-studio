@@ -59,11 +59,7 @@ def test_snapshot_rejects_missing_declared_file(tmp_path):
 
 
 def test_root_ir_schema_is_validated(tmp_path):
-    _manifest(tmp_path, {_ROOT: ("workflow_ir", {"workflowId": "root"})})
-    path = tmp_path / "manifest.json"
-    manifest = json.loads(path.read_text())
-    manifest["resources"] = [{"ir_path": _ROOT}]
-    path.write_text(json.dumps(manifest))
+    _manifest(tmp_path, {_ROOT: ("workflow_ir", {"workflowId": "root"})}, resources=[{"ir_path": _ROOT}])
     with pytest.raises(asset_snapshot.InvalidAssetSnapshot, match="invalid root resource IR"):
         asset_snapshot.load_snapshot(tmp_path)
 

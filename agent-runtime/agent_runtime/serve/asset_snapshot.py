@@ -47,13 +47,14 @@ def _asset_path(root: Path, key: str) -> Path:
     return path
 
 
-def _json_object(content: bytes, path: str, *, nested: bool = False) -> dict:
+def _decode_json_object(content: bytes, path: str, *, nested: bool = False) -> tuple[str, dict]:
     try:
-        data = json.loads(content.decode("utf-8"))
+        text = content.decode("utf-8")
+        data = json.loads(text)
         if nested and isinstance(data, str):
             data = json.loads(data)
         if isinstance(data, dict):
-            return data
+            return text, data
     except (ValueError, RecursionError):
         pass
     raise _invalid(path, "expected a JSON object")
@@ -282,7 +283,7 @@ def load_snapshot(root: Path) -> AssetSnapshot:
         raise _invalid("manifest.json", "file missing") from None
     except OSError:
         raise _invalid("manifest.json", "cannot read file") from None
-    data = _json_object(manifest_bytes, "manifest.json")
+    _, data = _decode_json_object(manifest_bytes, "manifest.json")
     if not isinstance(data.get("assets"), list) or data.get("manifest_version", "1.0") != "1.0":
         raise _invalid("manifest.json", "invalid assets list or manifest version")
 
@@ -313,9 +314,7 @@ def load_snapshot(root: Path) -> AssetSnapshot:
             raise _invalid(key, "SHA-256 mismatch")
         text = None
         if kind in _QUEUES:
-            parsed = _json_object(content, key, nested=kind == "metadata")
-            text = content.decode("utf-8")
-            documents[key] = parsed
+            text, documents[key] = _decode_json_object(content, key, nested=kind == "metadata")
         assets[key] = LocalAsset(kind, actual, text)
 
     _validate_release_irs(data.get("resources", []), documents, assets)

@@ -23,7 +23,7 @@ from redis_spi.types import Duration
 from storage import get_storage_provider
 from agent_runtime.common.config import settings
 from agent_runtime.serve import asset_snapshot
-from agent_runtime.serve.asset_hash import runtime_cache_key
+from agent_runtime.serve.asset_hash import AssetHashEntry, runtime_cache_key
 from jiuwen.common.exception.base import JiuWenBaseException
 from jiuwen.common.exception.status_code import StatusCode
 from jiuwen.common.log.base import logger
@@ -258,9 +258,12 @@ class CacheUtils:
             with self._mem_lock:
                 if self.memory_cache.get(unique_key) is not None:
                     self.memory_cache.pop(unique_key)
-            if self._cache_allowed(key, unique_key):
-                if asset_snapshot.manages(self.cache_name) or await self._redis_get(key, unique_key) is not None:
-                    await self._redis_delete(key, unique_key)
+            if asset_snapshot.manages(self.cache_name):
+                entry = self._asset_entry(key, unique_key)
+                if entry is not None:
+                    await entry.delete(self.async_redis_cache)
+            elif await self.async_redis_cache.get(unique_key) is not None:
+                await self.async_redis_cache.delete(unique_key)
             logger.info(f"pop {key} from {self.cache_name}")
         except Exception as e:
             logger.error(f"cache pop error, exception {e}", exc_info=True)
@@ -343,7 +346,7 @@ class CacheUtils:
             if entry is not None:
                 entry["last_refresh"] = ts
 
-    def _try_background_ttl_refresh(self, unique_key: str, key: str):
+    def _try_background_ttl_refresh(self, unique_key: str, key: str, asset_entry: AssetHashEntry | None):
         """内存命中时节流续期 Redis TTL：后台任务执行，不阻塞读取路径。
 
         每 _TTL_REFRESH_INTERVAL_SECONDS 至多发起一次，保证"有调用即保活"
@@ -365,7 +368,7 @@ class CacheUtils:
             # 乐观标记防止并发协程重复发起；失败由后台任务回滚为冷却时间戳
             entry["last_refresh"] = time.time()
         try:
-            task = asyncio.create_task(self._background_expire(unique_key, key))
+            task = asyncio.create_task(self._background_expire(unique_key, key, asset_entry))
             with _BACKGROUND_TTL_TASKS_LOCK:
                 _BACKGROUND_TTL_TASKS.add(task)
             task.add_done_callback(_discard_background_task)
@@ -376,13 +379,13 @@ class CacheUtils:
                 if cur is not None:
                     cur["last_refresh"] = last_refresh
 
-    async def _background_expire(self, unique_key: str, key: str):
+    async def _background_expire(self, unique_key: str, key: str, asset_entry: AssetHashEntry | None):
         """后台执行 EXPIRE 续期；失败/超时回滚冷却时间戳，冷却期后自动重试"""
         try:
             # 超时保护：防 Redis 半开连接（TCP 建立但不应答）导致后台任务
             # 长期挂起、_BACKGROUND_TTL_TASKS 缓慢累积
             refreshed = await asyncio.wait_for(
-                self._redis_expire(key, unique_key),
+                self._redis_expire(unique_key, asset_entry),
                 timeout=5,
             )
             if not refreshed:
@@ -433,26 +436,10 @@ class CacheUtils:
     def _generate_unique_key(self, key: str) -> str:
         return runtime_cache_key(self.cache_name, key)
 
-    def _asset_entry(self, path: str, unique_key: str):
+    def _asset_entry(self, path: str, unique_key: str) -> AssetHashEntry | None:
         return asset_snapshot.cache_entry(self.cache_name, path, unique_key)
 
-    def _cache_allowed(self, path: str, unique_key: str) -> bool:
-        return not asset_snapshot.manages(self.cache_name) or self._asset_entry(path, unique_key) is not None
-
-    async def _redis_get(self, path, unique_key):
-        entry = self._asset_entry(path, unique_key)
-        if entry is not None:
-            return await entry.get(self.async_redis_cache)
-        return await self.async_redis_cache.get(unique_key)
-
-    async def _redis_delete(self, path, unique_key):
-        entry = self._asset_entry(path, unique_key)
-        if entry is not None:
-            return await entry.delete(self.async_redis_cache)
-        return await self.async_redis_cache.delete(unique_key)
-
-    async def _redis_expire(self, path, unique_key):
-        entry = self._asset_entry(path, unique_key)
+    async def _redis_expire(self, unique_key: str, entry: AssetHashEntry | None):
         if entry is not None:
             return await entry.renew(self.async_redis_cache, self.redis_ttl)
         return await self.async_redis_cache.expire(unique_key, Duration.seconds(self.redis_ttl))
@@ -467,21 +454,27 @@ class CacheUtils:
         should_refresh_ttl=True 时 Redis 命中会续期 TTL（expire 失败仅告警）。
         """
         unique_key = self._generate_unique_key(key)
-        if not self._cache_allowed(key, unique_key):
-            return None, ""
+        asset_entry = None
+        if asset_snapshot.manages(self.cache_name):
+            asset_entry = self._asset_entry(key, unique_key)
+            if asset_entry is None:
+                return None, ""
 
         # memory 缓存
         value = self._get_from_memory_cache(unique_key)
         if value is not None:
             self._update_memory_cache(unique_key, value)
             if should_refresh_ttl:
-                self._try_background_ttl_refresh(unique_key, key)
+                self._try_background_ttl_refresh(unique_key, key, asset_entry)
             return value, "memory"
 
         # redis 缓存（Redis 故障包装为带错误码的框架异常，与 RedisUtils 源头包装约定一致；
         # 传播行为不变：上层 ir_load_failed / run_check 契约均预期 JiuWenBaseException）
         try:
-            value = await self._redis_get(key, unique_key)
+            if asset_entry is not None:
+                value = await asset_entry.get(self.async_redis_cache)
+            else:
+                value = await self.async_redis_cache.get(unique_key)
         except RedisError as e:
             logger.error(f"cache get error, exception {e}", exc_info=True)
             raise JiuWenBaseException(
@@ -495,12 +488,15 @@ class CacheUtils:
             except Exception:
                 # 损坏条目：删除以使下次读取回源重建，再抛出原异常（异常契约不变）
                 try:
-                    await self._redis_delete(key, unique_key)
+                    if asset_entry is not None:
+                        await asset_entry.delete(self.async_redis_cache)
+                    else:
+                        await self.async_redis_cache.delete(unique_key)
                 except Exception as del_err:
                     logger.warning(
                         f"failed to drop corrupted cache entry {key}: {del_err}"
                     )
-                if asset_snapshot.manages(self.cache_name):
+                if asset_entry is not None:
                     return None, ""
                 raise
             refreshed = False
@@ -513,7 +509,7 @@ class CacheUtils:
                 # redis_ttl>0 防护：expire 负 TTL 在 Redis 中会直接删除条目
                 try:
                     # expire 对不存在的 key 返回 False（非异常），仅在续期成功时才标记
-                    refreshed = bool(await self._redis_expire(key, unique_key))
+                    refreshed = bool(await self._redis_expire(unique_key, asset_entry))
                     if refreshed:
                         self._record_direct_renew(unique_key)
                 except Exception as e:
