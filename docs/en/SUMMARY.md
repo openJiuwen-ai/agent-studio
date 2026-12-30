@@ -9,6 +9,7 @@
   - [Kubernetes Deployment](how-to/deploy-k8s.md)
   - [Beta5 Upgrade Deployment](how-to/upgrade-from-beta4.md)
   - [Development Guide](how-to/development-guide.md)
+  - [Third-Party Database Secondary Development Guide](how-to/third-party-db-secondary-dev-guide.md)
   - [Custom Plugin Development Guide](how-to/custom-plugin-development-guide.md)
   - [HTTP Tool Schema Conventions](how-to/http-tool-schema-guide.md)
   - [Asset Plaza Preset](how-to/asset-plaza-preset.md)
