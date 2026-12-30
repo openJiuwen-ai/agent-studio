@@ -39,8 +39,6 @@ export const ROOT_ROUTES: Routes = [
   {
     path: 'mobile-index',
     loadComponent: () => import('./mobile/mobile-index.component').then((module) => module.MobileIndexComponent),
-    canActivate: [],
-    canActivateChild: [],
   },
   {
     path: '**',
