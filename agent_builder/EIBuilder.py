@@ -24,9 +24,7 @@ def main():
     if args.port is not None:
         settings.server.port = args.port
     if args.log_level is not None:
-        # ServerSettings may not have log_level; set via env-style attr if present.
-        if hasattr(settings.server, "log_level"):
-            settings.server.log_level = args.log_level
+        settings.server.log_level = args.log_level
 
     start_server()
 
