@@ -58,7 +58,7 @@ This document describes how to extend encryption/decryption implementations in a
    MyCrypt()
    CryptTool.set_default(MyCrypt.NAME)
 
-   from EIStart_base import main as start_server
+   from agent_runtime.EIStart_base import main as start_server
    ```
 
 **agent-builder** (entry `EIBuilder.py`):

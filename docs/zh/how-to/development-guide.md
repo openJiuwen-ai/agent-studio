@@ -58,7 +58,7 @@
    MyCrypt()
    CryptTool.set_default(MyCrypt.NAME)
 
-   from EIStart_base import main as start_server
+   from agent_runtime.EIStart_base import main as start_server
    ```
 
 **agent-builder**（入口 `EIBuilder.py`）：
