@@ -685,7 +685,7 @@ data:
             }
             # /v1/{project_id}/agent-runtime/upload-file
         location ~^/v1/.*/agent-runtime/upload-file {
-        client_max_body_size 1200m;
+        # multipart 上传：按 server 级 132m（业务层 128MB），与 docker 一致
                 include /home/conf/backend.conf;
                 rewrite ^/v1/([^/]+)/agent-runtime/upload-file$ /v1/$1/agent-manager/agents/upload-file break;
                 proxy_pass  $server_scheme://$manager_backend:31111;
@@ -900,8 +900,8 @@ data:
             location /v1 {
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$manager_backend:31111;
-                # 同上：inner-tools / asr 等非 multipart 转发，保留旧上限
-                client_max_body_size 1200m;
+                # 这一层按 132m：multipart 上传与导入接口都在这里；大 JSON 路径由上面的显式 location 放宽
+                client_max_body_size 132m;
                 proxy_set_header Host $host;
                 proxy_set_header X-Real-IP $remote_addr;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
