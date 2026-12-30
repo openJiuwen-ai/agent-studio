@@ -692,6 +692,26 @@ class CancelCheckContext:
     workflow_id: str = ""
 
 
+def _permission_code_of(snapshot: dict, ctx: CancelCheckContext) -> str:
+    """403 码表按被取消执行的实际入口类型选，与执行侧 run_check 的 is_agent 同口径。
+
+    旧快照 entry_type 为空（execution_registry 里的兼容窗口）时按调用方入参兜底，
+    此时行为与分入口前的旧实现一致。
+    """
+    entry_type = (snapshot or {}).get("entry_type", "")
+    if entry_type == "workflow":
+        return _CODE_WORKFLOW_PERMISSION
+    if entry_type == "agent":
+        return _CODE_AGENT_PERMISSION
+    return _CODE_AGENT_PERMISSION if ctx.agent_id else _CODE_WORKFLOW_PERMISSION
+
+
+def _entry_mismatch(snapshot: dict, ctx: CancelCheckContext) -> bool:
+    """调用方带了入口参数时，与快照里的入口 ID 比对（不带则不校验）。"""
+    provided_entry = ctx.agent_id or ctx.workflow_id
+    return bool(provided_entry) and snapshot.get("agent_id") != provided_entry
+
+
 async def _check_before_cancel(
     registration: dict,
     ctx: CancelCheckContext,
@@ -702,26 +722,21 @@ async def _check_before_cancel(
     路径 project_id 强校验恒在；可选 query agent_id/workflow_id 提供任一则做入口级
     校验（与 exec:{conv} 注册记录的 agent_id 字段比对）。不匹配返回 403 ErrorRsp
     （403 时取消标记不置位——本函数只读不写）；无在飞注册记录幂等放行返回 None。
-    403 错误码按入口分流复用统一码表两码（零新增 i18n key）：携带 agent_id→02101016、
-    其余（携带 workflow_id 或仅 project 不匹配）→02201020。
+    403 错误码按快照的 entry_type 选（agent→02101016、workflow→02201020）；
+    旧快照未标注类型时按调用方入参兜底。
 
     registration 由调用方读取后传入（只读一次复用，消除校验后重读的 TOCTOU 窗口）。
     """
     if not registration:
         return None  # 无在飞记录：幂等放行（US9）；是否置位由调用方按挂起态决定
-    provided_entry = ctx.agent_id or ctx.workflow_id
     project_mismatch = registration.get("project_id") != ctx.project_id
-    entry_mismatch = (
-        bool(provided_entry) and registration.get("agent_id") != provided_entry
-    )
-    if project_mismatch or entry_mismatch:
-        code_key = _CODE_AGENT_PERMISSION if ctx.agent_id else _CODE_WORKFLOW_PERMISSION
+    if project_mismatch or _entry_mismatch(registration, ctx):
         workflow_logger.info(
             "Cancel forbidden: provided_entry=%s registered_project=%s",
-            provided_entry,
+            ctx.agent_id or ctx.workflow_id,
             registration.get("project_id"),
         )
-        return _build_error_response(403, code_key, language)
+        return _build_error_response(403, _permission_code_of(registration, ctx), language)
     return None
 
 
@@ -810,23 +825,23 @@ async def cancel_execution(
                 },
             )
         # 挂起态归属校验（与在飞校验同规格）：路径 project 强校验 + 可选入口级校验
-        provided_entry = agent_id or workflow_id
-        project_mismatch = suspension.get("project_id") != project_id
-        entry_mismatch = (
-            bool(provided_entry) and suspension.get("agent_id") != provided_entry
+        suspension_ctx = CancelCheckContext(
+            project_id=project_id, agent_id=agent_id, workflow_id=workflow_id
         )
-        if project_mismatch or entry_mismatch:
-            code_key = _CODE_AGENT_PERMISSION if agent_id else _CODE_WORKFLOW_PERMISSION
+        project_mismatch = suspension.get("project_id") != project_id
+        if project_mismatch or _entry_mismatch(suspension, suspension_ctx):
             workflow_logger.info(
                 "Cancel forbidden on suspended session: conv=%s caller_project=%s "
                 "suspended_project=%s provided_entry=%s suspended_entry=%s",
                 conversation_id,
                 project_id,
                 suspension.get("project_id"),
-                provided_entry,
+                agent_id or workflow_id,
                 suspension.get("agent_id"),
             )
-            return _build_error_response(403, code_key, language)
+            return _build_error_response(
+                403, _permission_code_of(suspension, suspension_ctx), language
+            )
     await registry.mark_cancelled(conversation_id)
     # 入口回显源：在飞取 exec 注册；无在飞（挂起/已结束≤1h）取 suspend 快照——
     # 此前仅读 registration，挂起/已结束场景入口 ID 丢失回显为空串（缺陷修复）
