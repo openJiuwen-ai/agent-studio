@@ -6,7 +6,7 @@ import argparse
 from agent_runtime.patch import apply_patches
 apply_patches()
 
-from EIStart_base import main as start_server
+from agent_runtime.EIStart_base import main as start_server
 
 
 def main():

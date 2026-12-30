@@ -1,5 +1,6 @@
 # pylint: disable=huawei-invalid-name
-# Keep this legacy module name compatible with the EIStart.py bootstrap entrypoint.
+# 模块名沿用旧名：容器与 native-install 的启动脚本仍以 app/agent_runtime/EIStart.py
+# 路径拉起进程，改名会让升级期的脚本与排障命令全部失效。
 import asyncio
 import logging
 
