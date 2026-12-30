@@ -187,6 +187,8 @@ data:
     
             # 与后端 spring.servlet.multipart.max-request-size(130MB) 对齐并留 multipart 协议开销；
             # 业务层还有更小的限制（环境变量上传 10MB、智能体附件 128MB），错误由业务层返回更精确
+        # 后端 multipart 上限可被 spring_servlet_multipart_max_request_size 覆盖，
+        # 调它时必须同步改这三处（nginx.conf、nginx-https.conf、k8s ConfigMap）
             client_max_body_size 132m;
             # 超限时由 nginx 直接 413，默认响应是 HTML 页面，前端 handleError 解析不到 error_msg 就不弹提示；
             # 这里返回与后端 MAX_UPLOAD_SIZE_EXCEEDED(openjiuwen.02001128) 同结构的 JSON
