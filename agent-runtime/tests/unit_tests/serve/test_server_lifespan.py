@@ -386,7 +386,7 @@ class TestServerLifespanSandboxSysOp:
 
 class TestServerLifespanCancelSubscriber:
     @staticmethod
-    def _run_lifespan_with_registry(mock_registry):
+    def _run_lifespan_with_registry(mock_registry, storage_settings=None):
         """公共骨架：mock 全依赖，跑一遍 lifespan 启停，返回无异常。"""
         from agent_runtime.serve.server import lifespan
         from fastapi import FastAPI
@@ -399,6 +399,8 @@ class TestServerLifespanCancelSubscriber:
         mock_settings.security_sandbox.server = ""
         mock_settings.workflow_log.level = "INFO"
         mock_settings.server.docs_enabled = False  # 阻断 openapi 归档（mock app 无法 dump，60022377 引入该调用）
+        if storage_settings is not None:
+            mock_settings.object_storage = storage_settings
 
         # Phase 2 接线：启动段走 Redis Provider 适配层（init_redis_provider 返回
         # 注入用客户端）；RedisClientManager 仅剩停机关闭面（close）
@@ -436,6 +438,27 @@ class TestServerLifespanCancelSubscriber:
                     await asyncio.sleep(0)
 
             asyncio.run(run_lifespan())
+
+    @staticmethod
+    @pytest.mark.parametrize("manager_endpoint", ["http://studio-manager:31111", None])
+    def test_local_manifest_required_only_without_manager(monkeypatch, tmp_path, manager_endpoint):
+        from agent_runtime.common.config import ObjectStorageSettings
+        from agent_runtime.serve.asset_snapshot import InvalidAssetSnapshot
+
+        storage_settings = ObjectStorageSettings(
+            STORAGE_TYPE="LOCAL", STORAGE_LOCAL_BASE_PATH=str(tmp_path), STORAGE_LOCAL_BUCKET=""
+        )
+        registry = MagicMock(subscribe_runtime_cancel=AsyncMock())
+        run_lifespan = TestServerLifespanCancelSubscriber._run_lifespan_with_registry
+        if manager_endpoint is not None:
+            monkeypatch.setenv("AGENT_MANAGER_ENDPOINT", manager_endpoint)
+            run_lifespan(registry, storage_settings)
+            registry.subscribe_runtime_cancel.assert_awaited_once()
+        else:
+            monkeypatch.delenv("AGENT_MANAGER_ENDPOINT", raising=False)
+            with pytest.raises(InvalidAssetSnapshot, match=r"manifest\.json.*file missing"):
+                run_lifespan(registry, storage_settings)
+            registry.subscribe_runtime_cancel.assert_not_called()
 
     @staticmethod
     def test_subscribe_runtime_cancel_started_on_startup():

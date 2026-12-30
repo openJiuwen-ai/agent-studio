@@ -170,11 +170,6 @@ class CacheUtils:
             if ttl is not None:
                 effective_ttl = None if ttl == -1 else ttl
             unique_key = self._generate_unique_key(key)
-            if asset_snapshot.manages(self.cache_name):
-                # The legacy synchronous API has no async Redis loop to run a field operation.
-                if self._asset_entry(key, unique_key) is not None:
-                    self._update_memory_cache(unique_key, value)
-                return
             self._update_memory_cache(unique_key, value)
             if self.should_serialize:
                 self.redis_cache.set(
@@ -213,15 +208,11 @@ class CacheUtils:
         """根据key读元素，顺序memory->redis"""
         try:
             unique_key = self._generate_unique_key(key)
-            if not self._cache_allowed(key, unique_key):
-                return None
             value = self._get_from_memory_cache(unique_key)
             if value is not None:
                 logger.info(f"memory hit {key} in {self.cache_name} memory")
                 return value
 
-            if asset_snapshot.manages(self.cache_name):
-                return None
             value = self.redis_cache.get(unique_key)
             if value is not None:
                 # deserialize 先于续期且失败删 key（与 aget/aget_with_source 一致）：
@@ -281,7 +272,7 @@ class CacheUtils:
             with self._mem_lock:
                 if self.memory_cache.get(unique_key) is not None:
                     self.memory_cache.pop(unique_key)
-            if not asset_snapshot.manages(self.cache_name) and self.redis_cache.get(unique_key) is not None:
+            if self.redis_cache.get(unique_key) is not None:
                 self.redis_cache.delete(unique_key)
             logger.info(f"pop {key} from {self.cache_name}")
         except Exception as e:
@@ -865,13 +856,14 @@ def ir_load(path: str) -> dict:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
-    provider = asset_snapshot.asset_storage(get_storage_provider())
     if loop is not None and loop.is_running():
         import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            ir_json_str = pool.submit(asyncio.run, provider.get_content(path)).result()
+            ir_json_str = pool.submit(
+                asyncio.run, get_storage_provider().get_content(path)
+            ).result()
     else:
-        ir_json_str = asyncio.run(provider.get_content(path))
+        ir_json_str = asyncio.run(get_storage_provider().get_content(path))
 
     try:
         ir_data = safe_json_loads_raise_exception(ir_json_str)

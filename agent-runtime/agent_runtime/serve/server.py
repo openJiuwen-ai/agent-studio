@@ -255,7 +255,7 @@ async def lifespan(_app: FastAPI):
     storage_settings = settings.object_storage
     set_storage_settings(lambda: settings.object_storage)
     snapshot = None
-    if storage_settings.type.upper() == "LOCAL":
+    if storage_settings.type.upper() == "LOCAL" and not os.getenv("AGENT_MANAGER_ENDPOINT", "").strip():
         root = Path(storage_settings.local_base_path, storage_settings.local_bucket).resolve()
         snapshot = await asyncio.to_thread(asset_snapshot.load_snapshot, root)
     redis_client = await _init_runtime_redis(snapshot)
