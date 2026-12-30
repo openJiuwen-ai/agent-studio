@@ -345,6 +345,10 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         m = LIMIT_ONLY.matcher(s);
         if (m.find()) {
             String n = m.group(1);
+            String stripped = m.replaceFirst("");
+            // 裸 LIMIT（无 OFFSET）只能改写 SELECT；UPDATE/DELETE ... LIMIT n 删掉或
+            // 挪动 LIMIT 要么扩大作用行、要么生成 SQL Server 非法语法，原样显式报错
+            requireSelectForLimit(stripped);
             if ("?".equals(n)) {
                 // 参数化裸 LIMIT ?：占位符必须留在末尾；injectTop 会把 ? 挪到 SELECT 头
                 s = m.replaceAll(hasOrderBy(s)
@@ -353,13 +357,6 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
             } else if (hasOrderBy(s)) {
                 s = m.replaceAll("OFFSET 0 ROWS FETCH NEXT $1 ROWS ONLY");
             } else {
-                // 无 ORDER BY 的裸 LIMIT n 只能改写 SELECT；UPDATE/DELETE ... LIMIT n
-                // 一旦删掉 LIMIT 会把作用范围扩大到全部匹配行，这里显式报错而不是静默放大
-                String stripped = m.replaceFirst("");
-                if (!SELECT_HEAD.matcher(stripped).find()) {
-                    throw new IllegalArgumentException(
-                        "裸 LIMIT n 且无 ORDER BY 仅支持 SELECT 语句：" + stripped);
-                }
                 s = injectTop(stripped, n);
             }
         }
@@ -371,8 +368,44 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         return s;
     }
 
+    /** 裸 LIMIT（无 OFFSET）只能改写 SELECT，UPDATE/DELETE 等 DML 显式报错。 */
+    static void requireSelectForLimit(String sql) {
+        if (!SELECT_HEAD.matcher(sql).find()) {
+            throw new IllegalArgumentException(
+                "裸 LIMIT（无 OFFSET）仅支持 SELECT 语句：" + sql);
+        }
+    }
+
+    /**
+     * 只认顶层 ORDER BY：OFFSET/FETCH 跟随外层语句的 ORDER BY。
+     * 子查询或 CTE 中的 ORDER BY 不能满足该要求，否则会生成缺少顶层 ORDER BY 的
+     * OFFSET/FETCH（SQL Server 报错 Incorrect syntax near 'OFFSET'）。
+     */
     static boolean hasOrderBy(String sql) {
-        return ORDER_BY.matcher(sql).find();
+        StringBuilder topLevel = new StringBuilder(sql.length());
+        int depth = 0;
+        boolean inQuote = false;
+        for (int i = 0; i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                inQuote = !inQuote;
+                topLevel.append(' ');
+                continue;
+            }
+            if (inQuote) {
+                continue;
+            }
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                if (depth > 0) {
+                    depth--;
+                }
+            } else if (depth == 0) {
+                topLevel.append(c);
+            }
+        }
+        return ORDER_BY.matcher(topLevel).find();
     }
 
     /** 在第一个 SELECT / SELECT DISTINCT 后插入 TOP (n)；仅用于无 ORDER BY 的**字面量**裸 LIMIT（勿对 ? 调用）。 */

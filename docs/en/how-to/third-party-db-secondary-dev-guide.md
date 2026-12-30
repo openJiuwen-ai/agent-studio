@@ -357,6 +357,12 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         m = LIMIT_ONLY.matcher(s);
         if (m.find()) {
             String n = m.group(1);
+            String stripped = m.replaceFirst("");
+            // A bare LIMIT (no OFFSET) can only be rewritten on SELECT statements.
+            // On UPDATE/DELETE ... LIMIT n, deleting or relocating the LIMIT either
+            // widens the affected rows or yields SQL Server syntax errors — fail fast
+            // on the original SQL instead of silently changing semantics.
+            requireSelectForLimit(stripped);
             if ("?".equals(n)) {
                 // Parameterized bare LIMIT ?: the placeholder must stay at the end;
                 // injectTop would move the ? to the SELECT head
@@ -366,16 +372,6 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
             } else if (hasOrderBy(s)) {
                 s = m.replaceAll("OFFSET 0 ROWS FETCH NEXT $1 ROWS ONLY");
             } else {
-                // A bare LIMIT n without ORDER BY is only rewritable on SELECT.
-                // On UPDATE/DELETE ... LIMIT n, dropping the LIMIT would widen the
-                // statement to all matching rows — fail fast on the original SQL
-                // instead of silently expanding the scope.
-                String stripped = m.replaceFirst("");
-                if (!SELECT_HEAD.matcher(stripped).find()) {
-                    throw new IllegalArgumentException(
-                        "Bare LIMIT n without ORDER BY is only supported on SELECT statements: "
-                        + stripped);
-                }
                 s = injectTop(stripped, n);
             }
         }
@@ -387,8 +383,44 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         return s;
     }
 
+    /** A bare LIMIT (no OFFSET) rewrite is only valid on SELECT; fail fast on DML. */
+    static void requireSelectForLimit(String sql) {
+        if (!SELECT_HEAD.matcher(sql).find()) {
+            throw new IllegalArgumentException(
+                "Bare LIMIT without OFFSET is only supported on SELECT statements: " + sql);
+        }
+    }
+
+    /**
+     * Only a top-level ORDER BY counts: OFFSET/FETCH follows the outer statement's ORDER BY.
+     * An ORDER BY inside a subquery or CTE must not satisfy that requirement, otherwise the
+     * rewrite emits OFFSET/FETCH without a top-level ORDER BY (syntax error near 'OFFSET').
+     */
     static boolean hasOrderBy(String sql) {
-        return ORDER_BY.matcher(sql).find();
+        StringBuilder topLevel = new StringBuilder(sql.length());
+        int depth = 0;
+        boolean inQuote = false;
+        for (int i = 0; i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                inQuote = !inQuote;
+                topLevel.append(' ');
+                continue;
+            }
+            if (inQuote) {
+                continue;
+            }
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                if (depth > 0) {
+                    depth--;
+                }
+            } else if (depth == 0) {
+                topLevel.append(c);
+            }
+        }
+        return ORDER_BY.matcher(topLevel).find();
     }
 
     /** Inserts TOP (n) after the first SELECT / SELECT DISTINCT; only for unordered **literal** bare LIMIT (never call with ?). */
