@@ -90,7 +90,8 @@ data:
     
         # 缓冲区优化
         client_body_buffer_size 128k;
-        client_max_body_size 10m;
+        # 请求体上限统一在 server 级给（与后端 multipart 对齐），这里不再设值，避免两处数字互相矛盾
+        # client_max_body_size 10m;
         client_header_buffer_size 1k;
         large_client_header_buffers 4 4k;
     
@@ -184,7 +185,19 @@ data:
     
             error_page 502 503 /50x.html;
     
-            client_max_body_size 1200M;
+            # 与后端 spring.servlet.multipart.max-request-size(130MB) 对齐并留 multipart 协议开销；
+            # 业务层还有更小的限制（环境变量上传 10MB、智能体附件 128MB），错误由业务层返回更精确
+        # 后端 multipart 上限可被 spring_servlet_multipart_max_request_size 覆盖，
+        # 调它时必须同步改这三处（nginx.conf、nginx-https.conf、k8s ConfigMap）
+            client_max_body_size 132m;
+            # 超限时由 nginx 直接 413，默认响应是 HTML 页面，前端 handleError 解析不到 error_msg 就不弹提示；
+            # 这里返回与后端 MAX_UPLOAD_SIZE_EXCEEDED(openjiuwen.02001128) 同结构的 JSON
+            error_page 413 =413 /413.json;
+            location = /413.json {
+                internal;
+                default_type application/json;
+                return 413 '{"error_code":"openjiuwen.02001128","error_msg":"上传大小超出最大限制。","error_reason":"上传文件大小超出系统最大限制。","error_suggestion":"请检查上传文件的大小。"}';
+            }
             client_body_buffer_size 2048k;
             proxy_connect_timeout    600;
             proxy_read_timeout       600;
@@ -404,6 +417,7 @@ data:
             }
               # /v1/inner-tools/document/resolve-audio
               location ~^/v1/inner-tools/document/resolve-audio {
+              client_max_body_size 1200m;
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$runtime_backend:31014;
                 proxy_set_header Host $host;
@@ -514,6 +528,7 @@ data:
             }
             # /v1/inner-tools/document/create
             location ~^/v1/inner-tools/document/create {
+            client_max_body_size 1200m;
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$runtime_backend:31014;
                 proxy_set_header Host $host;
@@ -536,6 +551,7 @@ data:
             }
             # /v1/{project_id}/asr/short-audio
             location ~^/v1/.*/asr/short-audio {
+            client_max_body_size 1200m;
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$runtime_backend:31014;
                 proxy_set_header Host $host;
@@ -547,6 +563,7 @@ data:
             }
             # /v1/inner-tools/document/resolve
             location ~^/v1/inner-tools/document/resolve {
+            client_max_body_size 1200m;
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$runtime_backend:31014;
                 proxy_set_header Host $host;
@@ -558,6 +575,7 @@ data:
             }
             # /v1/inner-tools/file/resolve
             location ~^/v1/inner-tools/file/resolve {
+            client_max_body_size 1200m;
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$runtime_backend:31014;
                 proxy_set_header Host $host;
@@ -602,6 +620,7 @@ data:
             }
             # /v1/inner-tools/document/ocr-recognize
             location ~^/v1/inner-tools/document/ocr-recognize {
+            client_max_body_size 1200m;
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$runtime_backend:31014;
                 proxy_set_header Host $host;
@@ -668,6 +687,7 @@ data:
             }
             # /v1/{project_id}/agent-runtime/upload-file
         location ~^/v1/.*/agent-runtime/upload-file {
+        # multipart 上传：按 server 级 132m（业务层 128MB），与 docker 一致
                 include /home/conf/backend.conf;
                 rewrite ^/v1/([^/]+)/agent-runtime/upload-file$ /v1/$1/agent-manager/agents/upload-file break;
                 proxy_pass  $server_scheme://$manager_backend:31111;
@@ -763,6 +783,8 @@ data:
         location ~^/v1/agent-builder/chat/completions {
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$builder_backend:31015;
+                # 非 multipart 的 JSON 路径：base64 后可达 171MB，保留旧上限
+                client_max_body_size 1200m;
                 proxy_set_header Host $host;
                 proxy_set_header X-Real-IP $remote_addr;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -798,6 +820,8 @@ data:
         location ~^/v1/agent-builder/embeddings {
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$builder_backend:31015;
+                # 同上：非 multipart 的 JSON 路径，保留旧上限
+                client_max_body_size 1200m;
                 proxy_set_header Host $host;
                 proxy_set_header X-Real-IP $remote_addr;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -810,6 +834,8 @@ data:
         location ~^/v1/agent-builder/rerank {
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$builder_backend:31015;
+                # 同上：非 multipart 的 JSON 路径，保留旧上限
+                client_max_body_size 1200m;
                 proxy_set_header Host $host;
                 proxy_set_header X-Real-IP $remote_addr;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -842,6 +868,7 @@ data:
                 proxy_set_header Connection "";
             }
             location ~^/v2/.*/agent-runtime {
+            client_max_body_size 1200m;
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$runtime_backend:31014;
                 proxy_set_header Host $host;
@@ -852,6 +879,7 @@ data:
                 proxy_set_header Connection "";
             }
             location ~^/v1/.*/agent-runtime {
+            client_max_body_size 1200m;
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$runtime_backend:31014;
                 proxy_set_header Host $host;
@@ -874,6 +902,8 @@ data:
             location /v1 {
                 include /home/conf/backend.conf;
                 proxy_pass  $server_scheme://$manager_backend:31111;
+                # 这一层按 132m：multipart 上传与导入接口都在这里；大 JSON 路径由上面的显式 location 放宽
+                client_max_body_size 132m;
                 proxy_set_header Host $host;
                 proxy_set_header X-Real-IP $remote_addr;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
