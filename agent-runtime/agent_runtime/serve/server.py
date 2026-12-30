@@ -7,6 +7,7 @@ OLE FastAPI server — lightweight version of jiwen-server/serve/server.py
 import asyncio
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import opentelemetry.context as _otel_context
 _otel_runtime_ctx = getattr(_otel_context, '_RUNTIME_CONTEXT')
@@ -30,7 +31,11 @@ from agent_runtime.common.logging_context import (
 install_request_id_log_record_factory()
 install_log_formatter_patch()
 
-from storage import S3StorageProvider
+from storage import S3StorageProvider, set_settings as set_storage_settings
+from redis_spi import ScriptingCapability, accessor
+from redis_spi.exceptions import RedisConfigError, RedisError
+
+from agent_runtime.serve import asset_snapshot
 
 from agent_runtime.common import settings
 from agent_runtime.common.checkpointer_config import build_redis_checkpointer_config
@@ -177,6 +182,49 @@ def _build_log_config(
     }
 
 
+async def _init_runtime_redis(snapshot):
+    if snapshot is None:
+        client = await init_redis_provider()
+        if client is None:
+            raise RuntimeError("Redis client initialization failed, please check REDIS_* configuration")
+        try:
+            await client.ping()
+        except Exception as exc:
+            raise RuntimeError(f"Redis connection check failed: {exc}") from exc
+        return client
+
+    entries = tuple(snapshot.entries())
+    delay = 1
+    while True:
+        try:
+            client = await init_redis_provider()
+        except RuntimeError as exc:
+            # The shared bootstrap wraps connection/ACL errors for existing callers.
+            if not isinstance(exc.__cause__, RedisError):
+                raise
+            reason = type(exc.__cause__).__name__
+        else:
+            if client is None:
+                raise RedisConfigError("Redis is not configured for local asset cache")
+            redis = accessor.get_redis()
+            if not redis.supports(ScriptingCapability):
+                raise RedisConfigError("Local asset cache requires Redis scripting support")
+            try:
+                if not await redis.ping():
+                    raise RedisError("Redis ping returned false")
+                hits = 0
+                for entry in entries:
+                    hits += await entry.run(redis, "probe")
+            except RedisError as exc:
+                reason = type(exc).__name__
+            else:
+                logger.info("Local asset cache checked: entries=%s, hits=%s", len(entries), hits)
+                return client
+        logger.warning("Local asset cache not ready: %s; retrying in %ss", reason, delay)
+        await asyncio.sleep(delay)
+        delay = min(2 * delay, 10)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """define startup and shutdown logic here"""
@@ -204,21 +252,13 @@ async def lifespan(_app: FastAPI):
     _load_customer_header_profile()
     _register_customer_header_provider()
 
-    # 初始化 Redis 客户端（Redis Provider 适配层，Phase 2 过渡接线；
-    # 缺省 native = redis-py 直连，返回主池 redis-py 客户端供既有注入点消费）
-    redis_client = await init_redis_provider()
-
-    # 检查 Redis 连接是否正常
-    if redis_client is None:
-        raise RuntimeError(
-            "Redis client initialization failed, please check REDIS_* configuration"
-        )
-
-    try:
-        await redis_client.ping()
-        logger.info("Redis connection check passed")
-    except Exception as exc:
-        raise RuntimeError(f"Redis connection check failed: {exc}") from exc
+    storage_settings = settings.object_storage
+    set_storage_settings(lambda: settings.object_storage)
+    snapshot = None
+    if storage_settings.type.upper() == "LOCAL":
+        root = Path(storage_settings.local_base_path, storage_settings.local_bucket).resolve()
+        snapshot = await asyncio.to_thread(asset_snapshot.load_snapshot, root)
+    redis_client = await _init_runtime_redis(snapshot)
 
     # 启动终止广播订阅（终止接口：多实例取消信令，持有实例本地 task.cancel 尽力即时取消）
     cancel_subscriber_task = asyncio.create_task(
@@ -249,10 +289,8 @@ async def lifespan(_app: FastAPI):
         CheckpointerFactory.set_default_checkpointer(redis_checkpointer)
         logger.info("Redis checkpointer initialized and set as default (fast checkpointer disabled)")
 
-    # 初始化异步 S3 存储客户端（实现位于共享包 storage；先注入 OBS 配置再 initialize）
+    # Initialize the async S3 client; local assets use the storage settings registered above.
     try:
-        import storage as _storage
-        _storage.set_settings(lambda: settings.object_storage)
         s3_provider = S3StorageProvider.instance()
         await s3_provider.initialize()
         logger.info("S3 async storage client initialized")
@@ -337,9 +375,18 @@ async def lifespan(_app: FastAPI):
         from agent_runtime.serve.openapi_archiver import archive_openapi_docs
         archive_openapi_docs(_app)
 
+    if snapshot is not None:
+        from model_service import ports
+        from storage import get_storage_provider
+
+        ports.set_storage_provider(lambda: asset_snapshot.asset_storage(get_storage_provider()))
+        asset_snapshot.set_snapshot(snapshot)
     try:
         yield
     finally:
+        if snapshot is not None:
+            asset_snapshot.set_snapshot(None)
+            ports.set_storage_provider(None)
         # 停止终止广播订阅（先于 Redis 关闭）
         cancel_subscriber_task.cancel()
         try:

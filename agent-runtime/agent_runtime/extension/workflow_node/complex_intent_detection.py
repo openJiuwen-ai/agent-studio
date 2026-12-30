@@ -583,6 +583,7 @@ class ComplexIntentDetection(WorkflowComponent):
         from jiuwen.serve.controllers.execution.ir_converter import IRConverter
         from storage import get_storage_provider
         from agent_runtime.common.ir_interfaces import StorageConfigError, StorageReadError
+        from agent_runtime.serve.asset_snapshot import asset_storage
 
         ir_path = branch_config.ir_path
         if not ir_path:
@@ -590,7 +591,7 @@ class ComplexIntentDetection(WorkflowComponent):
             return
 
         try:
-            provider = get_storage_provider()
+            provider = asset_storage(get_storage_provider())
             ir_json_str = await provider.get_content(ir_path)
 
             import json

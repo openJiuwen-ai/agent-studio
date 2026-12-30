@@ -915,7 +915,9 @@ async def _load_ir_json(ir_path: str) -> dict:
 
     ir_runner 只做 dict → workflow；存储读取由 Runner 编排。
     """
-    provider = get_storage_provider()
+    from agent_runtime.serve.asset_snapshot import asset_storage
+
+    provider = asset_storage(get_storage_provider())
     try:
         ir_json_str = await provider.get_content(ir_path)
     except (StorageConfigError, StorageReadError) as e:

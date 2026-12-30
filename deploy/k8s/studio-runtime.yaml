@@ -316,9 +316,18 @@ spec:
             periodSeconds: 20
             successThreshold: 1
             failureThreshold: 5
-          startupProbe:
-            tcpSocket:
+          readinessProbe:
+            httpGet:
+              path: /v1/health
               port: 31014
+              scheme: HTTP
+            periodSeconds: 5
+            timeoutSeconds: 3
+          startupProbe:
+            httpGet:
+              path: /v1/health
+              port: 31014
+              scheme: HTTP
             initialDelaySeconds: 10
             timeoutSeconds: 30
             periodSeconds: 20

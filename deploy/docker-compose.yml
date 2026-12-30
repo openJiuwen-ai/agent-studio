@@ -402,7 +402,7 @@ services:
       minio:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/31014'"]
+      test: ["CMD-SHELL", "scheme=http; if [ \"$$HTTPS\" = true ]; then scheme=https; fi; curl -kfsS --max-time 4 \"$$scheme://127.0.0.1:31014/v1/health\" >/dev/null"]
       interval: 10s
       timeout: 5s
       retries: 30
