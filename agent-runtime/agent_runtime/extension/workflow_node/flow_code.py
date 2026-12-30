@@ -305,9 +305,8 @@ class FlowCode(WorkflowComponent):
                 "[FlowCode] exec_timeout=%s (from SECURITY_SANDBOX_TIMEOUT)",
                 exec_timeout,
             )
-            active_runner = self._code_runner
             try:
-                result_dict = await self._code_runner.run(
+                result_dict, function_log = await self._code_runner.run_with_log(
                     user_code=self._conf.code,
                     inputs=user_fields,
                     timeout=exec_timeout,
@@ -326,7 +325,7 @@ class FlowCode(WorkflowComponent):
                         f"Sandbox execution failed: {e}, fallback to local"
                     )
                     active_runner = self._get_local_runner()
-                    result_dict = await active_runner.run(
+                    result_dict, function_log = await active_runner.run_with_log(
                         user_code=self._conf.code,
                         inputs=user_fields,
                         timeout=exec_timeout,
@@ -335,7 +334,7 @@ class FlowCode(WorkflowComponent):
                     raise  # Re-raise for non-sandbox environments
 
             # 4.5 将 function_log（用户 print 输出）通过 tracer 发送到 onInvokeData
-            function_log = getattr(active_runner, "function_log", "")
+            # function_log 随 run_with_log 返回值带回，不再读共享 runner 实例属性
             if function_log:
                 try:
                     await session.trace(data={"function_log": function_log})

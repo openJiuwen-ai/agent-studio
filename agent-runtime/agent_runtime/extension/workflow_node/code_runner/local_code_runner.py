@@ -18,13 +18,17 @@ class LocalCodeRunner(CodeRunner):
 
     def __init__(self, code_operation):
         self._code_operation = code_operation
-        self.function_log: str = ""
 
     async def run(self, user_code: str, inputs: dict, timeout: int = 300) -> dict:
+        result_dict, _log = await self.run_with_log(user_code, inputs, timeout)
+        return result_dict
+
+    async def run_with_log(
+        self, user_code: str, inputs: dict, timeout: int = 300
+    ) -> tuple[dict, str]:
         wrapped_code = build_wrapped_code(user_code, inputs)
         result = await self._execute_wrapped_code(wrapped_code, timeout)
-        result_dict, self.function_log = parse_execution_result(result, runner_name="Code")
-        return result_dict
+        return parse_execution_result(result, runner_name="Code")
 
     async def _execute_wrapped_code(self, wrapped_code: str, timeout: int) -> Any:
         """通过 CodeOperation 执行包装后的代码（subprocess 方式）"""

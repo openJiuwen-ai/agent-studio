@@ -152,7 +152,7 @@ class TestFlowCodeSandboxFallback:
         flow_code = FlowCode(config)
 
         mock_runner = AsyncMock()
-        mock_runner.run = AsyncMock(return_value={"result": 1})
+        mock_runner.run_with_log = AsyncMock(return_value=({"result": 1}, ""))
         _set_code_runner(flow_code, mock_runner)
 
         mock_session = MagicMock()
@@ -171,7 +171,7 @@ class TestFlowCodeSandboxFallback:
                 context=mock_context,
             )
             assert result[USER_FIELDS] == {"result": 1}
-            mock_runner.run.assert_called_once()
+            mock_runner.run_with_log.assert_called_once()
 
     @staticmethod
     @pytest.mark.asyncio
@@ -183,11 +183,11 @@ class TestFlowCodeSandboxFallback:
         flow_code = FlowCode(config)
 
         mock_sandbox_runner = AsyncMock()
-        mock_sandbox_runner.run = AsyncMock(side_effect=RuntimeError("sandbox down"))
+        mock_sandbox_runner.run_with_log = AsyncMock(side_effect=RuntimeError("sandbox down"))
         _set_code_runner(flow_code, mock_sandbox_runner)
 
         mock_local_runner = AsyncMock()
-        mock_local_runner.run = AsyncMock(return_value={"result": "fallback"})
+        mock_local_runner.run_with_log = AsyncMock(return_value=({"result": "fallback"}, ""))
 
         mock_session = MagicMock()
         mock_session.get_component_id.return_value = "test"
@@ -209,7 +209,7 @@ class TestFlowCodeSandboxFallback:
                 context=mock_context,
             )
             assert result[USER_FIELDS] == {"result": "fallback"}
-            mock_local_runner.run.assert_called_once()
+            mock_local_runner.run_with_log.assert_called_once()
             mock_logger.warning.assert_any_call(
                 "Sandbox execution failed: sandbox down, fallback to local"
             )
@@ -224,7 +224,7 @@ class TestFlowCodeSandboxFallback:
         flow_code = FlowCode(config)
 
         mock_local_runner = AsyncMock()
-        mock_local_runner.run = AsyncMock(side_effect=RuntimeError("local error"))
+        mock_local_runner.run_with_log = AsyncMock(side_effect=RuntimeError("local error"))
         _set_code_runner(flow_code, mock_local_runner)
 
         mock_session = MagicMock()
@@ -252,11 +252,11 @@ class TestFlowCodeSandboxFallback:
         flow_code = FlowCode(config)
 
         mock_sandbox_runner = AsyncMock()
-        mock_sandbox_runner.run = AsyncMock(side_effect=RuntimeError("sandbox down"))
+        mock_sandbox_runner.run_with_log = AsyncMock(side_effect=RuntimeError("sandbox down"))
         _set_code_runner(flow_code, mock_sandbox_runner)
 
         mock_local_runner = AsyncMock()
-        mock_local_runner.run = AsyncMock(side_effect=RuntimeError("local also down"))
+        mock_local_runner.run_with_log = AsyncMock(side_effect=RuntimeError("local also down"))
 
         mock_session = MagicMock()
         mock_session.get_component_id.return_value = "test"
@@ -333,3 +333,37 @@ class TestFlowCodeInprocessMode:
             mock_settings.code_execution.local_exec_mode = "subprocess"
             with pytest.raises(Exception, match="flow_code_sys_op"):
                 _call_ensure_code_runner(flow_code)
+
+
+class TestFlowCodeFunctionLogFromRunWithLog:
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_function_log_returned_by_run_with_log_is_traced():
+        """function_log 随 run_with_log 返回值带回并传给 session.trace（不再读共享属性）。"""
+        config = FlowCodeConfig(
+            code="def main(args): return {'result': 1}",
+            exec_env="local",
+        )
+        flow_code = FlowCode(config)
+
+        mock_runner = AsyncMock()
+        mock_runner.run_with_log = AsyncMock(return_value=({"result": 1}, "hello-log"))
+        _set_code_runner(flow_code, mock_runner)
+
+        mock_session = MagicMock()
+        mock_session.get_component_id.return_value = "test"
+        mock_session.get_session_id.return_value = "sess"
+        mock_session.get_workflow_id.return_value = "wf"
+        mock_session.trace = AsyncMock()
+        mock_context = MagicMock()
+
+        with patch.object(flow_code, "_check_blacklist"):
+            from openjiuwen.core.common.constants.constant import USER_FIELDS
+
+            result = await flow_code.invoke(
+                inputs={USER_FIELDS: {}},
+                session=mock_session,
+                context=mock_context,
+            )
+            assert result[USER_FIELDS] == {"result": 1}
+            mock_session.trace.assert_any_await(data={"function_log": "hello-log"})
