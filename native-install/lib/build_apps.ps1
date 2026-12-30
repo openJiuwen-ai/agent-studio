@@ -101,6 +101,8 @@ $t = $t -replace 'server studio-builder:31015','server 127.0.0.1:31015'
 $t = $t -replace '/opt/cloud/wiseagent-nginx/nginx/dist/hws','@@BUNDLE_ROOT@@/app/frontend/dist/hws'
 $t = $t -replace '/opt/cloud/wiseagent-nginx/logs','@@BUNDLE_ROOT@@/logs'
 $t = $t -replace 'include       mime.types;','include @@BUNDLE_ROOT@@/config/mime.types;'
+# 原生包没有 /home/conf，cors.conf 随包放到 config/
+$t = $t -replace 'include /home/conf/cors.conf;','include @@BUNDLE_ROOT@@/config/cors.conf;'
 $t = $t -replace 'listen 80;','listen @@CONSOLE_PORT@@;'
 $t = $t -replace 'worker_processes auto;','worker_processes 1;'
 $t = $t -replace '(?m)^\s*use epoll;\s*$',''
@@ -108,5 +110,6 @@ $t = $t -replace '(?m)^\s*multi_accept on;\s*$',''
 # 无 BOM 写：nginx.conf.tmpl 是数据文件，BOM 会被 start 脚本读进 conf 致 nginx "unknown directive ﻿"。
 # PS5.1 Set-Content -Encoding UTF8 加 BOM，改用 .NET WriteAllText(UTF8Encoding $false)。
 [System.IO.File]::WriteAllText("$Staging\config\nginx.conf.tmpl", $t, (New-Object System.Text.UTF8Encoding $false))
+Copy-Item "$Workspace\deploy\config\cors.conf" "$Staging\config\cors.conf" -Force
 Copy-Item "$Workspace\deploy\init.sql" "$Staging\config\init.sql" -Force
 A-Log "应用产物构建完成。"

@@ -93,3 +93,5 @@ docker/.last-build.env
 # superpowers SDD workspaces
 .superpowers/
 docs/superpowers/
+# deploy.sh 按 .env 渲染出的运行时配置（不进库）
+deploy/.runtime/

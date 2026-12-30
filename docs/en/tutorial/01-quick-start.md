@@ -52,7 +52,7 @@ All commands below are executed in the project root directory.
 cp deploy/.env.template deploy/.env
 ```
 
-The default configuration uses built-in MySQL, Redis, and MinIO. If ports, passwords, or image repositories need adjustment, modify `deploy/.env` before building and deploying.
+The default configuration uses built-in MySQL, Redis, and MinIO. If ports, passwords, or image repositories need adjustment, modify `deploy/.env` before building and deploying. When the frontend and the gateway are on different origins, also list the frontend origins in `CORS_ALLOWED_ORIGINS` (comma-separated, `scheme://host[:port]`), otherwise the browser rejects the responses.
 
 ### 2. Compile Source and Prepare Docker Artifacts
 

@@ -8,7 +8,7 @@ openJiuwen AgentStudio — 原生（免容器）运行包
 -------
   .env                 运行配置（首次从 .env.template 复制；改端口/口令改这里）
   .env.template        配置模板
-  config/              应用配置（application-manager.yml、log4j2-manager.xml、nginx.conf.tmpl、init.sql、mime.types）
+  config/              应用配置（application-manager.yml、log4j2-manager.xml、nginx.conf.tmpl、cors.conf、init.sql、mime.types）
   app/                 应用产物
     manager/           studio-manager.jar + 依赖（Java manager，端口 31111）
     frontend/dist/hws/   前端构建产物（nginx 托管）

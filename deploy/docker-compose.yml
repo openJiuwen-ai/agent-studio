@@ -118,6 +118,8 @@ services:
       IFRAME_SSO_TOKEN_PARAM: ${IFRAME_SSO_TOKEN_PARAM:-}
     volumes:
       - ./config/nginx.conf:/home/conf/nginx.conf
+      # CORS 白名单与预检请求头由 deploy.sh 从 .env 生成到 .runtime/ 后挂进容器
+      - ./.runtime/cors.conf:/home/conf/cors.conf:ro
       - console_logs:/opt/cloud/wiseagent-nginx/logs
       # HTTPS启动：取消以下注释，并将证书文件放到 ./config/ 目录
       # - ./config/keypassfifo:/home/service/nginx/keypassfifo

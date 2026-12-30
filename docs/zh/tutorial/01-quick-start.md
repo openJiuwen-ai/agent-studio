@@ -52,7 +52,7 @@ docker compose version || docker-compose version
 cp deploy/.env.template deploy/.env
 ```
 
-默认配置使用内置 MySQL、Redis 和 MinIO。若端口、密码或镜像仓库需要调整，请在构建和部署前修改 `deploy/.env`。
+默认配置使用内置 MySQL、Redis 和 MinIO。若端口、密码或镜像仓库需要调整，请在构建和部署前修改 `deploy/.env`。前端与网关不同源时，还要在 `CORS_ALLOWED_ORIGINS` 里写上前端来源（逗号分隔，只写 `scheme://host[:port]`），否则浏览器会拒绝读取响应。
 
 ### 2. 编译源码并准备 Docker 制品
 
