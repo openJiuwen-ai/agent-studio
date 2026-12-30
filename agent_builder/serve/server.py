@@ -300,10 +300,6 @@ class ServerApp:
         )
         return self.app
 
-    def get_host_and_port(self):
-        """get host and port info"""
-        return self.host, self.port
-
     def __nat_of(self, nat_name: str, real):
         nat = self.server_config.get("nat") or dict()
         return nat.get(nat_name) or real
