@@ -1,17 +1,15 @@
 #  Copyright (c) Huawei Technologies Co., Ltd. 2023-2024. All rights reserved.
 
 """
-application
+被 FastAPI 外壳持有的 Flask 应用（prompt / mmapo 蓝图），启动入口见 EIBuilder.py。
 """
 
-import logging
 import os
 import time
 
 from agent_builder.serve.common.logger.log_init import init_logger
 from agent_builder.serve.server import ServerApp
 from flask import request, session, g
-from agent_builder.adapter.exception_bridge import JiuWenException
 from werkzeug.serving import WSGIRequestHandler
 
 SERVER_CONFIG_PATH = os.path.join(
@@ -82,33 +80,3 @@ def after_request(response):
     from agent_builder.adapter.request_context_bridge import get_request_id
     response.headers["X-Request-Id"] = get_request_id()
     return response
-
-
-def check_root():
-    """check is root"""
-    if os.name == "posix" and os.geteuid() == 0:
-        # 判断linux下启动用户
-        raise JiuWenException("please start with valid identity")
-
-
-def log_disable():
-    """disable flask default console logger"""
-    log = logging.getLogger("werkzeug")
-    log.disabled = True
-
-
-def run():
-    """
-    app 运行
-    """
-    log_disable()
-    check_root()
-    host, port = server_app.get_host_and_port()
-    if not isinstance(host, str):
-        raise JiuWenException("host should be a string")
-
-    app.run(host=host, port=port, ssl_context=server_app.http_ssl_context, debug=False)
-
-
-if __name__ == "__main__":
-    run()
