@@ -37,9 +37,10 @@ def _invalid(path: str, reason: str) -> InvalidAssetSnapshot:
 
 
 def _asset_path(root: Path, key: str) -> Path:
-    if (not isinstance(key, str) or not key or key == "." or "\\" in key or "\0" in key
-            or PurePosixPath(key).as_posix() != key or key.startswith("/")
-            or ".." in PurePosixPath(key).parts):
+    if not isinstance(key, str) or key in ("", ".") or any(char in key for char in ("\\", "\0")):
+        raise _invalid("manifest.json", "invalid relative asset path")
+    posix_path = PurePosixPath(key)
+    if posix_path.as_posix() != key or key.startswith("/") or ".." in posix_path.parts:
         raise _invalid("manifest.json", "invalid relative asset path")
     path = (root / key).resolve()
     if not path.is_relative_to(root):
@@ -144,9 +145,9 @@ class AssetSnapshot:
                 digest = self.digest(queue, path)
                 if queue == "metadata":
                     agent_id = PurePosixPath(path).parent.name
-                    if path != PublishVersionCache._build_obs_key(agent_id):
+                    if path != PublishVersionCache.build_obs_key(agent_id):
                         continue
-                    logical_key = PublishVersionCache._build_redis_key(agent_id)
+                    logical_key = PublishVersionCache.build_redis_key(agent_id)
                 else:
                     logical_key = runtime_cache_key(queue, path)
                 # A missing asset has no eligible field, but the key's permissions still matter.
@@ -256,7 +257,7 @@ def _latest_ir_paths(assets, documents):
         if asset.kind != "metadata":
             continue
         resource_id = PurePosixPath(path).parent.name
-        if path != PublishVersionCache._build_obs_key(resource_id):
+        if path != PublishVersionCache.build_obs_key(resource_id):
             continue
         if path not in documents:
             raise _invalid(path, "latest metadata missing")

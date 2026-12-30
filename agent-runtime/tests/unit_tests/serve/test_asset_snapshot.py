@@ -5,9 +5,10 @@ import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from redis_spi import accessor
 
 from agent_runtime.serve import asset_snapshot
-from agent_runtime.serve.asset_hash import AssetHashEntry
+from agent_runtime.serve.asset_hash import AssetHashEntry, runtime_cache_key
 from agent_runtime.serve.apis.publish_version_cache import PublishVersionCache
 from jiuwen.serve.controllers.execution.open_utils import CacheUtils
 from storage import StorageNotFoundError
@@ -121,7 +122,8 @@ def test_snapshot_validates_only_the_explicit_model_credential(tmp_path, auth_fi
 
     docs[_AUTH] = ("model_auth", bad_auth)
     _manifest(tmp_path, docs, resources=resources)
-    with pytest.raises(asset_snapshot.InvalidAssetSnapshot, match=r"caller/provider/auth\.json.*invalid credential format") as exc:
+    match = r"caller/provider/auth\.json.*invalid credential format"
+    with pytest.raises(asset_snapshot.InvalidAssetSnapshot, match=match) as exc:
         asset_snapshot.load_snapshot(tmp_path)
     assert "{invalid" not in str(exc.value)
 
@@ -208,13 +210,13 @@ async def test_cache_operations_address_only_current_field(monkeypatch, tmp_path
     asset_snapshot.set_snapshot(snapshot)
     command = AsyncMock(side_effect=[b"payload", 1, 1, 1])
     redis = Mock(as_capability=Mock(return_value=Mock(eval=command)))
+    monkeypatch.setattr(accessor, "get_redis", lambda: redis)
     cache = CacheUtils(1, False, "ir", redis_ttl=30)
-    cache._async_redis_cache = redis
     assert await cache.aget_with_source(_ROOT, should_refresh_ttl=True) == (b"payload", "redis")
     await cache.aput(_ROOT, b"next")
     await cache.apop(_ROOT)
     digest = snapshot.digest("ir", _ROOT)
-    entry = AssetHashEntry(cache._generate_unique_key(_ROOT), digest)
+    entry = AssetHashEntry(runtime_cache_key("ir", _ROOT), digest)
     assert [call.args[1:] for call in command.await_args_list] == [
         ([entry.key], ["get", digest]), ([entry.key], ["renew", digest, 30]),
         ([entry.key], ["put", digest, 30, b"next"]), ([entry.key], ["delete", digest]),

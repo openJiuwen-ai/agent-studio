@@ -55,11 +55,11 @@ class PublishVersionCache:
     """发布版本缓存 — 从 Redis/OBS 获取 latest 版本元数据。"""
 
     @staticmethod
-    def _build_redis_key(agent_id: str) -> str:
+    def build_redis_key(agent_id: str) -> str:
         return _REDIS_KEY_TEMPLATE % (agent_id, "latest")
 
     @staticmethod
-    def _build_obs_key(agent_id: str) -> str:
+    def build_obs_key(agent_id: str) -> str:
         return _OBS_KEY_TEMPLATE % (agent_id, agent_id)
 
     @classmethod
@@ -96,9 +96,9 @@ class PublishVersionCache:
                 return None
 
             redis_client = accessor.get_redis()
-            key = cls._build_redis_key(agent_id)
+            key = cls.build_redis_key(agent_id)
             if asset_snapshot.manages("metadata"):
-                entry = asset_snapshot.cache_entry("metadata", cls._build_obs_key(agent_id), key)
+                entry = asset_snapshot.cache_entry("metadata", cls.build_obs_key(agent_id), key)
                 raw = await entry.get(redis_client) if entry is not None else None
             else:
                 raw = await redis_client.get(key)
@@ -133,7 +133,7 @@ class PublishVersionCache:
             from storage import get_storage_provider
 
             provider = asset_snapshot.asset_storage(get_storage_provider())
-            obs_key = cls._build_obs_key(agent_id)
+            obs_key = cls.build_obs_key(agent_id)
             content = await provider.get_content(obs_key)
 
             if not content:
@@ -172,12 +172,12 @@ class PublishVersionCache:
                 return
 
             redis_client = accessor.get_redis()
-            key = cls._build_redis_key(agent_id)
+            key = cls.build_redis_key(agent_id)
             value = json.dumps(
                 metadata.model_dump(by_alias=True), ensure_ascii=False
             )
             if asset_snapshot.manages("metadata"):
-                entry = asset_snapshot.cache_entry("metadata", cls._build_obs_key(agent_id), key)
+                entry = asset_snapshot.cache_entry("metadata", cls.build_obs_key(agent_id), key)
                 if entry is None:
                     return
                 await entry.put(redis_client, value, _PUBLISH_CACHE_TTL)
