@@ -16,12 +16,11 @@ COM-05：conversation_id 按声明式路由来源矩阵解析（路径段 / 直�
 关联字段由当前 ContextVar 注入），不再依赖外层 ServerErrorMiddleware。
 
 SYNC-01 P3.2 adapt（2026-09-19）：
-- 保留新分支 sync_01 独有能力：OTel span 注入（_to_otel_trace_id + NonRecordingSpan
-  + otel_context.attach）、jiuwen request_ctx（set_x_request_id/execution_id）、
+- 保留新分支 sync_01 独有能力：OTel 上下文传播、jiuwen request_ctx（set_x_request_id/execution_id）、
   IR 加载缓存（ir_load_cache）、客户 header 分仓（customer_headers）、env_variables
   占位、effective userId 配置覆盖。
-- OTel trace_id 继续从 request_id 派生（D-A 决策 a：保留新 OTel 行为，业务
-  trace_id 独立选值；两者映射可核查，不假定字面同）。
+- OTel Trace ID 由真实上游或 SDK 创建；request_id 是独立业务关联 ID，
+  不再为指定 Trace ID 构造无法导出的父 Span。
 - error 收口（build_unhandled_error_response / _conflict_response）P5-R3
   （2026-09-21）已落地 COM-03 error_factory：build_unhandled_error_response
   → from_internal/build_json_response（openjiuwen.12100004 INTERNAL_ERROR 500），
@@ -58,10 +57,13 @@ except ImportError:
     # set_session_id 旧版不返回 token → trace_token=None → reset 跳过（middleware 已检查 None）
     def reset_session_id(_token):
         pass
-from agent_runtime.observability.otel_parent_flags import resolve_injected_trace_flags
-from opentelemetry import context as otel_context, trace as otel_trace
-from opentelemetry.trace import SpanContext, TraceState
-from opentelemetry.trace.span import NonRecordingSpan
+from opentelemetry import context as otel_context
+from opentelemetry import trace as otel_trace
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+from agent_runtime.observability.otel_parent_flags import (
+    sanitize_inbound_parent_context,
+)
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -84,6 +86,26 @@ def _valid_header(value: str | None) -> bool:
     if not value or len(value) > 64:
         return False
     return frozenset(value) <= _ALLOWED_HEADER_CHARS
+
+
+def _extract_inbound_otel_context(headers):
+    """提取入站 traceparent/tracestate 为 OTel 上下文。
+
+    若已有本地活动 Span（如全局 ASGI 自动埋点创建的 HTTP server span），
+    保留该 Span 作为父级，不用入站头覆盖它，避免业务 Span 成为 server span
+    的兄弟节点；仅在无本地活动 Span 时从请求头建立远端父上下文。
+    随后统一应用零采样策略（OTEL_SAMPLE_RATE=0 清除活动父 Span 的 SAMPLED
+    标志，本地 server span 与远端父均适用）。
+    """
+    current = otel_context.get_current()
+    current_span_ctx = otel_trace.get_current_span(current).get_span_context()
+    if current_span_ctx.is_valid and not current_span_ctx.is_remote:
+        extracted = current
+    else:
+        extracted = TraceContextTextMapPropagator().extract(
+            carrier=headers, context=current
+        )
+    return sanitize_inbound_parent_context(extracted)
 
 
 def _to_otel_trace_id(trace_id_str: str) -> int:
@@ -239,20 +261,14 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             _jiuwen_ctx_token = _jiuwen_request_ctx.set({})
             set_x_request_id(request_id)
             set_x_execution_id(execution_id)
-            # 注入 OTel 上下文，使 openjiuwen 创建的 span 继承业务关联 trace_id
-            # （D-A：OTel trace 从 request_id 派生，业务 trace_id 独立选值）
-            # TraceFlags 必须按 OTEL_SAMPLE_RATE 决策：硬编码 SAMPLED 会让
-            # ParentBased 采样器跟随父决策，导致采样率 0 被静默绕过（#1644/#1713）。
-            _otel_trace_id = _to_otel_trace_id(request_id)
-            _otel_span_ctx = SpanContext(
-                trace_id=_otel_trace_id,
-                span_id=int(uuid.uuid4().hex[:16], 16),
-                is_remote=False,
-                trace_flags=resolve_injected_trace_flags(_otel_trace_id),
-                trace_state=TraceState(),
+            # Preserve a real upstream parent, if present. Without one, the SDK
+            # starts an actual root span. A random NonRecordingSpan would never
+            # be exported and makes every local trace appear to have no root.
+            # 已有本地活动 Span（ASGI 埋点 server span）时保留之；OTEL_SAMPLE_RATE=0
+            # 时清除入站 SAMPLED 标志，禁止上游绕过本地零采样。
+            _otel_token = otel_context.attach(
+                _extract_inbound_otel_context(request.headers)
             )
-            _otel_span = NonRecordingSpan(_otel_span_ctx)
-            _otel_token = otel_context.attach(otel_trace.set_span_in_context(_otel_span))
             request_token = _request_ctx.set(ctx)
             trace_token = set_session_id(trace_id)
             # 业务关联 ID（TraceID 头）：供根 Span 写 openjiuwen.correlation.id。

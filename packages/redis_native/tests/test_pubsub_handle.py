@@ -189,3 +189,17 @@ class TestLifecycle:
             asyncio.run(handle.aclose())
         # 底层已标记关闭（尽力而为口径），失败已上抛
         assert fake.closed is True
+
+    @staticmethod
+    def test_aclose_cancellation_still_closes_owner():
+        """pubsub.aclose 被取消时仍须执行 close_owner，且原样传播取消。"""
+        fake = FakePubSub(aclose_error=asyncio.CancelledError())
+        calls = []
+
+        async def _owner() -> None:
+            calls.append("owner")
+
+        handle = NativePubSubHandle(fake, close_owner=_owner)
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(handle.aclose())
+        assert calls == ["owner"]

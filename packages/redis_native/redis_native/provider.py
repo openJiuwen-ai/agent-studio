@@ -4,8 +4,9 @@
 
 装配（设计文档 §4.3 独立池约定）：
   - single/sentinel：业务主池 + 订阅独立池 + 阻塞独立池（三个客户端实例）；
-  - cluster：共享主池（redis-py cluster 自带节点级连接管理，另建实例的代价
-    是重复拓扑发现）——Phase 4 复评；
+  - cluster：主池共享（redis-py cluster 自带节点级连接管理）；订阅走
+    ClusterPubSubSubscriber 按节点轮换建单节点连接（规避 redis-py < 8.0.0
+    异步 RedisCluster 无 pubsub()）；阻塞命令仍共享主池；
   - 阻塞池客户端 ``socket_timeout=None``：socket_timeout（默认 5s）不得
     先于 BLPOP 自身超时截断阻塞读。
 
@@ -20,10 +21,14 @@ from typing import Any
 
 from redis_native.capabilities import SUPPORTED_CAPABILITIES
 from redis_native.client import NativeRedisClient
-from redis_native.connection import build_async_client, should_use_independent_pool
+from redis_native.connection import (
+    ClusterPubSubSubscriber,
+    build_async_client,
+    should_use_independent_pool,
+)
 from redis_native.error_mapping import REDIS_PY_ERRORS, translate_error
 
-from redis_spi.config import RedisProviderSettings
+from redis_spi.config import RedisMode, RedisProviderSettings
 from redis_spi.exceptions import RedisConfigError
 from redis_spi.factory import RedisProvider
 from redis_spi.protocols import RedisClient
@@ -54,6 +59,12 @@ class NativeRedisProvider(RedisProvider):
                 socket_timeout=None,
             )
             underlying.extend((subscriber, blocking))
+        elif settings.mode is RedisMode.CLUSTER:
+            # 集群主池 RedisCluster 在 redis-py < 8.0.0 无 pubsub()：订阅延迟经
+            # ClusterPubSubSubscriber 按节点轮换建单节点连接（惰性建连，启动期
+            # 不额外创建客户端；生命周期随 provider.stop 关闭残余连接）。
+            subscriber = ClusterPubSubSubscriber(settings)
+            underlying.append(subscriber)
         self._client = NativeRedisClient(
             main,
             subscriber=subscriber,

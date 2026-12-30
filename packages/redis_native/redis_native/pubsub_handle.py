@@ -36,8 +36,11 @@ _WAIT_SUBSCRIBED_INTERVAL = 0.05
 class NativePubSubHandle:
     """PubSubHandle 协议实现（订阅连接来自独立订阅池）。"""
 
-    def __init__(self, pubsub: Any) -> None:
+    def __init__(
+        self, pubsub: Any, *, close_owner: Any = None
+    ) -> None:
         self._pubsub = pubsub
+        self._close_owner = close_owner
         self._closed = False
 
     @spi_command("subscribe")
@@ -74,10 +77,24 @@ class NativePubSubHandle:
         if self._closed:
             return
         self._closed = True
+        first_exc: BaseException | None = None
         try:
             await self._pubsub.aclose()
         except REDIS_PY_ERRORS as exc:
-            raise translate_error(exc, operation="pubsub.aclose") from exc
+            first_exc = exc
+        finally:
+            # finally 保证取消（CancelledError）路径也释放 close_owner：
+            # 否则集群单节点客户端滞留订阅器 _open_clients 直到 provider 关闭
+            if self._close_owner is not None:
+                try:
+                    await self._close_owner()
+                except REDIS_PY_ERRORS as exc:
+                    if first_exc is None:
+                        first_exc = exc
+        if first_exc is not None:
+            raise translate_error(
+                first_exc, operation="pubsub.aclose"
+            ) from first_exc
 
     # ---------------------------------------------------------------- internal
 

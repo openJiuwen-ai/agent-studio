@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import time
@@ -44,29 +43,10 @@ from agent_runtime.common.trace_compat import create_workflow_session_with_trace
 from agent_runtime.error_contract.factory import is_plugin_response_format_error
 
 try:
-    from opentelemetry import trace as otel_trace
     from opentelemetry import context as otel_context
-    from opentelemetry.trace import SpanContext, TraceState
-    from opentelemetry.trace.span import NonRecordingSpan
-    from agent_runtime.observability.otel_parent_flags import resolve_injected_trace_flags
     _HAS_OTEL = True
 except ImportError:
     _HAS_OTEL = False
-
-
-def _to_otel_trace_id(trace_id_str: str) -> int:
-    """Convert a string to a valid OTel 128-bit trace_id.
-
-    OTel trace_id must be 32 hex chars (128-bit). If the input is already
-    32 hex, use it directly; otherwise hash with md5 to get 32 hex chars.
-    """
-    _HEX_CHARS = set("0123456789abcdefABCDEF")
-    if len(trace_id_str) == 32 and all(ch in _HEX_CHARS for ch in trace_id_str):
-        val = int(trace_id_str, 16)
-        if val != 0:
-            return val
-    return int(hashlib.md5(trace_id_str.encode()).hexdigest(), 16)
-
 
 
 from agent_runtime.common.logging_context import apply_template_masking_patch
@@ -478,8 +458,13 @@ class WorkflowRunner:
         t_session = time.perf_counter()
         # Outer try/finally ensures OTel context token is always detached,
         # even if client disconnects at early yield points (start/workflow_start).
+        otel_token = None
         try:
-            otel_token = None
+            # Scope SDK context changes to this generator, including early close.
+            # A business trace ID alone is not an OTel parent SpanContext.
+            otel_token = (
+                otel_context.attach(otel_context.get_current()) if _HAS_OTEL else None
+            )
             # 恢复段 exec_id：建 session 前读取一次，inputs 构建时复用
             saved_exec_id = None
             if is_interrupted:
@@ -493,20 +478,8 @@ class WorkflowRunner:
                     f"redis_get_exec_id|{round((time.perf_counter() - t_redis_get) * 1000)}"
                 )
                 if saved_trace_id:
-                    # Update current OTel context to use saved_trace_id
-                    if _HAS_OTEL:
-                        # 与 middleware 一致：父 TraceFlags 跟随 OTEL_SAMPLE_RATE，
-                        # 禁止硬编码 SAMPLED 绕过采样率 0（#1644/#1713）。
-                        _otel_trace_id = _to_otel_trace_id(saved_trace_id)
-                        _otel_span_ctx = SpanContext(
-                            trace_id=_otel_trace_id,
-                            span_id=int(uuid.uuid4().hex[:16], 16),
-                            is_remote=False,
-                            trace_flags=resolve_injected_trace_flags(_otel_trace_id),
-                            trace_state=TraceState(),
-                        )
-                        _otel_span = NonRecordingSpan(_otel_span_ctx)
-                        otel_token = otel_context.attach(otel_trace.set_span_in_context(_otel_span))
+                    # Reuse the business trace ID and the SDK handler's actual
+                    # cached root, never manufacture an unexported parent ID.
                     session = create_workflow_session_with_trace(
                         session_id=session_id, trace_id=saved_trace_id,
                         execution_id=saved_exec_id or exec_id, **(env_scope or {}),
@@ -807,7 +780,7 @@ class WorkflowRunner:
                     "createdTime": int(time.time() * 1000),
                 }
         finally:
-            # Detach OTel context token if we attached one (QA resume)
+            # Restore the incoming context, including on generator close.
             if otel_token is not None:
                 otel_context.detach(otel_token)
 
@@ -835,7 +808,6 @@ class WorkflowRunner:
         使用 IRConverter.create_single_component() + SingleComponentDebugWrapper
         直接调用组件的 on_invoke/on_stream，不走 workflow.stream()。
         """
-        import uuid
         from jiuwen.extension.wrapper.single_component_debug_wrapper import (
             SingleComponentDebugWrapper,
         )
