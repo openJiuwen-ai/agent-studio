@@ -75,22 +75,31 @@ def test_manifest_path_must_be_inside_root(tmp_path, path):
         asset_snapshot.load_snapshot(tmp_path)
 
 
-def test_derived_cache_tracks_transitive_child_and_platform_credentials(tmp_path):
+def test_derived_cache_tracks_transitive_child_without_unrelated_platform_auth(tmp_path):
     root = {"components": [{"type": "jiuwen.subWorkflow", "configs": {"reference": {"path": _CHILD}}}]}
     child = {"model": {"modelName": "model|alias", "extension": {"authId": "auth"}}}
+    unrelated_auth = "model-auth/auth/other/provider/auth.json"
     docs = {
         _ROOT: ("workflow_ir", root),
         _CHILD: ("workflow_ir", child),
         _MODEL: ("model_service", {"data": {"project_id": "SYSTEM", "provider_id": "provider"}}),
         _AUTH: ("model_auth", {}),
+        unrelated_auth: ("model_auth", {}),
     }
     _manifest(tmp_path, docs)
     before = asset_snapshot.load_snapshot(tmp_path)
-    docs[_AUTH] = ("model_auth", {"id": "rotated"})
+    docs[unrelated_auth] = ("model_auth", {"id": "rotated"})
     _manifest(tmp_path, docs)
     after = asset_snapshot.load_snapshot(tmp_path)
-    assert before.digest("ir", _ROOT) == after.digest("ir", _ROOT)
-    assert before.digest("workflow", _ROOT) != after.digest("workflow", _ROOT)
+    assert before.digest("model_auth", unrelated_auth) != after.digest("model_auth", unrelated_auth)
+    assert before.digest("workflow", _ROOT) == after.digest("workflow", _ROOT)
+
+    docs[_CHILD] = ("workflow_ir", {**child, "changed": True})
+    _manifest(tmp_path, docs)
+    changed_child = asset_snapshot.load_snapshot(tmp_path)
+    assert after.digest("ir", _ROOT) == changed_child.digest("ir", _ROOT)
+    assert after.digest("workflow", _ROOT) != changed_child.digest("workflow", _ROOT)
+
     docs.pop(_CHILD)
     _manifest(tmp_path, docs)
     assert asset_snapshot.load_snapshot(tmp_path).digest("workflow", _ROOT) is None

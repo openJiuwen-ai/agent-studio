@@ -100,11 +100,9 @@ def _dependency_fields(assets: dict, documents: dict) -> dict[str, str]:
                 edges[path] = {MODEL_PATH % model_id for model_id in ids if model_id}
             else:
                 project, provider = data.get("project_id"), data.get("provider_id")
-                # Platform credentials are selected by caller project at invocation time.
-                edges[path] = {
-                    auth for owner, auth in model_auth.get(provider, ())
-                    if project in PLATFORM_PROJECT_IDS or owner == project
-                }
+                # Platform credentials are request-scoped and cached separately by auth path.
+                if project not in PLATFORM_PROJECT_IDS:
+                    edges[path] = {auth for owner, auth in model_auth.get(provider, ()) if owner == project}
 
     fields = {}
     for root in edges.keys() & {path for path, asset in assets.items() if asset.kind in _IR_TYPES}:
