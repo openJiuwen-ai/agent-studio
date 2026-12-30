@@ -171,7 +171,7 @@ Create `VendorSqlRewriteInterceptor.java` (a fully runnable SQL Server version; 
 > - Literal-only `LIMIT n`, no ordering → rewrite as `SELECT TOP (n) …` (inserted after the first `SELECT`/`SELECT DISTINCT`)  
 > - Parameterized-only `LIMIT ?`, no ordering → **do not** rewrite to `TOP (?)` (the `?` would move to the front of the statement and earlier condition parameters would bind incorrectly); rewrite to `ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY`, keeping the placeholder at the end  
 > - `LIMIT … OFFSET …` or `LIMIT offset,count` with no ordering → first add `ORDER BY (SELECT NULL)`, then `OFFSET/FETCH` (arbitrary-row semantics, close to MySQL's unordered LIMIT)  
-> - A bare `LIMIT n`/`LIMIT ?` is only rewritten on `SELECT` statements; `UPDATE`/`DELETE ... LIMIT n` throws `IllegalArgumentException` on purpose (the rewrite would either widen the affected rows or emit invalid SQL Server syntax). Use an external Mapper for such DML.   
+> - A bare `LIMIT n`/`LIMIT ?` is only rewritten when the statement (or subquery) is `SELECT` or `INSERT ... SELECT`; `UPDATE`/`DELETE ... LIMIT n` throws `IllegalArgumentException` on purpose (the rewrite would either widen the affected rows or emit invalid SQL Server syntax). Use an external Mapper for such DML.   
 >
 > **Time functions / timezone policy**: the product defaults to `spring.jackson.time-zone: GMT+8`. MySQL `NOW()` generally follows the wall-clock time of the **session/database timezone**. The examples in this guide rewrite `NOW()` to **`SYSDATETIME()`** (SQL Server instance local time); configure the target database timezone (or the container `TZ`) to the same **GMT+8** as the application to avoid silent drift in created/updated timestamps. If you insist on storing UTC in the database, use `SYSUTCDATETIME()` instead, but you must also interpret Jackson/business display consistently as UTC and change the time functions in the external Mappers. `FROM_UNIXTIME`/`DATEADD` operate on **Unix epoch seconds** (UTC origin), which is a separate concern from "whether `NOW` uses local time or UTC" — do not mix them up.  
 >
@@ -377,7 +377,7 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
             } else if (ordered) {
                 s = m.replaceAll("OFFSET 0 ROWS FETCH NEXT $1 ROWS ONLY");
             } else {
-                s = injectTop(stripped, n);
+                s = injectTop(stripped, n, limitPos);
             }
         }
         if (FETCH_NEXT_ZERO.matcher(s).find()) {
@@ -420,16 +420,49 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
     }
 
     /**
+     * Strips leading whitespace and SQL comments (block comments and -- line comments)
+     * so statement-head checks see the first keyword, not a leading hint comment.
+     */
+    static String stripLeadingComments(String sql) {
+        int i = 0;
+        while (i < sql.length()) {
+            char c = sql.charAt(i);
+            if (Character.isWhitespace(c)) {
+                i++;
+            } else if (sql.startsWith("/*", i)) {
+                int end = sql.indexOf("*/", i + 2);
+                if (end < 0) {
+                    return "";
+                }
+                i = end + 2;
+            } else if (sql.startsWith("--", i)) {
+                int end = sql.indexOf('\n', i + 2);
+                if (end < 0) {
+                    return "";
+                }
+                i = end + 1;
+            } else {
+                break;
+            }
+        }
+        return sql.substring(i);
+    }
+
+    /**
      * A bare LIMIT rewrite is only valid when the statement containing it (the query
-     * level at {@code pos}, possibly a subquery) is a SELECT; fail fast on DML.
+     * level at {@code pos}, possibly a subquery) is a SELECT or INSERT ... SELECT;
+     * fail fast on other DML (UPDATE/DELETE ... LIMIT).
      */
     static void requireSelectForLimit(String sql, int pos) {
         int start = enclosingStart(sql, pos);
-        String block = sql.substring(start).trim().toLowerCase();
-        if (!block.startsWith("select") && !block.startsWith("with")) {
+        String block = sql.substring(start);
+        String head = stripLeadingComments(block).toLowerCase();
+        boolean selectOrCte = head.startsWith("select") || head.startsWith("with");
+        boolean insertSelect = head.startsWith("insert")
+            && SELECT_HEAD.matcher(block).find();
+        if (!selectOrCte && !insertSelect) {
             throw new IllegalArgumentException(
-                "Bare LIMIT without OFFSET is only supported on SELECT statements: "
-                + sql.substring(start));
+                "Bare LIMIT without OFFSET is only supported on SELECT statements: " + block);
         }
     }
 
@@ -468,9 +501,48 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         return ORDER_BY.matcher(topLevel).find();
     }
 
-    /** Inserts TOP (n) after the first SELECT / SELECT DISTINCT; only for unordered **literal** bare LIMIT (never call with ?). */
-    static String injectTop(String sql, String n) {
-        Matcher sel = SELECT_HEAD.matcher(sql);
+    /**
+     * Inserts TOP (n) after the first top-level SELECT / SELECT DISTINCT of the query level
+     * that owns the LIMIT (never call with ?). Nested subquery SELECTs and the SELECT inside
+     * a CTE are not injection points, so INSERT ... SELECT and WITH ... SELECT keep TOP on
+     * the query that owns the LIMIT.
+     */
+    static String injectTop(String sql, String n, int limitPos) {
+        int start = enclosingStart(sql, limitPos);
+        StringBuilder shallow = new StringBuilder(sql.length());
+        int depth = 0;
+        boolean inQuote = false;
+        for (int i = 0; i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (i < start) {
+                shallow.append(' ');
+                continue;
+            }
+            if (inQuote) {
+                if (c == '\'') {
+                    inQuote = false;
+                }
+                shallow.append(' ');
+                continue;
+            }
+            if (c == '\'') {
+                inQuote = true;
+                shallow.append(' ');
+            } else if (c == '(') {
+                depth++;
+                shallow.append(' ');
+            } else if (c == ')') {
+                if (depth > 0) {
+                    depth--;
+                }
+                shallow.append(' ');
+            } else if (depth > 0) {
+                shallow.append(' ');
+            } else {
+                shallow.append(c);
+            }
+        }
+        Matcher sel = SELECT_HEAD.matcher(shallow);
         if (!sel.find()) {
             return sql;
         }
