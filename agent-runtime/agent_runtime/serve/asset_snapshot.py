@@ -85,27 +85,15 @@ def _references(document: dict):
 
 
 def _dependency_fields(assets: dict, documents: dict) -> dict[str, str]:
-    model_auth = {}
-    for path, asset in assets.items():
-        if asset.kind == "model_auth":
-            parts = path.split("/")
-            if len(parts) == 5:
-                model_auth.setdefault(parts[3], []).append((parts[2], path))
-
+    # Credentials are resolved at invocation time and cached separately by auth path.
     edges = {}
     for path, document in documents.items():
         if assets[path].kind in _IR_TYPES:
             edges[path] = set(_references(document)) - {path}
-        elif assets[path].kind == "model_service":
+        elif assets[path].kind == "model_service" and document.get("type") == "router":
             data = document.get("data") or {}
-            if document.get("type") == "router":
-                ids = (data.get("service_id_list") or "").split(",")
-                edges[path] = {MODEL_PATH % model_id for model_id in ids if model_id}
-            else:
-                project, provider = data.get("project_id"), data.get("provider_id")
-                # Platform credentials are request-scoped and cached separately by auth path.
-                if project not in PLATFORM_PROJECT_IDS:
-                    edges[path] = {auth for owner, auth in model_auth.get(provider, ()) if owner == project}
+            ids = (data.get("service_id_list") or "").split(",")
+            edges[path] = {MODEL_PATH % model_id for model_id in ids if model_id}
 
     fields = {}
     for root in edges.keys() & {path for path, asset in assets.items() if asset.kind in _IR_TYPES}:

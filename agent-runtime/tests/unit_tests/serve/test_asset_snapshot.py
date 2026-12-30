@@ -137,30 +137,38 @@ def test_manifest_path_must_be_inside_root(tmp_path, path):
         asset_snapshot.load_snapshot(tmp_path)
 
 
-def test_derived_cache_tracks_transitive_child_without_unrelated_platform_auth(tmp_path):
+@pytest.mark.parametrize("model_project", ["SYSTEM", "caller"])
+def test_derived_cache_tracks_transitive_child_but_not_credentials(tmp_path, model_project):
     root = {"components": [{"type": "jiuwen.subWorkflow", "configs": {"reference": {"path": _CHILD}}}]}
     child = {"model": {"modelName": "model|alias", "extension": {"authId": "auth"}}}
-    unrelated_auth = "model-auth/auth/other/provider/auth.json"
+    unrelated_auth = "model-auth/auth/caller/provider/other.json"
+    model = {"data": {"project_id": model_project, "provider_id": "provider"}}
     docs = {
         _ROOT: ("workflow_ir", root),
         _CHILD: ("workflow_ir", child),
-        _MODEL: ("model_service", {"data": {"project_id": "SYSTEM", "provider_id": "provider"}}),
+        _MODEL: ("model_service", model),
         _AUTH: ("model_auth", {}),
         unrelated_auth: ("model_auth", {}),
     }
     _manifest(tmp_path, docs)
     before = asset_snapshot.load_snapshot(tmp_path)
-    docs[unrelated_auth] = ("model_auth", {"id": "rotated"})
+    for auth_path in (unrelated_auth, _AUTH):
+        docs[auth_path] = ("model_auth", {"id": "rotated"})
+        _manifest(tmp_path, docs)
+        after = asset_snapshot.load_snapshot(tmp_path)
+        assert before.digest("model_auth", auth_path) != after.digest("model_auth", auth_path)
+        assert before.digest("workflow", _ROOT) == after.digest("workflow", _ROOT)
+
+    docs[_MODEL] = ("model_service", {**model, "changed": True})
     _manifest(tmp_path, docs)
-    after = asset_snapshot.load_snapshot(tmp_path)
-    assert before.digest("model_auth", unrelated_auth) != after.digest("model_auth", unrelated_auth)
-    assert before.digest("workflow", _ROOT) == after.digest("workflow", _ROOT)
+    changed_model = asset_snapshot.load_snapshot(tmp_path)
+    assert before.digest("workflow", _ROOT) != changed_model.digest("workflow", _ROOT)
 
     docs[_CHILD] = ("workflow_ir", {**child, "changed": True})
     _manifest(tmp_path, docs)
     changed_child = asset_snapshot.load_snapshot(tmp_path)
-    assert after.digest("ir", _ROOT) == changed_child.digest("ir", _ROOT)
-    assert after.digest("workflow", _ROOT) != changed_child.digest("workflow", _ROOT)
+    assert before.digest("ir", _ROOT) == changed_child.digest("ir", _ROOT)
+    assert changed_model.digest("workflow", _ROOT) != changed_child.digest("workflow", _ROOT)
 
     docs.pop(_CHILD)
     _manifest(tmp_path, docs)
