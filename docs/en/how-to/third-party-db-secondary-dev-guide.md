@@ -171,6 +171,7 @@ Create `VendorSqlRewriteInterceptor.java` (a fully runnable SQL Server version; 
 > - Literal-only `LIMIT n`, no ordering → rewrite as `SELECT TOP (n) …` (inserted after the first `SELECT`/`SELECT DISTINCT`)  
 > - Parameterized-only `LIMIT ?`, no ordering → **do not** rewrite to `TOP (?)` (the `?` would move to the front of the statement and earlier condition parameters would bind incorrectly); rewrite to `ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY`, keeping the placeholder at the end  
 > - `LIMIT … OFFSET …` or `LIMIT offset,count` with no ordering → first add `ORDER BY (SELECT NULL)`, then `OFFSET/FETCH` (arbitrary-row semantics, close to MySQL's unordered LIMIT)  
+> - A bare `LIMIT n`/`LIMIT ?` is only rewritten on `SELECT` statements; `UPDATE`/`DELETE ... LIMIT n` throws `IllegalArgumentException` on purpose (the rewrite would either widen the affected rows or emit invalid SQL Server syntax). Use an external Mapper for such DML.   
 >
 > **Time functions / timezone policy**: the product defaults to `spring.jackson.time-zone: GMT+8`. MySQL `NOW()` generally follows the wall-clock time of the **session/database timezone**. The examples in this guide rewrite `NOW()` to **`SYSDATETIME()`** (SQL Server instance local time); configure the target database timezone (or the container `TZ`) to the same **GMT+8** as the application to avoid silent drift in created/updated timestamps. If you insist on storing UTC in the database, use `SYSUTCDATETIME()` instead, but you must also interpret Jackson/business display consistently as UTC and change the time functions in the external Mappers. `FROM_UNIXTIME`/`DATEADD` operate on **Unix epoch seconds** (UTC origin), which is a separate concern from "whether `NOW` uses local time or UTC" — do not mix them up.  
 >
@@ -195,7 +196,9 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Properties;
 import java.util.regex.Matcher;
@@ -341,7 +344,7 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         // still requires swapLimitOffsetParameterOrder afterwards.
         Matcher m = LIMIT_OFFSET.matcher(s);
         if (m.find()) {
-            String tail = hasOrderBy(s)
+            String tail = hasOrderBy(s, m.start())
                 ? "OFFSET $2 ROWS FETCH NEXT $1 ROWS ONLY"
                 : "ORDER BY (SELECT NULL) OFFSET $2 ROWS FETCH NEXT $1 ROWS ONLY";
             return m.replaceAll(tail);
@@ -349,7 +352,7 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         // MySQL LIMIT offset,count → parameter order is already (offset,count), matching OFFSET/FETCH; no remapping needed
         m = LIMIT_COMMA.matcher(s);
         if (m.find()) {
-            String tail = hasOrderBy(s)
+            String tail = hasOrderBy(s, m.start())
                 ? "OFFSET $1 ROWS FETCH NEXT $2 ROWS ONLY"
                 : "ORDER BY (SELECT NULL) OFFSET $1 ROWS FETCH NEXT $2 ROWS ONLY";
             return m.replaceAll(tail);
@@ -357,19 +360,21 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         m = LIMIT_ONLY.matcher(s);
         if (m.find()) {
             String n = m.group(1);
+            int limitPos = m.start();
             String stripped = m.replaceFirst("");
             // A bare LIMIT (no OFFSET) can only be rewritten on SELECT statements.
             // On UPDATE/DELETE ... LIMIT n, deleting or relocating the LIMIT either
             // widens the affected rows or yields SQL Server syntax errors — fail fast
             // on the original SQL instead of silently changing semantics.
-            requireSelectForLimit(stripped);
+            requireSelectForLimit(s, limitPos);
+            boolean ordered = hasOrderBy(s, limitPos);
             if ("?".equals(n)) {
                 // Parameterized bare LIMIT ?: the placeholder must stay at the end;
                 // injectTop would move the ? to the SELECT head
-                s = m.replaceAll(hasOrderBy(s)
+                s = m.replaceAll(ordered
                     ? "OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY"
                     : "ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY");
-            } else if (hasOrderBy(s)) {
+            } else if (ordered) {
                 s = m.replaceAll("OFFSET 0 ROWS FETCH NEXT $1 ROWS ONLY");
             } else {
                 s = injectTop(stripped, n);
@@ -383,25 +388,65 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         return s;
     }
 
-    /** A bare LIMIT (no OFFSET) rewrite is only valid on SELECT; fail fast on DML. */
-    static void requireSelectForLimit(String sql) {
-        if (!SELECT_HEAD.matcher(sql).find()) {
+    /**
+     * Position where the query fragment containing {@code pos} starts: the character
+     * right after the nearest enclosing '(' to its left, or 0 at the top level.
+     */
+    static int enclosingStart(String sql, int pos) {
+        Deque<Integer> starts = new ArrayDeque<>();
+        starts.push(0);
+        int depth = 0;
+        boolean inQuote = false;
+        for (int i = 0; i < pos && i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                inQuote = !inQuote;
+                continue;
+            }
+            if (inQuote) {
+                continue;
+            }
+            if (c == '(') {
+                depth++;
+                starts.push(i + 1);
+            } else if (c == ')') {
+                if (depth > 0) {
+                    depth--;
+                    starts.pop();
+                }
+            }
+        }
+        return starts.peek();
+    }
+
+    /**
+     * A bare LIMIT rewrite is only valid when the statement containing it (the query
+     * level at {@code pos}, possibly a subquery) is a SELECT; fail fast on DML.
+     */
+    static void requireSelectForLimit(String sql, int pos) {
+        int start = enclosingStart(sql, pos);
+        String block = sql.substring(start).trim().toLowerCase();
+        if (!block.startsWith("select") && !block.startsWith("with")) {
             throw new IllegalArgumentException(
-                "Bare LIMIT without OFFSET is only supported on SELECT statements: " + sql);
+                "Bare LIMIT without OFFSET is only supported on SELECT statements: "
+                + sql.substring(start));
         }
     }
 
     /**
-     * Only a top-level ORDER BY counts: OFFSET/FETCH follows the outer statement's ORDER BY.
-     * An ORDER BY inside a subquery or CTE must not satisfy that requirement, otherwise the
-     * rewrite emits OFFSET/FETCH without a top-level ORDER BY (syntax error near 'OFFSET').
+     * Whether the query level that owns the LIMIT at {@code pos} already has an ORDER BY.
+     * The LIMIT may sit inside a subquery (e.g. DELETE ... WHERE id NOT IN (SELECT ...
+     * ORDER BY ... LIMIT n)); only an ORDER BY at the same query level counts, while an
+     * ORDER BY inside a nested subquery or a string literal does not satisfy SQL Server's
+     * OFFSET/FETCH requirement.
      */
-    static boolean hasOrderBy(String sql) {
-        StringBuilder topLevel = new StringBuilder(sql.length());
+    static boolean hasOrderBy(String sql, int pos) {
+        String block = sql.substring(enclosingStart(sql, pos), pos);
+        StringBuilder topLevel = new StringBuilder(block.length());
         int depth = 0;
         boolean inQuote = false;
-        for (int i = 0; i < sql.length(); i++) {
-            char c = sql.charAt(i);
+        for (int i = 0; i < block.length(); i++) {
+            char c = block.charAt(i);
             if (c == '\'') {
                 inQuote = !inQuote;
                 topLevel.append(' ');
@@ -1172,7 +1217,8 @@ Remove the overlay / restore the original environment variables and the original
 | `FETCH NEXT 0` | Confirm `clampZeroFetch` takes effect |
 | `Incorrect syntax near 'OFFSET'` (no ORDER BY) | A literal bare `LIMIT n` can use `TOP (n)`; with offset or a parameterized bare `LIMIT ?`, add `ORDER BY` (the latter uses `ORDER BY (SELECT NULL) OFFSET 0 FETCH NEXT ?`) |
 | Pagination limit/offset row counts wrong or seemingly swapped | After rewriting parameterized `limit ? offset ?`, was `swapLimitOffsetParameterOrder` called; never rewrite a parameterized bare `LIMIT ?` into `TOP (?)` |
-| 401 with an empty TOKEN | `TOKEN='testUser|0'` must be quoted, otherwise `|` is interpreted by the shell as a pipe |
+| 401 with an empty TOKEN | `TOKEN='testUser\|0'` must be quoted, otherwise `\|` is interpreted by the shell as a pipe |
+| `IllegalArgumentException: Bare LIMIT without OFFSET is only supported on SELECT statements` | Bare `LIMIT n`/`LIMIT ?` on `UPDATE`/`DELETE` is rejected on purpose (SQL Server does not accept `LIMIT`/`ORDER BY` in DML); rewrite that DML as an external Mapper (Step 3.6) |
 | `FROM_UNIXTIME` / date function errors | The Interceptor usually does not touch these; add an external Mapper with `databaseId` (Step 3.6) using `DATEADD`; confirm `ext-mapper` is in `mapper-locations` and before the built-in paths |
 | `ON DUPLICATE KEY UPDATE` syntax error | Complete the two external MERGE statements: `insertRating` and `batchInsertEvalResult`; confirm the Provider returns `sqlserver` |
 | Created/updated times off by about 8 hours | Check whether the database/container timezone matches `jackson`'s GMT+8; under the `NOW`→`SYSDATETIME` policy do not mix in `SYSUTCDATETIME` |

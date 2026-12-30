@@ -168,6 +168,7 @@ public class ExtJdbcUrlDatabaseIdProvider implements DatabaseIdProvider {
 > - 仅字面量 `LIMIT n`、无排序 → 改成 `SELECT TOP (n) …`（插在第一个 `SELECT`/`SELECT DISTINCT` 后）  
 > - 仅参数化 `LIMIT ?`、无排序 → **不要**改成 `TOP (?)`（`?` 会挪到语句头，前置条件参数会绑错）；改成 `ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY`，占位符留在末尾  
 > - `LIMIT … OFFSET …` 或 `LIMIT offset,count` 且无排序 → 先补 `ORDER BY (SELECT NULL)` 再 `OFFSET/FETCH`（任意行语义，与 MySQL 无序 LIMIT 接近）  
+> - 裸 `LIMIT n`/`LIMIT ?` 仅在 `SELECT` 语句上改写；`UPDATE`/`DELETE ... LIMIT n` 会抛 `IllegalArgumentException`（改写要么扩大作用行、要么生成非法 SQL Server 语法），这类 DML 请用外部 Mapper。  
 >
 > **时间函数 / 时区策略**：产品默认 `spring.jackson.time-zone: GMT+8`。MySQL `NOW()` 一般跟**会话/库时区**的墙上时间走。文档示例把 `NOW()` 改成 **`SYSDATETIME()`**（SQL Server 实例本地时间），请把目标库时区（或容器 `TZ`）配成与应用一致的 **GMT+8**，避免创建/更新时间静默偏移。若你坚持库内存 UTC，可改用 `SYSUTCDATETIME()`，但须同步把 Jackson/业务展示也按 UTC 理解，并改外部 Mapper 里的时间函数。`FROM_UNIXTIME`/`DATEADD` 针对的是 **Unix 纪元秒**（UTC 起点），与「`NOW` 用本地还是 UTC」是另一件事，不要混改。  
 >
@@ -192,7 +193,9 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Properties;
 import java.util.regex.Matcher;
@@ -329,7 +332,7 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         // 带 offset 则补 ORDER BY (SELECT NULL)。参数化 limit ? offset ? → OFFSET ? FETCH ? 后还须 swapLimitOffsetParameterOrder。
         Matcher m = LIMIT_OFFSET.matcher(s);
         if (m.find()) {
-            String tail = hasOrderBy(s)
+            String tail = hasOrderBy(s, m.start())
                 ? "OFFSET $2 ROWS FETCH NEXT $1 ROWS ONLY"
                 : "ORDER BY (SELECT NULL) OFFSET $2 ROWS FETCH NEXT $1 ROWS ONLY";
             return m.replaceAll(tail);
@@ -337,7 +340,7 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         // MySQL LIMIT offset,count → 参数顺序本就是 (offset,count)，与 OFFSET/FETCH 一致，不必换映射
         m = LIMIT_COMMA.matcher(s);
         if (m.find()) {
-            String tail = hasOrderBy(s)
+            String tail = hasOrderBy(s, m.start())
                 ? "OFFSET $1 ROWS FETCH NEXT $2 ROWS ONLY"
                 : "ORDER BY (SELECT NULL) OFFSET $1 ROWS FETCH NEXT $2 ROWS ONLY";
             return m.replaceAll(tail);
@@ -345,16 +348,18 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         m = LIMIT_ONLY.matcher(s);
         if (m.find()) {
             String n = m.group(1);
+            int limitPos = m.start();
             String stripped = m.replaceFirst("");
             // 裸 LIMIT（无 OFFSET）只能改写 SELECT；UPDATE/DELETE ... LIMIT n 删掉或
             // 挪动 LIMIT 要么扩大作用行、要么生成 SQL Server 非法语法，原样显式报错
-            requireSelectForLimit(stripped);
+            requireSelectForLimit(s, limitPos);
+            boolean ordered = hasOrderBy(s, limitPos);
             if ("?".equals(n)) {
                 // 参数化裸 LIMIT ?：占位符必须留在末尾；injectTop 会把 ? 挪到 SELECT 头
-                s = m.replaceAll(hasOrderBy(s)
+                s = m.replaceAll(ordered
                     ? "OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY"
                     : "ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY");
-            } else if (hasOrderBy(s)) {
+            } else if (ordered) {
                 s = m.replaceAll("OFFSET 0 ROWS FETCH NEXT $1 ROWS ONLY");
             } else {
                 s = injectTop(stripped, n);
@@ -368,25 +373,61 @@ public class VendorSqlRewriteInterceptor implements Interceptor {
         return s;
     }
 
-    /** 裸 LIMIT（无 OFFSET）只能改写 SELECT，UPDATE/DELETE 等 DML 显式报错。 */
-    static void requireSelectForLimit(String sql) {
-        if (!SELECT_HEAD.matcher(sql).find()) {
+    /**
+     * 返回 pos 所在查询片段的起点：它左边最近的未闭合 '(' 之后，或顶层返回 0。
+     */
+    static int enclosingStart(String sql, int pos) {
+        Deque<Integer> starts = new ArrayDeque<>();
+        starts.push(0);
+        int depth = 0;
+        boolean inQuote = false;
+        for (int i = 0; i < pos && i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                inQuote = !inQuote;
+                continue;
+            }
+            if (inQuote) {
+                continue;
+            }
+            if (c == '(') {
+                depth++;
+                starts.push(i + 1);
+            } else if (c == ')') {
+                if (depth > 0) {
+                    depth--;
+                    starts.pop();
+                }
+            }
+        }
+        return starts.peek();
+    }
+
+    /**
+     * 裸 LIMIT 改写只对包含它的语句层（含子查询）为 SELECT 时有效；DML 显式报错。
+     */
+    static void requireSelectForLimit(String sql, int pos) {
+        int start = enclosingStart(sql, pos);
+        String block = sql.substring(start).trim().toLowerCase();
+        if (!block.startsWith("select") && !block.startsWith("with")) {
             throw new IllegalArgumentException(
-                "裸 LIMIT（无 OFFSET）仅支持 SELECT 语句：" + sql);
+                "裸 LIMIT（无 OFFSET）仅支持 SELECT 语句：" + sql.substring(start));
         }
     }
 
     /**
-     * 只认顶层 ORDER BY：OFFSET/FETCH 跟随外层语句的 ORDER BY。
-     * 子查询或 CTE 中的 ORDER BY 不能满足该要求，否则会生成缺少顶层 ORDER BY 的
-     * OFFSET/FETCH（SQL Server 报错 Incorrect syntax near 'OFFSET'）。
+     * LIMIT 所在查询层是否已有 ORDER BY。
+     * LIMIT 可能在子查询中（如 DELETE ... WHERE id NOT IN (SELECT ... ORDER BY ... LIMIT n)）：
+     * 只有同层 ORDER BY 才能满足 SQL Server 的 OFFSET/FETCH 要求，嵌套子查询或字符串
+     * 字面量里的 ORDER BY 都不算。
      */
-    static boolean hasOrderBy(String sql) {
-        StringBuilder topLevel = new StringBuilder(sql.length());
+    static boolean hasOrderBy(String sql, int pos) {
+        String block = sql.substring(enclosingStart(sql, pos), pos);
+        StringBuilder topLevel = new StringBuilder(block.length());
         int depth = 0;
         boolean inQuote = false;
-        for (int i = 0; i < sql.length(); i++) {
-            char c = sql.charAt(i);
+        for (int i = 0; i < block.length(); i++) {
+            char c = block.charAt(i);
             if (c == '\'') {
                 inQuote = !inQuote;
                 topLevel.append(' ');
@@ -1145,7 +1186,8 @@ curl -sk -X POST -H "X-Auth-Token: $TOKEN" -H 'Content-Type: application/json' \
 | `FETCH NEXT 0` | 确认 `clampZeroFetch` 生效 |
 | `Incorrect syntax near 'OFFSET'`（无 ORDER BY） | 字面量裸 `LIMIT n` 可走 `TOP (n)`；带 offset 或参数化裸 `LIMIT ?` 须补 `ORDER BY`（后者用 `ORDER BY (SELECT NULL) OFFSET 0 FETCH NEXT ?`） |
 | 分页 limit/offset 行数错乱或像互换 | 参数化 `limit ? offset ?` 改写后是否调用了 `swapLimitOffsetParameterOrder`；参数化裸 `LIMIT ?` 勿改成 `TOP (?)` |
-| 401 且 TOKEN 为空 | `TOKEN='testUser|0'` 必须加引号，否则 `|` 被 shell 当成管道 |
+| 401 且 TOKEN 为空 | `TOKEN='testUser\|0'` 必须加引号，否则 `\|` 被 shell 当成管道 |
+| `IllegalArgumentException: Bare LIMIT without OFFSET is only supported on SELECT statements` | 裸 `LIMIT n`/`LIMIT ?` 用于 `UPDATE`/`DELETE` 时被主动拒绝（SQL Server 的 DML 不接受 `LIMIT`/`ORDER BY`）；该 DML 改用外部 Mapper（步骤 3.6） |
 | `FROM_UNIXTIME` / 日期函数报错 | Interceptor 一般不改；补带 `databaseId` 的外部 Mapper（步骤 3.6）并用 `DATEADD`；确认 `ext-mapper` 已进 `mapper-locations` 且在内置前 |
 | `ON DUPLICATE KEY UPDATE` 语法错 | 补齐两处外部 MERGE：`insertRating` 与 `batchInsertEvalResult`；确认 Provider 返回 `sqlserver` |
 | 创建/更新时间差约 8 小时 | 检查库/容器时区是否与 `jackson` 的 GMT+8 一致；`NOW`→`SYSDATETIME` 策略下勿混用 `SYSUTCDATETIME` |
