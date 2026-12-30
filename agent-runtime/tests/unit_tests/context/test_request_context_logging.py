@@ -7,6 +7,7 @@ from starlette.responses import Response
 
 from agent_runtime.context.request_context import _request_ctx
 from agent_runtime.context.middleware import RequestContextMiddleware, _to_otel_trace_id
+from agent_runtime.observability.otel_trace_context import _request_derived_trace_id
 from agent_runtime.common.logging_context import (
     COMMON_LOG_FORMAT,
     DEFAULT_LOG_FORMAT,
@@ -187,6 +188,84 @@ class RequestContextLoggingTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(captured["valid_parent"])
         self.assertEqual(captured["request_id"], raw_request_id)
+
+    async def test_otel_context_trace_id_matches_request_id_hex32(self):
+        """#1789:32 位十六进制 X-Request-Id 时,派生 trace_id 经 ContextVar 绑定(供真实根 Span)。
+
+        无 traceparent 时不再注入虚拟父(ambient 无效),trace_id 由 RequestDerivedIdGenerator
+        经 ContextVar 绑定 = X-Request-Id 派生值(32 hex 直接使用)。
+        """
+        from unittest.mock import patch
+        middleware = RequestContextMiddleware(app=lambda scope, receive, send: None)
+        captured = {}
+
+        hex_trace_id = "aabbccdd11223344556677889900ff00"
+
+        async def call_next(request):
+            # 无 traceparent → 不注入 ambient span(无效);派生 trace_id 经 ContextVar 绑定
+            span = otel_trace.get_current_span()
+            captured["ambient_valid"] = span.get_span_context().is_valid
+            captured["derived_trace_id"] = _request_derived_trace_id.get()
+            return Response("ok")
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/orchestration/ir/execute",
+                "headers": [
+                    (b"x-request-id", hex_trace_id.encode()),
+                ],
+            },
+            receive=self._body_receiver(b'{"conversationId":"conv-otel"}'),
+        )
+
+        # #1789 review：显式 patch settings 打开 otel.enabled=True，使派生 trace_id
+        # 断言不依赖 OTEL_ENABLED 环境变量（入口段当前不 gate，但防御未来变更）。
+        with patch("agent_runtime.context.middleware.settings") as s:
+            s.otel.enabled = True
+            s.otel.sample_rate = 1.0
+            await middleware.dispatch(request, call_next)
+
+        # ambient 不再注入 NonRecordingSpan(真实根由 SDK 创建,ambient 无效)
+        self.assertFalse(captured["ambient_valid"])
+        # 派生 trace_id 经 ContextVar 绑定 = 32 hex 直接使用
+        self.assertEqual(captured["derived_trace_id"], int(hex_trace_id, 16))
+
+    async def test_otel_context_trace_id_hashed_for_non_hex_request_id(self):
+        """#1789:非 32 hex 的 X-Request-Id 时,派生 trace_id = md5 哈希经 ContextVar 绑定。"""
+        from unittest.mock import patch
+        middleware = RequestContextMiddleware(app=lambda scope, receive, send: None)
+        captured = {}
+
+        raw_request_id = "mytest-trace-123456"
+
+        async def call_next(request):
+            captured["ambient_valid"] = otel_trace.get_current_span().get_span_context().is_valid
+            captured["derived_trace_id"] = _request_derived_trace_id.get()
+            return Response("ok")
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/orchestration/ir/execute",
+                "headers": [
+                    (b"x-request-id", raw_request_id.encode()),
+                ],
+            },
+            receive=self._body_receiver(b'{"conversationId":"conv-hash"}'),
+        )
+
+        # #1789 review：显式 patch settings 打开 otel.enabled=True（同上，防御环境依赖）。
+        with patch("agent_runtime.context.middleware.settings") as s:
+            s.otel.enabled = True
+            s.otel.sample_rate = 1.0
+            await middleware.dispatch(request, call_next)
+
+        expected = _to_otel_trace_id(raw_request_id)
+        self.assertFalse(captured["ambient_valid"])
+        self.assertEqual(captured["derived_trace_id"], expected)
 
     async def test_otel_context_detached_after_dispatch(self):
         """dispatch 结束后，OTel 上下文应恢复为注入前的状态。"""
