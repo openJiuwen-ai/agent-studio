@@ -26,6 +26,7 @@ from agent_runtime.common.otel_trace_context import (
     get_session_trace,
 )
 from agent_runtime.serve.execution_events import ExecutionEventStream, copy_json_event, execution_json_default
+from agent_runtime.serve.sse_framing import sse_headers, with_event_ids
 from agent_runtime.runner.controller_runner import ControllerRunner
 from agent_runtime.runner.react_agent_runner import ReActAgentRunner
 from agent_runtime.runner.workflow_runner import WorkflowRunner, ModelConfigStrategy
@@ -269,8 +270,9 @@ async def _execute_ir(req: ExecutionRequest, request: Request, *, structured_out
         if not is_safe:
             workflow_logger.info("Input moderation blocked query for execution_id=%s", execution_id)
             return StreamingResponse(
-                content=block_event_generator(result, mode, execution_id),
+                content=with_event_ids(block_event_generator(result, mode, execution_id)),
                 media_type="text/event-stream",
+                headers=sse_headers(),
             )
 
     runner = _get_runner_by_type(mode)
@@ -339,9 +341,9 @@ async def _execute_ir(req: ExecutionRequest, request: Request, *, structured_out
                 _inject_otel_ids(prefetched, conv_id, execution_id), headers=otel_headers
             )
         return StreamingResponse(
-            content=_inject_otel_ids(prefetched, conv_id, execution_id),
+            content=with_event_ids(_inject_otel_ids(prefetched, conv_id, execution_id)),
             media_type="text/event-stream",
-            headers=otel_headers,
+            headers=sse_headers(otel_headers),
         )
     else:
         _blocking_scope = _env_scope_of(request)
@@ -893,8 +895,11 @@ async def component_debug_execute(component_id: str, req_json: dict, request: Re
     runner = _get_workflow_runner()
 
     return StreamingResponse(
-        content=debug_stream_response(req, component_id, execution_id, runner),
+        content=with_event_ids(
+            debug_stream_response(req, component_id, execution_id, runner)
+        ),
         media_type="text/event-stream",
+        headers=sse_headers(),
     )
 
 
@@ -1091,6 +1096,4 @@ async def _handle_additional_questions(
             status_code=500,
             content={"error": "internal_error", "details": str(e)},
         )
-
-
 

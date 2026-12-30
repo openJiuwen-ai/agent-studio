@@ -33,6 +33,7 @@ from agent_runtime.event_handler.base.enums import EventMapping
 from agent_runtime.event_handler.base.field_processor import FieldDataProcessor
 from agent_runtime.event_handler.base.conversation import ConversationManager
 from agent_runtime.serve.execution_events import ExecutionEventStream, execution_json_default
+from agent_runtime.serve.sse_framing import sse_headers, with_event_ids
 
 # workflow 流式模式的终态帧原始事件名：workflow_end 由引擎发出（process_workflow_end
 # 置位 dialogue_end/end_time），done 由 stream_response R-20 保证唯一且末尾。
@@ -130,11 +131,24 @@ class EventHandler:
 
     @staticmethod
     def parse_sse_line(data: bytes) -> Optional[dict]:
-        """Parse a single SSE data line into a dict. Returns None if not a valid data line."""
+        """Parse one SSE block into a dict. Returns None when it carries no JSON data.
+
+        按行解析：id:/event:/retry: 字段与 ":" 开头的注释帧都会被跳过，只取 data: 行；
+        多行 data 按规范用换行拼接。这样上游在 HTTP 出口加 id: 或心跳注释帧后，
+        进程内这条解析链路不会把整帧判成非法而丢事件。
+        """
         data_str = data.decode("utf-8") if isinstance(data, bytes) else str(data)
-        if not data_str.startswith("data: "):
+        payload_lines = []
+        # 用 split("\n")：splitlines() 还会在 U+2028、\x0b 这类字符处切行，
+        # 而 serialize_sse 用 ensure_ascii=False，payload 里这些字符是原样保留的
+        for line in data_str.split("\n"):
+            line = line.rstrip("\r")
+            if line.startswith("data:"):
+                # 规范允许 "data:value" 与 "data: value" 两种写法
+                payload_lines.append(line[5:][1:] if line[5:].startswith(" ") else line[5:])
+        if not payload_lines:
             return None
-        payload = data_str.split("data: ", 1)[1].strip()
+        payload = "\n".join(payload_lines).strip()
         if not payload:
             return None
         try:
@@ -340,9 +354,9 @@ class EventHandler:
             body_iterator=body_iterator,
         )
         return StreamingResponse(
-            content=transformed_iterator,
+            content=with_event_ids(transformed_iterator),
             media_type="text/event-stream",
-            headers=headers or None,
+            headers=sse_headers(headers),
         )
 
     async def get_non_stream_result(
