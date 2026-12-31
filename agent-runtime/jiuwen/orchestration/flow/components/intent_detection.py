@@ -281,7 +281,7 @@ class IntentDetection(Invokable):
                 intent_class = await self.get_faq_result(
                     current_inputs, chat_history, **kwargs
                 )
-            except Exception:
+            except Exception as e:
                 raise JiuWenBaseException(
                     message=StatusCode.WORKFLOW_INTENT_DETECTION_LLM_INVOKE_ERROR.errmsg.format(
                         error_msg="Search is wrong"
