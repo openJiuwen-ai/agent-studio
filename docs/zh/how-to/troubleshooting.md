@@ -362,3 +362,7 @@ env:
 2. [第三步] Service日志 → 搜 "JiuWen request param" 查看转发给 Runtime 的请求体
 3. [第四步] 设置 WORKFLOW_LOG_LEVEL=DEBUG → Runtime日志搜 "IR Execute Request - Body" 查看 Runtime 实际收到的请求体
 ```
+
+### 反馈优化忽略选中片段
+
+Manager 发送 selected_content_index，旧版 Builder 只读取 select_content_index，导致选区被忽略并进入插入或全局改写。现在 Builder 同时接受两种字段名，并执行相同的选区校验。旧版 Builder 的直接 API 调用方可使用 select_content_index。索引单位和区间语义未改变。

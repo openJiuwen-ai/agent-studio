@@ -363,3 +363,7 @@ Tracing method:
 2. [Step 3] Service logs → search "JiuWen request param" to view request body forwarded to Runtime
 3. [Step 4] Set WORKFLOW_LOG_LEVEL=DEBUG → Runtime logs search "IR Execute Request - Body" to view actual request body received by Runtime
 ```
+
+### Feedback optimization ignores the selected fragment
+
+The Manager sends selected_content_index, while older Builders only read select_content_index. The selection can be ignored and the request can enter insertion or global rewriting instead. Builder now accepts both spellings and applies the same selection validation. On older Builders, direct API callers can use select_content_index. This does not change index units or range semantics.
