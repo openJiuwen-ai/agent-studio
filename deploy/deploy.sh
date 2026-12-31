@@ -64,6 +64,233 @@ require_env_value() {
     fi
 }
 
+# 模板里出现过、或被公开文档引用过的默认值，一律视为弱口令。
+# deploy/observability/scripts/deploy-monitor.sh 里有一份独立副本（监控节点是单独安装包，不能 source 这里），
+# 增删词条时两处一起改。
+WEAK_PASSWORDS="123456 12345678 password passw0rd admin minioadmin root changeme"
+
+# 按 Docker Compose 解析 .env 的规则取出值文本：去首尾空白；双引号值只解释 \n \r \t \" \\，
+# 其余转义（\q、\' 等）compose 原样保留反斜杠，这里也保留，不能吞掉反斜杠导致口令与容器里的不一致。
+# 单引号值原样取到配对的单引号，引号后的内容忽略；无引号值里「空白 + #」起是行内注释。
+# 不在这里做 $ 变量插值，$$ 也原样保留，由 strip_secret 按引号类型决定是否还原成 $。
+_parse_dotenv_value() {
+    local raw="$1" out="" ch next i n
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    case "$raw" in
+        \"*)
+            n=${#raw}
+            i=1
+            while [ "$i" -lt "$n" ]; do
+                ch="${raw:$i:1}"
+                if [ "$ch" = "\\" ] && [ $((i + 1)) -lt "$n" ]; then
+                    i=$((i + 1))
+                    next="${raw:$i:1}"
+                    case "$next" in
+                        n) out+=$'\n' ;;
+                        t) out+=$'\t' ;;
+                        r) out+=$'\r' ;;
+                        '"') out+='"' ;;
+                        '\') out+='\' ;;
+                        *) out+="\\$next" ;;
+                    esac
+                elif [ "$ch" = '"' ]; then
+                    break
+                else
+                    out+="$ch"
+                fi
+                i=$((i + 1))
+            done
+            ;;
+        \'*)
+            n=${#raw}
+            i=1
+            while [ "$i" -lt "$n" ]; do
+                ch="${raw:$i:1}"
+                [ "$ch" = "'" ] && break
+                out+="$ch"
+                i=$((i + 1))
+            done
+            ;;
+        *)
+            out=$(printf '%s' "$raw" | sed -E 's/[[:space:]]+#.*$//')
+            out="${out%"${out##*[![:space:]]}"}"
+            ;;
+    esac
+    printf "%s" "$out"
+}
+
+# 脚本拿到的必须和 compose 传给容器的同一个口令：单引号值 compose 不插值、$$ 也是字面量；
+# 无引号与双引号值里 $$ 是 compose 的转义，落成单个 $。未转义的 $VAR 由
+# require_no_compose_interpolation 拒绝。大小写不动：口令本身大小写敏感。
+strip_secret() {
+    local raw="$1" value
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    value=$(_parse_dotenv_value "$raw")
+    case "$raw" in
+        \'*) ;;
+        *) value=${value//\$\$/\$} ;;
+    esac
+    printf "%s" "$value"
+}
+
+# 仅用于弱口令比对：转小写后再去掉引号内的首尾空白（" ADMIN " 与 admin 视为同一个），
+# 不改 strip_secret 的结果：传参用的口令要保留引号内真实空格。
+normalize_secret() {
+    local value
+    value=$(strip_secret "$1" | tr "[:upper:]" "[:lower:]")
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf "%s" "$value"
+}
+
+# compose 会对无引号与双引号值里的 $VAR / ${VAR} 做插值，脚本不解析这些引用。口令里出现
+# 未转义的 $ 时，脚本拿到的原文与容器实际生效的值不同：要么直接拒绝，要么写 $$ 转义成
+# 字面量 $（strip_secret 会还原成单个 $）。单引号值 compose 不插值，原样放行。
+require_no_compose_interpolation() {
+    local key="$1" raw value i n ch unsafe=0 double_quoted=0
+    raw=$(get_env_value "$key" "")
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    case "$raw" in
+        \'*) return 0 ;;
+        \"*) double_quoted=1 ;;
+    esac
+    value=$(_parse_dotenv_value "$raw")
+    n=${#value}
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        ch="${value:$i:1}"
+        # 双引号里的反斜杠+$ 既可能是转义 $，也可能原样保留反斜杠，各版本 compose 处理不一，直接拒绝。
+        # 逐字符判断，不靠 glob：解析后的值里已知转义已被处理，这里看到的反斜杠是 compose 会保留的那种
+        if [ "$double_quoted" = "1" ] && [ "$ch" = '\' ] && [ "${value:$((i + 1)):1}" = '$' ]; then
+            unsafe=1
+            break
+        fi
+        if [ "$ch" = '$' ]; then
+            if [ "${value:$((i + 1)):1}" = '$' ]; then
+                i=$((i + 2))
+                continue
+            fi
+            unsafe=2
+            break
+        fi
+        i=$((i + 1))
+    done
+    if [ "$unsafe" = "1" ]; then
+        log_error "$key contains a backslash before a dollar sign inside a double-quoted value in $ENV_FILE"
+        log_error "use '\$\$' for a literal dollar sign, wrap the value in single quotes, or generate another password"
+        exit 1
+    fi
+    if [ "$unsafe" = "2" ]; then
+        log_error "$key contains an unescaped '\$' in $ENV_FILE: docker compose would expand it as a variable"
+        log_error "write '\$\$' if the password really contains a dollar sign, or generate another one"
+        exit 1
+    fi
+}
+
+# Docker Compose 的取值优先级是已导出的 shell 环境变量高于 --env-file：环境里残留
+# OBS_SK=minioadmin 时，.env 写成强口令也没用，compose 给容器的是环境里的值。
+# 校验与传参都要用实际生效的那个值。deploy.sh 自身不给这些口令变量赋值，
+# ${!key+x} 为真就说明是调用方导出的。
+secret_from_shell() {
+    local key="$1"
+    [ -n "${!key+x}" ]
+}
+
+# 实际生效的口令：shell 环境里原样使用（compose 不会再剥引号、注释或还原 $$）；
+# 否则按 .env 文本解析。
+effective_secret() {
+    local key="$1"
+    if secret_from_shell "$key"; then
+        printf "%s" "${!key}"
+    else
+        strip_secret "$(get_env_value "$key" "")"
+    fi
+}
+
+# 仅用于弱口令比对的归一化：转小写、去首尾空白，不动引号与注释。
+normalize_plain_secret() {
+    local value
+    value=$(printf "%s" "$1" | tr "[:upper:]" "[:lower:]")
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf "%s" "$value"
+}
+
+secret_generation_command() {
+    case "$1" in
+        OBS_AK) printf 'openssl rand -hex 10' ;;
+        *) printf 'openssl rand -base64 24' ;;
+    esac
+}
+
+require_strong_env_value() {
+    local key="$1"
+    local value weak hint
+    hint=$(secret_generation_command "$key")
+    if secret_from_shell "$key"; then
+        value=$(normalize_plain_secret "${!key}")
+        if [ -z "$value" ]; then
+            log_error "$key is set but empty in the shell environment, which overrides $ENV_FILE"
+            log_error "unset it so the value in $ENV_FILE takes effect: unset $key"
+            exit 1
+        fi
+    else
+        require_no_compose_interpolation "$key"
+        value=$(normalize_secret "$(get_env_value "$key" "")")
+        if [ -z "$value" ]; then
+            log_error "$key is required in $ENV_FILE"
+            log_error "generate one with: $hint"
+            exit 1
+        fi
+    fi
+    for weak in $WEAK_PASSWORDS; do
+        if [ "$value" = "$weak" ]; then
+            if secret_from_shell "$key"; then
+                log_error "$key is '$weak' in the shell environment, which overrides $ENV_FILE"
+                log_error "unset it so the value in $ENV_FILE takes effect: unset $key"
+            else
+                log_error "$key still uses the default value '$weak' in $ENV_FILE"
+                log_error "generate a real one with: $hint"
+            fi
+            exit 1
+        fi
+    done
+}
+
+# MinIO 限制 access key 3~20 字符、secret key 8~40 字符；越界要到容器启动才报
+# 「Invalid credentials」，提前在这里按闭区间校验。只用于内置 MinIO，见下
+require_secret_length() {
+    local key="$1" min="$2" max="$3" value hint
+    value=$(effective_secret "$key")
+    if [ "${#value}" -ge "$min" ] && [ "${#value}" -le "$max" ]; then
+        return 0
+    fi
+    if secret_from_shell "$key"; then
+        log_error "$key in the shell environment must be $min-$max characters (overrides $ENV_FILE)"
+        log_error "unset it so the value in $ENV_FILE takes effect: unset $key"
+    else
+        log_error "$key must be $min-$max characters in $ENV_FILE (got ${#value})"
+        hint=$(secret_generation_command "$key")
+        log_error "generate one with: $hint"
+    fi
+    exit 1
+}
+
+# 内置 MinIO 的长度限制不能套到云 OBS：阿里云 OSS / 腾讯云 COS 的 AK 可超过 20 字符，
+# 其规则由厂商决定。OBS_URL 留空时 Compose 默认连内置 http://minio:9000，按主机名精确判断
+is_builtin_minio_endpoint() {
+    local url="${1:-}" authority host
+    if [ -z "$url" ]; then
+        return 0
+    fi
+    url="${url#*://}"
+    authority="${url%%[/?#]*}"
+    authority="${authority##*@}"
+    host="${authority%%:*}"
+    host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+    [ "$host" = "minio" ]
+}
+
 # ========================================
 # 镜像来源解析（在线/离线统一入口）
 # ========================================
@@ -197,6 +424,15 @@ check_docker_prerequisites() {
 check_runtime_prerequisites() {
     check_docker_prerequisites
     local missing=0
+
+    # 这两项口令会随模板被复制到每一台快速部署的机器上，弱口令直接拒绝启动
+    require_strong_env_value SPRING_DATASOURCE_PASSWORD
+    require_strong_env_value OBS_AK
+    require_strong_env_value OBS_SK
+    if is_builtin_minio_endpoint "$(effective_secret OBS_URL)"; then
+        require_secret_length OBS_AK 3 20
+        require_secret_length OBS_SK 8 40
+    fi
 
     if [ ! -f "$SCRIPT_DIR/config/nginx.conf" ]; then
         log_error "nginx config not found at $SCRIPT_DIR/config/nginx.conf"
@@ -341,7 +577,7 @@ login_registries() {
 # ========================================
 container_is_ready() {
     local service="$1"
-    local container_id state exit_code
+    local container_id state health exit_code
 
     # -a: 包含已停止/已退出的容器，否则一次性容器（如 minio-init）执行完毕后无法被检测到
     container_id=$(compose ps -a -q "$service" 2>/dev/null || true)
@@ -349,16 +585,19 @@ container_is_ready() {
         return 1
     fi
 
-    state=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container_id" 2>/dev/null || true)
+    # 先看容器本身状态：配了 healthcheck 的容器退出后，State.Health.Status 可能还停在
+    # starting/unhealthy，按它判断会漏掉 exited，带健康检查的 minio / grafana 守卫失败时又等满超时
+    state=$(docker inspect --format '{{.State.Status}}' "$container_id" 2>/dev/null || true)
     exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$container_id" 2>/dev/null || true)
 
     case "$state" in
-        healthy|running)
-            return 0
-            ;;
         exited)
-            [ "$exit_code" = "0" ]
-            return
+            # 退出码 0 是正常结束（一次性容器如 minio-init 成功）；非 0 单独用 2 返回，
+            # 让 wait_for_services 立即失败并打印该服务的日志，不再空等到超时
+            if [ "$exit_code" = "0" ]; then
+                return 0
+            fi
+            return 2
             ;;
         created)
             # 容器已创建但未启动（一次性容器如 minio-init 可能因 depends_on
@@ -367,13 +606,20 @@ container_is_ready() {
             compose up -d "$service" 2>/dev/null || true
             return 1
             ;;
-        unhealthy)
-            return 1
-            ;;
-        *)
-            return 1
-            ;;
     esac
+
+    if [ "$state" != "running" ]; then
+        return 1
+    fi
+    # 运行中的容器配了 healthcheck 就以 Health.Status 为准；没配才凭 running 判就绪
+    health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$container_id" 2>/dev/null || true)
+    if [ -n "$health" ]; then
+        if [ "$health" = "healthy" ]; then
+            return 0
+        fi
+        return 1
+    fi
+    return 0
 }
 
 # ========================================
@@ -388,12 +634,27 @@ wait_for_services() {
     log_info "Waiting for services to become healthy: ${services[*]}"
     while [ $SECONDS -lt $deadline ]; do
         local pending=()
-        local service
+        local failed=()
+        local service rc
         for service in "${services[@]}"; do
-            if ! container_is_ready "$service"; then
-                pending+=("$service")
-            fi
+            rc=0
+            container_is_ready "$service" || rc=$?
+            case "$rc" in
+                0) ;;
+                2) failed+=("$service") ;;
+                *) pending+=("$service") ;;
+            esac
         done
+
+        if [ ${#failed[@]} -gt 0 ]; then
+            log_error "Services exited with a non-zero status: ${failed[*]}"
+            for service in "${failed[@]}"; do
+                log_error "----- logs: $service -----"
+                compose logs --tail=50 "$service" || true
+            done
+            compose ps || true
+            return 1
+        fi
 
         if [ ${#pending[@]} -eq 0 ]; then
             log_info "All services are healthy"
@@ -482,13 +743,43 @@ init_database() {
         wait_for_services minio-init
     fi
 
-    # 执行 init.sql
+    # 执行 init.sql。口令只走环境变量：MYSQL_PWD 设在 compose 进程自己的环境里，再由无值的
+    # `-e MYSQL_PWD` 传进容器。写成 `-e MYSQL_PWD="$db_password"` 会让宿主机上 docker compose exec
+    # 的 argv 带明文口令（初始化期间 ps 可见），拼进 sh -c 还会被引号/分号破坏并出现在容器进程列表里
     log_info "Executing init.sql..."
-    local db_password
-    db_password=$(get_env_value SPRING_DATASOURCE_PASSWORD 123456)
-    compose exec -T mysql sh -c "mysql -uroot -p'${db_password}' < /docker-entrypoint-initdb.d/init.sql" 2>/dev/null || \
-        compose exec -T mysql sh -c "mysql -uroot < /docker-entrypoint-initdb.d/init.sql" 2>/dev/null || \
-        log_warn "Database init failed (may already be initialized)"
+    local db_password db_err other_err
+    # 用 compose 实际交给 MySQL 的口令：shell 环境里导出过就用环境里的，否则按 .env 文本解析
+    # （写成 "Xk9..." 时 compose 会剥引号，不剥就连库 Access denied，还会把排查引向「口令不一致」）
+    db_password=$(effective_secret SPRING_DATASOURCE_PASSWORD)
+    if ! db_err=$(MYSQL_PWD="$db_password" compose exec -T -e MYSQL_PWD mysql \
+        sh -c "mysql -uroot < /docker-entrypoint-initdb.d/init.sql" 2>&1); then
+        if printf "%s" "$db_err" | grep -q "Access denied"; then
+            log_error "MySQL 拒绝了口令：数据卷里的 root 口令与 SPRING_DATASOURCE_PASSWORD 不一致"
+            log_error "已经初始化过的数据卷不会跟着 .env 改口令。exec 走容器内 socket，认证的是"
+            log_error "'root'@'localhost'，应用从 3306 连进来用的是 'root'@'%'，两个账号都要改："
+            log_error "  1) bash deploy.sh compose -- exec mysql mysql -uroot -p"
+            log_error "     在密码提示处输入旧口令，登录后执行：ALTER USER 'root'@'localhost' IDENTIFIED BY '<新口令>';"
+            log_error "  2) 再执行同一命令登录（密码提示处输入刚设好的新口令），执行：ALTER USER 'root'@'%' IDENTIFIED BY '<新口令>';"
+            log_error "交互式 -p 不回显、不把口令留在 shell 历史或宿主机 argv；第 2 步报 1045 说明新旧口令填错；"
+            log_error "报 1396/Operation ALTER USER failed 说明库里没有 'root'@'%'，可跳过；"
+            log_error "或备份后只删除 MySQL 数据卷重建（会丢失数据库数据，MinIO、Grafana、日志卷不受影响）："
+            log_error "  bash deploy.sh compose rm -sf mysql && docker volume rm ${PROJECT_NAME}_mysql_data"
+            log_error "  然后重跑 bash deploy.sh update（或 infra/start）；不要用 docker compose down -v，它会删掉项目全部数据卷"
+            exit 1
+        fi
+        # 重复执行 init.sql 只有「对象已存在」类是幂等的，就三个错误码：1050 表已存在、
+        # 1060 列重复、1062 键值重复。1051 Unknown table、1064 语法错误、1410 GRANT 建不了
+        # 用户都不幂等；compose exec 自身失败没有 ERROR 码，同样走 else 退出。
+        # mysql:8.0 官方镜像默认 MYSQL_ROOT_HOST=% 会建好 'root'@'%'，init.sql 里的 GRANT
+        # 指向已有账号；换成不建该账号的镜像时 1410 会在这里报出来，而不是被当成幂等吞掉
+        other_err=$(printf "%s" "$db_err" | grep -Eo "ERROR [0-9]{4}" | grep -Ev "ERROR (1050|1060|1062)" || true)
+        if [ -z "$other_err" ] && printf "%s" "$db_err" | grep -Eq "ERROR (1050|1060|1062)"; then
+            log_warn "init.sql 已执行过（对象已存在），跳过：$(printf "%s" "$db_err" | tail -n 1)"
+        else
+            log_error "init.sql 执行失败：$(printf "%s" "$db_err" | tail -n 1)"
+            exit 1
+        fi
+    fi
 
     # MinIO 桶由 minio-init 在 compose up 时自动创建（mc mb --ignore-existing）
     log_info "Database and object storage initialized"
@@ -783,6 +1074,7 @@ show_status() {
 # ========================================
 start_logging() {
     validate_logging_image_source
+    require_strong_env_value GRAFANA_ADMIN_PASSWORD
     local max_disk_usage min_free_disk
     max_disk_usage=$(get_env_value VICTORIA_LOGS_MAX_DISK_USAGE_BYTES 10737418240)
     min_free_disk=$(get_env_value VICTORIA_LOGS_MIN_FREE_DISK_BYTES 2147483648)
@@ -799,16 +1091,19 @@ start_logging() {
     compose --profile logging up -d victoria-logs vector grafana
     wait_for_services victoria-logs vector grafana
 
-    local host_ip grafana_port grafana_pw
+    local host_ip grafana_port grafana_user
     host_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1")
     grafana_port=$(get_env_value GRAFANA_PORT 3000)
-    grafana_pw=$(get_env_value GRAFANA_ADMIN_PASSWORD admin)
+    grafana_user=$(get_env_value GRAFANA_ADMIN_USER admin)
     log_info "============================================"
     log_info " Logging stack started!"
     log_info "============================================"
     log_info ""
     log_info "  Grafana : http://${host_ip}:${grafana_port}/"
-    log_info "            (login: admin / ${grafana_pw})"
+    log_info "            (login: ${grafana_user}; a new grafana_data volume takes its password from $ENV_FILE as GRAFANA_ADMIN_PASSWORD)"
+    log_info "            an existing grafana_data volume keeps its previous admin password; after upgrading or rotating it, reset once:"
+    log_info "            bash $0 compose --profile logging exec grafana grafana cli admin reset-admin-password"
+    log_info "            (omit the password argument; enter it at the prompt so it stays out of shell history and host argv)"
     log_info ""
     log_info "  Stop    : $0 logging stop"
     log_info "  Status  : $0 logging status"
@@ -831,7 +1126,7 @@ status_logging() {
 # 使用说明
 # ========================================
 print_usage() {
-    echo "Usage: $0 {infra|init-db|start|stop|stop-infra|stop-all|restart|update|recreate [service...]|local [service...]|clean [data|images|all]|logs [service]|status|verify|all}"
+    echo "Usage: $0 {infra|init-db|start|stop|stop-infra|stop-all|restart|update|recreate [service...]|local [service...]|clean [data|images|all]|logs [service]|status|verify|all|compose [--] <docker compose args>}"
     echo ""
     echo "  infra     - Start MySQL/Redis/MinIO and initialize database + MinIO bucket"
     echo "  init-db   - Initialize database and MinIO bucket (infra must be running)"
@@ -855,6 +1150,9 @@ print_usage() {
     echo "              Subcommands: monitor start | stop | status  [--local-storage]  (default: start)"
     echo "  verify    - Verify HTTP health endpoints"
     echo "  all       - Pull/load images, start all services, and verify (first-time deploy)"
+    echo "  compose   - Run a docker compose command with the image variables from .env exported"
+    echo "              (e.g. compose -- exec mysql ..., compose --profile logging exec grafana ...)"
+    echo "              (-- is optional only immediately after compose; pass compose options directly)"
     echo ""
     echo "  IMAGE_SOURCE in .env controls image acquisition:"
     echo "    ghcr      - Pull from GHCR (online)"
@@ -869,6 +1167,15 @@ print_usage() {
 detect_compose_cmd
 
 case "${1:-}" in
+    compose)
+        # 维护命令透传：在线模式的 STUDIO_*_IMAGE 由 prepare_compose_env 导出，直接 docker compose
+        # 会报 neither an image nor a build context；这里复用同一套解析且不做启动口令校验
+        shift
+        if [ "${1:-}" = "--" ]; then
+            shift
+        fi
+        compose "$@"
+        ;;
     infra)
         check_runtime_prerequisites
         check_image_prerequisites

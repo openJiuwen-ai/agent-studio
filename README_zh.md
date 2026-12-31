@@ -67,6 +67,7 @@ openJiuwen AgentStudio 提供一站式 AI Agent 开发平台，为开发者提�
 
 ```bash
 cp deploy/.env.template deploy/.env
+vi deploy/.env  # 填 SPRING_DATASOURCE_PASSWORD、OBS_AK、OBS_SK；内置 MinIO 的 OBS_AK 用 openssl rand -hex 10，其余口令用 openssl rand -base64 24 生成
 bash docker/package.sh
 bash docker/build.sh
 bash deploy/deploy.sh local

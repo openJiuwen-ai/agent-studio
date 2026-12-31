@@ -142,10 +142,12 @@ spec:
             # 格式: host:port，多节点用逗号分隔
             - name: OPENSEARCH_HOSTS
               value: ''
+            # 不提供 admin/admin 兜底（与 docker-compose.yml 一致）：未配置时为空，
+            # 连接外部 OpenSearch 鉴权失败会直接暴露；部署时填入实际账号与口令
             - name: OPENSEARCH_USERNAME
-              value: 'admin'
+              value: ''
             - name: OPENSEARCH_PASSWORD
-              value: 'admin'
+              value: ''
             - name: OPENSEARCH_USE_SSL
               value: 'false'
             - name: OPENSEARCH_SSL_VERIFY

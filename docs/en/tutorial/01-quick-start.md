@@ -52,7 +52,7 @@ All commands below are executed in the project root directory.
 cp deploy/.env.template deploy/.env
 ```
 
-The default configuration uses built-in MySQL, Redis, and MinIO. If ports, passwords, or image repositories need adjustment, modify `deploy/.env` before building and deploying.
+The default configuration uses built-in MySQL, Redis, and MinIO. The database password and MinIO account/secret key in `deploy/.env` are empty and must be filled in before deploying: generate `OBS_AK` with `openssl rand -hex 10` (20 characters; MinIO access keys are limited to 20), and the database password and `OBS_SK` with `openssl rand -base64 24`. Empty values or weak ones such as 123456 / admin are rejected by `deploy.sh`. Adjust ports and image repositories as needed.
 
 ### 2. Compile Source and Prepare Docker Artifacts
 
@@ -174,10 +174,13 @@ For first-time use, prepare the deployment config, then start only infrastructur
 
 ```bash
 cp deploy/.env.template deploy/.env
+# fill in the passwords (empty in the template): database password, MinIO account OBS_AK and secret key OBS_SK;
+# weak values are rejected by deploy.sh
+vi deploy/.env
 bash deploy/deploy.sh infra
 ```
 
-If `deploy/.env` already exists, do not overwrite it again. Infrastructure defaults: MySQL `3306`, Redis `6379`, MinIO API `9000`, MinIO Console `9001`.
+If `deploy/.env` already exists, do not overwrite it again. Generate `OBS_AK` with `openssl rand -hex 10` (20 characters), and the database password and `OBS_SK` with `openssl rand -base64 24`. Infrastructure defaults: MySQL `3306`, Redis `6379`, MinIO API `9000`, MinIO Console `9001`.
 
 ### 2. Prepare Local Process Environment Variables
 
@@ -189,10 +192,25 @@ cat > .vscode/local-dev.env <<'EOF'
 # Java datasource; also export lowercase vars to match existing Spring placeholders
 export SPRING_DATASOURCE_URL='jdbc:mariadb://127.0.0.1:3306/agent-builder?allowMultiQueries=true&useUnicode=true&characterEncoding=UTF-8&autoReconnect=true&allowPublicKeyRetrieval=true'
 export SPRING_DATASOURCE_USERNAME=root
-export SPRING_DATASOURCE_PASSWORD=123456
+# Passwords come from deploy/.env (deploy.sh rejects weak values like 123456 / minioadmin); run from the repo root.
+# Read from deploy/.env with the same rules as deploy.sh strip_secret: trim, unquote, strip inline
+# comments outside quotes, turn $$ into $, last duplicate wins
+env_value() {
+  awk -F= -v key="$1" '
+    $1 == key { v = substr($0, index($0, "=") + 1) }
+    END {
+      sub(/\r$/, "", v); sub(/^[ \t]+/, "", v)
+      if (v ~ /^"/) { sub(/^"/, "", v); sub(/".*$/, "", v); gsub(/\$\$/, "$", v) }
+      else if (v ~ /^'\''/) { sub(/^'\''/, "", v); sub(/'\''.*$/, "", v) }
+      else { sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v); gsub(/\$\$/, "$", v) }
+      printf "%s", v
+    }' deploy/.env
+}
+
+export SPRING_DATASOURCE_PASSWORD="$(env_value SPRING_DATASOURCE_PASSWORD)"
 export spring_datasource_url='jdbc:mariadb://127.0.0.1:3306/agent-builder?allowMultiQueries=true&useUnicode=true&characterEncoding=UTF-8&autoReconnect=true&allowPublicKeyRetrieval=true'
 export spring_datasource_username=root
-export spring_datasource_password=123456
+export spring_datasource_password="${SPRING_DATASOURCE_PASSWORD}"
 
 export REDIS_HOST=127.0.0.1
 export REDIS_PORT=6379
@@ -205,16 +223,16 @@ export redis_password=
 
 export OBS_URL=http://127.0.0.1:9000
 export OBS_BUCKET=agent-builder
-export OBS_AK=minioadmin
-export OBS_SK=minioadmin
+export OBS_AK="$(env_value OBS_AK)"
+export OBS_SK="$(env_value OBS_SK)"
 export obs_url=http://127.0.0.1:9000
 export obs_bucket=agent-builder
-export obs_ak=minioadmin
-export obs_sk=minioadmin
+export obs_ak="${OBS_AK}"
+export obs_sk="${OBS_SK}"
 export DATASOURCE_OBS_SERVER=http://127.0.0.1:9000
 export DATASOURCE_OBS_BUCKET=agent-builder
-export DATASOURCE_OBS_AK=minioadmin
-export DATASOURCE_OBS_SK=minioadmin
+export DATASOURCE_OBS_AK="${OBS_AK}"
+export DATASOURCE_OBS_SK="${OBS_SK}"
 export DATASOURCE_OBS_ENABLE_SSL=false
 export DATASOURCE_OBS_PATH_STYLE=path
 
@@ -222,7 +240,7 @@ export STORE_DB_TYPE=mysql
 export STORE_DB_HOST=127.0.0.1
 export STORE_DB_PORT=3306
 export STORE_DB_USER=root
-export STORE_DB_PASSWORD=123456
+export STORE_DB_PASSWORD="${SPRING_DATASOURCE_PASSWORD}"
 export STORE_DB_DATABASE=agent-builder
 export STORE_DB_SSLMODE=disable
 

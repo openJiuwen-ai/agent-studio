@@ -146,21 +146,71 @@ Before and after upgrade, verify that the `env` sections of each YAML have been 
 
 ### 3.2 Docker Compose Deployment Upgrade
 
+> Since Beta5, `deploy.sh` validates `SPRING_DATASOURCE_PASSWORD`, `OBS_AK` and `OBS_SK` (plus `GRAFANA_ADMIN_PASSWORD` for the logging stack) before `infra` / `start` / `restart` / `update`, and exits on empty or weak values. Existing deployments still have Beta4 defaults in `.env`, and the root password inside the MySQL data volume is still `123456`: change the password in the data volume first, then `.env`; the order matters.
+
+Back up the database and `.env` before upgrading. From the password change until the new containers are up, the old application may fail to connect to MySQL; schedule a maintenance window.
+
+Maintenance commands below go through `bash deploy.sh compose ...`: in online mode `deploy.sh` exports `STUDIO_*_IMAGE` from `.env`, while calling `docker compose exec` directly fails with `studio-console has neither an image nor a build context specified`.
+
 ```bash
 cd <project-root>/deploy
 
-# 1) Pull/load Beta5 images (includes new studio-builder, no more studio-service)
+# 1) While MySQL is still running, change the root password stored in the data volume (.env may still hold the old value)
+#    The old password is Beta4's default 123456; use the real one if it was changed. Generate <strong-password> with openssl rand -base64 24.
+#    exec authenticates as 'root'@'localhost' over the container socket; the app connects on 3306 as 'root'@'%', change both.
+#    Use -p without a value so mysql prompts for the password without echoing it; it stays out of command arguments, shell history and host argv.
+bash deploy.sh compose -- exec mysql mysql -uroot -p
+```
+
+Enter the old password at the prompt, then run the following at the `mysql>` prompt (this changes only `'root'@'localhost'`):
+
+```sql
+ALTER USER 'root'@'localhost' IDENTIFIED BY '<strong-password>';
+```
+
+Run `exit`, execute the same command again, enter the new `<strong-password>` at the prompt, then run the following to change `'root'@'%'`:
+
+```sql
+ALTER USER 'root'@'%' IDENTIFIED BY '<strong-password>';
+```
+
+If the second statement reports 1396 / Operation ALTER USER failed, `'root'@'%'` does not exist; skip it. After exiting MySQL, continue:
+
+```bash
+# 2) Edit .env:
+#    - set SPRING_DATASOURCE_PASSWORD to the <strong-password> above, matching the data volume
+#    - built-in MinIO: generate OBS_AK with openssl rand -hex 10 (20 characters) and OBS_SK with openssl rand -base64 24; for external cloud OBS follow the provider; neither may be minioadmin
+#    - when using the logging stack also set GRAFANA_ADMIN_PASSWORD (openssl rand -base64 24)
+#    - clean up the old studio-service variables per Section 2
+vi .env
+
+# 3) Pull/load Beta5 images and update (includes new studio-builder, no more studio-service)
 bash deploy.sh update
 
-# 2) Confirm .env has been updated per Section 2 (see 3.3)
-
-# 3) Restart for orchestration to take effect
+# 4) Restart for orchestration to take effect
 bash deploy.sh restart
 
-# 4) Verify
+# 5) Verify
 bash deploy.sh verify
 bash deploy.sh status
 ```
+
+> If you already ran `bash deploy.sh update` directly: it exits with `still uses the default value` before pulling any image, so nothing was pulled or changed. Do steps 1) and 2) above, then continue from 3). If `update` ran only after `.env` had been changed to a strong password, `init_database` reports `Access denied` with the same two `ALTER USER` commands; do step 1) on the data volume and re-run `bash deploy.sh update`.
+
+> **Reusing an existing `grafana_data` volume**: `GF_SECURITY_ADMIN_PASSWORD` only takes effect when the data volume is first initialized. Setting a strong `GRAFANA_ADMIN_PASSWORD` does not change the admin password stored in an old volume (it keeps whatever was set before, which is `admin` if never changed). If the logging stack was enabled before the upgrade, start the new logging stack from the `deploy` directory and reset the password once:
+>
+> ```bash
+> # L1 single-machine logging stack
+> bash deploy.sh logging
+> bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password
+>
+> # L2 monitor node: start from the deploy directory, then run the reset inside deploy/observability
+> bash deploy.sh monitor
+> cd observability
+> docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password
+> ```
+>
+> Both reset commands take no password argument; enter the new password at the prompt so it stays out of shell history and host argv. For L2, `-p` takes `MONITOR_PROJECT_NAME` from `.env`, default `observability-monitor`. A `grafana_data` volume created by a fresh deployment uses `GRAFANA_ADMIN_PASSWORD` directly and needs no reset. Backing up and removing the old volume also works, but existing Grafana users, custom dashboards and other data in the volume are lost.
 
 > `deploy.sh update` reads the new `docker-compose.yml`: the old `studio-service` service block has been removed, and a new `studio-builder` service block has been added. Clean up `STUDIO_SERVICE_IMAGE`, `SERVICE_PORT`, `JIUWEN_BASE_URL`, `JIUWEN_BUILDER_URL`, and `MODEL_ROUTER_API` pointing to `studio-service:31113` from `.env`; if an external model gateway is needed, configure `MODEL_ROUTER_API` separately with the new external HTTPS address.
 
@@ -172,7 +222,34 @@ Rolling back to Beta4 requires restoring both services and variables:
 
 1. Restore old values in `.env`: `STUDIO_SERVICE_IMAGE`, `MODEL_ROUTER_API`, `JIUWEN_BUILDER_URL`, old `AGENT_RUNTIME_ENDPOINT=http://studio-service:31113`, etc.; remove `STUDIO_BUILDER_IMAGE` and `STORE_DB_*` (if newly added).
 2. K8s: `kubectl delete -f studio-builder.yaml`, re-`kubectl apply` old `studio-service.yaml`, `studio-manager.yaml`, `studio-runtime.yaml`, `studio-console.yaml`.
-3. Compose: use Beta4's `docker-compose.yml` and image tags, `bash deploy.sh stop && bash deploy.sh all`.
+3. Compose: while MySQL is still running, change the password of both root accounts to a strong one and sync `SPRING_DATASOURCE_PASSWORD` in `deploy/.env`, then switch back to Beta4's `docker-compose.yml` and image tags and restart:
+
+   ```bash
+   # With Beta4's 123456 still in the data volume, the later `deploy.sh all` refuses to start; use the real old password if it differs.
+   # exec authenticates as 'root'@'localhost' over the container socket; the app connects on 3306 as 'root'@'%', change both.
+   # Use -p without a value so mysql prompts for the password without echoing it; it stays out of command arguments, shell history and host argv.
+   bash deploy.sh compose -- exec mysql mysql -uroot -p
+   ```
+
+   Enter the old password at the prompt, then run the following at the `mysql>` prompt (this changes only `'root'@'localhost'`):
+
+   ```sql
+   ALTER USER 'root'@'localhost' IDENTIFIED BY '<strong-password>';
+   ```
+
+   Run `exit`, execute `bash deploy.sh compose -- exec mysql mysql -uroot -p` again, enter the new `<strong-password>` at the prompt, then run:
+
+   ```sql
+   ALTER USER 'root'@'%' IDENTIFIED BY '<strong-password>';
+   ```
+
+   After exiting MySQL, continue:
+
+   ```bash
+   bash deploy.sh stop && bash deploy.sh all
+   ```
+
+   Since Beta5 the value is required and weak values are rejected, so change the password before `stop`: once the container is stopped `exec` has nothing to run in. If it is already stopped, run `bash deploy.sh compose -- up -d mysql` first. On the second login enter the `<strong-password>` set by the first: 1045 means the password was mistyped; 1396 / Operation ALTER USER failed means `'root'@'%'` does not exist, skip it in that case.
 
 > ⚠️ Cross-version rollback is a destructive operation; back up the database and object storage before executing.
 
