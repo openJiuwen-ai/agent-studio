@@ -68,6 +68,8 @@ def _build_studio_client_config(model_info) -> ModelClientConfig:
         api_key="sk-placeholder",
         api_base="https://studio-placeholder",
         timeout=base.timeout,
+        stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+        stream_idle_timeout=base.stream_idle_timeout,
         verify_ssl=base.ssl_verify,
         model_service_id=msid,
         auth_id=auth_id,
@@ -154,6 +156,8 @@ class EnvVarModelConfigProvider:
             api_key=base.api_key,
             api_base=base.api_base,
             timeout=base.timeout,
+            stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+            stream_idle_timeout=base.stream_idle_timeout,
             verify_ssl=base.ssl_verify,
         )
 
@@ -213,6 +217,8 @@ class Nl2ModelConfigProvider:
             api_key=base.api_key,
             api_base=base.api_base,
             timeout=base.timeout,
+            stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+            stream_idle_timeout=base.stream_idle_timeout,
             verify_ssl=base.ssl_verify,
             custom_headers=custom_headers,
         )
@@ -259,6 +265,8 @@ class Nl2ModelConfigProvider:
                 api_key=base.api_key,
                 api_base=api_base,
                 timeout=base.timeout,
+                stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+                stream_idle_timeout=base.stream_idle_timeout,
                 verify_ssl=base.ssl_verify,
             ),
             model_config=ModelRequestConfig(
@@ -355,6 +363,8 @@ class PromptOptimizeModelProvider:
             api_key=api_key,
             api_base=api_base,
             timeout=timeout,
+            stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+            stream_idle_timeout=base.stream_idle_timeout,
             verify_ssl=verify_ssl,
             custom_headers=custom_headers if custom_headers else None,
         )
@@ -413,6 +423,8 @@ class PromptOptimizeModelProvider:
                 api_key=base.api_key,
                 api_base=api_base,
                 timeout=base.timeout,
+                stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+                stream_idle_timeout=base.stream_idle_timeout,
                 verify_ssl=base.ssl_verify,
             ),
             model_config=ModelRequestConfig(
@@ -504,6 +516,8 @@ class IRModelConfigProvider:
             api_key=base.api_key,
             api_base=base.api_base,
             timeout=base.timeout,
+            stream_first_chunk_timeout=base.stream_first_chunk_timeout,
+            stream_idle_timeout=base.stream_idle_timeout,
             verify_ssl=base.ssl_verify,
             custom_headers=custom_headers,
         )

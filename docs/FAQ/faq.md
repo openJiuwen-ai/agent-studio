@@ -99,6 +99,7 @@
 
 > 1. studio-manager服务的WORKFLOW_EXECUTE_TIMEOUT配置项可以适当延长，单位为秒，该配置项控制工作流调用接口的超时时间。
 > 2. studio-runtime服务的STREAM_READ_TIMEOUT配置项可以适当延长，单位为秒，该配置项控制LLM节点的超时时间。
+> 3. 若大模型流式输出在两次 chunk 之间停顿过久被切断（runtime 日志出现 `LLM stream timeout ... stage=idle_chunk`），可调大 studio-runtime 的 STREAM_IDLE_TIMEOUT（秒，默认 300，设为 0 关闭该层超时）；首 chunk 超时对应 STREAM_FIRST_CHUNK_TIMEOUT（默认 300）。
 
 ---
 

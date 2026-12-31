@@ -99,6 +99,17 @@ class LLMSettings(BaseSettings):
     ssl_verify: bool = Field(default=False, validation_alias="IR_LLM_SSL_VERIFY")
     # LLM 调用读取超时（秒），与原版 agentBuilder-engine 的 STREAM_READ_TIMEOUT 保持一致
     timeout: float = Field(default=900.0, validation_alias="STREAM_READ_TIMEOUT")
+    # 流式首 chunk 超时（秒），透传给 openjiuwen ModelClientConfig.stream_first_chunk_timeout。
+    # 默认与 agent-core 一致（300s）；0 = 关闭该层超时（None）。
+    stream_first_chunk_timeout: Optional[float] = Field(
+        default=300.0, validation_alias="STREAM_FIRST_CHUNK_TIMEOUT"
+    )
+    # 流式 chunk 间隔超时（秒），透传给 openjiuwen ModelClientConfig.stream_idle_timeout。
+    # agent-core 默认 60s 对长思考（thinking）/ 网关攒批等场景偏严，这里放宽到 300s；
+    # 0 = 关闭该层超时（None）。须保持 <= timeout（STREAM_READ_TIMEOUT）。
+    stream_idle_timeout: Optional[float] = Field(
+        default=300.0, validation_alias="STREAM_IDLE_TIMEOUT"
+    )
 
     # Model configuration defaults
     model_name: str = Field(default="", validation_alias="IR_LLM_MODEL_NAME")
@@ -122,6 +133,28 @@ class LLMSettings(BaseSettings):
     @classmethod
     def _decrypt_api_key(cls, v):
         return _decrypt(v)
+
+    @field_validator("stream_first_chunk_timeout", "stream_idle_timeout", mode="before")
+    @classmethod
+    def _normalize_stream_timeout(cls, v, info):
+        """流式超时归一：空串按默认值；0 关闭该层超时（None）；负数直接报错。
+
+        openjiuwen 的 ModelClientConfig 对这两个字段要求 gt=0，负值若漏到这里会在
+        首次建模时才炸，故在配置加载期就拦住；0 是显式的"关闭"语义。
+        """
+        if isinstance(v, str):
+            v = v.strip()
+            if not v:
+                return cls.model_fields[info.field_name].default
+            v = float(v)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if v < 0:
+                raise ValueError(
+                    f"{info.field_name} must be >= 0 (0 disables the timeout), got {v}"
+                )
+            if v == 0:
+                return None
+        return v
 
 
 class ObjectStorageSettings(BaseSettings):

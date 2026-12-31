@@ -191,6 +191,8 @@ def build_scope_config() -> MemoryScopeConfig:
             client_provider="OpenAI",
             api_key=mem_settings.llm_api_key or "sk-placeholder",
             api_base=mem_settings.llm_base_url,
+            stream_first_chunk_timeout=settings.llm.stream_first_chunk_timeout,
+            stream_idle_timeout=settings.llm.stream_idle_timeout,
             verify_ssl=False,
         )
     if mem_settings.embedding_base_url:
@@ -212,6 +214,8 @@ def _build_engine_config(mem_settings) -> MemoryEngineConfig:
             client_provider="OpenAI",
             api_key=mem_settings.llm_api_key or "sk-placeholder",
             api_base=mem_settings.llm_base_url,
+            stream_first_chunk_timeout=settings.llm.stream_first_chunk_timeout,
+            stream_idle_timeout=settings.llm.stream_idle_timeout,
             verify_ssl=False,
         )
     return cfg
