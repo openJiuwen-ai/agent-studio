@@ -32,9 +32,9 @@ export function getTimeByDate(date: string): {
   startTime: number;
   endTime: number;
 } {
-  // 拼接成 ... 00:00:00 ~ ... 23:59:59
+  // 拼接成 ... 00:00:00 ~ ... 23:59:59.999，覆盖当天最后一毫秒
   const startDateTime = `${date}T00:00:00`;
-  const endDateTime = `${date}T23:59:59`;
+  const endDateTime = `${date}T23:59:59.999`;
 
   const startDate = new Date(startDateTime);
   const endDate = new Date(endDateTime);
