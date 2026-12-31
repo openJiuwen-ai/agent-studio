@@ -158,16 +158,29 @@ cd <project-root>/deploy
 # 1) While MySQL is still running, change the root password stored in the data volume (.env may still hold the old value)
 #    The old password is Beta4's default 123456; use the real one if it was changed. Generate <strong-password> with openssl rand -base64 24.
 #    exec authenticates as 'root'@'localhost' over the container socket; the app connects on 3306 as 'root'@'%', change both.
-#    The first command sets the new password for localhost; the second must log in with that new password, the old one now gets 1045 Access denied.
-bash deploy.sh compose -- exec mysql mysql -uroot -p'123456' \
-  -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '<strong-password>';"
-bash deploy.sh compose -- exec mysql mysql -uroot -p'<strong-password>' \
-  -e "ALTER USER 'root'@'%' IDENTIFIED BY '<strong-password>';"
-#    1396 / Operation ALTER USER failed on the second command means 'root'@'%' does not exist; skip it in that case.
+#    Use -p without a value so mysql prompts for the password without echoing it; it stays out of command arguments, shell history and host argv.
+bash deploy.sh compose -- exec mysql mysql -uroot -p
+```
 
+Enter the old password at the prompt, then run the following at the `mysql>` prompt (this changes only `'root'@'localhost'`):
+
+```sql
+ALTER USER 'root'@'localhost' IDENTIFIED BY '<strong-password>';
+```
+
+Run `exit`, execute the same command again, enter the new `<strong-password>` at the prompt, then run the following to change `'root'@'%'`:
+
+```sql
+ALTER USER 'root'@'%' IDENTIFIED BY '<strong-password>';
+```
+
+If the second statement reports 1396 / Operation ALTER USER failed, `'root'@'%'` does not exist; skip it. After exiting MySQL, continue:
+
+```bash
 # 2) Edit .env:
 #    - set SPRING_DATASOURCE_PASSWORD to the <strong-password> above, matching the data volume
-#    - set OBS_AK / OBS_SK to strong values (not minioadmin); when using the logging stack also set GRAFANA_ADMIN_PASSWORD
+#    - generate OBS_AK with openssl rand -hex 10 (20 characters) and OBS_SK with openssl rand -base64 24; neither may be minioadmin
+#    - when using the logging stack also set GRAFANA_ADMIN_PASSWORD (openssl rand -base64 24)
 #    - clean up the old studio-service variables per Section 2
 vi .env
 
@@ -214,16 +227,29 @@ Rolling back to Beta4 requires restoring both services and variables:
    ```bash
    # With Beta4's 123456 still in the data volume, the later `deploy.sh all` refuses to start; use the real old password if it differs.
    # exec authenticates as 'root'@'localhost' over the container socket; the app connects on 3306 as 'root'@'%', change both.
-   # The first command sets the new password for localhost; the second must log in with that new password, the old one now gets 1045 Access denied
-   bash deploy.sh compose -- exec mysql mysql -uroot -p'123456' \
-     -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '<strong-password>';"
-   bash deploy.sh compose -- exec mysql mysql -uroot -p'<strong-password>' \
-     -e "ALTER USER 'root'@'%' IDENTIFIED BY '<strong-password>';"
+   # Use -p without a value so mysql prompts for the password without echoing it; it stays out of command arguments, shell history and host argv.
+   bash deploy.sh compose -- exec mysql mysql -uroot -p
+   ```
 
+   Enter the old password at the prompt, then run the following at the `mysql>` prompt (this changes only `'root'@'localhost'`):
+
+   ```sql
+   ALTER USER 'root'@'localhost' IDENTIFIED BY '<strong-password>';
+   ```
+
+   Run `exit`, execute `bash deploy.sh compose -- exec mysql mysql -uroot -p` again, enter the new `<strong-password>` at the prompt, then run:
+
+   ```sql
+   ALTER USER 'root'@'%' IDENTIFIED BY '<strong-password>';
+   ```
+
+   After exiting MySQL, continue:
+
+   ```bash
    bash deploy.sh stop && bash deploy.sh all
    ```
 
-   Since Beta5 the value is required and weak values are rejected, so change the password before `stop`: once the container is stopped `exec` has nothing to run in. If it is already stopped, run `bash deploy.sh compose -- up -d mysql` first. The second command logs in with the `<strong-password>` set by the first: 1045 means the password was mistyped; 1396 / Operation ALTER USER failed means `'root'@'%'` does not exist, skip it in that case.
+   Since Beta5 the value is required and weak values are rejected, so change the password before `stop`: once the container is stopped `exec` has nothing to run in. If it is already stopped, run `bash deploy.sh compose -- up -d mysql` first. On the second login enter the `<strong-password>` set by the first: 1045 means the password was mistyped; 1396 / Operation ALTER USER failed means `'root'@'%'` does not exist, skip it in that case.
 
 > ⚠️ Cross-version rollback is a destructive operation; back up the database and object storage before executing.
 

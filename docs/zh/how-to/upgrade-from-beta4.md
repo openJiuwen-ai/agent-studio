@@ -156,18 +156,31 @@ kubectl rollout status deployment/studio-runtime
 cd <项目根目录>/deploy
 
 # 1) 先在 MySQL 还在运行时改掉数据卷里的 root 口令（此时 .env 可以还是旧值）
-#    旧口令是 Beta4 默认的 123456，改过就换成实际值；<强口令> 用 openssl rand -base64 24 生成。
+#    旧口令是 Beta4 默认的 123456，改过就用实际值；<强口令> 用 openssl rand -base64 24 生成。
 #    exec 经容器内 socket 认证的是 'root'@'localhost'；应用从 3306 连进来用的是 'root'@'%'，两个都要改。
-#    第一条先把 localhost 改成新口令；第二条必须用这个新口令登录，再用旧口令会 1045 Access denied。
-bash deploy.sh compose -- exec mysql mysql -uroot -p'123456' \
-  -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '<强口令>';"
-bash deploy.sh compose -- exec mysql mysql -uroot -p'<强口令>' \
-  -e "ALTER USER 'root'@'%' IDENTIFIED BY '<强口令>';"
-#    第二条报 1396 / Operation ALTER USER failed 说明库里没有 'root'@'%'，跳过即可。
+#    只写 -p，由 mysql 交互提示输入口令（不回显，也不把口令放进命令行参数、shell 历史或宿主机 argv）。
+bash deploy.sh compose -- exec mysql mysql -uroot -p
+```
 
+在密码提示处输入旧口令，登录后在 `mysql>` 提示符执行（只改 `'root'@'localhost'`）：
+
+```sql
+ALTER USER 'root'@'localhost' IDENTIFIED BY '<强口令>';
+```
+
+执行 `exit` 退出后，再次运行同一命令，在密码提示处输入刚设好的 `<强口令>`，然后执行以下语句改 `'root'@'%'`：
+
+```sql
+ALTER USER 'root'@'%' IDENTIFIED BY '<强口令>';
+```
+
+第二条报 1396 / Operation ALTER USER failed 说明库里没有 `'root'@'%'`，跳过即可。退出 MySQL 后继续：
+
+```bash
 # 2) 编辑 .env：
 #    - SPRING_DATASOURCE_PASSWORD 改成上面设的 <强口令>，必须与数据卷里的口令一致
-#    - OBS_AK / OBS_SK 改成强口令（不能是 minioadmin）；启用日志栈时同时填 GRAFANA_ADMIN_PASSWORD
+#    - OBS_AK 用 openssl rand -hex 10 生成（20 字符），OBS_SK 用 openssl rand -base64 24 生成，均不能是 minioadmin
+#    - 启用日志栈时同时填 GRAFANA_ADMIN_PASSWORD（openssl rand -base64 24）
 #    - 按本文二节清理旧 studio-service 变量
 vi .env
 
@@ -214,16 +227,29 @@ bash deploy.sh status
    ```bash
    # 数据卷里还是 Beta4 的 123456 时，不先改密会让后面的 deploy.sh all 直接拒绝启动；旧口令不是 123456 就换成实际值。
    # exec 经容器内 socket 认证的是 'root'@'localhost'；应用从 3306 连进来用的是 'root'@'%'，两个都要改。
-   # 第一条先把 localhost 改成新口令；第二条必须用这个新口令登录，再用旧口令会 1045 Access denied
-   bash deploy.sh compose -- exec mysql mysql -uroot -p'123456' \
-     -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '<强口令>';"
-   bash deploy.sh compose -- exec mysql mysql -uroot -p'<强口令>' \
-     -e "ALTER USER 'root'@'%' IDENTIFIED BY '<强口令>';"
+   # 只写 -p，由 mysql 交互提示输入口令（不回显，也不把口令放进命令行参数、shell 历史或宿主机 argv）。
+   bash deploy.sh compose -- exec mysql mysql -uroot -p
+   ```
 
+   在密码提示处输入旧口令，登录后在 `mysql>` 提示符执行（只改 `'root'@'localhost'`）：
+
+   ```sql
+   ALTER USER 'root'@'localhost' IDENTIFIED BY '<强口令>';
+   ```
+
+   执行 `exit` 退出后，再次运行 `bash deploy.sh compose -- exec mysql mysql -uroot -p`，这次在密码提示处输入刚设好的 `<强口令>`，然后执行：
+
+   ```sql
+   ALTER USER 'root'@'%' IDENTIFIED BY '<强口令>';
+   ```
+
+   退出 MySQL 后继续：
+
+   ```bash
    bash deploy.sh stop && bash deploy.sh all
    ```
 
-   Beta5 起该值必填且会拒绝空值与弱口令，所以改密必须在 `stop` 之前做：容器停掉后 `exec` 无从执行。若已经停掉，先 `bash deploy.sh compose -- up -d mysql` 再改。第二条用第 1 条设好的 `<强口令>` 登录：报 1045 是口令填错；报 1396 / Operation ALTER USER failed 说明库里没有 `'root'@'%'`，跳过即可。
+   Beta5 起该值必填且会拒绝空值与弱口令，所以改密必须在 `stop` 之前做：容器停掉后 `exec` 无从执行。若已经停掉，先 `bash deploy.sh compose -- up -d mysql` 再改。第二次登录输入第 1 条设好的 `<强口令>`：报 1045 是口令填错；报 1396 / Operation ALTER USER failed 说明库里没有 `'root'@'%'`，跳过即可。
 
 > ⚠️ 跨版本回滚属破坏性操作，执行前务必备份数据库与对象存储。
 

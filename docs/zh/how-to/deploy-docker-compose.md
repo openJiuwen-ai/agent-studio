@@ -68,12 +68,12 @@ sudo usermod -aG docker $USER
 ```bash
 # 从模板创建环境变量文件
 cp .env.template .env
-# 填写数据库与对象存储口令（模板里是空值，deploy.sh 会拒绝启动）
-# 每行用 openssl rand -base64 24 生成一个强口令
+# 填写数据库口令与 MinIO 账号/密钥（模板里是空值，deploy.sh 会拒绝启动）
+# OBS_AK 用 openssl rand -hex 10（MinIO access key 最多 20 字符）；其余口令用 openssl rand -base64 24
 vi .env
 ```
 
-必须填写的项：`SPRING_DATASOURCE_PASSWORD`（MySQL root 口令）、`OBS_AK` / `OBS_SK`（MinIO 账号与密钥）。留空或沿用 `123456`、`admin`、`minioadmin` 这类弱口令时，`deploy.sh` 会在启动前报错退出。
+必须填写的项：`SPRING_DATASOURCE_PASSWORD`（MySQL root 口令）、`OBS_AK` / `OBS_SK`（MinIO 账号与密钥，须分别为 3~20 / 8~40 字符）。留空或沿用 `123456`、`admin`、`minioadmin` 这类弱口令时，`deploy.sh` 会在启动前报错退出。
 
 ### 步骤 2：配置镜像来源
 

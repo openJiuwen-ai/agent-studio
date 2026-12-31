@@ -52,7 +52,7 @@ docker compose version || docker-compose version
 cp deploy/.env.template deploy/.env
 ```
 
-默认配置使用内置 MySQL、Redis 和 MinIO。`deploy/.env` 里的数据库密码与 MinIO 密钥留空，部署前必须填写（`openssl rand -base64 24`），留空或写成 123456 / admin 这类弱口令会被 `deploy.sh` 拒绝启动。端口、镜像仓库等按需调整。
+默认配置使用内置 MySQL、Redis 和 MinIO。`deploy/.env` 里的数据库密码与 MinIO 账号、密钥留空，部署前必须填写：`OBS_AK` 用 `openssl rand -hex 10` 生成（20 字符，MinIO access key 上限 20 字符），数据库密码与 `OBS_SK` 用 `openssl rand -base64 24` 生成。留空或写成 123456 / admin 这类弱口令会被 `deploy.sh` 拒绝启动。端口、镜像仓库等按需调整。
 
 ### 2. 编译源码并准备 Docker 制品
 
@@ -174,12 +174,12 @@ Angular 开发服务器默认监听 `4200`，`.staging/proxy.json` 默认连接�
 
 ```bash
 cp deploy/.env.template deploy/.env
-# 填入口令（模板里留空）：数据库密码与 MinIO 密钥，弱口令会被 deploy.sh 拒绝
+# 填入口令（模板里留空）：数据库密码、MinIO 账号 OBS_AK 与密钥 OBS_SK，弱口令会被 deploy.sh 拒绝
 vi deploy/.env
 bash deploy/deploy.sh infra
 ```
 
-如果 `deploy/.env` 已存在，不要再次覆盖。口令生成：`openssl rand -base64 24`。基础设施默认监听 MySQL `3306`、Redis `6379`、MinIO API `9000` 和 MinIO Console `9001`。
+如果 `deploy/.env` 已存在，不要再次覆盖。口令生成：`OBS_AK` 用 `openssl rand -hex 10`（20 字符），数据库密码与 `OBS_SK` 用 `openssl rand -base64 24`。基础设施默认监听 MySQL `3306`、Redis `6379`、MinIO API `9000` 和 MinIO Console `9001`。
 
 ### 2. 准备本地进程环境变量
 

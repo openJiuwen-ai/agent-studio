@@ -68,13 +68,15 @@ Download the deployment package from the [Release page](https://atomgit.com/open
 ```bash
 # Create .env from template
 cp .env.template .env
-# Fill in the database and object storage passwords (empty in the template;
-# deploy.sh refuses to start without them); generate one per line:
+# Fill in the database password and MinIO account/secret key (empty in the template;
+# deploy.sh refuses to start without them); generate OBS_AK with:
+#   openssl rand -hex 10  (MinIO access keys are limited to 20 characters)
+# and the other passwords with:
 #   openssl rand -base64 24
 vi .env
 ```
 
-Required: `SPRING_DATASOURCE_PASSWORD` (MySQL root password), `OBS_AK` / `OBS_SK` (MinIO account and secret key). Leaving them empty or keeping weak values such as `123456`, `admin`, `minioadmin` makes `deploy.sh` exit before startup.
+Required: `SPRING_DATASOURCE_PASSWORD` (MySQL root password), `OBS_AK` / `OBS_SK` (MinIO account and secret key, 3~20 / 8~40 characters respectively). Leaving them empty or keeping weak values such as `123456`, `admin`, `minioadmin` makes `deploy.sh` exit before startup.
 
 ### Step 2: Configure Image Source
 

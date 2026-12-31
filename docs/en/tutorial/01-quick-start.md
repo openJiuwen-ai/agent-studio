@@ -52,7 +52,7 @@ All commands below are executed in the project root directory.
 cp deploy/.env.template deploy/.env
 ```
 
-The default configuration uses built-in MySQL, Redis, and MinIO. The database password and MinIO secret in `deploy/.env` are empty and must be filled in before deploying (`openssl rand -base64 24`); empty values or weak ones such as 123456 / admin are rejected by `deploy.sh`. Adjust ports and image repositories as needed.
+The default configuration uses built-in MySQL, Redis, and MinIO. The database password and MinIO account/secret key in `deploy/.env` are empty and must be filled in before deploying: generate `OBS_AK` with `openssl rand -hex 10` (20 characters; MinIO access keys are limited to 20), and the database password and `OBS_SK` with `openssl rand -base64 24`. Empty values or weak ones such as 123456 / admin are rejected by `deploy.sh`. Adjust ports and image repositories as needed.
 
 ### 2. Compile Source and Prepare Docker Artifacts
 
@@ -174,13 +174,13 @@ For first-time use, prepare the deployment config, then start only infrastructur
 
 ```bash
 cp deploy/.env.template deploy/.env
-# fill in the passwords (empty in the template): database password and MinIO secret;
+# fill in the passwords (empty in the template): database password, MinIO account OBS_AK and secret key OBS_SK;
 # weak values are rejected by deploy.sh
 vi deploy/.env
 bash deploy/deploy.sh infra
 ```
 
-If `deploy/.env` already exists, do not overwrite it again. Generate a value with `openssl rand -base64 24`. Infrastructure defaults: MySQL `3306`, Redis `6379`, MinIO API `9000`, MinIO Console `9001`.
+If `deploy/.env` already exists, do not overwrite it again. Generate `OBS_AK` with `openssl rand -hex 10` (20 characters), and the database password and `OBS_SK` with `openssl rand -base64 24`. Infrastructure defaults: MySQL `3306`, Redis `6379`, MinIO API `9000`, MinIO Console `9001`.
 
 ### 2. Prepare Local Process Environment Variables
 

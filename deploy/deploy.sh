@@ -216,9 +216,17 @@ normalize_plain_secret() {
     printf "%s" "$value"
 }
 
+secret_generation_command() {
+    case "$1" in
+        OBS_AK) printf 'openssl rand -hex 10' ;;
+        *) printf 'openssl rand -base64 24' ;;
+    esac
+}
+
 require_strong_env_value() {
     local key="$1"
-    local value weak
+    local value weak hint
+    hint=$(secret_generation_command "$key")
     if secret_from_shell "$key"; then
         value=$(normalize_plain_secret "${!key}")
         if [ -z "$value" ]; then
@@ -231,7 +239,7 @@ require_strong_env_value() {
         value=$(normalize_secret "$(get_env_value "$key" "")")
         if [ -z "$value" ]; then
             log_error "$key is required in $ENV_FILE"
-            log_error "generate one with: openssl rand -base64 24"
+            log_error "generate one with: $hint"
             exit 1
         fi
     fi
@@ -242,28 +250,30 @@ require_strong_env_value() {
                 log_error "unset it so the value in $ENV_FILE takes effect: unset $key"
             else
                 log_error "$key still uses the default value '$weak' in $ENV_FILE"
-                log_error "generate a real one with: openssl rand -base64 24"
+                log_error "generate a real one with: $hint"
             fi
             exit 1
         fi
     done
 }
 
-# MinIO 对凭据长度有下限（用户名至少 3、口令至少 8），短口令要到容器启动才报
-# 「Invalid credentials」，提前在这里挡掉
-require_min_secret_length() {
-    local key="$1" min="$2" value
+# MinIO 限制 access key 3~20 字符、secret key 8~40 字符；越界要到容器启动才报
+# 「Invalid credentials」，提前在这里按闭区间校验
+require_secret_length() {
+    local key="$1" min="$2" max="$3" value hint
     value=$(effective_secret "$key")
-    if [ "${#value}" -lt "$min" ]; then
-        if secret_from_shell "$key"; then
-            log_error "$key in the shell environment is shorter than $min characters (overrides $ENV_FILE)"
-            log_error "unset it so the value in $ENV_FILE takes effect: unset $key"
-        else
-            log_error "$key is too short in $ENV_FILE (MinIO requires at least $min characters)"
-            log_error "generate one with: openssl rand -base64 24"
-        fi
-        exit 1
+    if [ "${#value}" -ge "$min" ] && [ "${#value}" -le "$max" ]; then
+        return 0
     fi
+    if secret_from_shell "$key"; then
+        log_error "$key in the shell environment must be $min-$max characters (overrides $ENV_FILE)"
+        log_error "unset it so the value in $ENV_FILE takes effect: unset $key"
+    else
+        log_error "$key must be $min-$max characters in $ENV_FILE (got ${#value})"
+        hint=$(secret_generation_command "$key")
+        log_error "generate one with: $hint"
+    fi
+    exit 1
 }
 
 # ========================================
@@ -404,8 +414,8 @@ check_runtime_prerequisites() {
     require_strong_env_value SPRING_DATASOURCE_PASSWORD
     require_strong_env_value OBS_AK
     require_strong_env_value OBS_SK
-    require_min_secret_length OBS_AK 3
-    require_min_secret_length OBS_SK 8
+    require_secret_length OBS_AK 3 20
+    require_secret_length OBS_SK 8 40
 
     if [ ! -f "$SCRIPT_DIR/config/nginx.conf" ]; then
         log_error "nginx config not found at $SCRIPT_DIR/config/nginx.conf"
@@ -550,7 +560,7 @@ login_registries() {
 # ========================================
 container_is_ready() {
     local service="$1"
-    local container_id state exit_code
+    local container_id state health exit_code
 
     # -a: 包含已停止/已退出的容器，否则一次性容器（如 minio-init）执行完毕后无法被检测到
     container_id=$(compose ps -a -q "$service" 2>/dev/null || true)
@@ -558,13 +568,12 @@ container_is_ready() {
         return 1
     fi
 
-    state=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container_id" 2>/dev/null || true)
+    # 先看容器本身状态：配了 healthcheck 的容器退出后，State.Health.Status 可能还停在
+    # starting/unhealthy，按它判断会漏掉 exited，带健康检查的 minio / grafana 守卫失败时又等满超时
+    state=$(docker inspect --format '{{.State.Status}}' "$container_id" 2>/dev/null || true)
     exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$container_id" 2>/dev/null || true)
 
     case "$state" in
-        healthy|running)
-            return 0
-            ;;
         exited)
             # 退出码 0 是正常结束（一次性容器如 minio-init 成功）；非 0 单独用 2 返回，
             # 让 wait_for_services 立即失败并打印该服务的日志，不再空等到超时
@@ -580,13 +589,20 @@ container_is_ready() {
             compose up -d "$service" 2>/dev/null || true
             return 1
             ;;
-        unhealthy)
-            return 1
-            ;;
-        *)
-            return 1
-            ;;
     esac
+
+    if [ "$state" != "running" ]; then
+        return 1
+    fi
+    # 运行中的容器配了 healthcheck 就以 Health.Status 为准；没配才凭 running 判就绪
+    health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$container_id" 2>/dev/null || true)
+    if [ -n "$health" ]; then
+        if [ "$health" = "healthy" ]; then
+            return 0
+        fi
+        return 1
+    fi
+    return 0
 }
 
 # ========================================
@@ -724,9 +740,10 @@ init_database() {
             log_error "MySQL 拒绝了口令：数据卷里的 root 口令与 SPRING_DATASOURCE_PASSWORD 不一致"
             log_error "已经初始化过的数据卷不会跟着 .env 改口令。exec 走容器内 socket，认证的是"
             log_error "'root'@'localhost'，应用从 3306 连进来用的是 'root'@'%'，两个账号都要改："
-            log_error "  1) bash deploy.sh compose -- exec mysql mysql -uroot -p'<旧口令>' -e \"ALTER USER 'root'@'localhost' IDENTIFIED BY '<新口令>';\""
-            log_error "  2) bash deploy.sh compose -- exec mysql mysql -uroot -p'<新口令>' -e \"ALTER USER 'root'@'%' IDENTIFIED BY '<新口令>';\""
-            log_error "第 2 条用第 1 条设好的新口令登录（报 1045 说明新旧口令填错）；"
+            log_error "  1) bash deploy.sh compose -- exec mysql mysql -uroot -p"
+            log_error "     在密码提示处输入旧口令，登录后执行：ALTER USER 'root'@'localhost' IDENTIFIED BY '<新口令>';"
+            log_error "  2) 再执行同一命令登录（密码提示处输入刚设好的新口令），执行：ALTER USER 'root'@'%' IDENTIFIED BY '<新口令>';"
+            log_error "交互式 -p 不回显、不把口令留在 shell 历史或宿主机 argv；第 2 步报 1045 说明新旧口令填错；"
             log_error "报 1396/Operation ALTER USER failed 说明库里没有 'root'@'%'，可跳过；"
             log_error "或备份后只删除 MySQL 数据卷重建（会丢失数据库数据，MinIO、Grafana、日志卷不受影响）："
             log_error "  bash deploy.sh compose rm -sf mysql && docker volume rm ${PROJECT_NAME}_mysql_data"
