@@ -117,16 +117,22 @@ class ResolveCtx:
     env_vars: Optional[dict] = None
 
 
-def _is_platform(project_id: str) -> bool:
+def _is_platform(project_id: str | None) -> bool:
     return project_id in PLATFORM_PROJECT_IDS
 
 
-def _auth_project_id(model_project_id: str, caller_project_id: str) -> str:
-    """auth 查询使用的 projectId（对应 Java ``getModelServiceDetail``）。
-
-    模型本身为平台模型时用调用方 projectId，否则用模型自身的 projectId。
-    """
+def auth_project_id(model_project_id: str | None, caller_project_id: str) -> str | None:
+    """平台模型使用调用方项目，其他模型使用自身项目。"""
     return caller_project_id if _is_platform(model_project_id) else model_project_id
+
+
+def router_model_ids(data: dict) -> list[str]:
+    return [model_id for model_id in (data.get("service_id_list") or "").split(",") if model_id]
+
+
+def auth_workspace_id(data: dict) -> str:
+    workspace = data.get("workspace_id")
+    return str(workspace if workspace is not None else data.get("workspaceId", ""))
 
 
 def _cache_ttl_for_model(metadata: dict) -> Optional[int]:
@@ -189,8 +195,7 @@ async def _build_router_strategy(
     拆分 ``service_id_list`` / ``auth_id_list``，逐子模型解析，并携带 ``strategy_timeout`` /
     ``strategy_retry_count``。字段名对齐 Java ``RouterStrategyEntity``（全 snake_case）。
     """
-    service_id_list = data.get("service_id_list") or ""
-    model_ids = [s for s in service_id_list.split(",") if s]
+    model_ids = router_model_ids(data)
     if not model_ids:
         raise ModelServiceError("UNEXPECTED_ERROR", "Router strategy config is invalid.")
     auth_id_list = data.get("auth_id_list") or ""
@@ -257,7 +262,7 @@ async def _build_detail(
             api_url_env_placeholders=", ".join(
                 ENV_PLACEHOLDER_PATTERN.findall(model.api_url or "")) or None,
         )
-    auth_proj = _auth_project_id(model.project_id, ctx.project_id)
+    auth_proj = auth_project_id(model.project_id, ctx.project_id)
     if auth_id:
         auth = await _query_auth(auth_proj, model.provider_id, auth_id, ctx.refresh)
     else:
@@ -432,11 +437,7 @@ async def _query_auth_v1(project_id, provider_id, workspace_id, model_workspace,
             if content is None:
                 continue
             data = json.loads(content)
-            aw = str(
-                data.get("workspace_id")
-                if data.get("workspace_id") is not None
-                else data.get("workspaceId", "")
-            )
+            aw = auth_workspace_id(data)
             if aw == workspace_id or (model_workspace and aw == model_workspace):
                 selected = content
                 break
@@ -468,6 +469,20 @@ def _decrypt_auth_value(value: str) -> str:
         return value
 
 
+def parse_auth_info(auth_data: dict) -> tuple[str, dict]:
+    def _get(snake: str, camel: str):
+        return auth_data.get(snake) if auth_data.get(snake) is not None else auth_data.get(camel)
+
+    auth_type = _get("auth_type", "authType") or ""
+    if auth_type not in ("API_KEY", "CUSTOM_APIKEY"):
+        return auth_type, {}
+    raw = _get("auth_info", "authInfo") or ""
+    info = json.loads(raw) if raw else {}
+    if not isinstance(info, dict):
+        raise ValueError("expected credential JSON object")
+    return auth_type, info
+
+
 def _auth_from_data(auth_data: dict) -> Optional[ProviderAuth]:
     """由 auth JSON 构造 ``ProviderAuth``（对应 Java ``getProviderAuth``）。
 
@@ -478,19 +493,12 @@ def _auth_from_data(auth_data: dict) -> Optional[ProviderAuth]:
     - ``CUSTOM_APIKEY``：``auth_info`` 各项解密后作为自定义 header，**原样保留键**（含 ``cust-`` 前缀）；
       ``cust-`` 前缀剥离 + request-over-config 由调用点 ``resolve_outbound_headers`` 处理，非此处。
     """
-    def _get(snake: str, camel: str):
-        return auth_data.get(snake) if auth_data.get(snake) is not None else auth_data.get(camel)
-
     auth_id = str(auth_data.get("id", ""))
-    auth_type = _get("auth_type", "authType") or ""
-    raw = _get("auth_info", "authInfo") or ""
-    _logger.debug("[decrypt] _auth_from_data: auth_id=%s, auth_type=%s, raw_len=%d", auth_id, auth_type, len(raw))
+    auth_type, info = parse_auth_info(auth_data)
     if auth_type == "API_KEY":
-        info = json.loads(raw) if raw else {}
         return ProviderAuth(auth_id=auth_id, auth_type="API_KEY",
                             auth_info={"api_key": _decrypt_auth_value(info.get("API Key", ""))})
     if auth_type == "CUSTOM_APIKEY":
-        info = json.loads(raw) if raw else {}
         return ProviderAuth(auth_id=auth_id, auth_type="CUSTOM_APIKEY",
                             auth_info={k: _decrypt_auth_value(v) for k, v in info.items()})
     return ProviderAuth(auth_id=auth_id, auth_type=auth_type, auth_info={})

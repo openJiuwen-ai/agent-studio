@@ -18,7 +18,7 @@ import pytest
 
 from model_service.resolver import (
     InterfaceProtocol, ModelServiceBase, ModelServiceDetail, ModelServiceError,
-    ModelStrategy, ProviderAuth, StrategyType, _auth_from_data, _auth_project_id,
+    ModelStrategy, ProviderAuth, StrategyType, _auth_from_data, auth_project_id,
     _cache_ttl_for_model, _model_from_data, resolve_strategy,
 )
 from storage.exceptions import StorageNotFoundError, StorageReadError
@@ -113,11 +113,11 @@ def test_cache_ttl_router_finite():
 
 
 def test_auth_project_id_platform_uses_caller():
-    assert _auth_project_id("SYSTEM", "caller-proj") == "caller-proj"
+    assert auth_project_id("SYSTEM", "caller-proj") == "caller-proj"
 
 
 def test_auth_project_id_non_platform_uses_model():
-    assert _auth_project_id("proj-x", "caller-proj") == "proj-x"
+    assert auth_project_id("proj-x", "caller-proj") == "proj-x"
 
 
 # ── cache + OBS mock ─────────────────────────────────────────────────────────────────────

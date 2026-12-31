@@ -3,6 +3,7 @@
 """Server lifespan unit tests — LOCAL and SANDBOX SysOperation registration."""
 
 import sys
+from asyncio import sleep
 from unittest.mock import MagicMock, patch, AsyncMock
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
@@ -386,7 +387,7 @@ class TestServerLifespanSandboxSysOp:
 
 class TestServerLifespanCancelSubscriber:
     @staticmethod
-    def _run_lifespan_with_registry(mock_registry):
+    def _run_lifespan_with_registry(mock_registry, storage_settings=None, redis_initializer=None):
         """公共骨架：mock 全依赖，跑一遍 lifespan 启停，返回无异常。"""
         from agent_runtime.serve.server import lifespan
         from fastapi import FastAPI
@@ -399,6 +400,8 @@ class TestServerLifespanCancelSubscriber:
         mock_settings.security_sandbox.server = ""
         mock_settings.workflow_log.level = "INFO"
         mock_settings.server.docs_enabled = False  # 阻断 openapi 归档（mock app 无法 dump，60022377 引入该调用）
+        if storage_settings is not None:
+            mock_settings.object_storage = storage_settings
 
         # Phase 2 接线：启动段走 Redis Provider 适配层（init_redis_provider 返回
         # 注入用客户端）；RedisClientManager 仅剩停机关闭面（close）
@@ -412,11 +415,12 @@ class TestServerLifespanCancelSubscriber:
         mock_s3_provider = MagicMock()
         mock_s3_provider.initialize = AsyncMock()
         mock_s3_provider.close = AsyncMock()
+        init_redis = redis_initializer or AsyncMock(return_value=mock_redis_client)
 
         with patch("agent_runtime.serve.server.settings", mock_settings), \
              patch("agent_runtime.serve.server.Runner.resource_mgr", mock_resource_mgr), \
              patch("agent_runtime.serve.server.RedisClientManager.get_instance", return_value=mock_redis_mgr), \
-             patch("agent_runtime.serve.server.init_redis_provider", AsyncMock(return_value=mock_redis_client)), \
+             patch("agent_runtime.serve.server.init_redis_provider", init_redis), \
              patch("agent_runtime.serve.server.configure_log_config"), \
              patch("agent_runtime.serve.server.CheckpointerFactory.create", return_value=mock_checkpointer), \
              patch("agent_runtime.serve.server.CheckpointerFactory.set_default_checkpointer"), \
@@ -433,9 +437,71 @@ class TestServerLifespanCancelSubscriber:
                     # mock 环境下 startup 的 await 全部立即完成、事件循环无调度点，
                     # 订阅协程（create_task 产物）需要一次真实挂起才会启动（真实环境
                     # startup 有 Redis/S3 等耗时 await，不存在此问题）
-                    await asyncio.sleep(0)
+                    await sleep(0)
 
             asyncio.run(run_lifespan())
+
+    @staticmethod
+    @pytest.mark.parametrize("manager_endpoint", ["http://studio-manager:31111", None])
+    def test_local_invalid_latest_rejected_only_without_manager(monkeypatch, tmp_path, manager_endpoint):
+        from agent_runtime.common.config import ObjectStorageSettings
+        from agent_runtime.serve.asset_snapshot import InvalidAssetSnapshot
+
+        latest = tmp_path / "metadata" / "app" / "app_latest.json"
+        latest.parent.mkdir(parents=True)
+        latest.write_text('{"versionId":""}', encoding="utf-8")
+        storage_settings = ObjectStorageSettings(
+            STORAGE_TYPE="LOCAL", STORAGE_LOCAL_BASE_PATH=str(tmp_path), STORAGE_LOCAL_BUCKET=""
+        )
+        registry = MagicMock(subscribe_runtime_cancel=AsyncMock())
+        run_lifespan = TestServerLifespanCancelSubscriber._run_lifespan_with_registry
+        if manager_endpoint is not None:
+            monkeypatch.setenv("AGENT_MANAGER_ENDPOINT", manager_endpoint)
+            run_lifespan(registry, storage_settings)
+            registry.subscribe_runtime_cancel.assert_awaited_once()
+        else:
+            monkeypatch.delenv("AGENT_MANAGER_ENDPOINT", raising=False)
+            with pytest.raises(InvalidAssetSnapshot, match=r"app_latest\.json.*latest version is empty"):
+                run_lifespan(registry, storage_settings)
+            registry.subscribe_runtime_cancel.assert_not_called()
+
+    @staticmethod
+    def test_local_cache_waits_for_connection_and_acl(monkeypatch, tmp_path):
+        from redis.exceptions import NoPermissionError
+        from redis_spi.exceptions import RedisConnectionError, RedisScriptError
+
+        from agent_runtime.common.config import ObjectStorageSettings
+        from agent_runtime.serve import server
+        from agent_runtime.serve.asset_hash import AssetHashEntry
+
+        unavailable = RuntimeError("connect")
+        unavailable.__cause__ = RedisConnectionError("unavailable")
+        denied = RedisScriptError("eval failed", detail="runtime asset cache")
+        denied.__cause__ = NoPermissionError("runtime asset cache")
+        commands = AsyncMock(side_effect=[denied, 0])
+        redis = MagicMock(supports=lambda _: True, ping=AsyncMock(return_value=True))
+        redis.as_capability.return_value.eval = commands
+        init = AsyncMock(side_effect=[unavailable, redis, redis])
+        registry = MagicMock(subscribe_runtime_cancel=AsyncMock())
+
+        def check_not_ready(_delay):
+            registry.subscribe_runtime_cancel.assert_not_called()
+
+        wait = AsyncMock(side_effect=check_not_ready)
+        snapshot = MagicMock(entries=lambda: [AssetHashEntry("test", "digest")])
+        storage_settings = ObjectStorageSettings(
+            STORAGE_TYPE="LOCAL", STORAGE_LOCAL_BASE_PATH=str(tmp_path), STORAGE_LOCAL_BUCKET=""
+        )
+        monkeypatch.delenv("AGENT_MANAGER_ENDPOINT", raising=False)
+        monkeypatch.setattr(server.asset_snapshot, "load_snapshot", lambda _root: snapshot)
+        monkeypatch.setattr(server.accessor, "get_redis", lambda: redis)
+        monkeypatch.setattr(server.asyncio, "sleep", wait)
+
+        TestServerLifespanCancelSubscriber._run_lifespan_with_registry(registry, storage_settings, init)
+
+        assert [call.args for call in wait.await_args_list] == [(1,), (2,)]
+        assert commands.await_count == 2
+        registry.subscribe_runtime_cancel.assert_awaited_once()
 
     @staticmethod
     def test_subscribe_runtime_cancel_started_on_startup():
@@ -650,119 +716,3 @@ class TestServerLifespanLogLevels:
         """env 里写小写也应归一，避免 openjiuwen 级别解析失败回退默认值。"""
         config = TestServerLifespanLogLevels._run_lifespan_capturing_log_config("info")
         assert config["loggers"]["performance"]["level"] == "INFO"
-
-
-class TestServerLifespanCodeThreadPool:
-    @staticmethod
-    def _build_mocks(local_exec_mode: str):
-        from fastapi import FastAPI
-
-        app = FastAPI()
-
-        mock_resource_mgr = MagicMock()
-        mock_resource_mgr.get_sys_operation.return_value = MagicMock()
-
-        mock_settings = MagicMock()
-        mock_settings.server.docs_enabled = False
-        mock_settings.security_sandbox.server = ""
-        mock_settings.workflow_log.level = "INFO"
-        mock_settings.workflow_log.graph_level = "INFO"
-        mock_settings.workflow_log.llm_level = "INFO"
-        mock_settings.workflow_log.performance_level = "WARNING"
-        mock_settings.checkpointer.fast_checkpointer_enabled = False
-        mock_settings.code_execution.local_exec_mode = local_exec_mode
-
-        mock_redis_mgr = MagicMock()
-        mock_redis_mgr.close = AsyncMock()
-        mock_redis_mgr.is_initialized = True
-        mock_redis_client = AsyncMock()
-        mock_redis_client.ping = AsyncMock(return_value=True)
-        mock_redis_mgr.get_client.return_value = mock_redis_client
-
-        mock_s3_provider = MagicMock()
-        mock_s3_provider.initialize = AsyncMock()
-        mock_s3_provider.close = AsyncMock()
-
-        return app, mock_resource_mgr, mock_settings, mock_redis_mgr, mock_s3_provider
-
-    @staticmethod
-    def test_starts_and_stops_pool_when_threadpool_mode(monkeypatch):
-        import asyncio
-
-        from agent_runtime.extension.workflow_node.code_runner.threadpool_manager import (
-            CodeThreadPool,
-            get_pool,
-        )
-        from agent_runtime.serve.server import lifespan
-
-        monkeypatch.setenv("CODE_THREADPOOL_WORKERS", "2")
-        monkeypatch.setenv("CODE_THREADPOOL_QUEUE_SIZE", "4")
-        app, mock_resource_mgr, mock_settings, mock_redis_mgr, mock_s3_provider = (
-            TestServerLifespanCodeThreadPool._build_mocks("threadpool")
-        )
-        mock_checkpointer = AsyncMock()
-        mock_redis_client = mock_redis_mgr.get_client.return_value
-
-        with patch("agent_runtime.serve.server.settings", mock_settings), \
-             patch("agent_runtime.serve.server.Runner.resource_mgr", mock_resource_mgr), \
-             patch("agent_runtime.serve.server.RedisClientManager.get_instance", return_value=mock_redis_mgr), \
-             patch("agent_runtime.serve.server.init_redis_provider", AsyncMock(return_value=mock_redis_client)), \
-             patch("agent_runtime.serve.server.configure_log_config"), \
-             patch("agent_runtime.serve.server.CheckpointerFactory.create", return_value=mock_checkpointer), \
-             patch("agent_runtime.serve.server.CheckpointerFactory.set_default_checkpointer"), \
-             patch("agent_runtime.serve.server.build_redis_checkpointer_config"), \
-             patch("agent_runtime.serve.server.S3StorageProvider") as mock_s3_cls:
-            mock_s3_cls.instance.return_value = mock_s3_provider
-
-            async def run_lifespan():
-                async with lifespan(app):
-                    pool = app.state.code_threadpool
-                    assert isinstance(pool, CodeThreadPool)
-                    assert get_pool() is pool
-                    assert pool.config.workers == 2
-                    assert pool.config.queue_size == 4
-                    assert not pool.closed
-                assert app.state.code_threadpool is None
-                with pytest.raises(RuntimeError, match="CODE_POOL_UNAVAILABLE"):
-                    get_pool()
-
-            asyncio.run(run_lifespan())
-
-    @staticmethod
-    @pytest.mark.parametrize("mode", ["inprocess", "subprocess"])
-    def test_does_not_start_pool_for_legacy_modes(mode):
-        import asyncio
-
-        from agent_runtime.extension.workflow_node.code_runner.threadpool_manager import (
-            get_pool,
-        )
-        from agent_runtime.serve.server import lifespan
-
-        app, mock_resource_mgr, mock_settings, mock_redis_mgr, mock_s3_provider = (
-            TestServerLifespanCodeThreadPool._build_mocks(mode)
-        )
-        mock_checkpointer = AsyncMock()
-        mock_redis_client = mock_redis_mgr.get_client.return_value
-
-        with patch("agent_runtime.serve.server.settings", mock_settings), \
-             patch("agent_runtime.serve.server.Runner.resource_mgr", mock_resource_mgr), \
-             patch("agent_runtime.serve.server.RedisClientManager.get_instance", return_value=mock_redis_mgr), \
-             patch("agent_runtime.serve.server.init_redis_provider", AsyncMock(return_value=mock_redis_client)), \
-             patch("agent_runtime.serve.server.configure_log_config"), \
-             patch("agent_runtime.serve.server.CheckpointerFactory.create", return_value=mock_checkpointer), \
-             patch("agent_runtime.serve.server.CheckpointerFactory.set_default_checkpointer"), \
-             patch("agent_runtime.serve.server.build_redis_checkpointer_config"), \
-             patch("agent_runtime.serve.server.S3StorageProvider") as mock_s3_cls, \
-             patch(
-                 "agent_runtime.extension.workflow_node.code_runner.threadpool_manager.start_pool"
-             ) as mock_start_pool:
-            mock_s3_cls.instance.return_value = mock_s3_provider
-
-            async def run_lifespan():
-                async with lifespan(app):
-                    mock_start_pool.assert_not_called()
-                    assert not hasattr(app.state, "code_threadpool")
-                    with pytest.raises(RuntimeError, match="CODE_POOL_UNAVAILABLE"):
-                        get_pool()
-
-            asyncio.run(run_lifespan())

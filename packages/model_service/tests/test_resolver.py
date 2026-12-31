@@ -20,7 +20,7 @@ from model_service.resolver import (
     ResolveCtx,
     StrategyType,
     _auth_from_data,
-    _auth_project_id,
+    auth_project_id,
     _build_router_strategy,
     _cache_ttl_for_model,
     _is_platform,
@@ -91,11 +91,11 @@ class TestIsPlatform:
 class TestAuthProjectId:
     @staticmethod
     def test_platform_model_uses_caller():
-        assert _auth_project_id("SYSTEM", "caller") == "caller"
+        assert auth_project_id("SYSTEM", "caller") == "caller"
 
     @staticmethod
     def test_normal_model_uses_own():
-        assert _auth_project_id("model-proj", "caller") == "model-proj"
+        assert auth_project_id("model-proj", "caller") == "model-proj"
 
 
 class TestCacheTtlForModel:

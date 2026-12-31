@@ -20,6 +20,8 @@ from pydantic import BaseModel, Field, ConfigDict
 from redis_spi import accessor
 from redis_spi.types import Duration
 
+from agent_runtime.serve import asset_snapshot
+
 
 # Redis key 格式
 _REDIS_KEY_TEMPLATE = "agent-builder:agent:metadata:%s:%s"
@@ -53,11 +55,11 @@ class PublishVersionCache:
     """发布版本缓存 — 从 Redis/OBS 获取 latest 版本元数据。"""
 
     @staticmethod
-    def _build_redis_key(agent_id: str) -> str:
+    def build_redis_key(agent_id: str) -> str:
         return _REDIS_KEY_TEMPLATE % (agent_id, "latest")
 
     @staticmethod
-    def _build_obs_key(agent_id: str) -> str:
+    def build_obs_key(agent_id: str) -> str:
         return _OBS_KEY_TEMPLATE % (agent_id, agent_id)
 
     @classmethod
@@ -94,8 +96,12 @@ class PublishVersionCache:
                 return None
 
             redis_client = accessor.get_redis()
-            key = cls._build_redis_key(agent_id)
-            raw = await redis_client.get(key)
+            key = cls.build_redis_key(agent_id)
+            if asset_snapshot.manages("metadata"):
+                entry = asset_snapshot.cache_entry("metadata", cls.build_obs_key(agent_id), key)
+                raw = await entry.get(redis_client) if entry is not None else None
+            else:
+                raw = await redis_client.get(key)
 
             if not raw:
                 return None
@@ -126,8 +132,8 @@ class PublishVersionCache:
         try:
             from storage import get_storage_provider
 
-            provider = get_storage_provider()
-            obs_key = cls._build_obs_key(agent_id)
+            provider = asset_snapshot.asset_storage(get_storage_provider())
+            obs_key = cls.build_obs_key(agent_id)
             content = await provider.get_content(obs_key)
 
             if not content:
@@ -166,13 +172,19 @@ class PublishVersionCache:
                 return
 
             redis_client = accessor.get_redis()
-            key = cls._build_redis_key(agent_id)
+            key = cls.build_redis_key(agent_id)
             value = json.dumps(
                 metadata.model_dump(by_alias=True), ensure_ascii=False
             )
-            await redis_client.set(
-                key, value, duration=Duration.seconds(_PUBLISH_CACHE_TTL)
-            )
+            if asset_snapshot.manages("metadata"):
+                entry = asset_snapshot.cache_entry("metadata", cls.build_obs_key(agent_id), key)
+                if entry is None:
+                    return
+                await entry.put(redis_client, value, _PUBLISH_CACHE_TTL)
+            else:
+                await redis_client.set(
+                    key, value, duration=Duration.seconds(_PUBLISH_CACHE_TTL)
+                )
             workflow_logger.debug(
                 "Publish metadata cached to Redis: agent_id=%s", agent_id
             )

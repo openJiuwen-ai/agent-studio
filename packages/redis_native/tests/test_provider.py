@@ -17,6 +17,7 @@ import redis.exceptions as redis_exc
 import redis_native.provider as provider_module
 from redis_native.capabilities import SUPPORTED_CAPABILITIES
 from redis_native.client import NativeRedisClient
+from redis_native.connection import ClusterPubSubSubscriber
 from redis_native.provider import NativeRedisProvider
 
 from redis_spi.capabilities import CounterCapability, PubSubCapability
@@ -84,7 +85,7 @@ class TestStartAssembly:
         assert len(created) == 3
 
     @staticmethod
-    def test_cluster_shares_main_pool(created):
+    def test_cluster_uses_single_node_subscriber(created):
         provider = NativeRedisProvider()
         client = asyncio.run(
             provider.start(
@@ -93,10 +94,16 @@ class TestStartAssembly:
         )
         assert len(created) == 1  # 仅主池（redis-py cluster 自管节点连接）
         assert created[0][1] == {}
-        # 共享主池：订阅/阻塞视图回退主池（client 侧回退逻辑）
+        # cluster 订阅走单节点轮换订阅器（惰性建连，不额外建客户端）；
+        # 阻塞视图回退主池（client 侧回退逻辑）
+        assert isinstance(client.subscriber_client, ClusterPubSubSubscriber)
+        assert client.blocking_client is created[0][0]
         client.as_capability(PubSubCapability)
         asyncio.run(client.as_capability(CounterCapability).incr("c"))
         assert [c[0] for c in created[0][0].calls][-1] == "incr"
+        # stop 同时关闭主池与订阅器
+        asyncio.run(provider.stop())
+        assert [c[0] for c in created[0][0].calls] == ["incr", "aclose"]
 
     @staticmethod
     def test_text_mode_and_transaction_default_carried(created):
