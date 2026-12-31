@@ -226,6 +226,12 @@ copy_configs() {
     # nginx.conf
     mkdir -p "${OUTPUT_DIR}/config"
     cp "${DEPLOY_DIR}/config/nginx.conf" "${OUTPUT_DIR}/config/"
+    # console 的 nginx include 这个文件，离线包缺了会让容器启动失败；
+    # 位置要与 docker-compose.yml 的 ./.runtime/cors.conf 挂载对齐
+    mkdir -p "${OUTPUT_DIR}/.runtime"
+    cp "${DEPLOY_DIR}/config/cors.conf" "${OUTPUT_DIR}/.runtime/cors.conf"
+    # 包里带的 deploy.sh 渲染时要从 config/cors.conf 取预检头默认值，缺了会在启动前直接失败
+    cp "${DEPLOY_DIR}/config/cors.conf" "${OUTPUT_DIR}/config/cors.conf"
 
     # L1 日志聚合配置
     cp "${DEPLOY_DIR}/config/vector.yaml" "${OUTPUT_DIR}/config/"
@@ -354,6 +360,7 @@ main() {
     echo "    dep-images/          - MySQL/Redis/MinIO/MC 镜像 tar"
     echo "    scripts/             - 辅助脚本（install-docker-offline）"
     echo "    config/nginx.conf    - Nginx 配置（HTTP 模式）"
+    echo "    .runtime/cors.conf   - CORS 白名单与预检请求头"
     echo "    init.sql             - 数据库初始化脚本"
     echo "    docker-compose.yml   - 统一服务编排（基础设施 + 应用）"
     echo "    .env.template        - 配置模板（IMAGE_SOURCE=offline，镜像 tag 已自动填入）"

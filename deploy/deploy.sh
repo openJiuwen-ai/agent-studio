@@ -67,6 +67,132 @@ require_env_value() {
 # ========================================
 # 镜像来源解析（在线/离线统一入口）
 # ========================================
+CONFIG_DIR="$SCRIPT_DIR/config"
+# 渲染产物放不入库的运行时目录：deploy/config/cors.conf 是被 git 跟踪的基线，
+# 每次部署都覆写它会弄脏工作树、挡住升级时的 git pull
+RUNTIME_DIR="$SCRIPT_DIR/.runtime"
+CORS_CONFIG_FILE="$RUNTIME_DIR/cors.conf"
+
+# 预检允许的请求头只在 deploy/config/cors.conf 里维护一份，渲染前从这里取默认值；
+# k8s 部署不走这份渲染，ConfigMap 的 cors.conf 键里还有一份，加头时两处都要改
+cors_allow_headers_from_baseline() {
+    awk '
+        /^[[:space:]]*map[[:space:]]+""[[:space:]]+\$cors_allow_headers/ { in_map = 1; next }
+        in_map && /default/ {
+            line = $0
+            sub(/^[^"]*"/, "", line)
+            sub(/".*$/, "", line)
+            print line
+            exit
+        }
+    ' "$CONFIG_DIR/cors.conf"
+}
+
+render_cors_config() {
+    local allowed allow_localhost origin unique_origins allow_headers
+    allowed=$(get_env_value CORS_ALLOWED_ORIGINS "")
+    allow_localhost=$(get_env_value CORS_ALLOW_LOCALHOST true)
+    case "$(printf "%s" "$allow_localhost" | tr "[:upper:]" "[:lower:]")" in
+        false|no|0) allow_localhost=false ;;
+        true|yes|1|"") allow_localhost=true ;;
+        *)
+            log_error "CORS_ALLOW_LOCALHOST 只接受 true/false，当前是 '$allow_localhost'"
+            exit 1
+            ;;
+    esac
+    local -a origins=() unique_origins=()
+    local seen=" "
+    # 用 IFS 切分而不是 ${allowed//,/ }：不带引号的展开会先做路径名展开，
+    # 写 https://*.example.com 这类通配时会被当前目录的文件名替换掉
+    IFS=',' read -ra origins <<< "$allowed"
+    for origin in "${origins[@]}"; do
+        origin="${origin#"${origin%%[![:space:]]*}"}"
+        origin="${origin%"${origin##*[![:space:]]}"}"
+        if [ -z "$origin" ]; then
+            continue
+        fi
+        # 只接受 scheme://host[:port]：带路径或结尾斜杠的来源与浏览器发来的 Origin 永远不等
+        if ! printf "%s" "$origin" | grep -Eq '^https?://[][A-Za-z0-9.:_-]+$'; then
+            log_error "CORS_ALLOWED_ORIGINS 里的 '$origin' 不是合法来源"
+            log_error "只写 scheme://host[:port]，例如 https://studio.example.com，不要带路径和结尾斜杠"
+            exit 1
+        fi
+        # 重复的 map key 会让 nginx 以 conflicting parameter 拒绝启动，去重后再渲染
+        case "$seen" in
+            *" $origin "*) continue ;;
+        esac
+        seen="$seen$origin "
+        unique_origins+=("$origin")
+    done
+
+    allow_headers=$(cors_allow_headers_from_baseline)
+    if [ -z "$allow_headers" ]; then
+        log_error "deploy/config/cors.conf 里没有 $cors_allow_headers 的默认值，无法渲染预检头"
+        exit 1
+    fi
+
+    mkdir -p "$RUNTIME_DIR"
+    # 手工 docker compose up 时若源文件不存在，Docker 会在宿主路径上建一个同名目录，
+    # 之后 mv 会把文件挪进这个目录、容器里仍然是目录。先清掉再写
+    if [ -d "$CORS_CONFIG_FILE" ]; then
+        rm -rf "$CORS_CONFIG_FILE"
+    fi
+    {
+        echo "# 本文件由 deploy.sh 按 \$ENV_FILE 的 CORS_ALLOWED_ORIGINS / CORS_ALLOW_LOCALHOST 生成，"
+        echo "# 手改会在下次 ./deploy.sh start|restart|update|local 时被覆盖。"
+        echo ""
+        echo "map \$http_origin \$cors_origin {"
+        echo '    default "";'
+        if [ "$allow_localhost" != "false" ]; then
+            echo '    # 本机来源：开发与本地进程调试用，生产环境把 CORS_ALLOW_LOCALHOST 设为 false'
+            echo '    "~^https?://localhost(:[0-9]{1,5})?$"     $http_origin;'
+            echo '    "~^https?://127\.0\.0\.1(:[0-9]{1,5})?$"  $http_origin;'
+            echo '    "~^https?://\[::1\](:[0-9]{1,5})?$"       $http_origin;'
+        fi
+        # 空数组展开在 bash 4.4 以下配 set -u 会报错，用 + 形式兜住
+        for origin in ${unique_origins[@]+"${unique_origins[@]}"}; do
+            echo "    \"$origin\" \$http_origin;"
+        done
+        echo "}"
+        echo ""
+        echo "# 预检允许的请求头：取自 deploy/config/cors.conf 的基线"
+        echo 'map "" $cors_allow_headers {'
+        echo "    default \"$allow_headers\";"
+        echo "}"
+    } > "$CORS_CONFIG_FILE.tmp"
+    # console 容器以 1001 运行、按 :ro 挂载该文件，权限不能取决于调用方 umask
+    chmod 0644 "$CORS_CONFIG_FILE.tmp"
+    # 记下内容有没有变：单文件 bind mount 绑的是 inode，mv 之后运行中的容器还指向旧文件
+    # 目标不存在（首次渲染，或此前被 Docker 建成了目录、已在上方删掉）同样算变化：
+    # 已有容器可能仍挂着旧目录的 inode，是否真的重建由 recreate_console_for_cors_change 判断
+    CORS_CONFIG_CHANGED=0
+    if [ ! -f "$CORS_CONFIG_FILE" ] || ! cmp -s "$CORS_CONFIG_FILE.tmp" "$CORS_CONFIG_FILE"; then
+        CORS_CONFIG_CHANGED=1
+    fi
+    mv "$CORS_CONFIG_FILE.tmp" "$CORS_CONFIG_FILE"
+}
+
+# 白名单改过就得重建 console：只 up -d 不会换挂载，容器里的 nginx 仍在用旧文件
+recreate_console_for_cors_change() {
+    [ "${CORS_CONFIG_CHANGED:-0}" = "1" ] || return 0
+    local console_id
+    console_id=$("${COMPOSE_CMD[@]}" --project-name "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_FILE" ps -q studio-console 2>/dev/null || true)
+    if [ -z "$console_id" ]; then
+        return 0
+    fi
+    log_warn "CORS 配置有变化：单文件 bind mount 仍是旧 inode，重建 studio-console 使其生效"
+    # 不走 compose()：它会把 APP_PULL_POLICY 设回 always，这里的重建不该触发 pull
+    prepare_compose_env
+    if [ "$(get_env_value IMAGE_SOURCE ghcr)" = "offline" ]; then
+        export APP_PULL_POLICY=never
+    else
+        export APP_PULL_POLICY=if_not_present
+    fi
+    "${COMPOSE_CMD[@]}" --project-name "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_FILE" up -d --no-deps --force-recreate studio-console
+}
+
 prepare_compose_env() {
     local image_source image_tag
     image_source=$(get_env_value IMAGE_SOURCE ghcr)
@@ -542,6 +668,8 @@ start_services() {
         load_images
     fi
 
+    render_cors_config
+    recreate_console_for_cors_change
     init_database
     compose up -d "${APP_SERVICES[@]}"
     wait_for_services "${ALL_SERVICES[@]}"
@@ -594,6 +722,36 @@ stop_all() {
 restart_services() {
     log_info "Restarting application services..."
     cd "$SCRIPT_DIR"
+    # restart 不读新配置，但 .env 改过白名单时容器里还是旧的，这里重渲染一次
+    render_cors_config
+    recreate_console_for_cors_change
+    # 老版本升级上来的 console 容器创建时没有 cors.conf 挂载，restart 不会补挂载，
+    # 而 bind mount 进去的 nginx.conf 已经 include 它，nginx 会直接起不来。
+    # 用 ps -a 取容器再 inspect Mounts：容器已经 exited（nginx 起不来）时 ps -q 看不到它，
+    # 会漏掉「本来就没有挂载」的旧容器
+    local console_id console_mounts
+    prepare_compose_env
+    console_id=$("${COMPOSE_CMD[@]}" --project-name "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_FILE" ps -aq studio-console 2>/dev/null || true)
+    if [ -n "$console_id" ]; then
+        console_mounts=$(docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' \
+            "$console_id" 2>/dev/null || true)
+        case "$console_mounts" in
+            *"/home/conf/cors.conf"*) ;;
+            *)
+                log_warn "studio-console 缺少 /home/conf/cors.conf 挂载（旧版本容器），改为重建该容器"
+                # 不走 compose()：它会把 APP_PULL_POLICY 设回 always，这里的重建不该触发 pull
+                prepare_compose_env
+                if [ "$(get_env_value IMAGE_SOURCE ghcr)" = "offline" ]; then
+                    export APP_PULL_POLICY=never
+                else
+                    export APP_PULL_POLICY=if_not_present
+                fi
+                "${COMPOSE_CMD[@]}" --project-name "$PROJECT_NAME" --env-file "$ENV_FILE" \
+                    -f "$COMPOSE_FILE" up -d --no-deps --force-recreate studio-console
+                ;;
+        esac
+    fi
     compose restart "${APP_SERVICES[@]}"
     wait_for_services "${ALL_SERVICES[@]}"
     verify_deployment
@@ -617,6 +775,8 @@ recreate_services() {
     # 同时把 APP_PULL_POLICY 设成 always——这里强制改回 if_not_present，避免 up 时 pull
     # 覆盖本地刚 build/retag 的新镜像。故不走 compose()（它会再次 prepare 覆盖回来）。
     prepare_compose_env
+    render_cors_config
+    recreate_console_for_cors_change
     export APP_PULL_POLICY=if_not_present
     "${COMPOSE_CMD[@]}" --project-name "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" \
         up -d --force-recreate "${services[@]}"
@@ -647,6 +807,8 @@ deploy_local_build() {
 
     # 先提供完整 Compose 镜像变量，再用本次本地构建覆盖对应服务。
     prepare_compose_env
+    render_cors_config
+    recreate_console_for_cors_change
     # 文件由 docker/build.sh 生成，只包含受控的 KEY=VALUE 镜像信息。
     # shellcheck disable=SC1090
     source "$build_info"
@@ -695,6 +857,7 @@ deploy_local_build() {
 update_services() {
     log_info "Updating services..."
     cd "$SCRIPT_DIR"
+    render_cors_config
 
     local image_source
     image_source=$(get_env_value IMAGE_SOURCE ghcr)
