@@ -919,12 +919,29 @@ public class RuntimeAssetExporter {
             log.warn("collectKbAssets parse kb-reference null literal, key={}, skip.", kbRefKey);
             return;
         }
+        // 所有 OpenJiuwen 知识库共用一个连接文件，其中只有最后写入的模型，须同时收集知识库自身的模型
+        collectKbOwnModel(assets, collectedKeys, kbObj, "modelConfig", rootProjectId, obsCache);
+        collectKbOwnModel(assets, collectedKeys, kbObj, "rerankerConfig", rootProjectId, obsCache);
         String connectionId = kbObj.getString("connectionId");
         if (StringUtils.isNotBlank(connectionId)) {
             String connKey = String.format("kb-connection/ir/connection/%s.json", connectionId);
             addAsset(assets, collectedKeys, connKey, TYPE_KB_CONNECTION);
             // SDD 5.3：KB 连接配置可能含 reranker_config/model_config（引用模型），递归收集模型
             collectKbReferencedModels(assets, collectedKeys, connectionId, rootProjectId, obsCache);
+        }
+    }
+
+    /**
+     * 收集知识库文件自身 modelConfig/rerankerConfig 引用的模型；字段缺失或格式异常时跳过，不阻断导出。
+     */
+    private void collectKbOwnModel(List<ManifestAsset> assets, Set<String> collectedKeys, JSONObject kbObj,
+        String field, String rootProjectId, Map<String, String> obsCache) {
+        if (!(kbObj.get(field) instanceof JSONObject modelConfig)) {
+            return;
+        }
+        String modelServiceId = modelConfig.getString("model_service_id");
+        if (StringUtils.isNotBlank(modelServiceId)) {
+            collectModelAssets(assets, collectedKeys, modelServiceId, RES_TYPE_MODEL, rootProjectId, obsCache, null);
         }
     }
 

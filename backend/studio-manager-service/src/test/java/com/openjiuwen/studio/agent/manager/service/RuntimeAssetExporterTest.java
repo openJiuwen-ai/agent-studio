@@ -555,6 +555,33 @@ class RuntimeAssetExporterTest {
         }
     }
 
+    @Test
+    void testKbOwnModels_collectedWhenSharedConnectionPointsToAnotherModel() throws Exception {
+        // 共用连接文件只保留最后写入的模型（embed-b），kb-a 自身的 embedding / rerank 模型也必须入包
+        mockDefaultAgent();
+        when(mappingMapper.selectByAppIdAndAppVersion(eq(AGENT_ID), eq(VERSION), any(), any()))
+            .thenReturn(List.of(mapping("repo", "kb-a", null)));
+        when(mgObsService.getObject("kb-connection/ir/knowledge-base/kb-a.json"))
+            .thenReturn("{\"connectionId\":\"shared\",\"modelConfig\":{\"model_service_id\":\"embed-a\"},"
+                + "\"rerankerConfig\":{\"model_service_id\":\"rerank-a\"}}");
+        when(mgObsService.getObject("kb-connection/ir/connection/shared.json"))
+            .thenReturn("{\"params\":[{\"code\":\"model_config\","
+                + "\"value\":\"{\\\"model_service_id\\\":\\\"embed-b\\\"}\"}]}");
+        for (String model : List.of("embed-a", "rerank-a", "embed-b")) {
+            when(mgObsService.getObject("model-service/ir/" + model + ".json"))
+                .thenReturn(modelServiceJson("prov-1", PROJECT_ID, null));
+        }
+        try (MockedStatic<RequestContextUtils> mocked = Mockito.mockStatic(RequestContextUtils.class)) {
+            mocked.when(RequestContextUtils::getRequestProjectId).thenReturn(PROJECT_ID);
+            mocked.when(RequestContextUtils::getRequestWorkspaceId).thenReturn(WORKSPACE_ID);
+            mocked.when(RequestContextUtils::getRequestUserId).thenReturn("testUser");
+            Set<String> names = zipEntryNames(exportZipBytes(PROJECT_ID, WORKSPACE_ID, "agent", AGENT_ID, null));
+            assertTrue(names.contains("model-service/ir/embed-a.json"));
+            assertTrue(names.contains("model-service/ir/rerank-a.json"));
+            assertTrue(names.contains("model-service/ir/embed-b.json"));
+        }
+    }
+
     // ===== 巡检（P1-2）：版本冲突 model/KB 按新版本收集，旧版本不残留 =====
 
     @Test

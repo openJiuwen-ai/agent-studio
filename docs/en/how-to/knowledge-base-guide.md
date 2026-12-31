@@ -189,3 +189,12 @@ WHERE id = 'default_lakesearch_inside_connection_id';
 ```
 
 Refresh the frontend page after modification for changes to take effect.
+
+### 6.4 Can Multiple Built-in OpenJiuwen Knowledge Bases Use Different Vector/Rerank Models
+
+Yes. Each knowledge base uses the vector model and rerank model selected when it was created, independently of the others.
+
+When upgrading from an earlier version in which all knowledge bases shared one model configuration:
+
+- Upgrade and restart studio-manager first; on startup it writes each existing knowledge base's own model configuration. Then restart studio-runtime to clear the old models cached in memory.
+- Documents that were indexed with the wrong vector model before the upgrade are not repaired automatically. Delete and re-upload them.

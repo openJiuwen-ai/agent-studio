@@ -37,6 +37,43 @@ def test_parse_connection_defaults_knowledge_source_empty():
     assert conn.knowledge_source == ""
 
 
+@pytest.mark.asyncio
+async def test_kb_file_model_configs_are_loaded(monkeypatch):
+    """读取知识库文件自身的模型配置；旧版文件没有这两个字段时为空 dict。"""
+    files = {
+        "kb-connection/ir/connection/conn.json": {"connectionId": "conn"},
+        "kb-connection/ir/knowledge-base/kb-a.json": {
+            "knowledgeBaseId": "kb-a",
+            "connectionId": "conn",
+            "modelConfig": {"model_service_id": "model-A", "workspace_id": "ws-1"},
+            "rerankerConfig": {"model_service_id": "rerank-A"},
+        },
+        "kb-connection/ir/knowledge-base/kb-old.json": {
+            "knowledgeBaseId": "kb-old",
+            "connectionId": "conn",
+        },
+    }
+
+    class _FakeStorage:
+        @staticmethod
+        async def get_content(object_key):
+            return json.dumps(files[object_key])
+
+    monkeypatch.setattr(kb_config_providers, "get_storage_provider", _FakeStorage)
+    monkeypatch.setattr(kb_config_providers, "_cache", {})
+    monkeypatch.setattr(kb_config_providers, "_cache_ts", {})
+
+    config = await OBSKnowledgeBaseConfigProvider().get_kb_config(
+        {"configs": {"connectionId": "conn", "knowledgeBaseIds": ["kb-a", "kb-old"]}}
+    )
+
+    kb_a, kb_old = config["knowledge_bases"]
+    assert kb_a["model_config"] == {"model_service_id": "model-A", "workspace_id": "ws-1"}
+    assert kb_a["reranker_config"] == {"model_service_id": "rerank-A"}
+    assert kb_old["model_config"] == {}
+    assert kb_old["reranker_config"] == {}
+
+
 def test_parse_connection_decrypts_secret_params(monkeypatch):
     """SECRET 类型参数在 _parse_connection 中通过 CryptTool().decrypt() 解密。"""
     def _fake_decrypt(v):

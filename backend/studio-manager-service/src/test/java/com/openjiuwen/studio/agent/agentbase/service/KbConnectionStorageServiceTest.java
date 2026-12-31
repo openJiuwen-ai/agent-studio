@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
 
 import com.openjiuwen.studio.agent.agentbase.entity.KnowledgeBaseConnectionEntity;
@@ -98,6 +99,50 @@ class KbConnectionStorageServiceTest {
         assertEquals("INTERNAL", json.get("type").asText());
         assertEquals("ext-1", json.get("externalId").asText());
         assertEquals("conn-1", json.get("connectionId").asText());
+        // 非 OpenJiuwen 知识库没有模型配置，文件内容与历史保持一致
+        assertFalse(json.has("modelConfig"));
+        assertFalse(json.has("rerankerConfig"));
+    }
+
+    @Test
+    void writeKnowledgeBase_keepsEachKnowledgeBasesOwnModels() {
+        MgObsService mockObs = Mockito.mock(MgObsService.class);
+        KbConnectionStorageService obsService = new KbConnectionStorageService(mockObs);
+
+        KnowledgeBaseEntity kbA = new KnowledgeBaseEntity();
+        kbA.setId("kb-a");
+        kbA.setKnowledgeBaseConnectionId("default_lakesearch_inside_connection_id");
+        kbA.setEmbeddingModelServiceId("embed-A");
+        kbA.setRerankModelServiceId("rerank-A");
+        kbA.setWorkspaceId("ws-A");
+        KnowledgeBaseEntity kbB = new KnowledgeBaseEntity();
+        kbB.setId("kb-b");
+        kbB.setKnowledgeBaseConnectionId("default_lakesearch_inside_connection_id");
+        kbB.setEmbeddingModelServiceId("embed-B");
+        kbB.setWorkspaceId("ws-B");
+
+        obsService.writeKnowledgeBaseToObs(kbA);
+        obsService.writeKnowledgeBaseToObs(kbB);
+
+        JsonNode jsonA = uploadedJson(mockObs, "kb-connection/ir/knowledge-base/kb-a.json");
+        // 必须是 JSON 对象而非 JSON 字符串，Python 运行时直接按对象读取
+        assertTrue(jsonA.get("modelConfig").isObject());
+        assertEquals("embed-A", jsonA.get("modelConfig").get("model_service_id").asText());
+        assertEquals("ws-A", jsonA.get("modelConfig").get("workspace_id").asText());
+        assertEquals("0", jsonA.get("modelConfig").get("project_id").asText());
+        assertEquals("", jsonA.get("modelConfig").get("auth_id").asText());
+        assertEquals("rerank-A", jsonA.get("rerankerConfig").get("model_service_id").asText());
+
+        JsonNode jsonB = uploadedJson(mockObs, "kb-connection/ir/knowledge-base/kb-b.json");
+        assertEquals("embed-B", jsonB.get("modelConfig").get("model_service_id").asText());
+        assertEquals("ws-B", jsonB.get("modelConfig").get("workspace_id").asText());
+        assertFalse(jsonB.has("rerankerConfig"));
+    }
+
+    private JsonNode uploadedJson(MgObsService mockObs, String objectKey) {
+        ArgumentCaptor<String> contentCaptor = ArgumentCaptor.forClass(String.class);
+        verify(mockObs).uploadObsFile(eq(objectKey), contentCaptor.capture(), anyInt());
+        return JacksonUtils.readValue(contentCaptor.getValue(), JsonNode.class);
     }
 
     @Test

@@ -27,6 +27,20 @@ class OpenJiuwenKBAdapter(KBServiceAdapter):
     无需 HTTP 调用外部 RAG 服务。
     """
 
+    @staticmethod
+    def _resolve_model_configs(kb: dict, connection_config: dict | None) -> tuple[dict, dict | None]:
+        """返回知识库使用的 (model_config, reranker_config)。
+
+        所有 openjiuwen 知识库共用一个连接文件，其中的模型属于最后写入的知识库，
+        因此优先取知识库自身的配置；仅旧版知识库文件（无 modelConfig）回退到连接配置。
+        两项配置取自同一来源，避免未配置 rerank 的知识库套用其他知识库的 rerank 模型。
+        """
+        for source in (kb, connection_config or {}):
+            model_config = source.get("model_config")
+            if model_config and model_config.get("model_service_id"):
+                return model_config, source.get("reranker_config")
+        raise ValueError("connection_config.model_config with model_service_id is required")
+
     async def search(
         self,
         query: str,
@@ -43,11 +57,6 @@ class OpenJiuwenKBAdapter(KBServiceAdapter):
             logger.warning("Unsupported indexType '%s', falling back to 'vector'", index_type)
             index_type = "vector"
 
-        model_config = connection_config.get("model_config") if connection_config else None
-        if not model_config or not model_config.get("model_service_id"):
-            raise ValueError("connection_config.model_config with model_service_id is required")
-        reranker_config = connection_config.get("reranker_config") if connection_config else None
-
         manager = OpenJiuwenKBManager()
         results: List[KBSearchResult] = []
 
@@ -56,6 +65,8 @@ class OpenJiuwenKBAdapter(KBServiceAdapter):
             if not kb_id:
                 workflow_logger.warning("Skipping KB with no id: %s", kb)
                 continue
+
+            model_config, reranker_config = self._resolve_model_configs(kb, connection_config)
 
             raw_results = await manager.search(
                 kb_id=str(kb_id),
