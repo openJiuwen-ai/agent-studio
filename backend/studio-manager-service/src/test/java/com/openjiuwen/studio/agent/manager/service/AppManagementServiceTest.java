@@ -22,6 +22,8 @@ import com.openjiuwen.studio.agent.manager.dto.ListAppsQo;
 import com.openjiuwen.studio.agent.manager.dto.ModelConfig;
 import com.openjiuwen.studio.agent.manager.dto.SearchCriteria;
 import com.openjiuwen.studio.agent.manager.dto.WorkflowInfo;
+import com.openjiuwen.studio.agent.manager.entity.Agent;
+import com.openjiuwen.studio.agent.manager.entity.AgentVersion;
 import com.openjiuwen.studio.agent.manager.entity.App;
 import com.openjiuwen.studio.agent.manager.mapper.AgentMapper;
 import com.openjiuwen.studio.agent.manager.mapper.AgentVersionMapper;
@@ -36,6 +38,7 @@ import com.openjiuwen.studio.agent.manager.service.asset.AssetFreeTrialMgmtServi
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -205,6 +208,32 @@ class AppManagementServiceTest {
         AppInfo result = appManagementService.copyApp("proj-1", "app-1", "ws-1", "ws-2", body);
         assertNotNull(result);
         assertEquals("wf-new", result.getResourceId());
+    }
+
+    /**
+     * 用例描述：从广场复制智能体时保留入参变量、智能体变量、语音交互和安全护栏
+     */
+    @Test
+    void testCopyApp_AgentType_KeepsUserConfiguration() {
+        AgentVersion online = new AgentVersion();
+        online.setDslPath("dsl");
+        when(agentVersionMapper.selectOnlineVersion("agent-1")).thenReturn(online);
+        when(obsService.downloadObsFile("dsl")).thenReturn("{\"name\":\"a\",\"safety_barrier\":true,"
+            + "\"input_variables\":[{}],\"agent_variables\":[{}],\"voice_interaction\":{}}");
+        SearchCriteria body = new SearchCriteria();
+        body.setSource("agent");
+
+        try (MockedStatic<RequestContextUtils> reqCtx = mockStatic(RequestContextUtils.class)) {
+            appManagementService.copyApp("proj-1", "agent-1", "ws-1", "ws-1", body);
+        }
+
+        ArgumentCaptor<Agent> captor = ArgumentCaptor.forClass(Agent.class);
+        verify(agentMapper).insert(captor.capture());
+        Agent copy = captor.getValue();
+        assertEquals(1, copy.getInputVariables().size());
+        assertEquals(1, copy.getAgentVariables().size());
+        assertNotNull(copy.getVoiceInteraction());
+        assertEquals(Boolean.TRUE, copy.getSafetyBarrier());
     }
 
     @Test

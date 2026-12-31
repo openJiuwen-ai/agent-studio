@@ -257,6 +257,10 @@ public class AppManagementService implements IAppManagementService {
         newAgent.setKnowledgeRetrievePolicy(agentInfo.getKnowledgeRetrievePolicy());
         newAgent.setWorkspaceId(workspaceId);
         newAgent.setReference(agentInfo.getReference());
+        newAgent.setInputVariables(agentInfo.getInputVariables());
+        newAgent.setAgentVariables(agentInfo.getAgentVariables());
+        newAgent.setVoiceInteraction(agentInfo.getVoiceInteraction());
+        newAgent.setSafetyBarrier(agentInfo.isSafetyBarrier());
         newAgent.setTraceId(newAgentId);
         newAgent.setDeleted(false);
 
