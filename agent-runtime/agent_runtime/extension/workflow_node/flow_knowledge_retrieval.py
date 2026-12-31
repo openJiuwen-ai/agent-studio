@@ -146,12 +146,11 @@ class FlowKnowledgeRetrieval(WorkflowComponent):
             ]
             if not kb_ids:
                 return
-            # 键名与 tracer_otel_studio / AgentOps normalize 约定一致
-            span.set_attribute("gen_ai.data_source.id", kb_ids)
-            span.set_attribute(
-                "retrieval.knowledge_base",
-                kb_ids[0] if len(kb_ids) == 1 else "multi",
-            )
+            # 键名与 tracer_otel_studio / AgentOps normalize 约定一致；
+            # 单库写纯字符串，否则与 retrieval.knowledge_base 不相等会被判为多库
+            single = len(kb_ids) == 1
+            span.set_attribute("gen_ai.data_source.id", kb_ids[0] if single else kb_ids)
+            span.set_attribute("retrieval.knowledge_base", kb_ids[0] if single else "multi")
         except Exception as exc:
             workflow_logger.warning(
                 "FlowKnowledgeRetrieval ambient retrieval span annotate failed: %s",
