@@ -48,7 +48,7 @@ openJiuwen AgentStudio 提供一站式 AI Agent 开发平台，为开发者提�
 |------|------|
 | JDK | 17+ |
 | Maven | 3.8+ |
-| Node.js | 22（最低 18） |
+| Node.js | 22（最低 20.19） |
 | npm/pnpm | 9+ / 7+ |
 | MySQL / GaussDB | MySQL 8.0+ |
 | Redis | 7+ |

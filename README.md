@@ -48,7 +48,7 @@ This project is intended for:
 |-------------|---------|
 | JDK | 17+ |
 | Maven | 3.8+ |
-| Node.js | 22 (18 minimum) |
+| Node.js | 22 (20.19 minimum) |
 | npm/pnpm | 9+ / 7+ |
 | MySQL / GaussDB | MySQL 8.0+ |
 | Redis | 7+ |
