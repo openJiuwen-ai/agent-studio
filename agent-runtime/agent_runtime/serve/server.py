@@ -33,7 +33,14 @@ install_log_formatter_patch()
 
 from storage import S3StorageProvider, set_settings as set_storage_settings
 from redis_spi import ScriptingCapability, accessor
-from redis_spi.exceptions import RedisConfigError, RedisError
+from redis_spi.exceptions import (
+    RedisClusterError,
+    RedisCommandError,
+    RedisConfigError,
+    RedisConnectionError,
+    RedisError,
+    RedisTimeoutError,
+)
 
 from agent_runtime.serve import asset_snapshot
 
@@ -44,6 +51,7 @@ from agent_runtime.event_handler.base.mappers import ErrorContextBuilder
 from agent_runtime.error_contract import factory as error_factory
 from agent_runtime.common.llm_call_logging import register_llm_call_logging_callbacks
 from agent_runtime.common.logging_context import COMMON_LOG_FORMAT
+from common_utils.common_config import RedisSettings
 from common_utils.redis_manager import RedisClientManager
 from agent_runtime.serve.execution_registry import get_execution_registry
 from agent_runtime.serve.redis_bootstrap import init_redis_provider
@@ -182,6 +190,36 @@ def _build_log_config(
     }
 
 
+def _retryable_asset_cache_error(exc):
+    if isinstance(exc, (RedisConnectionError, RedisTimeoutError)):
+        return True
+    if isinstance(exc, RuntimeError) and str(exc).startswith("unable to perform operation on <TCPTransport closed=True"):
+        return True
+    if not isinstance(exc, (RedisClusterError, RedisCommandError)):
+        return False
+    # Redis Cluster and EVAL can wrap connection or permission errors.
+    cause = exc.__cause__
+    while cause is not None:
+        if type(cause).__name__ in {"ConnectionError", "TimeoutError", "ClusterDownError",
+                                    "NoPermissionError", "AuthenticationError", "AuthorizationError"}:
+            return True
+        cause = cause.__cause__
+    detail = (getattr(exc, "detail", None) or "").casefold()
+    return detail.startswith(("noperm ", "noauth ")) or "acl failure" in detail
+
+
+async def _probe_asset_cache(redis, entries, limit):
+    hits = 0
+    for start in range(0, len(entries), limit):
+        batch = entries[start:start + limit]
+        results = await asyncio.gather(*(entry.run(redis, "probe") for entry in batch), return_exceptions=True)
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            raise next((error for error in errors if not _retryable_asset_cache_error(error)), errors[0])
+        hits += sum(results)
+    return hits
+
+
 async def _init_runtime_redis(snapshot):
     if snapshot is None:
         client = await init_redis_provider()
@@ -194,13 +232,14 @@ async def _init_runtime_redis(snapshot):
         return client
 
     entries = tuple(snapshot.entries())
+    probe_limit = min(32, max(1, RedisSettings().max_connections))
     delay = 1
     while True:
         try:
             client = await init_redis_provider()
         except RuntimeError as exc:
             # The shared bootstrap wraps connection/ACL errors for existing callers.
-            if not isinstance(exc.__cause__, RedisError):
+            if not _retryable_asset_cache_error(exc.__cause__):
                 raise
             reason = type(exc.__cause__).__name__
         else:
@@ -211,12 +250,17 @@ async def _init_runtime_redis(snapshot):
                 raise RedisConfigError("Local asset cache requires Redis scripting support")
             try:
                 if not await redis.ping():
-                    raise RedisError("Redis ping returned false")
-                hits = 0
-                for entry in entries:
-                    hits += await entry.run(redis, "probe")
-            except RedisError as exc:
+                    raise RedisConnectionError("Redis ping returned false")
+                hits = await _probe_asset_cache(redis, entries, probe_limit)
+            except (RedisError, RuntimeError) as exc:
+                if not _retryable_asset_cache_error(exc):
+                    if not isinstance(exc, RedisError):
+                        raise
+                    raise RuntimeError("Cannot probe local asset cache; check Redis 7+ and cache key types") from None
                 reason = type(exc).__name__
+                # Reconnect serially after a transport failure during concurrent Cluster probing.
+                if isinstance(exc, (RedisConnectionError, RedisClusterError, RuntimeError)):
+                    probe_limit = 1
             else:
                 logger.info("Local asset cache checked: entries=%s, hits=%s", len(entries), hits)
                 return client

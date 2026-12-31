@@ -117,16 +117,22 @@ class ResolveCtx:
     env_vars: Optional[dict] = None
 
 
-def _is_platform(project_id: str) -> bool:
+def _is_platform(project_id: str | None) -> bool:
     return project_id in PLATFORM_PROJECT_IDS
 
 
-def _auth_project_id(model_project_id: str, caller_project_id: str) -> str:
-    """auth 查询使用的 projectId（对应 Java ``getModelServiceDetail``）。
-
-    模型本身为平台模型时用调用方 projectId，否则用模型自身的 projectId。
-    """
+def auth_project_id(model_project_id: str | None, caller_project_id: str) -> str | None:
+    """平台模型使用调用方项目，其他模型使用自身项目。"""
     return caller_project_id if _is_platform(model_project_id) else model_project_id
+
+
+def router_model_ids(data: dict) -> list[str]:
+    return [model_id for model_id in (data.get("service_id_list") or "").split(",") if model_id]
+
+
+def auth_workspace_id(data: dict) -> str:
+    workspace = data.get("workspace_id")
+    return str(workspace if workspace is not None else data.get("workspaceId", ""))
 
 
 def _cache_ttl_for_model(metadata: dict) -> Optional[int]:
@@ -189,8 +195,7 @@ async def _build_router_strategy(
     拆分 ``service_id_list`` / ``auth_id_list``，逐子模型解析，并携带 ``strategy_timeout`` /
     ``strategy_retry_count``。字段名对齐 Java ``RouterStrategyEntity``（全 snake_case）。
     """
-    service_id_list = data.get("service_id_list") or ""
-    model_ids = [s for s in service_id_list.split(",") if s]
+    model_ids = router_model_ids(data)
     if not model_ids:
         raise ModelServiceError("UNEXPECTED_ERROR", "Router strategy config is invalid.")
     auth_id_list = data.get("auth_id_list") or ""
@@ -257,7 +262,7 @@ async def _build_detail(
             api_url_env_placeholders=", ".join(
                 ENV_PLACEHOLDER_PATTERN.findall(model.api_url or "")) or None,
         )
-    auth_proj = _auth_project_id(model.project_id, ctx.project_id)
+    auth_proj = auth_project_id(model.project_id, ctx.project_id)
     if auth_id:
         auth = await _query_auth(auth_proj, model.provider_id, auth_id, ctx.refresh)
     else:
@@ -432,11 +437,7 @@ async def _query_auth_v1(project_id, provider_id, workspace_id, model_workspace,
             if content is None:
                 continue
             data = json.loads(content)
-            aw = str(
-                data.get("workspace_id")
-                if data.get("workspace_id") is not None
-                else data.get("workspaceId", "")
-            )
+            aw = auth_workspace_id(data)
             if aw == workspace_id or (model_workspace and aw == model_workspace):
                 selected = content
                 break

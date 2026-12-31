@@ -441,10 +441,13 @@ class TestServerLifespanCancelSubscriber:
 
     @staticmethod
     @pytest.mark.parametrize("manager_endpoint", ["http://studio-manager:31111", None])
-    def test_local_manifest_required_only_without_manager(monkeypatch, tmp_path, manager_endpoint):
+    def test_local_invalid_latest_rejected_only_without_manager(monkeypatch, tmp_path, manager_endpoint):
         from agent_runtime.common.config import ObjectStorageSettings
         from agent_runtime.serve.asset_snapshot import InvalidAssetSnapshot
 
+        latest = tmp_path / "metadata" / "app" / "app_latest.json"
+        latest.parent.mkdir(parents=True)
+        latest.write_text('{"versionId":""}', encoding="utf-8")
         storage_settings = ObjectStorageSettings(
             STORAGE_TYPE="LOCAL", STORAGE_LOCAL_BASE_PATH=str(tmp_path), STORAGE_LOCAL_BUCKET=""
         )
@@ -456,9 +459,41 @@ class TestServerLifespanCancelSubscriber:
             registry.subscribe_runtime_cancel.assert_awaited_once()
         else:
             monkeypatch.delenv("AGENT_MANAGER_ENDPOINT", raising=False)
-            with pytest.raises(InvalidAssetSnapshot, match=r"manifest\.json.*file missing"):
+            with pytest.raises(InvalidAssetSnapshot, match=r"app_latest\.json.*latest version is empty"):
                 run_lifespan(registry, storage_settings)
             registry.subscribe_runtime_cancel.assert_not_called()
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_local_cache_waits_for_connection_and_acl(monkeypatch):
+        from redis.exceptions import NoPermissionError
+        from redis_spi.exceptions import RedisConnectionError, RedisScriptError
+
+        from agent_runtime.serve import server
+        from agent_runtime.serve.asset_hash import AssetHashEntry
+
+        async def unavailable():
+            raise RuntimeError("connect") from RedisConnectionError("unavailable")
+
+        denied = RedisScriptError("eval failed", detail="runtime asset cache")
+        denied.__cause__ = NoPermissionError("runtime asset cache")
+        commands = AsyncMock(side_effect=[denied, 0])
+        redis = MagicMock(supports=lambda _: True, ping=AsyncMock(return_value=True))
+        redis.as_capability.return_value.eval = commands
+        init = AsyncMock(side_effect=[None, redis, redis])
+
+        async def init_with_failure():
+            client = await init()
+            return client if client is not None else await unavailable()
+
+        wait = AsyncMock()
+        monkeypatch.setattr(server, "init_redis_provider", init_with_failure)
+        monkeypatch.setattr(server.accessor, "get_redis", lambda: redis)
+        monkeypatch.setattr(server.asyncio, "sleep", wait)
+        snapshot = MagicMock(entries=lambda: [AssetHashEntry("test", "digest")])
+        assert await server._init_runtime_redis(snapshot) is redis
+        assert [call.args for call in wait.await_args_list] == [(1,), (2,)]
+        assert commands.await_count == 2
 
     @staticmethod
     def test_subscribe_runtime_cancel_started_on_startup():

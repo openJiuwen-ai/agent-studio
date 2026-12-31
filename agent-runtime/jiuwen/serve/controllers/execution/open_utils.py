@@ -123,11 +123,12 @@ class CacheUtils:
             unique_key = self._generate_unique_key(key)
             entry = self._asset_entry(key, unique_key)
             if entry is not None:
-                self._update_memory_cache(unique_key, value)
+                memory_key = (unique_key, entry.digest)
+                self._update_memory_cache(memory_key, value)
                 payload = serialize_object(value) if self.should_serialize else value
                 field_ttl = effective_ttl if effective_ttl and effective_ttl > 0 else self.redis_ttl
                 if await entry.put(self.async_redis_cache, payload, field_ttl):
-                    self._mark_redis_refreshed(unique_key)
+                    self._mark_redis_refreshed(memory_key)
                 return
             if asset_snapshot.manages(self.cache_name):
                 return
@@ -255,11 +256,12 @@ class CacheUtils:
         """删除元素"""
         try:
             unique_key = self._generate_unique_key(key)
+            entry = self._asset_entry(key, unique_key)
+            memory_key = (unique_key, entry.digest) if entry is not None else unique_key
             with self._mem_lock:
-                if self.memory_cache.get(unique_key) is not None:
-                    self.memory_cache.pop(unique_key)
+                if self.memory_cache.get(memory_key) is not None:
+                    self.memory_cache.pop(memory_key)
             if asset_snapshot.manages(self.cache_name):
-                entry = self._asset_entry(key, unique_key)
                 if entry is not None:
                     await entry.delete(self.async_redis_cache)
             elif await self.async_redis_cache.get(unique_key) is not None:
@@ -456,16 +458,17 @@ class CacheUtils:
         unique_key = self._generate_unique_key(key)
         asset_entry = None
         if asset_snapshot.manages(self.cache_name):
-            asset_entry = self._asset_entry(key, unique_key)
+            asset_entry = await asset_snapshot.prepare_cache_entry(self.cache_name, key, unique_key)
             if asset_entry is None:
                 return None, ""
+        memory_key = (unique_key, asset_entry.digest) if asset_entry is not None else unique_key
 
         # memory 缓存
-        value = self._get_from_memory_cache(unique_key)
+        value = self._get_from_memory_cache(memory_key)
         if value is not None:
-            self._update_memory_cache(unique_key, value)
+            self._update_memory_cache(memory_key, value)
             if should_refresh_ttl:
-                self._try_background_ttl_refresh(unique_key, key, asset_entry)
+                self._try_background_ttl_refresh(memory_key, key, asset_entry)
             return value, "memory"
 
         # redis 缓存（Redis 故障包装为带错误码的框架异常，与 RedisUtils 源头包装约定一致；
@@ -503,7 +506,7 @@ class CacheUtils:
             if (
                 should_refresh_ttl
                 and self.redis_ttl > 0
-                and not self._renew_throttled(unique_key)
+                and not self._renew_throttled(memory_key)
             ):
                 # 独立防御：续期失败不影响已取到的数据（与 aget 同款）；
                 # redis_ttl>0 防护：expire 负 TTL 在 Redis 中会直接删除条目
@@ -511,16 +514,16 @@ class CacheUtils:
                     # expire 对不存在的 key 返回 False（非异常），仅在续期成功时才标记
                     refreshed = bool(await self._redis_expire(unique_key, asset_entry))
                     if refreshed:
-                        self._record_direct_renew(unique_key)
+                        self._record_direct_renew(memory_key)
                 except Exception as e:
                     logger.warning(f"cache ttl refresh failed for {key}: {e}")
-            self._update_memory_cache(unique_key, value)
+            self._update_memory_cache(memory_key, value)
             # 回填之后再标记（此刻条目必存在）；expire 失败不标记，下次命中重试；
             # 被节流跳过时从直接续期记录恢复标记（双轨节流互通）
             if refreshed:
-                self._mark_redis_refreshed(unique_key)
+                self._mark_redis_refreshed(memory_key)
             else:
-                self._restore_marker_from_renew_ts(unique_key)
+                self._restore_marker_from_renew_ts(memory_key)
             return value, "redis"
 
         return None, ""
