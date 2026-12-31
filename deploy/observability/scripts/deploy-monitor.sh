@@ -410,7 +410,8 @@ do_start() {
   host=$(get_env LOGS_GATEWAY_HOST); port=$(get_env LOGS_GATEWAY_HTTPS_PORT 3100); grafana_port=$(get_env GRAFANA_PORT 3000)
   log_info "Grafana: http://${host}:${grafana_port}/（新 grafana_data 卷使用 observability/.env 的 GRAFANA_ADMIN_PASSWORD）"
   log_info "已有 grafana_data 卷保留原来的管理员口令；升级或轮换口令后需重置一次："
-  log_info "  docker compose -p ${project} --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password '<新口令>'"
+  log_info "  docker compose -p ${project} --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password"
+  log_info "  命令不带口令参数；执行后按提示输入新口令，不进入 shell 历史或宿主机 argv"
   log_info "日志 HTTPS 网关: https://${host}:${port}/"
   log_info "将 config/gateway-ca.crt 安全复制到每个 app 节点同一路径，再执行 bash ../deploy.sh logging-remote"
 }

@@ -70,13 +70,13 @@ Download the deployment package from the [Release page](https://atomgit.com/open
 cp .env.template .env
 # Fill in the database password and MinIO account/secret key (empty in the template;
 # deploy.sh refuses to start without them); generate OBS_AK with:
-#   openssl rand -hex 10  (MinIO access keys are limited to 20 characters)
+#   openssl rand -hex 10  (built-in MinIO access keys are 3-20 characters)
 # and the other passwords with:
 #   openssl rand -base64 24
 vi .env
 ```
 
-Required: `SPRING_DATASOURCE_PASSWORD` (MySQL root password), `OBS_AK` / `OBS_SK` (MinIO account and secret key, 3~20 / 8~40 characters respectively). Leaving them empty or keeping weak values such as `123456`, `admin`, `minioadmin` makes `deploy.sh` exit before startup.
+Required: `SPRING_DATASOURCE_PASSWORD` (MySQL root password), `OBS_AK` / `OBS_SK` (object storage account and secret key). With built-in MinIO (`OBS_URL` empty or hostname `minio`), `OBS_AK` / `OBS_SK` must be 3~20 / 8~40 characters; external cloud OBS credentials follow the provider's length rules instead. Leaving them empty or keeping weak values such as `123456`, `admin`, `minioadmin` makes `deploy.sh` exit before startup.
 
 ### Step 2: Configure Image Source
 
@@ -299,10 +299,10 @@ _stream:{service=~"manager|runtime|builder|console"} ERROR
 **An existing `grafana_data` volume does not pick up the new password**: `GRAFANA_ADMIN_PASSWORD` (`GF_SECURITY_ADMIN_PASSWORD`) is written as the admin password only when the data volume is first initialized. Fresh deployments log in with it directly; an environment that already ran the logging stack before upgrading, or rotated the password later, keeps the previous password in the old volume (the old default was `admin`). Reset it once while the Grafana container is running (from the `deploy` directory through `deploy.sh`, which exports the online image variables):
 
 ```bash
-bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password '<strong-password>'
+bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password
 ```
 
-The old password stops working immediately and no restart is needed. Alternatively, back up and remove the `grafana_data` volume so it re-initializes from `.env`, at the cost of existing Grafana users, custom dashboards and other data in the volume.
+The command takes no password argument; enter the new password at the prompt so it stays out of shell history and host argv. The old password stops working immediately and no restart is needed. Alternatively, back up and remove the `grafana_data` volume so it re-initializes from `.env`, at the cost of existing Grafana users, custom dashboards and other data in the volume.
 
 Stop: `bash deploy.sh logging stop`.
 
@@ -328,10 +328,10 @@ needs to be merged into `.env`; that file is no longer used separately.
 **Existing `grafana_data` volume on the monitor node**: as in single-machine mode, `GRAFANA_ADMIN_PASSWORD` only applies when the monitor node's data volume is first initialized. A monitor node already in use before the upgrade keeps its previous admin password in the old volume (the old default was `admin`); after setting a strong password, reset it once on the monitor node. Run from `deploy/observability` (the project name is `MONITOR_PROJECT_NAME` from `.env`, default `observability-monitor`):
 
 ```bash
-docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password '<strong-password>'
+docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password
 ```
 
-Fresh monitor nodes do not need this step. Backing up and recreating the old `grafana_data` volume also works, but existing Grafana users, custom dashboards and other data in the volume are lost.
+This reset command also takes no password argument; enter the new password at the prompt to keep it out of shell history and host argv. Fresh monitor nodes do not need this step. Backing up and recreating the old `grafana_data` volume also works, but existing Grafana users, custom dashboards and other data in the volume are lost.
 
 **Prerequisites**: Monitor node ↔ application node network reachable; all nodes clock-synced (chrony/NTP).
 

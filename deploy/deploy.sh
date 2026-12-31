@@ -258,7 +258,7 @@ require_strong_env_value() {
 }
 
 # MinIO 限制 access key 3~20 字符、secret key 8~40 字符；越界要到容器启动才报
-# 「Invalid credentials」，提前在这里按闭区间校验
+# 「Invalid credentials」，提前在这里按闭区间校验。只用于内置 MinIO，见下
 require_secret_length() {
     local key="$1" min="$2" max="$3" value hint
     value=$(effective_secret "$key")
@@ -274,6 +274,21 @@ require_secret_length() {
         log_error "generate one with: $hint"
     fi
     exit 1
+}
+
+# 内置 MinIO 的长度限制不能套到云 OBS：阿里云 OSS / 腾讯云 COS 的 AK 可超过 20 字符，
+# 其规则由厂商决定。OBS_URL 留空时 Compose 默认连内置 http://minio:9000，按主机名精确判断
+is_builtin_minio_endpoint() {
+    local url="${1:-}" authority host
+    if [ -z "$url" ]; then
+        return 0
+    fi
+    url="${url#*://}"
+    authority="${url%%[/?#]*}"
+    authority="${authority##*@}"
+    host="${authority%%:*}"
+    host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+    [ "$host" = "minio" ]
 }
 
 # ========================================
@@ -414,8 +429,10 @@ check_runtime_prerequisites() {
     require_strong_env_value SPRING_DATASOURCE_PASSWORD
     require_strong_env_value OBS_AK
     require_strong_env_value OBS_SK
-    require_secret_length OBS_AK 3 20
-    require_secret_length OBS_SK 8 40
+    if is_builtin_minio_endpoint "$(effective_secret OBS_URL)"; then
+        require_secret_length OBS_AK 3 20
+        require_secret_length OBS_SK 8 40
+    fi
 
     if [ ! -f "$SCRIPT_DIR/config/nginx.conf" ]; then
         log_error "nginx config not found at $SCRIPT_DIR/config/nginx.conf"
@@ -1085,7 +1102,8 @@ start_logging() {
     log_info "  Grafana : http://${host_ip}:${grafana_port}/"
     log_info "            (login: ${grafana_user}; a new grafana_data volume takes its password from $ENV_FILE as GRAFANA_ADMIN_PASSWORD)"
     log_info "            an existing grafana_data volume keeps its previous admin password; after upgrading or rotating it, reset once:"
-    log_info "            bash $0 compose --profile logging exec grafana grafana cli admin reset-admin-password '<new-password>'"
+    log_info "            bash $0 compose --profile logging exec grafana grafana cli admin reset-admin-password"
+    log_info "            (omit the password argument; enter it at the prompt so it stays out of shell history and host argv)"
     log_info ""
     log_info "  Stop    : $0 logging stop"
     log_info "  Status  : $0 logging status"
@@ -1134,6 +1152,7 @@ print_usage() {
     echo "  all       - Pull/load images, start all services, and verify (first-time deploy)"
     echo "  compose   - Run a docker compose command with the image variables from .env exported"
     echo "              (e.g. compose -- exec mysql ..., compose --profile logging exec grafana ...)"
+    echo "              (-- is optional only immediately after compose; pass compose options directly)"
     echo ""
     echo "  IMAGE_SOURCE in .env controls image acquisition:"
     echo "    ghcr      - Pull from GHCR (online)"

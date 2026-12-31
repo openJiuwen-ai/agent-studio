@@ -179,7 +179,7 @@ ALTER USER 'root'@'%' IDENTIFIED BY '<强口令>';
 ```bash
 # 2) 编辑 .env：
 #    - SPRING_DATASOURCE_PASSWORD 改成上面设的 <强口令>，必须与数据卷里的口令一致
-#    - OBS_AK 用 openssl rand -hex 10 生成（20 字符），OBS_SK 用 openssl rand -base64 24 生成，均不能是 minioadmin
+#    - 内置 MinIO：OBS_AK 用 openssl rand -hex 10 生成（20 字符），OBS_SK 用 openssl rand -base64 24 生成；外部云 OBS 按厂商要求填写；均不能是 minioadmin
 #    - 启用日志栈时同时填 GRAFANA_ADMIN_PASSWORD（openssl rand -base64 24）
 #    - 按本文二节清理旧 studio-service 变量
 vi .env
@@ -202,15 +202,15 @@ bash deploy.sh status
 > ```bash
 > # L1 单机日志栈
 > bash deploy.sh logging
-> bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password '<强口令>'
+> bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password
 >
 > # L2 监控节点：在 deploy 目录启动后，进入 deploy/observability 执行
 > bash deploy.sh monitor
 > cd observability
-> docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password '<强口令>'
+> docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password
 > ```
 >
-> L2 的 `-p` 取 `.env` 里的 `MONITOR_PROJECT_NAME`，默认 `observability-monitor`。新部署首次创建的 `grafana_data` 卷直接使用 `GRAFANA_ADMIN_PASSWORD`，无需重置；也可以备份后删除旧卷让它重新初始化，但卷内原有的 Grafana 用户、自定义仪表板等数据会一起丢失。
+> 两条重置命令都不带口令参数，执行后按提示输入新口令；口令不进入 shell 历史或宿主机 argv。L2 的 `-p` 取 `.env` 里的 `MONITOR_PROJECT_NAME`，默认 `observability-monitor`。新部署首次创建的 `grafana_data` 卷直接使用 `GRAFANA_ADMIN_PASSWORD`，无需重置；也可以备份后删除旧卷让它重新初始化，但卷内原有的 Grafana 用户、自定义仪表板等数据会一起丢失。
 
 > `deploy.sh update` 会读取新版 `docker-compose.yml`：旧 `studio-service` 服务块已移除，新增 `studio-builder` 服务块。应从 `.env` 清理 `STUDIO_SERVICE_IMAGE`、`SERVICE_PORT`、`JIUWEN_BASE_URL`、`JIUWEN_BUILDER_URL` 以及指向 `studio-service:31113` 的 `MODEL_ROUTER_API`；如需外部模型网关，再以新的外部 HTTPS 地址单独配置 `MODEL_ROUTER_API`。
 

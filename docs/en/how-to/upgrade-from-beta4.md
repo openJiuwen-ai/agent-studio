@@ -179,7 +179,7 @@ If the second statement reports 1396 / Operation ALTER USER failed, `'root'@'%'`
 ```bash
 # 2) Edit .env:
 #    - set SPRING_DATASOURCE_PASSWORD to the <strong-password> above, matching the data volume
-#    - generate OBS_AK with openssl rand -hex 10 (20 characters) and OBS_SK with openssl rand -base64 24; neither may be minioadmin
+#    - built-in MinIO: generate OBS_AK with openssl rand -hex 10 (20 characters) and OBS_SK with openssl rand -base64 24; for external cloud OBS follow the provider; neither may be minioadmin
 #    - when using the logging stack also set GRAFANA_ADMIN_PASSWORD (openssl rand -base64 24)
 #    - clean up the old studio-service variables per Section 2
 vi .env
@@ -202,15 +202,15 @@ bash deploy.sh status
 > ```bash
 > # L1 single-machine logging stack
 > bash deploy.sh logging
-> bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password '<strong-password>'
+> bash deploy.sh compose --profile logging exec grafana grafana cli admin reset-admin-password
 >
 > # L2 monitor node: start from the deploy directory, then run the reset inside deploy/observability
 > bash deploy.sh monitor
 > cd observability
-> docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password '<strong-password>'
+> docker compose -p observability-monitor --env-file .env -f docker-compose.monitor.yml exec grafana grafana cli admin reset-admin-password
 > ```
 >
-> For L2, `-p` takes `MONITOR_PROJECT_NAME` from `.env`, default `observability-monitor`. A `grafana_data` volume created by a fresh deployment uses `GRAFANA_ADMIN_PASSWORD` directly and needs no reset. Backing up and removing the old volume also works, but existing Grafana users, custom dashboards and other data in the volume are lost.
+> Both reset commands take no password argument; enter the new password at the prompt so it stays out of shell history and host argv. For L2, `-p` takes `MONITOR_PROJECT_NAME` from `.env`, default `observability-monitor`. A `grafana_data` volume created by a fresh deployment uses `GRAFANA_ADMIN_PASSWORD` directly and needs no reset. Backing up and removing the old volume also works, but existing Grafana users, custom dashboards and other data in the volume are lost.
 
 > `deploy.sh update` reads the new `docker-compose.yml`: the old `studio-service` service block has been removed, and a new `studio-builder` service block has been added. Clean up `STUDIO_SERVICE_IMAGE`, `SERVICE_PORT`, `JIUWEN_BASE_URL`, `JIUWEN_BUILDER_URL`, and `MODEL_ROUTER_API` pointing to `studio-service:31113` from `.env`; if an external model gateway is needed, configure `MODEL_ROUTER_API` separately with the new external HTTPS address.
 

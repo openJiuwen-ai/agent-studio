@@ -67,7 +67,7 @@ This project is intended for:
 
 ```bash
 cp deploy/.env.template deploy/.env
-vi deploy/.env  # Fill SPRING_DATASOURCE_PASSWORD, OBS_AK, OBS_SK; OBS_AK: openssl rand -hex 10, others: openssl rand -base64 24
+vi deploy/.env  # Fill SPRING_DATASOURCE_PASSWORD, OBS_AK, OBS_SK; built-in MinIO OBS_AK: openssl rand -hex 10, other secrets: openssl rand -base64 24
 bash docker/package.sh
 bash docker/build.sh
 bash deploy/deploy.sh local
