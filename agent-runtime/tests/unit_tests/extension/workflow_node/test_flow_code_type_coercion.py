@@ -18,6 +18,9 @@ from jiuwen.orchestration.flow.constant import WORKFLOW_CHAT_MANAGER
 from jiuwen.serve.controllers.execution.ir_converter import _attach_node_def
 from openjiuwen.core.session.internal.workflow import NodeSession
 from openjiuwen.core.session.node import Session
+from openjiuwen.core.session.workflow import create_workflow_session
+from openjiuwen.core.workflow import End, Start, Workflow
+from openjiuwen.core.workflow.base import WorkflowCard
 
 
 async def _invoke_code(script, fields, inputs, outputs, *, use_workflow_callbacks=True):
@@ -27,7 +30,7 @@ async def _invoke_code(script, fields, inputs, outputs, *, use_workflow_callback
 
     session = MagicMock(spec=NodeSession)
     session.node_config.return_value = None
-    session.node_type.return_value = "jiuwen.code"
+    session.node_type.return_value = "FlowCode"  # 与引擎一致：传入的是组件类名
     session.node_id.return_value = "code"
     session.workflow_id.return_value = "workflow"
     session.session_id.return_value = "session"
@@ -201,3 +204,32 @@ async def test_bpmn_stores_typed_code_outputs_for_downstream_nodes():
         fields = engine.workflow.data[key]["userFields"]
         assert fields["count"] == 42
         assert fields["flag"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("raw", "expected"), [("false", False), ("true", True)])
+async def test_boolean_string_output_parsed_in_real_workflow(raw, expected):
+    """经真实引擎执行：字符串 "false" 不能按非空字符串转换成 True。"""
+    configs = {
+        "exec_env": "local",
+        "code": f"def main(args):\n    return {{'flag': '{raw}'}}\n",
+        "userFields": {
+            "inputs": [{"id": "q", "type": "string"}],
+            "outputs": [{"id": "flag", "type": "boolean"}],
+        },
+    }
+    node = FlowCode(configs)
+    _attach_node_def(node, {"name": "Code", "type": "jiuwen.code"}, configs)
+    workflow = Workflow(card=WorkflowCard(id="wf", name="wf", version="1"))
+    workflow.set_start_comp("start", Start(), inputs_schema={"q": "${q}"})
+    workflow.add_workflow_comp("code", node, inputs_schema={"userFields": {"q": "${start.q}"}})
+    workflow.set_end_comp("end", End(), inputs_schema={"flag": "${code.userFields.flag}"})
+    workflow.add_connection("start", "code")
+    workflow.add_connection("code", "end")
+
+    with patch.object(settings.code_execution, "allow_local_exec", True), patch.object(
+        settings.code_execution, "local_exec_mode", "inprocess"
+    ):
+        output = await workflow.invoke({"q": "x"}, create_workflow_session())
+
+    assert output.result == {"output": {"flag": expected}}

@@ -1510,6 +1510,8 @@ def _register_jiuwen_callbacks() -> None:
                     "sf_outputs_defs": configs.get("systemFields", {}).get("outputs", []),
                     "node_name": node_def.get("node_name", ""),
                     "node_type": session.node_type() or "",
+                    # session.node_type() 是组件类名（如 FlowCode），按节点类型分支须用 IR 类型
+                    "ir_node_type": node_def.get("node_type", ""),
                     "node_id": session.node_id(),
                 })
                 uf_inputs_defs = configs.get("userFields", {}).get("inputs", [])
@@ -1625,7 +1627,7 @@ def _register_jiuwen_callbacks() -> None:
                 },
                 node_info=node_info,
                 structure_pos=STRUCTURE_POSITION_OUTPUTS,
-                parse_boolean_strings=ctx["node_type"] == "jiuwen.code",
+                parse_boolean_strings=ctx.get("ir_node_type") == "jiuwen.code",
             )
 
         # ---------- 节点执行耗时性能日志 ----------
