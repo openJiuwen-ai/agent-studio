@@ -217,9 +217,10 @@ class _SnapshotLoader:
             if not metadata.version_id.strip():
                 raise _invalid(key, "latest version is empty")
             resource_id = PurePosixPath(key).parent.name
-            candidates = [(build(resource_id, metadata.version_id), kind) for kind, build in (
-                ("workflow_ir", build_workflow_ir_path), ("agent_ir", build_agent_ir_path),
-            )]
+            candidates = [
+                (build_workflow_ir_path(resource_id, metadata.version_id), "workflow_ir"),
+                (build_agent_ir_path(resource_id, metadata.version_id), "agent_ir"),
+            ]
             found = [(path, kind) for path, kind in candidates if _asset_path(self.root, path).is_file()]
             if len(found) != 1:
                 raise _invalid(key, "latest version IR missing or ambiguous")
@@ -263,7 +264,9 @@ class _SnapshotLoader:
             return
         for auth_path in self.auth_candidates(AUTH_LIST_PATH % (auth_project, provider)):
             credential = self.documents[auth_path]
-            if not workspace or auth_workspace_id(credential) in (workspace, str(data.get("workspace_id") or workspace)):
+            if not workspace or auth_workspace_id(credential) in (
+                workspace, str(data.get("workspace_id") or workspace),
+            ):
                 self.validate_auth(auth_path, credential)
                 break
 

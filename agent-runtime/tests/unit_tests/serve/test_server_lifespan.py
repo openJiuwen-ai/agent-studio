@@ -3,6 +3,7 @@
 """Server lifespan unit tests — LOCAL and SANDBOX SysOperation registration."""
 
 import sys
+from asyncio import sleep
 from unittest.mock import MagicMock, patch, AsyncMock
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
@@ -386,7 +387,7 @@ class TestServerLifespanSandboxSysOp:
 
 class TestServerLifespanCancelSubscriber:
     @staticmethod
-    def _run_lifespan_with_registry(mock_registry, storage_settings=None):
+    def _run_lifespan_with_registry(mock_registry, storage_settings=None, redis_initializer=None):
         """公共骨架：mock 全依赖，跑一遍 lifespan 启停，返回无异常。"""
         from agent_runtime.serve.server import lifespan
         from fastapi import FastAPI
@@ -414,11 +415,12 @@ class TestServerLifespanCancelSubscriber:
         mock_s3_provider = MagicMock()
         mock_s3_provider.initialize = AsyncMock()
         mock_s3_provider.close = AsyncMock()
+        init_redis = redis_initializer or AsyncMock(return_value=mock_redis_client)
 
         with patch("agent_runtime.serve.server.settings", mock_settings), \
              patch("agent_runtime.serve.server.Runner.resource_mgr", mock_resource_mgr), \
              patch("agent_runtime.serve.server.RedisClientManager.get_instance", return_value=mock_redis_mgr), \
-             patch("agent_runtime.serve.server.init_redis_provider", AsyncMock(return_value=mock_redis_client)), \
+             patch("agent_runtime.serve.server.init_redis_provider", init_redis), \
              patch("agent_runtime.serve.server.configure_log_config"), \
              patch("agent_runtime.serve.server.CheckpointerFactory.create", return_value=mock_checkpointer), \
              patch("agent_runtime.serve.server.CheckpointerFactory.set_default_checkpointer"), \
@@ -435,7 +437,7 @@ class TestServerLifespanCancelSubscriber:
                     # mock 环境下 startup 的 await 全部立即完成、事件循环无调度点，
                     # 订阅协程（create_task 产物）需要一次真实挂起才会启动（真实环境
                     # startup 有 Redis/S3 等耗时 await，不存在此问题）
-                    await asyncio.sleep(0)
+                    await sleep(0)
 
             asyncio.run(run_lifespan())
 
@@ -464,36 +466,42 @@ class TestServerLifespanCancelSubscriber:
             registry.subscribe_runtime_cancel.assert_not_called()
 
     @staticmethod
-    @pytest.mark.asyncio
-    async def test_local_cache_waits_for_connection_and_acl(monkeypatch):
+    def test_local_cache_waits_for_connection_and_acl(monkeypatch, tmp_path):
         from redis.exceptions import NoPermissionError
         from redis_spi.exceptions import RedisConnectionError, RedisScriptError
 
+        from agent_runtime.common.config import ObjectStorageSettings
         from agent_runtime.serve import server
         from agent_runtime.serve.asset_hash import AssetHashEntry
 
-        async def unavailable():
-            raise RuntimeError("connect") from RedisConnectionError("unavailable")
-
+        unavailable = RuntimeError("connect")
+        unavailable.__cause__ = RedisConnectionError("unavailable")
         denied = RedisScriptError("eval failed", detail="runtime asset cache")
         denied.__cause__ = NoPermissionError("runtime asset cache")
         commands = AsyncMock(side_effect=[denied, 0])
         redis = MagicMock(supports=lambda _: True, ping=AsyncMock(return_value=True))
         redis.as_capability.return_value.eval = commands
-        init = AsyncMock(side_effect=[None, redis, redis])
+        init = AsyncMock(side_effect=[unavailable, redis, redis])
+        registry = MagicMock(subscribe_runtime_cancel=AsyncMock())
 
-        async def init_with_failure():
-            client = await init()
-            return client if client is not None else await unavailable()
+        def check_not_ready(_delay):
+            registry.subscribe_runtime_cancel.assert_not_called()
 
-        wait = AsyncMock()
-        monkeypatch.setattr(server, "init_redis_provider", init_with_failure)
+        wait = AsyncMock(side_effect=check_not_ready)
+        snapshot = MagicMock(entries=lambda: [AssetHashEntry("test", "digest")])
+        storage_settings = ObjectStorageSettings(
+            STORAGE_TYPE="LOCAL", STORAGE_LOCAL_BASE_PATH=str(tmp_path), STORAGE_LOCAL_BUCKET=""
+        )
+        monkeypatch.delenv("AGENT_MANAGER_ENDPOINT", raising=False)
+        monkeypatch.setattr(server.asset_snapshot, "load_snapshot", lambda _root: snapshot)
         monkeypatch.setattr(server.accessor, "get_redis", lambda: redis)
         monkeypatch.setattr(server.asyncio, "sleep", wait)
-        snapshot = MagicMock(entries=lambda: [AssetHashEntry("test", "digest")])
-        assert await server._init_runtime_redis(snapshot) is redis
+
+        TestServerLifespanCancelSubscriber._run_lifespan_with_registry(registry, storage_settings, init)
+
         assert [call.args for call in wait.await_args_list] == [(1,), (2,)]
         assert commands.await_count == 2
+        registry.subscribe_runtime_cancel.assert_awaited_once()
 
     @staticmethod
     def test_subscribe_runtime_cancel_started_on_startup():

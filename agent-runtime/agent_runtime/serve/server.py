@@ -193,7 +193,8 @@ def _build_log_config(
 def _retryable_asset_cache_error(exc):
     if isinstance(exc, (RedisConnectionError, RedisTimeoutError)):
         return True
-    if isinstance(exc, RuntimeError) and str(exc).startswith("unable to perform operation on <TCPTransport closed=True"):
+    closed_transport = "unable to perform operation on <TCPTransport closed=True"
+    if isinstance(exc, RuntimeError) and str(exc).startswith(closed_transport):
         return True
     if not isinstance(exc, (RedisClusterError, RedisCommandError)):
         return False
@@ -240,7 +241,7 @@ async def _init_runtime_redis(snapshot):
         except RuntimeError as exc:
             # The shared bootstrap wraps connection/ACL errors for existing callers.
             if not _retryable_asset_cache_error(exc.__cause__):
-                raise
+                raise exc
             reason = type(exc.__cause__).__name__
         else:
             if client is None:
@@ -255,7 +256,7 @@ async def _init_runtime_redis(snapshot):
             except (RedisError, RuntimeError) as exc:
                 if not _retryable_asset_cache_error(exc):
                     if not isinstance(exc, RedisError):
-                        raise
+                        raise exc
                     raise RuntimeError("Cannot probe local asset cache; check Redis 7+ and cache key types") from None
                 reason = type(exc).__name__
                 # Reconnect serially after a transport failure during concurrent Cluster probing.
