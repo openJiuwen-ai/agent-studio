@@ -59,7 +59,6 @@ class CommonManagementServiceTest {
     @BeforeEach
     void setUp() {
         commonManagementService = new CommonManagementService(tagMapper, mgObsService, i18nUtil, appMapper);
-        ReflectionTestUtils.setField(commonManagementService, "obsExpires", 3600);
         ReflectionTestUtils.setField(commonManagementService, "fileMaxSize", 10240L);
         ReflectionTestUtils.setField(commonManagementService, "imageMaxSize", 5120L);
         ReflectionTestUtils.setField(commonManagementService, "iconMaxSize", 1024L);
@@ -101,7 +100,6 @@ class CommonManagementServiceTest {
         ReflectionTestUtils.setField(commonManagementService, "codeDefEnv", "python3");
         ReflectionTestUtils.setField(commonManagementService, "hisModelProtocolEnable", false);
         ReflectionTestUtils.setField(commonManagementService, "spaceServiceDisplay", false);
-        ReflectionTestUtils.setField(commonManagementService, "apiKeyEnable", false);
         ReflectionTestUtils.setField(commonManagementService, "maxIteration", 30);
         ReflectionTestUtils.setField(commonManagementService, "chatWorkflowAsyncEnable", false);
         ReflectionTestUtils.setField(commonManagementService, "workflowAsyncEnable", false);

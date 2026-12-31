@@ -52,7 +52,7 @@ class OptimizationTemplateServiceTest {
 
     @BeforeEach
     void setUp() {
-        ReflectionTestUtils.setField(optimizationTemplateService, "jiuwenBaseUrl", "http://localhost:10001");
+        ReflectionTestUtils.setField(optimizationTemplateService, "agentBuilderEndpoint", "http://localhost:10001");
     }
 
     // ========== createOptimization ==========
