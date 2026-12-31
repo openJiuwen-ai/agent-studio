@@ -259,6 +259,37 @@ def _is_inner_ipaddr_strict(ip: str) -> bool:
     )
 
 
+def illegal_url_strict(url):
+    """下载/抓取场景的 SSRF 校验：解析 hostname 的全部地址（IPv4/IPv6/映射地址）。
+
+    与旧 ``illegal_url`` 的 Java 对齐口径独立，避免改变既有插件集成行为；
+    重定向每一跳及 ReactFileReaderAdapter 等直接抓取用户 URL 的路径使用本函数。
+    """
+    if not url or len(url) > int(os.getenv(URL_MAX_LEN_KEY, 2048)):
+        return True
+    if not re.match(r"^https?://.*$", url):
+        return True
+    if os.environ.get(CLOSE_URL_JUDGE_SWITCH_KEY) in ["True", "true"]:
+        return False
+    if shot_plugin_white_urls(url):
+        return False
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        if not hostname:
+            return True
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except Exception:
+        return True
+    if not infos:
+        return True
+    for info in infos:
+        if _is_inner_ipaddr_strict(info[4][0]):
+            return True
+    return False
+
+
 def validate_and_keep_https_url(url):
     """文件下载 URL 校验（FEAT-073）。
 

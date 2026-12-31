@@ -6,6 +6,7 @@
 import io
 import uuid
 from typing import Optional
+from urllib.parse import urljoin
 
 import aiohttp
 from docx import Document
@@ -18,7 +19,7 @@ from agent_runtime.common.config import settings
 from agent_runtime.serve.error_rsp import build_error_response
 from agent_runtime.utils.file_parser import FileParser
 from storage import S3StorageProvider
-from jiuwen.common.utils.utils import illegal_url
+from jiuwen.common.utils.utils import illegal_url, illegal_url_strict
 
 inner_tools_router = APIRouter(tags=["inner_tools"])
 
@@ -42,17 +43,35 @@ class CreateDocumentResponse(BaseModel):
 # --- 端点 ---
 
 
+_MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
+
 async def _download_file(file_url: str) -> bytes:
-    """aiohttp 下载文件到内存
-    """
+    """aiohttp 下载文件到内存，手动跟随重定向并逐跳做 SSRF 校验。"""
+    current_url = file_url
     async with aiohttp.ClientSession() as session:
-        async with session.get(
-            file_url,
-            timeout=aiohttp.ClientTimeout(total=60),
-            ssl=settings.object_storage.enable_ssl,
-        ) as resp:
-            resp.raise_for_status()
-            return await resp.read()
+        for redirect_count in range(_MAX_REDIRECTS + 1):
+            if illegal_url(current_url) or illegal_url_strict(current_url):
+                raise ValueError(f"非法文件URL或重定向地址: {current_url}")
+            async with session.get(
+                current_url,
+                timeout=aiohttp.ClientTimeout(total=60),
+                ssl=settings.object_storage.enable_ssl,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status in _REDIRECT_STATUSES:
+                    location = (resp.headers.get("Location") or "").strip()
+                    if not location:
+                        resp.raise_for_status()
+                        return await resp.read()
+                    if redirect_count >= _MAX_REDIRECTS:
+                        raise ValueError("重定向次数过多")
+                    current_url = urljoin(current_url, location)
+                    continue
+                resp.raise_for_status()
+                return await resp.read()
+    raise ValueError("重定向次数过多")
 
 
 @inner_tools_router.post(
