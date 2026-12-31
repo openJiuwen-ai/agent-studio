@@ -256,11 +256,20 @@ transforms:
     type: remap
     inputs: [manager_fields, java_aux_fields, runtime_fields, builder_fields, console_fields, docker_fields, vector_internal_fields]
     source: |
-      .message = redact(string!(.message), filters: [
-        r'(?i)authorization\s*[:=]\s*(?:bearer|basic)\s+[^\s,;"\]]+',
-        r'(?i)(?:password|passwd|token|api[_-]?key|secret|access[_-]?key|private[_-]?key)\s*[:=]\s*[^\s&,;"\]]+',
-        r'(?i)(?:password|passwd|token|api[_-]?key|secret|access[_-]?key)=([^&\s]+)'
-      ])
+      # 键名保留、只掩值：redact() 会把整段（含键名）替换掉，排障时看不出是哪一项被脱敏
+      # 键和引号允许被反斜杠转义（嵌套 JSON 里的 \"password\"），单双引号都覆盖，三处键名清单保持一致
+      # 引号没闭合（行被截断、multiline 拼接后引号不成对）时上面的规则匹配不到：
+      # 下面两条兜底按行掩到行尾（(?m) 让 $ 匹配行末、字符类排除换行），
+      # 既不漏明文，也不会把后续栈帧一起吃掉
+      # 捕获组用 $1/$3 序号引用，不用花括号形式的命名引用：配置层会对花括号做环境变量插值
+      .message = replace(string!(.message), r'(?i)(\\?["']?(?:password|passwd|pwd|token|cftk|cf2-cftk|api[_-]?key|access[_-]?key|private[_-]?key|secret|signature|sig|ticket|agent_sid|session[_-]?id|cookie)\\?["']?\s*[:=]\s*\\?["'])((?:[^"'\\\n]|\\.)*)(\\?["'])', "$1[REDACTED]$3", count: -1)
+      .message = replace(string!(.message), r'(?im)(\\?["']?(?:password|passwd|pwd|token|cftk|cf2-cftk|api[_-]?key|access[_-]?key|private[_-]?key|secret|signature|sig|ticket|agent_sid|session[_-]?id|cookie)\\?["']?\s*[:=]\s*\\?["'])((?:\\.|[^"'\n])*?)(\\.)?$', "$1[REDACTED]$3", count: -1)
+      .message = replace(string!(.message), r'(?i)(\\?["']?(?:password|passwd|pwd|token|cftk|cf2-cftk|api[_-]?key|access[_-]?key|private[_-]?key|secret|signature|sig|ticket|agent_sid|session[_-]?id|cookie)\\?["']?\s*[:=]\s*)([^"'\\\s,;&\]](?:\\.|[^"'\\\s,;&\]])*)', "$1[REDACTED]", count: -1)
+      # Authorization 单独处理：值里可能有空格，不能按普通键值截断；JSON 的引号形式一并覆盖。
+      # bearer/basic 这条不能用 \S+：它会把后面的 "","next":1 一起吞进脱敏范围
+      .message = replace(string!(.message), r'(?i)(\\?["']?authorization\\?["']?\s*[:=]\s*\\?["'])((?:[^"'\\\n]|\\.)*)(\\?["'])', "$1[REDACTED]$3", count: -1)
+      .message = replace(string!(.message), r'(?im)(\\?["']?authorization\\?["']?\s*[:=]\s*\\?["'])((?:\\.|[^"'\n])*?)(\\.)?$', "$1[REDACTED]$3", count: -1)
+      .message = replace(string!(.message), r'(?i)(\\?["']?authorization\\?["']?\s*[:=]\s*\\?["']?(?:bearer|basic)\s+)((?:\\.|[^"'\\\s,;}\]])+)', "$1[REDACTED]", count: -1)
 
 sinks:
   victoria_logs:
