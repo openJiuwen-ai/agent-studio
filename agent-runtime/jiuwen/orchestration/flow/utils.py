@@ -229,12 +229,17 @@ async def send_stream_data_by_stream_callback(
 
 
 def force_convert(
-    inputs: dict, inputs_definition: Union[list, dict], *, parse_boolean_strings: bool = False
+    inputs: dict,
+    inputs_definition: Union[list, dict],
+    *,
+    parse_boolean_strings: bool = False,
+    json_strings: bool = False,
 ) -> (dict, list):
     """
     Force convert the inputs to match the inputs_definition.
     Returns the converted value and convert errors.
     Code node outputs opt into parsing boolean strings instead of testing their truthiness.
+    Plugin/MCP inputs opt into JSON (not Python repr) when a dict/list is converted to string.
     """
 
     # 递归转换函数
@@ -434,6 +439,8 @@ def force_convert(
         if parse_boolean_strings and expected_type == BOOLEAN and isinstance(actual_value, str):
             return actual_value.lower() in ("true", "1", "yes")
         convert_action = SIMPLE_TYPE_DICT.get(expected_type, str)
+        if json_strings and convert_action is str and isinstance(actual_value, (dict, list)):
+            return json.dumps(actual_value, ensure_ascii=False, default=str)
         res = None
         # bool类型是一种特殊的int，需要额外做判断，确保其被强转
         if not isinstance(actual_value, convert_action) or (
@@ -473,7 +480,7 @@ def force_convert(
 
 def force_convert_component_by_schema_raise_openjiuwen_exception(
         inputs, node_configs, node_info: WorkflowMetadata, structure_pos: str = STRUCTURE_POSITION_INPUTS,
-        *, parse_boolean_strings: bool = False):
+        *, parse_boolean_strings: bool = False, json_strings: bool = False):
     """对 openjiuwen 工作流回调中的输入/输出值做类型强转，强转失败时抛出
     OpenjiuwenJiuWenBaseException（继承 ExecutionError → BaseError），
     使 openjiuwen 图引擎将其作为 BaseError 直接 re-raise。
@@ -497,6 +504,7 @@ def force_convert_component_by_schema_raise_openjiuwen_exception(
             node_info=node_info,
             structure_pos=structure_pos,
             parse_boolean_strings=parse_boolean_strings,
+            json_strings=json_strings,
         )
     except JiuWenBaseException as e:
         raise OpenjiuwenJiuWenBaseException(
@@ -521,6 +529,7 @@ def force_convert_component_by_schema_raise_exception(
     structure_pos: str = STRUCTURE_POSITION_INPUTS,
     *,
     parse_boolean_strings: bool = False,
+    json_strings: bool = False,
 ):
     """
     校验 cur_invokable_node_inputs 是否符合其类型定义
@@ -530,11 +539,13 @@ def force_convert_component_by_schema_raise_exception(
             inputs.get(USER_FIELDS, {}),
             node_configs.get(USER_FIELDS, {}).get(structure_pos),
             parse_boolean_strings=parse_boolean_strings,
+            json_strings=json_strings,
         )
         sys_converted_value, sys_validation_errors = force_convert(
             inputs.get(SYSTEM_FIELDS, {}),
             node_configs.get(SYSTEM_FIELDS, {}).get(structure_pos),
             parse_boolean_strings=parse_boolean_strings,
+            json_strings=json_strings,
         )
     except JiuWenBaseException as e:
         raise JiuWenBaseException(

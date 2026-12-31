@@ -69,6 +69,10 @@ _SKIP_COMPONENT_KEY: list[str] = [
 GLOBAL_REF_PREFIX = "MEMORY_VARIABLE."
 NODE_DEFS_KEY = "__node_defs__"
 END_NODE_TYPE = "jiuwen.end"
+# 入参直接发往外部接口的节点：string 入参收到 dict/list 时须传标准 JSON
+PLUGIN_MCP_NODE_TYPES = frozenset(
+    {"jiuwen.plugin", "jiuwen.api", "jiuwen.flowApi", "jiuwen.mcp", "jiuwen.flowMcp"}
+)
 END_COMPONENT_TYPES = {END_NODE_TYPE, "End"}
 SUB_WORKFLOW_COMPONENT_TYPES = {"jiuwen.workflowComposite", "jiuwen.subWorkflow", "SubWorkflow"}
 END_OUTPUT_PREFIX = "#end_"
@@ -1579,6 +1583,7 @@ def _register_jiuwen_callbacks() -> None:
                 },
                 node_info=node_info,
                 structure_pos=STRUCTURE_POSITION_INPUTS,
+                json_strings=node_def.get("node_type") in PLUGIN_MCP_NODE_TYPES,
             )
 
             # 保留 args[0] (self)，替换 args[1] (inputs)

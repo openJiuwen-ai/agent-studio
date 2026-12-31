@@ -1,5 +1,6 @@
 #  Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 import importlib
+import json
 import os
 
 from jiuwen.common.exception import JiuWenBaseException
@@ -11,6 +12,9 @@ from jiuwen.plugin.common import constant
 def transform_type(value, expected_type, key):
     """转换数据类型"""
     if expected_type.lower() == "string":
+        if isinstance(value, (dict, list)):
+            # 下游按标准 JSON 解析，不能使用 Python repr（单引号、True/None）
+            return json.dumps(value, ensure_ascii=False, default=str)
         try:
             str_res = str(value)
         except ValueError as e:
