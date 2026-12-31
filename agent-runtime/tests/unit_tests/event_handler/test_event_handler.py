@@ -657,10 +657,13 @@ class _LeaseFakeRedis:
         return True
 
 
-def _workflow_terminal_body():
-    """构造 workflow_end + done 两终态帧的上游 SSE 流（done 由 stream_response 保证唯一末尾）。"""
+def _workflow_terminal_body(event_name="workflow_end"):
+    """构造终态帧 + done 的上游 SSE 流（done 由 stream_response 保证唯一末尾）。
+
+    引擎成功结束实际发出 ``workflow_finished``；``workflow_end`` 仍作为旧帧保留。
+    """
     frames = [
-        {"event": "workflow_end", "createdTime": 1784279772000, "data": {"answer": "ok"}},
+        {"event": event_name, "createdTime": 1784279772000, "data": {"answer": "ok"}},
         {"event": "done", "createdTime": 1784279773000},
     ]
 
@@ -801,6 +804,43 @@ class TestWorkflowTerminalFrameLeaseOrder:
             "post-loop fallback must register persist exactly once"
         )
         assert mock_persist.await_args.kwargs.get("payload") == ([], True)
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_engine_workflow_finished_registers_lease_and_marks_dialogue_end():
+        """引擎真实终态名 workflow_finished 也要前置登记，并把 dialogue_end 置 True。"""
+        handler = TestWorkflowTerminalFrameLeaseOrder._make_workflow_handler()
+        fake_redis = _LeaseFakeRedis()
+        persist_release = asyncio.Event()
+        captured = {}
+
+        async def blocking_persist(payload=None):
+            captured["payload"] = payload
+            await persist_release.wait()
+
+        lease_key = TestWorkflowTerminalFrameLeaseOrder._LEASE_KEY
+        with patch.object(handler, "_persist_conversation", side_effect=blocking_persist):
+            with patch(
+                "agent_runtime.common.background_task._get_redis",
+                return_value=fake_redis,
+            ):
+                async for chunk in handler.get_handler_body_iterator(
+                    "workflow", _workflow_terminal_body("workflow_finished")
+                ):
+                    assert fake_redis.store.get(lease_key), (
+                        "workflow_finished forwarded before lease registered"
+                    )
+                persist_release.set()
+                for _ in range(200):
+                    if not fake_redis.store.get(lease_key):
+                        break
+                    await asyncio.sleep(0.01)
+
+        payload = captured.get("payload")
+        assert payload is not None
+        _messages, dialogue_end = payload
+        assert dialogue_end is True
+        assert handler.trace.dialogue_end is True
 
     @staticmethod
     @pytest.mark.asyncio

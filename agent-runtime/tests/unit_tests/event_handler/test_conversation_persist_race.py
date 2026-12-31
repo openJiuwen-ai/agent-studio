@@ -20,6 +20,7 @@ from agent_runtime.common.background_task import await_pending, run_in_backgroun
 from agent_runtime.event_handler.base import conversation as conv_mod
 from agent_runtime.event_handler.base.conversation import ConversationManager
 from agent_runtime.event_handler.base.trace import Trace
+from agent_runtime.event_handler.events.workflow_events import WorkflowEventsProcessor
 
 FULL_HISTORY = ["t0-q", "t0-a", "t1-q", "t1-a", "t2-q", "t2-a"]
 
@@ -169,3 +170,48 @@ class TestConversationPersistRace:
             )
         assert "t1-q" in _contents(messages), "join 后应读到含 t1 的完整历史"
         assert _contents(json.loads(fake.store[_key(conv_id)])["messageList"]) == FULL_HISTORY
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_engine_workflow_finished_increments_dialogue_count():
+        """引擎成功终态 workflow_finished 必须置位 dialogue_end，落库后轮次递增。"""
+        fake = FakeRedis()
+        mgr = ConversationManager()
+        conv_id = "conv-count-finished"
+        _seed(fake, _key(conv_id))
+        trace = _trace(conv_id)
+        trace.handler_type = "Workflow"
+        with patch.object(conv_mod, "_get_redis_client", new=lambda: fake):
+            WorkflowEventsProcessor.process_event(
+                {
+                    "event": "workflow_finished",
+                    "data": {"answer": "ok", "userFields": {"result": "ok"}},
+                    "createdTime": 1784279775000,
+                    "executionId": "exec-1",
+                },
+                trace,
+            )
+            assert trace.dialogue_end is True
+            await mgr.update_conversation(
+                trace,
+                [{"role": "user", "content": "t1-q"},
+                 {"role": "assistant", "content": "t1-a"}],
+                dialogue_end=trace.dialogue_end,
+            )
+            assert json.loads(fake.store[_key(conv_id)])["dialogueCount"] == 2
+            trace.dialogue_end = False
+            WorkflowEventsProcessor.process_event(
+                {
+                    "event": "workflow_finished",
+                    "data": {"answer": "ok-2"},
+                    "createdTime": 1784279780000,
+                },
+                trace,
+            )
+            await mgr.update_conversation(
+                trace,
+                [{"role": "user", "content": "t2-q"},
+                 {"role": "assistant", "content": "t2-a"}],
+                dialogue_end=trace.dialogue_end,
+            )
+        assert json.loads(fake.store[_key(conv_id)])["dialogueCount"] == 3
