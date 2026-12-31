@@ -363,3 +363,9 @@ Tracing method:
 2. [Step 3] Service logs → search "JiuWen request param" to view request body forwarded to Runtime
 3. [Step 4] Set WORKFLOW_LOG_LEVEL=DEBUG → Runtime logs search "IR Execute Request - Body" to view actual request body received by Runtime
 ```
+
+## Bad-case refinement merges words in analysis feedback
+
+The analysis summary is passed to the prompt-rewrite model as feedback. Spaces inside that summary can carry meaning in English sentences, quoted labels such as "New York", and indented code.
+
+The analyzer now preserves these internal spaces. Previously it removed every ASCII space, so "not found" reached the rewrite step as "notfound". Whitespace surrounding the extracted summary tags is still trimmed.
